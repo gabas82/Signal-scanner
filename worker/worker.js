@@ -2599,7 +2599,7 @@ function buildTelemetryRecord({
   reArmCount, triggerSource, structuralReferenceAtArm, structRefUnchanged,
   liqConfirm, vetoSource, liqSoftVetoed,
   liqGravityTier, liqGravityDirection, liqGravityDistancePct, liqCascadeBuyUsd, liqCascadeSellUsd,
-  htfTrend4h,
+  htfTrend4h, priceSource,
 }) {
   const chaseDistance = (structRef != null && triggerClose != null) ? Math.abs(triggerClose - structRef) : null;
   const chaseDistanceAtrRatio = (atr5m > 0 && chaseDistance != null) ? chaseDistance / atr5m : null;
@@ -2714,6 +2714,11 @@ function buildTelemetryRecord({
     reArmCount: reArmCount ?? null, triggerSource: triggerSource ?? null,
     structuralReferenceAtArm: structuralReferenceAtArm ?? null,
     structRefUnchanged: structRefUnchanged ?? null,
+    // MEXC РЕЗЕРВЕН ИЗТОЧНИК (2026-11-28) - 'binance' (по подразбиране) |
+    // 'mexc_futures' | 'mexc_spot', виж fetchAllKlinesForSymbol по-долу.
+    // Observability-only - НЕ участва в ENTRY/VETO логиката, само за бъдеща
+    // сегментация (дали сигнали върху MEXC-данни се държат различно).
+    priceSource: priceSource ?? 'binance',
   };
 }
 
@@ -4280,6 +4285,113 @@ async function runMexcDiagProbe(fetchImpl = fetch) {
   const futuresCandidates = rest.slice(0, rest.length - futuresKlineCount);
   const futuresKlineCandidates = rest.slice(rest.length - futuresKlineCount);
   return { at: Date.now(), spot, spotKline, futuresCandidates, futuresKlineCandidates };
+}
+
+// ═══ MEXC РЕЗЕРВЕН ЦЕНОВИ ИЗТОЧНИК (2026-11-28) ══════════════════════════════
+// Пълен fallback в ЦЕЛИЯ сигнален pipeline (изрично одобрено) - когато
+// fetchKlinesWorker (Binance Futures през relay-я) хвърли грешка за даден
+// символ (напр. символ без Binance Futures листинг), scanSymbolSignals вече
+// пада към MEXC - първо futures (огледално на Binance Futures по природа на
+// данните, което остава в съгласие с останалите futures-specific показатели
+// в движка - funding/OI/ликвидации), после MEXC spot, вместо символът да
+// остане напълно несканиран този тик (установеният дефицит).
+//
+// Реалните форми на отговора (потвърдени през /mexc-diag, 2026-11-28, НЕ по
+// документация, която при ticker-а се оказа грешна за host/стил):
+// - SPOT (/api/v3/klines): array-of-arrays, Binance-съвместим ред
+//   [openTime_ms, open, high, low, close, volume, closeTime_ms, quoteVolume] -
+//   klinesToCandles() го консумира БЕЗ адаптер.
+// - FUTURES (/api/v1/contract/kline/{symbol}, path-param стил - ЗА РАЗЛИКА
+//   от ticker-а, който е query-param): обект с ПАРАЛЕЛНИ масиви
+//   {time:[секунди],realOpen:[],realHigh:[],realLow:[],realClose:[],vol:[]}.
+//   realOpen/realClose/realHigh/realLow (реални сделкови цени), НЕ
+//   open/close/high/low (index price-базирани) - избрани нарочно за
+//   съответствие с обичайната candlestick семантика. `time` е в СЕКУНДИ (за
+//   разлика от Binance/MEXC spot - ms), затова *1000 при конверсия.
+const MEXC_FETCH_TIMEOUT_MS = 8000;
+const MEXC_INTERVAL_SECONDS = { '5m': 300, '15m': 900, '1h': 3600, '4h': 14400, '1d': 86400 };
+const MEXC_SPOT_INTERVAL_MAP = { '5m': '5m', '15m': '15m', '1h': '60m', '4h': '4h', '1d': '1d' };
+const MEXC_FUTURES_INTERVAL_MAP = { '5m': 'Min5', '15m': 'Min15', '1h': 'Min60', '4h': 'Hour4', '1d': 'Day1' };
+
+// Системата борави изключително с *USDT символи (виж навсякъде другаде
+// 'BTCUSDT' стил) - MEXC futures изисква подчертавка пред quote валутата.
+function toMexcFuturesSymbol(symbol) {
+  return symbol.endsWith('USDT') ? `${symbol.slice(0, -4)}_USDT` : symbol;
+}
+
+async function fetchMexcSpotKlinesRaw(symbol, interval, limit, fetchImpl = fetch) {
+  const mexcInterval = MEXC_SPOT_INTERVAL_MAP[interval];
+  const url = `https://api.mexc.com/api/v3/klines?symbol=${symbol}&interval=${mexcInterval}&limit=${limit}`;
+  const res = await fetchImpl(url, { signal: AbortSignal.timeout(MEXC_FETCH_TIMEOUT_MS) });
+  if (!res.ok) throw new Error(`MEXC spot klines ${symbol} ${interval} -> HTTP ${res.status}`);
+  const json = await res.json();
+  if (!Array.isArray(json)) throw new Error(`MEXC spot klines ${symbol} ${interval} -> invalid response (not an array)`);
+  return json; // директно Binance-съвместим array-of-arrays - без адаптер.
+}
+
+async function fetchMexcFuturesKlinesRaw(symbol, interval, limit, fetchImpl = fetch) {
+  const mexcInterval = MEXC_FUTURES_INTERVAL_MAP[interval];
+  const mexcSymbol = toMexcFuturesSymbol(symbol);
+  const intervalSec = MEXC_INTERVAL_SECONDS[interval];
+  // `start` ограничава обема на отговора (без него MEXC връща ЦЯЛАТА история
+  // на символа - виж /mexc-diag пробата, хиляди свещи) - +10% буфер над
+  // нужния limit, за да покрие евентуални пропуснати/липсващи свещи.
+  const start = Math.floor(Date.now() / 1000) - Math.ceil(intervalSec * limit * 1.1);
+  const url = `https://api.mexc.com/api/v1/contract/kline/${mexcSymbol}?interval=${mexcInterval}&start=${start}`;
+  const res = await fetchImpl(url, { signal: AbortSignal.timeout(MEXC_FETCH_TIMEOUT_MS) });
+  if (!res.ok) throw new Error(`MEXC futures klines ${symbol} ${interval} -> HTTP ${res.status}`);
+  const json = await res.json();
+  const data = json && json.data;
+  if (!json || json.success !== true || !data || !Array.isArray(data.time)) {
+    throw new Error(`MEXC futures klines ${symbol} ${interval} -> invalid response`);
+  }
+  const klines = data.time.map((t, i) => [
+    t * 1000, data.realOpen[i], data.realHigh[i], data.realLow[i], data.realClose[i], data.vol[i],
+  ]);
+  return klines.slice(-limit); // последните `limit` - най-новите, както Binance limit семантиката.
+}
+
+// ORCHESTRATOR - извиква Binance (fetchKlinesWorker) за ВСИЧКИТЕ 5 интервала
+// наведнъж, и само при провал (Promise.all reject - липсващ Binance Futures
+// листинг е най-честата причина) пада към MEXC futures, после MEXC spot.
+// Нарочно ВСИЧКИТЕ 5 интервала се пренасочват заедно (не поотделно) - при
+// Binance провал причината е почти винаги на ниво символ (не липсва 5m, а
+// символът изобщо не съществува там), затова предпочитаме консистентен единен
+// източник за целия тик пред смесени данни от различни борси в СЪЩИЯ тик.
+async function fetchAllKlinesForSymbol(env, symbol, fetchImpl = fetch) {
+  try {
+    const [k15, k5, k1h, k4h, k1d] = await Promise.all([
+      fetchKlinesWorker(env, symbol, '15m', 200),
+      fetchKlinesWorker(env, symbol, '5m', 200),
+      fetchKlinesWorker(env, symbol, '1h', 250),
+      fetchKlinesWorker(env, symbol, '4h', 500),
+      fetchKlinesWorker(env, symbol, '1d', 200),
+    ]);
+    return { k15, k5, k1h, k4h, k1d, priceSource: 'binance' };
+  } catch (binanceErr) {
+    try {
+      const [k15, k5, k1h, k4h, k1d] = await Promise.all([
+        fetchMexcFuturesKlinesRaw(symbol, '15m', 200, fetchImpl),
+        fetchMexcFuturesKlinesRaw(symbol, '5m', 200, fetchImpl),
+        fetchMexcFuturesKlinesRaw(symbol, '1h', 250, fetchImpl),
+        fetchMexcFuturesKlinesRaw(symbol, '4h', 500, fetchImpl),
+        fetchMexcFuturesKlinesRaw(symbol, '1d', 200, fetchImpl),
+      ]);
+      return { k15, k5, k1h, k4h, k1d, priceSource: 'mexc_futures' };
+    } catch (mexcFuturesErr) {
+      const [k15, k5, k1h, k4h, k1d] = await Promise.all([
+        fetchMexcSpotKlinesRaw(symbol, '15m', 200, fetchImpl),
+        fetchMexcSpotKlinesRaw(symbol, '5m', 200, fetchImpl),
+        fetchMexcSpotKlinesRaw(symbol, '1h', 250, fetchImpl),
+        fetchMexcSpotKlinesRaw(symbol, '4h', 500, fetchImpl),
+        fetchMexcSpotKlinesRaw(symbol, '1d', 200, fetchImpl),
+      ]);
+      return { k15, k5, k1h, k4h, k1d, priceSource: 'mexc_spot' };
+      // ако и тук хвърли - пропагира нагоре, СЪЩОТО поведение както преди
+      // тази промяна (processWatchlistSymbol-овия try/catch пропуска символа
+      // този тик) - не въвеждаме нов failure mode, само нов fallback слой.
+    }
+  }
 }
 
 // COVERAGE RANGE - най-ранния/най-късния `at` timestamp сред сканираните
@@ -6062,19 +6174,16 @@ async function saveSymbolState(env, symbol, state) {
 // верни ОТ ТОЗИ тик, нови И продължаващи, + запомнени от предишни тикове),
 // от които реално се смятат longScore/shortScore.
 async function scanSymbolSignals(env, symbol) {
-  const [k15, k5, k1h, k4h, k1d] = await Promise.all([
-    // т.8 от анализа - увеличена история (от 60/40/60/210/20) за по-стабилно
-    // Wilder RSI/ATR "warm-up" (Wilder RMA носи затихваща памет от ЦЯЛАТА
-    // подадена история, не само последния period+1 прозорец - колкото повече
-    // свещи назад, толкова по-близо до TradingView стойността за същия момент)
-    // и по-стабилни EMA20/EMA50/EMA200. Самите Wilder формули (calcRSI/calcATR)
-    // НЕ са пипнати тук - само броят подадени свещи.
-    fetchKlinesWorker(env, symbol, '15m', 200),
-    fetchKlinesWorker(env, symbol, '5m', 200),
-    fetchKlinesWorker(env, symbol, '1h', 250),
-    fetchKlinesWorker(env, symbol, '4h', 500), // нужни за EMA200 филтъра на Build-Up Detector-а
-    fetchKlinesWorker(env, symbol, '1d', 200),
-  ]);
+  // т.8 от анализа - увеличена история (от 60/40/60/210/20) за по-стабилно
+  // Wilder RSI/ATR "warm-up" (Wilder RMA носи затихваща памет от ЦЯЛАТА
+  // подадена история, не само последния period+1 прозорец - колкото повече
+  // свещи назад, толкова по-близо до TradingView стойността за същия момент)
+  // и по-стабилни EMA20/EMA50/EMA200. Самите Wilder формули (calcRSI/calcATR)
+  // НЕ са пипнати тук - само броят подадени свещи. MEXC fallback (2026-11-28,
+  // виж fetchAllKlinesForSymbol по-горе) - прозрачно за останалата логика тук,
+  // klinesToCandles() получава РАВНОЗНАЧЕН array-of-arrays независимо от
+  // реалния източник.
+  const { k15, k5, k1h, k4h, k1d, priceSource } = await fetchAllKlinesForSymbol(env, symbol);
   const c15 = klinesToCandles(k15), c5 = klinesToCandles(k5), c1h = klinesToCandles(k1h);
   const c4h = klinesToCandles(k4h), c1d = klinesToCandles(k1d);
   // CONFIRMED/структурни детектори (SHIFT/SHIFT▼/IMPULSE/IMPULSE+ATR/CONFIRMED/
@@ -6897,6 +7006,7 @@ async function scanSymbolSignals(env, symbol) {
         liqGravityTier, liqGravityDirection, liqGravityDistancePct: liqGravityScore.distancePct,
         liqCascadeBuyUsd: liquidationCascade.buySumUsd, liqCascadeSellUsd: liquidationCascade.sellSumUsd,
         htfTrend4h: trend4h.bull ? 'bull' : (trend4h.bear ? 'bear' : 'neutral'),
+        priceSource,
       });
       // OBSERVABILITY-ONLY (наблюдателен период, Binance Liquidation Etap 3) -
       // console.log при liqVeto, видимо на живо в Cloudflare Observability →
@@ -7165,6 +7275,7 @@ async function scanSymbolSignals(env, symbol) {
         liqGravityTier, liqGravityDirection, liqGravityDistancePct: liqGravityScore.distancePct,
         liqCascadeBuyUsd: liquidationCascade.buySumUsd, liqCascadeSellUsd: liquidationCascade.sellSumUsd,
         htfTrend4h: trend4h.bull ? 'bull' : (trend4h.bear ? 'bear' : 'neutral'),
+        priceSource,
       });
       // OBSERVABILITY-ONLY (наблюдателен период, Binance Liquidation Etap 3) -
       // виж огледалния коментар в MEAN REVERSION блока по-горе. gravityDistancePct/
@@ -9367,6 +9478,9 @@ export {
   // MEXC ДИАГНОСТИКА (2026-11-26) - изложени само за unit тестове.
   fetchMexcDiagEndpoint, runMexcDiagProbe, MEXC_DIAG_SPOT_URL, MEXC_DIAG_FUTURES_CANDIDATES,
   MEXC_DIAG_SPOT_KLINE_URL, MEXC_DIAG_FUTURES_KLINE_CANDIDATES,
+  // MEXC РЕЗЕРВЕН ЦЕНОВИ ИЗТОЧНИК (2026-11-28) - изложени само за unit тестове.
+  toMexcFuturesSymbol, fetchMexcSpotKlinesRaw, fetchMexcFuturesKlinesRaw, fetchAllKlinesForSymbol,
+  MEXC_SPOT_INTERVAL_MAP, MEXC_FUTURES_INTERVAL_MAP, MEXC_INTERVAL_SECONDS,
   // TV_ALERT_TOKEN coordinated rotation (2026-11-26) - изложени само за unit тестове.
   isValidTvAlertToken,
   // MR LIFECYCLE TELEMETRY (2026-11-26) - изложени само за unit тестове.
