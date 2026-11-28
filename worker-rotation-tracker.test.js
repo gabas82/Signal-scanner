@@ -491,6 +491,10 @@ describe('maybeSendDailyRotationDigest - пагинационен фикс (prod
   });
 
   it('под near-limit прага (напр. 500 записа) -> нито truncation, нито near-limit предупреждение', async () => {
+    // 20s timeout (вм. vitest default 5s) - тестът сее стотици KV записи и
+    // прави реална (не мокната) итерация през тях; под натоварен CI runner
+    // (GitHub Actions shared/claude sandbox) понякога надхвърля 5000ms, без
+    // да е реален бъг - потвърдено чрез изолирано рериране по-рано (2026-11-28).
     const now = 3_000_000_000;
     const seed = {};
     for (let i = 0; i < 500; i++) {
@@ -510,7 +514,7 @@ describe('maybeSendDailyRotationDigest - пагинационен фикс (prod
       await maybeSendDailyRotationDigest({ ALERT_STATE: kv, CALLMEBOT_PHONE: '+1', TEXTMEBOT_APIKEY: 'k' });
     } finally { Date.now = realDateNow; console.warn = realWarn; }
     expect(warned).toBeNull();
-  });
+  }, 20000);
 
   it('над ROTATION_DIGEST_MAX_KEYS_SCANNED записа -> truncated:true, console.warn, БЕЗ crash, .get() бюджет остава ограничен', async () => {
     const now = 3_000_000_000;
@@ -538,7 +542,7 @@ describe('maybeSendDailyRotationDigest - пагинационен фикс (prod
     // +1 - началният env.ALERT_STATE.get(ROTATION_DIGEST_LAST_SENT_KEY) гейт-check,
     // отделен от самите rotation: record .get() извиквания (капнати на MAX_KEYS_SCANNED).
     expect(kv.getCallCount()).toBeLessThanOrEqual(ROTATION_DIGEST_MAX_KEYS_SCANNED + 1);
-  });
+  }, 20000);
 
   it('truncated=true -> предупреждението се вижда и в самото WhatsApp съобщение (не само console.warn логове)', async () => {
     const now = 3_000_000_000;
@@ -562,7 +566,7 @@ describe('maybeSendDailyRotationDigest - пагинационен фикс (prod
     } finally { Date.now = realDateNow; console.warn = realWarn; }
     expect(sentText).toContain('ВНИМАНИЕ');
     expect(sentText).toContain(String(ROTATION_DIGEST_MAX_KEYS_SCANNED));
-  });
+  }, 20000);
 });
 
 describe('/rotation-diagnostics endpoint', () => {
