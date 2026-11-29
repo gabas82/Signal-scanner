@@ -307,6 +307,7 @@
   <div class="tab" onclick="setFilter('bottom',this)">🟢 ДЪНО</div>
   <div class="tab" onclick="setFilter('top',this)">🔴 ВРЪХ</div>
   <div class="tab" onclick="setFilter('filter200',this)">📊 ТОП 200+</div>
+  <div class="tab" onclick="setFilter('mrradar',this)">🛰️ MR RADAR</div>
   <div class="tab" data-tab="dca" onclick="openDCAView()">🧮 DCA</div>
 </div>
 <div class="stats-bar">
@@ -2076,6 +2077,149 @@ function getTVLink(symbol) { return `https://www.tradingview.com/chart/?symbol=B
   </div>`;
 }
 
+// ═══ Ф4 - MR RADAR ТАБ (Migration Radar → Signal-scanner интеграция) ═════════
+// Чисто observability/аналитичен изглед върху вече работещите Ф2/Ф3 endpoint-и
+// (/mr-pool, /mr-episodes) - НЕ променя Entry Engine, НЕ отваря позиции. За
+// разлика от /liq-gravity-public (единственият съзнателно публичен endpoint -
+// виж коментара в worker.js), тези два endpoint-а пазят TELEMETRY_TOKEN
+// защитата си (MR данните са по-чувствителни от gravity снапшота) - токенът се
+// пази само локално (localStorage, в браузъра на собственика), никога не се
+// праща другаде освен към собствения ни worker.
+const MR_TOKEN_STORAGE_KEY = 'mrTelemetryToken';
+function getMrToken() {
+  let t = null;
+  try { t = localStorage.getItem(MR_TOKEN_STORAGE_KEY); } catch (e) { /* private mode и под. - просто ще пита пак */ }
+  if (!t) {
+    t = prompt('MR RADAR - въведи TELEMETRY_TOKEN (пази се само локално в този браузър):');
+    if (t) { try { localStorage.setItem(MR_TOKEN_STORAGE_KEY, t.trim()); } catch (e) {} }
+  }
+  return (t || '').trim();
+}
+function mrFmtPrice(p) { return (p == null || !Number.isFinite(p)) ? '—' : formatPrice(p); }
+function mrFmtPct(p, digits = 2) { return (p == null || !Number.isFinite(p)) ? '—' : `${p >= 0 ? '+' : ''}${p.toFixed(digits)}%`; }
+function mrFmtMs(ms) {
+  if (ms == null) return '—';
+  if (ms < 60000) return `${Math.round(ms / 1000)}с`;
+  if (ms < 3600000) return `${Math.round(ms / 60000)}мин`;
+  return `${(ms / 3600000).toFixed(1)}ч`;
+}
+function mrAgo(ts) { return ts ? mrFmtMs(Date.now() - ts) + ' преди' : '—'; }
+
+async function loadMrRadar() {
+  const content = document.getElementById('main-content');
+  content.innerHTML = `<div class="loading">ЗАРЕЖДАНЕ НА MR RADAR...<div class="loading-bar"><div class="loading-fill"></div></div></div>`;
+  const token = getMrToken();
+  if (!token) { content.innerHTML = `<div class="no-results">Нужен е TELEMETRY_TOKEN за MR RADAR таба.</div>`; return; }
+  try {
+    const [poolRes, episodesRes] = await Promise.all([
+      fetchT(`${WORKER_URL}/mr-pool?token=${encodeURIComponent(token)}`),
+      fetchT(`${WORKER_URL}/mr-episodes?token=${encodeURIComponent(token)}&limit=200`),
+    ]);
+    if (poolRes.status === 401 || episodesRes.status === 401) {
+      try { localStorage.removeItem(MR_TOKEN_STORAGE_KEY); } catch (e) {}
+      content.innerHTML = `<div class="no-results">Невалиден TELEMETRY_TOKEN. Презареди таба, за да въведеш нов.</div>`;
+      return;
+    }
+    const pool = await poolRes.json();
+    const episodesData = await episodesRes.json();
+    renderMrRadar(pool, episodesData);
+  } catch (e) {
+    content.innerHTML = `<div class="no-results">Грешка при зареждане на MR RADAR: ${e.message || e}</div>`;
+  }
+}
+
+function renderMrPoolCard(m, isActive) {
+  const dirColor = isActive ? 'var(--accent)' : 'var(--text2)';
+  const exhausted = m.everHadEntry ? '✅ ENTRY' : (m.everHadSetup ? '🎯 SETUP/ARMED' : '—');
+  return `<div style="background:var(--bg3);border:1px solid var(--border);border-left:3px solid ${dirColor};border-radius:6px;padding:8px 10px;margin-bottom:6px;font-family:'Share Tech Mono',monospace;font-size:10px;">
+    <div style="display:flex;justify-content:space-between;">
+      <span style="color:var(--text);font-weight:bold;">${m.symbol}</span>
+      <span style="color:var(--text2);">P${m.priority ?? '?'} · ${m.kind ?? '?'}</span>
+    </div>
+    <div style="color:var(--text2);margin-top:3px;">Цена: ${mrFmtPrice(m.lastPrice)} · Score: ${m.lastScore ?? '—'} · ${exhausted}</div>
+    <div style="color:var(--text2);">В пула от: ${mrAgo(m.enteredAt)} · weakStreak: ${m.weakStreak ?? 0}${m.locked ? ' · 🔒 locked' : ''}</div>
+  </div>`;
+}
+
+function renderMrEpisodeRow(r) {
+  const statusColor = { mature: 'var(--green)', armed: 'var(--yellow)', setup: 'var(--purple)', queued: 'var(--text2)', skipped_already_active: 'var(--blue)' }[r.status] || 'var(--red)';
+  const exp = r.experimental;
+  let expHtml = '';
+  if (exp) {
+    const extTier = exp.extension?.tier === 'extended' ? '<span style="color:var(--orange)">⚠️ ИЗТЕГЛЕН</span>' : (exp.extension?.tier === 'fresh' ? '<span style="color:var(--green)">свеж</span>' : '—');
+    expHtml = `<div style="margin-top:4px;padding-top:4px;border-top:1px dashed var(--border);color:var(--text2);">
+      🧪 ${exp.direction === 'long' ? 'LONG' : 'SHORT'} @ ${mrFmtPrice(exp.entryPriceBinance)} ·
+      SL ${mrFmtPrice(exp.primarySl)} (${exp.primarySlSource ?? '—'}) ·
+      TP ${mrFmtPrice(exp.primaryTp)} (${exp.primaryTpSource ?? '—'}) ·
+      R:R ${exp.riskRewardRatio != null ? exp.riskRewardRatio.toFixed(2) : '—'}
+      (нето ${exp.costs?.netRiskRewardRatio != null ? exp.costs.netRiskRewardRatio.toFixed(2) : '—'})<br>
+      Разширение: ${extTier} ${exp.extension?.alreadyMovedAtr != null ? `(${exp.extension.alreadyMovedAtr.toFixed(1)}x ATR)` : ''}
+      ${exp.reversalRisk?.fundingAgainstPosition ? ' · <span style="color:var(--orange)">⚠️ squeeze риск</span>' : ''}<br>
+      MEXC: ${mrFmtPrice(exp.mexc?.executablePrice)} (премия ${exp.mexc?.premiumPct != null ? exp.mexc.premiumPct.toFixed(2) + '%' : '—'})
+      · Валидност: ${exp.validityHours}ч
+      ${exp.dataQuality?.length ? `<br>🔎 ${exp.dataQuality.join(', ')}` : ''}
+    </div>`;
+  }
+  const alreadyInNote = r.already_in ? `<span style="color:var(--blue)">👁️ SHADOW (вече в ${r.already_in.toUpperCase()})</span>` : '';
+  const exitNote = r.exitReason ? `<span style="color:var(--red)">❌ ${r.exitReason}</span>` : '';
+  const vetoNote = r.ss?.vetoCount ? `<span style="color:var(--red)">🚫 VETO x${r.ss.vetoCount}${r.ss.lastVeto?.vetoSource ? ' (' + r.ss.lastVeto.vetoSource + ')' : ''}</span>` : '';
+  return `<div style="background:var(--bg3);border:1px solid var(--border);border-left:3px solid ${statusColor};border-radius:6px;padding:8px 10px;margin-bottom:6px;font-family:'Share Tech Mono',monospace;font-size:10px;">
+    <div style="display:flex;justify-content:space-between;">
+      <span style="color:var(--text);font-weight:bold;">${r.symbol}</span>
+      <span style="color:${statusColor};text-transform:uppercase;">${r.status}</span>
+    </div>
+    <div style="color:var(--text2);margin-top:3px;">
+      Опашка: ${mrFmtMs(r.metrics?.queueWaitMs)} · Анализ след: ${mrFmtMs(r.metrics?.analysisLagMs)} · Движение докато чака: ${mrFmtPct(r.metrics?.pctMoveWhileQueued)}
+      ${alreadyInNote} ${exitNote} ${vetoNote}
+    </div>
+    ${expHtml}
+  </div>`;
+}
+
+function renderMrRadar(pool, episodesData) {
+  const content = document.getElementById('main-content');
+  const summary = episodesData.summary || {};
+  const byStatus = summary.byStatus || {};
+  const episodes = episodesData.records || [];
+  const matureEpisodes = episodes.filter(r => r.experimental);
+  const missedOrRejected = episodes.filter(r => r.exitReason || r.status === 'skipped_already_active' || r.status === 'no_binance_contract');
+
+  const statsHtml = `
+    <div style="display:flex;gap:8px;padding:8px 14px;flex-wrap:wrap;">
+      <div style="background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:6px 12px;"><div style="font-size:8px;color:var(--text2);">ПУЛ</div><div style="font-size:14px;color:var(--accent);">${pool.activeCount}/${pool.capacity}</div></div>
+      <div style="background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:6px 12px;"><div style="font-size:8px;color:var(--text2);">ОПАШКА</div><div style="font-size:14px;color:var(--text2);">${pool.queuedCount}</div></div>
+      <div style="background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:6px 12px;"><div style="font-size:8px;color:var(--text2);">ЕПИЗОДИ</div><div style="font-size:14px;color:var(--text);">${summary.total ?? 0}</div></div>
+      <div style="background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:6px 12px;"><div style="font-size:8px;color:var(--text2);">ЗРЕЛИ (🧪)</div><div style="font-size:14px;color:var(--green);">${matureEpisodes.length}</div></div>
+      <div style="background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:6px 12px;"><div style="font-size:8px;color:var(--text2);">SHADOW</div><div style="font-size:14px;color:var(--blue);">${(summary.alreadyIn?.core ?? 0) + (summary.alreadyIn?.discovery ?? 0)}</div></div>
+      <div style="background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:6px 12px;"><div style="font-size:8px;color:var(--text2);">ОПАШКА (ср.)</div><div style="font-size:14px;color:var(--text);">${mrFmtMs(summary.queueWaitMsAvg)}</div></div>
+      <div style="background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:6px 12px;"><div style="font-size:8px;color:var(--text2);">ПРОПУСНАТИ</div><div style="font-size:14px;color:var(--orange);">${summary.missedOpportunityCount ?? 0}</div></div>
+      <div style="background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:6px 12px;"><div style="font-size:8px;color:var(--text2);">VETO</div><div style="font-size:14px;color:var(--red);">${summary.veto?.totalCount ?? 0}</div></div>
+    </div>`;
+
+  const sectionTitle = (t, color) => `<div style="padding:8px 14px 4px;font-family:'Share Tech Mono',monospace;font-size:10px;color:${color};letter-spacing:1px;">${t}</div>`;
+
+  const activeHtml = pool.active?.length ? pool.active.map(m => renderMrPoolCard(m, true)).join('') : '<div style="padding:0 14px;color:var(--text2);font-size:10px;">Няма активни кандидати в момента.</div>';
+  const queuedHtml = pool.queued?.length ? pool.queued.map(m => renderMrPoolCard(m, false)).join('') : '<div style="padding:0 14px;color:var(--text2);font-size:10px;">Опашката е празна.</div>';
+  const matureHtml = matureEpisodes.length ? matureEpisodes.map(renderMrEpisodeRow).join('') : '<div style="padding:0 14px;color:var(--text2);font-size:10px;">Още няма зрели (🧪) сигнали.</div>';
+  const missedHtml = missedOrRejected.length ? missedOrRejected.slice(0, 30).map(renderMrEpisodeRow).join('') : '<div style="padding:0 14px;color:var(--text2);font-size:10px;">Няма пропуснати/отхвърлени записи.</div>';
+  const allHtml = episodes.length ? episodes.slice(0, 50).map(renderMrEpisodeRow).join('') : '<div style="padding:0 14px;color:var(--text2);font-size:10px;">Още няма получени кандидати.</div>';
+
+  content.innerHTML = `
+    <div style="padding:6px 14px 0;font-family:'Share Tech Mono',monospace;font-size:9px;color:var(--text2);">🛰️ MIGRATION RADAR → SIGNAL-SCANNER · ЕКСПЕРИМЕНТАЛЕН, наблюдателен слой · НЕ отваря позиции</div>
+    ${statsHtml}
+    ${sectionTitle('🔵 АКТИВНО НАБЛЮДАВАНИ (' + (pool.active?.length ?? 0) + ')', 'var(--accent)')}
+    <div style="padding:0 14px;">${activeHtml}</div>
+    ${sectionTitle('⏳ ЧАКАЩИ В ОПАШКАТА (' + (pool.queued?.length ?? 0) + ')', 'var(--text2)')}
+    <div style="padding:0 14px;">${queuedHtml}</div>
+    ${sectionTitle('🧪 ЗРЕЛИ ЕКСПЕРИМЕНТАЛНИ СИГНАЛИ (' + matureEpisodes.length + ')', 'var(--green)')}
+    <div style="padding:0 14px;">${matureHtml}</div>
+    ${sectionTitle('❌ ПРОПУСНАТИ/ОТХВЪРЛЕНИ (' + missedOrRejected.length + ')', 'var(--orange)')}
+    <div style="padding:0 14px;">${missedHtml}</div>
+    ${sectionTitle('📋 ВСИЧКИ ПОЛУЧЕНИ КАНДИДАТИ (' + episodes.length + (episodesData.truncated ? ', ограничено' : '') + ')', 'var(--text)')}
+    <div style="padding:0 14px 16px;">${allHtml}</div>
+  `;
+}
+
 function setFilter(filter, el) {
   currentFilter = filter;
   document.getElementById('scanner-view').style.display = 'block';
@@ -2088,6 +2232,7 @@ function setFilter(filter, el) {
   else { banner.classList.remove('active'); }
   if (filter === 'capitulation') { loadCapitulation(); return; }
   if (filter === 'spark') { loadSpark(); return; }
+  if (filter === 'mrradar') { loadMrRadar(); return; }
   renderList(); loadWalls();
 }
 
