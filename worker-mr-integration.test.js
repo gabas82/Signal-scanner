@@ -446,6 +446,64 @@ describe('(F) processMrPoolMember - sigstate изолация (mrsigstate:, НИ
     expect(block).toContain("episode.ss.lastVeto = {");
   });
 
+  it('episode.status никога не регресира от "mature" (GRVT регресия, поправка 29.11 - структурна проверка)', () => {
+    const idx = workerSrc.indexOf('async function processMrPoolMember(');
+    const block = workerSrc.slice(idx, idx + 4500);
+    expect(block).toContain("if (episode.status !== 'mature') episode.status = 'setup';");
+    expect(block).toContain("if (episode.status !== 'mature') episode.status = 'armed';");
+    const idxShadow = workerSrc.indexOf('async function runMrShadowTracking(');
+    const blockShadow = workerSrc.slice(idxShadow, idxShadow + 2000);
+    expect(blockShadow).toContain("if (episode.status !== 'mature') {");
+  });
+
+  it('BACKFILL - episode с entry от ПРЕДИ Ф3 деплоя (без experimental) получава experimental при следващ тик, без да презаписва ss.entry/signal_sent/status', async () => {
+    Date.now = () => FIXED_NOW;
+    globalThis.fetch = router();
+    const kv = makeKv();
+    const env = { ALERT_STATE: kv, RELAY_URL: 'https://relay.mock', RELAY_TOKEN: 'secret' };
+    const member = {
+      id: 'evt-backfill', symbol: 'THEUSDT', priority: 3, kind: 'anomaly', enteredAt: FIXED_NOW - 500000,
+      active: true, lastScore: null, lastPrice: null, weakStreak: 0,
+      everHadSetup: false, everHadEntry: true, setupInvalidatedCount: 0,
+      firstAnalysisPrice: 100, firstAnalysisAtr1h: 1, lastCheckedAt: FIXED_NOW - 500000, nextCheckAt: FIXED_NOW,
+    };
+    const episode = buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-backfill' }), 'THEUSDT', FIXED_NOW - 500000);
+    const oldEntry = { at: FIXED_NOW - 400000, price: 99, direction: 'short', mode: 'trend_continuation' };
+    episode.ss.entry = oldEntry;
+    episode.ss.signal_sent = FIXED_NOW - 400000;
+    episode.status = 'mature';
+    await kv.put('mrepisode:evt-backfill', JSON.stringify(episode));
+    await processMrPoolMember(env, member, FIXED_NOW);
+    const saved = JSON.parse(kv.m.get('mrepisode:evt-backfill'));
+    expect(saved.experimental).not.toBeNull();
+    expect(saved.experimental.direction).toBe('short');
+    expect(saved.experimental.dataQuality).toContain('no_struct_ref_max_chase'); // structRef не е персистирал от оригиналния matureEntry
+    expect(saved.ss.entry).toEqual(oldEntry); // непроменен
+    expect(saved.ss.signal_sent).toBe(FIXED_NOW - 400000); // непроменен - НЕ праща повторно известие
+    expect(saved.status).toBe('mature'); // непроменен
+  });
+
+  it('BACKFILL - не презаписва вече съществуващ experimental (само еднократно)', async () => {
+    Date.now = () => FIXED_NOW;
+    globalThis.fetch = router();
+    const kv = makeKv();
+    const env = { ALERT_STATE: kv, RELAY_URL: 'https://relay.mock', RELAY_TOKEN: 'secret' };
+    const member = {
+      id: 'evt-already', symbol: 'THEUSDT', priority: 3, kind: 'anomaly', enteredAt: FIXED_NOW - 500000,
+      active: true, lastScore: null, lastPrice: null, weakStreak: 0,
+      everHadSetup: false, everHadEntry: true, setupInvalidatedCount: 0,
+      firstAnalysisPrice: 100, firstAnalysisAtr1h: 1, lastCheckedAt: FIXED_NOW - 500000, nextCheckAt: FIXED_NOW,
+    };
+    const episode = buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-already' }), 'THEUSDT', FIXED_NOW - 500000);
+    episode.ss.entry = { at: FIXED_NOW - 400000, price: 99, direction: 'short', mode: 'trend_continuation' };
+    episode.status = 'mature';
+    episode.experimental = { marker: 'already-computed' };
+    await kv.put('mrepisode:evt-already', JSON.stringify(episode));
+    await processMrPoolMember(env, member, FIXED_NOW);
+    const saved = JSON.parse(kv.m.get('mrepisode:evt-already'));
+    expect(saved.experimental).toEqual({ marker: 'already-computed' });
+  });
+
   it('scanSymbolSignals се вика с kvPrefix="mrsigstate" (структурна проверка, пази от бъдеща регресия)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
     expect(idx).toBeGreaterThan(-1);
@@ -694,7 +752,7 @@ describe('(G) buildMrExperimentalSignal - Ф3 (SL/TP/invalidation/R:R/validity/c
 
   it('processMrPoolMember извиква buildMrExperimentalSignal и пази резултата в episode.experimental (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 6000);
+    const block = workerSrc.slice(idx, idx + 9000);
     expect(block).toContain('buildMrExperimentalSignal(');
     expect(block).toContain('episode.experimental = experimental;');
   });
