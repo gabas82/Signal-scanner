@@ -369,6 +369,13 @@ describe('(E) GET /mr-episodes - auth + пагинация (огледално �
     expect(body.count).toBe(1);
     expect(body.records[0].id).toBe('a');
   });
+  it('връща Access-Control-Allow-Origin:* (signal-scanner.html е различен origin от worker-а)', async () => {
+    const kv = makeKv();
+    const resOk = await worker.fetch(new Request('https://w.mock/mr-episodes?token=secret'), { ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, { waitUntil() {} });
+    expect(resOk.headers.get('Access-Control-Allow-Origin')).toBe('*');
+    const res401 = await worker.fetch(new Request('https://w.mock/mr-episodes'), { ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, { waitUntil() {} });
+    expect(res401.headers.get('Access-Control-Allow-Origin')).toBe('*');
+  });
 });
 
 describe('(E) GET /mr-pool - auth + active/queued разбивка (Ф4 нужда)', () => {
@@ -398,6 +405,13 @@ describe('(E) GET /mr-pool - auth + active/queued разбивка (Ф4 нужд
     const body = await res.json();
     expect(body.activeCount).toBe(0);
     expect(body.queuedCount).toBe(0);
+  });
+  it('връща Access-Control-Allow-Origin:* (собственикът хвана "Failed to fetch" от signal-scanner.html, различен origin от worker-а - 29.11)', async () => {
+    const kv = makeKv();
+    const resOk = await worker.fetch(new Request('https://w.mock/mr-pool?token=secret'), { ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, { waitUntil() {} });
+    expect(resOk.headers.get('Access-Control-Allow-Origin')).toBe('*');
+    const res401 = await worker.fetch(new Request('https://w.mock/mr-pool'), { ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, { waitUntil() {} });
+    expect(res401.headers.get('Access-Control-Allow-Origin')).toBe('*');
   });
 });
 

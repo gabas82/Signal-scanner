@@ -10506,16 +10506,24 @@ export default {
     // /discovery-episodes по-горе - само за четене, MR страната го ползва за
     // собственото си изследване (спецификация т.2.9).
     if (path === "/mr-episodes" && request.method === "GET") {
+      // CORS (добавено 29.11, Ф4 - собственикът съобщи "Failed to fetch" от
+      // MR RADAR таба) - signal-scanner.html е на gabas82.github.io, различен
+      // origin от самия worker - браузърният fetch() изисква
+      // Access-Control-Allow-Origin на ВСЕКИ отговор (вкл. 401), иначе
+      // хвърля генерична "Failed to fetch" грешка, дори заявката технически
+      // да е минала. Токенът продължава да пази съдържанието - CORS само
+      // позволява на браузъра да ПРОЧЕТЕ отговора.
+      const corsHeaders = { "Access-Control-Allow-Origin": "*" };
       const suppliedToken = getSuppliedTelemetryToken(request, url);
       const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
       if (!expectedToken || suppliedToken !== expectedToken) {
         return new Response(JSON.stringify({ error: "Unauthorized" }), {
-          status: 401, headers: { "Content-Type": "application/json" }
+          status: 401, headers: { "Content-Type": "application/json", ...corsHeaders }
         });
       }
       if (!env.ALERT_STATE) {
         return new Response(JSON.stringify({ error: "ALERT_STATE not configured" }), {
-          status: 500, headers: { "Content-Type": "application/json" }
+          status: 500, headers: { "Content-Type": "application/json", ...corsHeaders }
         });
       }
       const symbolFilter = url.searchParams.get("symbol");
@@ -10549,7 +10557,7 @@ export default {
         count: records.length, truncated,
         records: records.slice(0, limit),
         summary: buildMrEpisodeSummary(records),
-      }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
+      }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
     }
 
     // MR INTEGRATION - GET /mr-pool?token=TELEMETRY_TOKEN - Ф4 нуждата от
@@ -10558,11 +10566,13 @@ export default {
     // сканиране като /mr-episodes по-горе), затова нулева пагинация тук -
     // огледална TELEMETRY_TOKEN защита на останалите диагностични ендпойнти.
     if (path === "/mr-pool" && request.method === "GET") {
+      // CORS - виж идентичния коментар при /mr-episodes по-горе.
+      const corsHeaders = { "Access-Control-Allow-Origin": "*" };
       const suppliedToken = getSuppliedTelemetryToken(request, url);
       const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
       if (!expectedToken || suppliedToken !== expectedToken) {
         return new Response(JSON.stringify({ error: "Unauthorized" }), {
-          status: 401, headers: { "Content-Type": "application/json" }
+          status: 401, headers: { "Content-Type": "application/json", ...corsHeaders }
         });
       }
       const pool = await loadMrPool(env);
@@ -10572,7 +10582,7 @@ export default {
         capacity: MR_POOL_CAPACITY,
         activeCount: active.length, queuedCount: queued.length,
         active, queued,
-      }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
+      }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
     }
 
     if (path === "/tv-alert" && (request.method === "POST" || request.method === "GET")) {
