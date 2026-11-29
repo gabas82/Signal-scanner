@@ -334,6 +334,25 @@ function calcBaseDivergenceStrength(candles, opts = {}) {
   return { score: priceDropPct + rsiGain, priceDropPct, rsiGain };
 }
 
+// Сила на "скритата" bearish дивергенция зад DISTRIBUTION сигнала - огледална
+// на calcBaseDivergenceStrength по-горе ("по-висок връх, но с отслабващ
+// възходящ момент" - RSI пада докато цената расте). Само за показване на
+// относителната сила на вече активен DISTRIBUTION - не заменя calcDistributionSignal.
+function calcDistributionDivergenceStrength(candles, opts = {}) {
+  const rsiLen = opts.rsiLen ?? 14;
+  const n = candles.length;
+  if (n < rsiLen + 11) return { score: 0, priceRisePct: 0, rsiDrop: 0 };
+  const closes = candles.map(c => c.close);
+  const highs = candles.map(c => c.high);
+  const rsiSeries = calcRSISeries(closes, rsiLen);
+  const rsi = rsiSeries[n - 1], rsi10 = rsiSeries[n - 11];
+  const highNow = highs[n - 1], highThen = highs[n - 11];
+  if (rsi == null || rsi10 == null || highThen <= 0) return { score: 0, priceRisePct: 0, rsiDrop: 0 };
+  const priceRisePct = Math.max(0, (highNow - highThen) / highThen * 100);
+  const rsiDrop = Math.max(0, rsi10 - rsi);
+  return { score: priceRisePct + rsiDrop, priceRisePct, rsiDrop };
+}
+
 // DISTRIBUTION: огледалната версия на BASE при връх - скрита bearish дивергенция
 // (цената прави по-високо връх, RSI прави по-нисък връх) + сух обем + малък
 // диапазон + RSI се отдръпва под "top" нивото + HTF overbought филтър.
@@ -1843,7 +1862,7 @@ if (typeof module !== 'undefined' && module.exports) {
     buildProjectedSeries, smaAt, projectMACrossDate, findLastMACross, buildRatioSeries,
     calcSignal, calcSetupQuality, calcLiquidityBias, calcWallBias, calcAltRadarScore, calcAltRadarSignal,
     calcRSISeries, calcEMASeries, calcFlushSignal, calcBaseSignal, calcBaseDivergenceStrength, calcSqueezeSignal, calcShiftSignal, calcImpulseSignal,
-    calcBlowoffSignal, calcDistributionSignal, calcDumpSqueezeSignal, calcShiftDownSignal,
+    calcBlowoffSignal, calcDistributionSignal, calcDistributionDivergenceStrength, calcDumpSqueezeSignal, calcShiftDownSignal,
     calcATR, calcTrueRangeSeries, calcWarmingTier, calc4HBigVolume, calcDumpCascade,
     calcVolumePressure, calcWarmingContext, calcEntryImpulse, calcMMx25Entry,
     calcSmoothedATR, calcBuildUpEarly, calcEmaTrendFilter, calc4hTwoBarTrend, calcATRExpansion,

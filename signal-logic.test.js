@@ -3,7 +3,7 @@ import {
   calcSMA, calcStdDev, calcRSI, detectBottom, detectTop, calcSignal, calcSetupQuality,
   calcLiquidityBias, calcWallBias, calcAltRadarScore, calcAltRadarSignal,
   calcRSISeries, calcEMASeries, calcFlushSignal, calcBaseSignal, calcBaseDivergenceStrength, calcSqueezeSignal, calcShiftSignal, calcImpulseSignal,
-  calcBlowoffSignal, calcDistributionSignal, calcDumpSqueezeSignal, calcShiftDownSignal,
+  calcBlowoffSignal, calcDistributionSignal, calcDistributionDivergenceStrength, calcDumpSqueezeSignal, calcShiftDownSignal,
   calcATR, calcTrueRangeSeries, calcWarmingTier, calc4HBigVolume, calcDumpCascade,
   calcVolumePressure, calcWarmingContext, calcEntryImpulse, calcMMx25Entry,
   calcSmoothedATR, calcBuildUpEarly, calcEmaTrendFilter, calc4hTwoBarTrend, calcATRExpansion,
@@ -741,6 +741,45 @@ describe('calcBaseDivergenceStrength', () => {
     // след като BASE вече е задействал), не гейтва производствен сигнал.
     const r = calcBaseDivergenceStrength(candlesVShapeCloses());
     expect(r.rsiGain).toBeGreaterThan(40);
+    expect(r.score).toBeGreaterThan(0);
+  });
+});
+
+// Огледален набор тестове на calcBaseDivergenceStrength по-горе (CAPITULATION
+// upgrade, 29.11) - DISTRIBUTION версията на силата на дивергенцията
+// (по-висок връх, но отслабващ RSI). Fixture-ите са точни огледала (highs
+// вместо lows, обърната V-форма вместо V-форма на closes).
+describe('calcDistributionDivergenceStrength', () => {
+  function candlesWithHighs(highAt15, highAt25) {
+    return Array.from({ length: 26 }, (_, i) => {
+      const high = i === 15 ? highAt15 : i === 25 ? highAt25 : 100;
+      return { open: 100, high, low: 99.5, close: 100 };
+    });
+  }
+  // Обърнато V (връх на индекс 13, после спад) - RSI на индекс25 << RSI на индекс15.
+  function candlesInvertedVShapeCloses() {
+    return Array.from({ length: 26 }, (_, i) => {
+      const close = i <= 13 ? 100 + i : 113 - (i - 13);
+      return { open: close, high: close + 0.5, low: close - 0.5, close };
+    });
+  }
+  it('връща нулев score при недостатъчно свещи', () => {
+    expect(calcDistributionDivergenceStrength([{ open: 1, high: 1, low: 1, close: 1 }])).toEqual({ score: 0, priceRisePct: 0, rsiDrop: 0 });
+  });
+  it('по-голям ръст на върха дава по-голям priceRisePct', () => {
+    const big = calcDistributionDivergenceStrength(candlesWithHighs(100, 120));
+    const small = calcDistributionDivergenceStrength(candlesWithHighs(100, 105));
+    expect(big.priceRisePct).toBeCloseTo(20);
+    expect(small.priceRisePct).toBeCloseTo(5);
+    expect(big.score).toBeGreaterThan(small.score);
+  });
+  it('връща priceRisePct:0, ако последният връх НЕ е по-висок от предходния (без дивергенция)', () => {
+    const r = calcDistributionDivergenceStrength(candlesWithHighs(120, 100));
+    expect(r.priceRisePct).toBe(0);
+  });
+  it('улавя падащ RSI въпреки по-високите нива на цената (скрита bearish дивергенция)', () => {
+    const r = calcDistributionDivergenceStrength(candlesInvertedVShapeCloses());
+    expect(r.rsiDrop).toBeGreaterThan(40);
     expect(r.score).toBeGreaterThan(0);
   });
 });

@@ -29,8 +29,8 @@ function makeKv(seed = {}) {
 const WORKER_SRC = readFileSync('./worker/worker.js', 'utf8');
 
 describe('TAG_OUTCOME_TRACKED_TYPES', () => {
-  it('съдържа точно обсъдените в discussion-а типове (FLUSH/DUMP SQUEEZE + MM/IMPULSE+ATR случаите)', () => {
-    expect(TAG_OUTCOME_TRACKED_TYPES).toEqual(new Set(['flush', 'blowoff', 'squeeze', 'dumpSqueeze', 'mm', 'mmX25', 'impulseAtr']));
+  it('съдържа точно обсъдените в discussion-а типове (FLUSH/DUMP SQUEEZE + MM/IMPULSE+ATR случаите) плюс CAPITULATION разширението (base/distribution/shift/shiftDown/impulse, 29.11)', () => {
+    expect(TAG_OUTCOME_TRACKED_TYPES).toEqual(new Set(['flush', 'blowoff', 'squeeze', 'dumpSqueeze', 'mm', 'mmX25', 'impulseAtr', 'base', 'distribution', 'shift', 'shiftDown', 'impulse']));
   });
   it('НЕ включва ENTRY/SETUP/ARMED типове - само "суровите" market-signal тагове', () => {
     expect(TAG_OUTCOME_TRACKED_TYPES.has('entry')).toBe(false);

@@ -2753,7 +2753,13 @@ function pctExcursionToAtrRatio(pct, entryPrice, atr) {
 // малък, докато не докажем реалната диагностична стойност - виж списъка на
 // явно обсъдените припокривания (FLUSH/BLOWOFF/SQUEEZE/DUMP SQUEEZE) плюс
 // MM/MM x25/IMPULSE+ATR (вторият, по-малко спешен случай от discussion-а).
-const TAG_OUTCOME_TRACKED_TYPES = new Set(['flush', 'blowoff', 'squeeze', 'dumpSqueeze', 'mm', 'mmX25', 'impulseAtr']);
+// РАЗШИРЕНО (CAPITULATION upgrade, 29.11) - добавени base/distribution/shift/
+// shiftDown/impulse: точно флагманските "ДЪНО"/"ВРЪХ" реверсивни сигнали от
+// CAPITULATION таба (BASE/DISTRIBUTION получават видим бадж за силата на
+// дивергенцията им на дашборда) никога не са имали реална outcome проверка -
+// wiring-ът по-долу е напълно генеричен спрямо типа, затова това е чисто
+// адитивно разширение, нулев риск за ENTRY/VETO.
+const TAG_OUTCOME_TRACKED_TYPES = new Set(['flush', 'blowoff', 'squeeze', 'dumpSqueeze', 'mm', 'mmX25', 'impulseAtr', 'base', 'distribution', 'shift', 'shiftDown', 'impulse']);
 // concurrentTypes - ВСИЧКИ останали newFired типове (от произволен тип, не
 // само от TAG_OUTCOME_TRACKED_TYPES) в СЪЩИЯ тик за тази монета, независимо
 // от посока - именно тук се вижда дали FLUSH и DUMP SQUEEZE реално се
