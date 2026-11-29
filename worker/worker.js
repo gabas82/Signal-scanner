@@ -232,6 +232,36 @@ async function sendWhatsAppSerialized(env, text) {
   }
 }
 
+// ---- TELEGRAM - отделен канал за MR → SS ЕКСПЕРИМЕНТАЛНИ известия ----------
+// Собственикът поиска (30.11) отделен канал от обичайния WhatsApp поток на
+// CORE/DISCOVERY известия - експерименталните MR сигнали се губеха/смесваха
+// там и трябваше да се търсят в скрола. Telegram Bot API (прост POST
+// sendMessage) - БЕЗ sendWhatsApp-ия сериализационен опашка/throttle
+// механизъм (той съществува заради специфичния TextMeBot "1 съобщение/5с"
+// лимит; Telegram Bot API позволява много по-висок throughput за единичен
+// бот/чат, затова няма нужда от същата сложност тук).
+async function sendTelegram(env, text) {
+  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) {
+    console.error('Telegram secrets not set - skipping notification');
+    return { ok: false, error: 'TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID not set' };
+  }
+  const url = `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`;
+  try {
+    const r = await fetchWithTimeout(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: env.TELEGRAM_CHAT_ID, text }),
+    });
+    const body = await r.text();
+    if (r.ok) return { ok: true, status: r.status, body: body.slice(0, 500) };
+    console.error(`Telegram non-OK response: HTTP ${r.status}: ${body.slice(0, 300)}`);
+    return { ok: false, status: r.status, body: body.slice(0, 300) };
+  } catch (e) {
+    console.error(`Telegram send error: ${e.message}`);
+    return { ok: false, error: e.message };
+  }
+}
+
 // Observability потвърди 160 TextMeBot 403 "rate limit" грешки за 1 час, явно
 // обемен проблем (не само мрежов jitter) - при волатилен пазар processWatchlistSymbol
 // (виж по-долу) може да натрупа 15+ отделни известия от различни символи в
@@ -9493,7 +9523,7 @@ function buildFlowWarmingSummary(records) {
 }
 
 export {
-  calcDCALevels, checkDcaLevels, checkPriceLevels, sendWhatsApp, scanSymbolSignals, checkMarketSignals, checkMacroSqueeze,
+  calcDCALevels, checkDcaLevels, checkPriceLevels, sendWhatsApp, sendTelegram, scanSymbolSignals, checkMarketSignals, checkMacroSqueeze,
   updateDiscoverySnapshotState, runDiscoveryFullAnalysis,
   // ЕТАП 1 - ENTRY TELEMETRY INTEGRITY AUDIT - изложени само за unit тестове
   // (виж worker-entry-telemetry-integrity.test.js), НЕ се ползват от друг
@@ -10144,7 +10174,10 @@ async function processMrPoolMember(env, member, now) {
       ].filter(Boolean) : []),
     ].join('\n');
     episode.ss.signal_sent = now;
-    await sendWhatsApp(env, text);
+    // TELEGRAM, НЕ sendWhatsApp - отделен канал по изрична заявка на
+    // собственика (30.11), за да не се губят/смесват с обичайните CORE/
+    // DISCOVERY WhatsApp известия.
+    await sendTelegram(env, text);
   } else if (episode && episode.ss.entry && !episode.experimental) {
     // BACKFILL (поправка 29.11, GRVT референтен случай) - episode-ът вече е
     // узрял ПРЕДИ Ф3 да е deploy-нат (entry е записан, но episode.experimental

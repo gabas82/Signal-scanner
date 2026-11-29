@@ -20,7 +20,7 @@ import {
   addMrShadowEntry, runMrShadowTracking, buildMrEpisodeSummary, MR_MISSED_OPPORTUNITY_PCT_THRESHOLD,
   MR_POOL_CAPACITY, MR_POOL_MAX_AGE_MS, MR_EARLY_PHASE_MS, MR_NO_CHASE_ATR_MULT,
   MR_WEAK_STREAK_LIMIT, MR_CHECK_INTERVAL_EARLY_MIN, MR_CHECK_INTERVAL_LATE_MIN,
-  extractMrSetupArmed, buildMrExperimentalSignal,
+  extractMrSetupArmed, buildMrExperimentalSignal, sendTelegram,
 } from './worker/worker.js';
 import worker from './worker/worker.js';
 import fs from 'fs';
@@ -674,6 +674,42 @@ describe('(F) extractMrSetupArmed - улавя setup/armed и от mean_reversio
     const idxB = workerSrc.indexOf('async function runMrShadowTracking(');
     const blockB = workerSrc.slice(idxB, idxB + 1600);
     expect(blockB).toContain('extractMrSetupArmed(sigstate)');
+  });
+});
+
+describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕРИМЕНТАЛНИ известия (заявка на собственика, 30.11)', () => {
+  afterEach(() => { globalThis.fetch = undefined; });
+
+  it('без TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID -> връща ok:false, НЕ хвърля грешка', async () => {
+    const res = await sendTelegram({}, 'hello');
+    expect(res.ok).toBe(false);
+  });
+
+  it('праща POST към api.telegram.org/bot{TOKEN}/sendMessage с правилния chat_id/text', async () => {
+    let capturedUrl = null, capturedBody = null;
+    globalThis.fetch = async (url, options) => {
+      capturedUrl = String(url);
+      capturedBody = JSON.parse(options.body);
+      return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
+    };
+    const res = await sendTelegram({ TELEGRAM_BOT_TOKEN: 'tok123', TELEGRAM_CHAT_ID: '999' }, 'test message');
+    expect(res.ok).toBe(true);
+    expect(capturedUrl).toBe('https://api.telegram.org/bottok123/sendMessage');
+    expect(capturedBody).toEqual({ chat_id: '999', text: 'test message' });
+  });
+
+  it('non-OK HTTP отговор -> ok:false, не хвърля', async () => {
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, description: 'bad request' }), { status: 400 });
+    const res = await sendTelegram({ TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' }, 'x');
+    expect(res.ok).toBe(false);
+    expect(res.status).toBe(400);
+  });
+
+  it('processMrPoolMember вика sendTelegram (НЕ sendWhatsApp) за Ф3 известието (структурна проверка)', () => {
+    const idx = workerSrc.indexOf('async function processMrPoolMember(');
+    const block = workerSrc.slice(idx, idx + 9000);
+    expect(block).toContain('await sendTelegram(env, text);');
+    expect(block).not.toContain('await sendWhatsApp(env, text);');
   });
 });
 
