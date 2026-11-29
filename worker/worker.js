@@ -10068,13 +10068,20 @@ async function processMrPoolMember(env, member, now) {
 
   if (episode) {
     const { mode: ssMode, setup: ssSetup, armed: ssArmed } = extractMrSetupArmed(sigstate);
+    // МОНОТОННОСТ НА СТАТУСА (поправка 29.11, открита при GRVT - "проследяваме
+    // цялото му развитие" по директива на собственика) - episode.status НЕ
+    // бива да се връща назад от 'mature'. GRVT вече имаше entry ОТПРЕДИ тоя
+    // fix (sigstate.setup/armed бяха null поради trend_continuation бъга),
+    // затова първият тик СЛЕД деплоя на extractMrSetupArmed хвана "нов"
+    // setup/armed и презаписа status обратно на 'armed' - чисто регресия на
+    // показания статус, entry/experimental данните си стояха непипнати.
     if (!episode.ss.setup && ssSetup) {
       episode.ss.setup = { ...ssSetup, mode: ssMode };
-      episode.status = 'setup';
+      if (episode.status !== 'mature') episode.status = 'setup';
     }
     if (!episode.ss.armed && ssArmed) {
       episode.ss.armed = { ...ssArmed, mode: ssMode };
-      episode.status = 'armed';
+      if (episode.status !== 'mature') episode.status = 'armed';
     }
     // VETO (Ф4 нужда - собственикът изрично поиска "SETUP, ARMED, ENTRY, VETO
     // и приключени епизоди" видими в новия MR таб) - entryResult/trendEntryResult
@@ -10138,6 +10145,24 @@ async function processMrPoolMember(env, member, now) {
     ].join('\n');
     episode.ss.signal_sent = now;
     await sendWhatsApp(env, text);
+  } else if (episode && episode.ss.entry && !episode.experimental) {
+    // BACKFILL (поправка 29.11, GRVT референтен случай) - episode-ът вече е
+    // узрял ПРЕДИ Ф3 да е deploy-нат (entry е записан, но episode.experimental
+    // никога не е бил изчислен - matureEntry-то по-горе е null, защото
+    // entryResult/trendEntryResult вече не показват 'entry' на следващи тикове,
+    // само в МОМЕНТА на самото съзряване). Еднократно допълва experimental от
+    // ТЕКУЩИ данни (вече получени от scanSymbolSignals по-горе, нулева нова
+    // заявка) - НЕ пипа ss.entry/signal_sent/status, НЕ праща повторно
+    // известие. structRef не е запазен от оригиналния matureEntry (само
+    // price/direction/mode персистират в ss.entry) - затова null тук,
+    // честно флагирано от buildMrExperimentalSignal като dataQuality.
+    const backfillEntry = { direction: episode.ss.entry.direction, mode: episode.ss.entry.mode, triggerClose: episode.ss.entry.price, structRef: null };
+    let mrEvent = null;
+    if (env.ALERT_STATE) {
+      const rawEvent = await env.ALERT_STATE.get(`mrevent:${member.id}`);
+      if (rawEvent) { try { mrEvent = JSON.parse(rawEvent); } catch (e) { mrEvent = null; } }
+    }
+    episode.experimental = buildMrExperimentalSignal({ matureEntry: backfillEntry, result, mrEvent, now });
   }
 
   if (episode) await saveMrEpisode(env, episode);
@@ -10254,8 +10279,11 @@ async function runMrShadowTracking(env, now = Date.now()) {
         const { setup: ssSetup, armed: ssArmed, mode: ssMode } = extractMrSetupArmed(sigstate);
         if (!episode.ss.setup && ssSetup) episode.ss.setup = { ...ssSetup, mode: ssMode };
         if (!episode.ss.armed && ssArmed) episode.ss.armed = { ...ssArmed, mode: ssMode };
-        if (ssArmed) episode.status = 'armed';
-        else if (ssSetup) episode.status = 'setup';
+        // Монотонност на статуса - виж идентичния коментар в processMrPoolMember.
+        if (episode.status !== 'mature') {
+          if (ssArmed) episode.status = 'armed';
+          else if (ssSetup) episode.status = 'setup';
+        }
         await saveMrEpisode(env, episode);
       }
       survivors.push({ ...entry, nextCheckAt: now + MR_CHECK_INTERVAL_LATE_MIN * 60000 });
