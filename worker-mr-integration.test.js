@@ -20,6 +20,7 @@ import {
   addMrShadowEntry, runMrShadowTracking, buildMrEpisodeSummary, MR_MISSED_OPPORTUNITY_PCT_THRESHOLD,
   MR_POOL_CAPACITY, MR_POOL_MAX_AGE_MS, MR_EARLY_PHASE_MS, MR_NO_CHASE_ATR_MULT,
   MR_WEAK_STREAK_LIMIT, MR_CHECK_INTERVAL_EARLY_MIN, MR_CHECK_INTERVAL_LATE_MIN,
+  extractMrSetupArmed, buildMrExperimentalSignal,
 } from './worker/worker.js';
 import worker from './worker/worker.js';
 import fs from 'fs';
@@ -370,6 +371,36 @@ describe('(E) GET /mr-episodes - auth + пагинация (огледално �
   });
 });
 
+describe('(E) GET /mr-pool - auth + active/queued разбивка (Ф4 нужда)', () => {
+  it('без/грешен token -> 401', async () => {
+    const kv = makeKv();
+    const res = await worker.fetch(new Request('https://w.mock/mr-pool'), { ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, { waitUntil() {} });
+    expect(res.status).toBe(401);
+  });
+  it('валиден token - разделя active/queued коректно + връща capacity', async () => {
+    const pool = [
+      { id: 'a', symbol: 'AUSDT', active: true },
+      { id: 'b', symbol: 'BUSDT', active: true },
+      { id: 'c', symbol: 'CUSDT', active: false },
+    ];
+    const kv = makeKv({ mrpool: JSON.stringify(pool) });
+    const res = await worker.fetch(new Request('https://w.mock/mr-pool?token=secret'), { ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, { waitUntil() {} });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.capacity).toBe(MR_POOL_CAPACITY);
+    expect(body.activeCount).toBe(2);
+    expect(body.queuedCount).toBe(1);
+    expect(body.queued[0].symbol).toBe('CUSDT');
+  });
+  it('празен pool -> нулеви броячи, без грешка', async () => {
+    const kv = makeKv();
+    const res = await worker.fetch(new Request('https://w.mock/mr-pool?token=secret'), { ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, { waitUntil() {} });
+    const body = await res.json();
+    expect(body.activeCount).toBe(0);
+    expect(body.queuedCount).toBe(0);
+  });
+});
+
 describe('(F) processMrPoolMember - sigstate изолация (mrsigstate:, НИКОГА sigstate:)', () => {
   const FIXED_NOW = 1800000000000;
   const IV = { '5m': 300000, '15m': 900000, '1h': 3600000, '4h': 14400000, '1d': 86400000 };
@@ -393,6 +424,13 @@ describe('(F) processMrPoolMember - sigstate изолация (mrsigstate:, НИ
       return new Response(JSON.stringify({ code: -1, msg: 'mock unavailable' }), { status: 503 });
     };
   }
+
+  it('улавя VETO (ss.vetoCount/lastVeto) от entryResult/trendEntryResult, НЕ презаписва episode.status (структурна проверка)', () => {
+    const idx = workerSrc.indexOf('async function processMrPoolMember(');
+    const block = workerSrc.slice(idx, idx + 5000);
+    expect(block).toContain("episode.ss.vetoCount = (episode.ss.vetoCount || 0) + 1;");
+    expect(block).toContain("episode.ss.lastVeto = {");
+  });
 
   it('scanSymbolSignals се вика с kvPrefix="mrsigstate" (структурна проверка, пази от бъдеща регресия)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
@@ -498,7 +536,7 @@ describe('(F) SHADOW TRACKING - "не дублираме анализа, но н
     await kv.put('mrepisode:evt-1', JSON.stringify(buildMrEpisodeFromEvent(sampleEvent(), 'THEUSDT', now - 1000)));
     await runMrShadowTracking({ ALERT_STATE: kv }, now);
     const episode = JSON.parse(kv.m.get('mrepisode:evt-1'));
-    expect(episode.ss.setup).toEqual({ at: now - 500, price: 99, direction: 'long' });
+    expect(episode.ss.setup).toEqual({ at: now - 500, price: 99, direction: 'long', mode: 'mean_reversion' });
     expect(episode.status).toBe('setup');
     // sigstate:THEUSDT остава НЕПРОМЕНЕН - чисто четене
     expect(JSON.parse(kv.m.get('sigstate:THEUSDT')).setup.at).toBe(now - 500);
@@ -522,6 +560,132 @@ describe('(F) SHADOW TRACKING - "не дублираме анализа, но н
   });
 });
 
+describe('(F) extractMrSetupArmed - улавя setup/armed и от mean_reversion, и от trend_continuation (поправка след GRVT 29.11 - виж issue #64)', () => {
+  it('връща null/null/mode:null, когато няма нито едно поле', () => {
+    expect(extractMrSetupArmed({})).toEqual({ mode: null, setup: null, armed: null });
+  });
+
+  it('чете mean_reversion полетата (sigstate.setup/sigstate.armed), когато присъстват', () => {
+    const r = extractMrSetupArmed({
+      setup: { at: 100, price: 1, direction: 'long' },
+      armed: { at: 200, priceAtArm: 1.1, direction: 'long' },
+    });
+    expect(r.mode).toBe('mean_reversion');
+    expect(r.setup).toEqual({ at: 100, price: 1, direction: 'long' });
+    expect(r.armed).toEqual({ at: 200, price: 1.1, direction: 'long' });
+  });
+
+  it('пада обратно на trend_continuation полетата (trendSetup/trendArmed), когато mean_reversion липсват - точно GRVT сценарият', () => {
+    const r = extractMrSetupArmed({
+      setup: null, armed: null,
+      trendSetup: { at: 100, price: 0.099, direction: 'short' },
+      trendArmed: { at: 150, priceAtArm: 0.0995, direction: 'short' },
+    });
+    expect(r.mode).toBe('trend_continuation');
+    expect(r.setup).toEqual({ at: 100, price: 0.099, direction: 'short' });
+    expect(r.armed).toEqual({ at: 150, price: 0.0995, direction: 'short' });
+  });
+
+  it('предпочита mean_reversion, ако и двата режима случайно са активни едновременно (bothQuality сценарий)', () => {
+    const r = extractMrSetupArmed({
+      setup: { at: 100, price: 1, direction: 'long' }, armed: null,
+      trendSetup: { at: 90, price: 0.9, direction: 'long' }, trendArmed: null,
+    });
+    expect(r.mode).toBe('mean_reversion');
+    expect(r.setup).toEqual({ at: 100, price: 1, direction: 'long' });
+  });
+
+  it('processMrPoolMember/runMrShadowTracking извикват extractMrSetupArmed (структурна проверка - пази от регресия към директно четене на sigstate.setup/armed)', () => {
+    const idxA = workerSrc.indexOf('async function processMrPoolMember(');
+    const blockA = workerSrc.slice(idxA, idxA + 5000);
+    expect(blockA).toContain('extractMrSetupArmed(sigstate)');
+    const idxB = workerSrc.indexOf('async function runMrShadowTracking(');
+    const blockB = workerSrc.slice(idxB, idxB + 1600);
+    expect(blockB).toContain('extractMrSetupArmed(sigstate)');
+  });
+});
+
+describe('(G) buildMrExperimentalSignal - Ф3 (SL/TP/invalidation/R:R/validity/costs/MEXC price)', () => {
+  const NOW = 1801000000000;
+
+  it('връща null при липсваща/невалидна посока или entryPrice', () => {
+    expect(buildMrExperimentalSignal({ matureEntry: { direction: null }, result: { price: 1 }, mrEvent: null, now: NOW })).toBeNull();
+    expect(buildMrExperimentalSignal({ matureEntry: { direction: 'long' }, result: { price: null }, mrEvent: null, now: NOW })).toBeNull();
+  });
+
+  it('LONG с пълни структурни нива - избира структурен SL/TP (НЕ ATR fallback), R:R положително', () => {
+    const matureEntry = { direction: 'long', mode: 'mean_reversion', triggerClose: 100, structRef: 90 };
+    const result = {
+      price: 100, atr1h: 2,
+      support: 95, resistance: 120,
+      vpVal: 93, vpVah: 118,
+      targetDirection: 'long', targetPrice: 110,
+      liqGravityDirection: 'long', liqGravityClusterPrice: 115, liqGravityClusterUsd: 500000,
+      targetMagnets: [{ price: 105 }],
+    };
+    const sig = buildMrExperimentalSignal({ matureEntry, result, mrEvent: null, now: NOW });
+    expect(sig.direction).toBe('long');
+    expect(sig.primarySlSource).not.toBe('atr_fallback');
+    expect(sig.primaryTpSource).not.toBe('atr_fallback');
+    expect(sig.primarySl).toBeLessThan(100);
+    expect(sig.primaryTp).toBeGreaterThan(100);
+    expect(sig.riskRewardRatio).toBeGreaterThan(0);
+    expect(sig.maxChase).toBe(90);
+    expect(sig.validityHours).toBe(4); // mean_reversion
+    expect(sig.dataQuality).toContain('no_mexc_venue_data');
+  });
+
+  it('SHORT без никакви структурни нива - пада на ATR fallback за SL/TP, флагира dataQuality', () => {
+    const matureEntry = { direction: 'short', mode: 'trend_continuation', triggerClose: 50, structRef: null };
+    const result = { price: 50, atr1h: 1, support: null, resistance: null, vpVal: null, vpVah: null, targetDirection: null, targetPrice: null, liqGravityDirection: null, liqGravityClusterPrice: null, targetMagnets: [] };
+    const sig = buildMrExperimentalSignal({ matureEntry, result, mrEvent: null, now: NOW });
+    expect(sig.primarySlSource).toBe('atr_fallback');
+    expect(sig.primaryTpSource).toBe('atr_fallback');
+    expect(sig.dataQuality).toEqual(expect.arrayContaining(['sl_atr_fallback_only', 'tp_atr_fallback_only', 'no_struct_ref_max_chase', 'no_mexc_venue_data']));
+    expect(sig.validityHours).toBe(2); // trend_continuation
+  });
+
+  it('GRVT-стил референтен случай: SHORT след вече реализиран голям спад (resistance далеч над entry) -> extension.tier="extended", funding против позицията -> reversalRisk флаг', () => {
+    const matureEntry = { direction: 'short', mode: 'trend_continuation', triggerClose: 0.0998, structRef: 0.1055 };
+    const result = {
+      price: 0.0998, atr1h: 0.003, // alreadyMovedAtr = (0.153-0.0998)/0.003 ≈ 17.7x -> far над MR_NO_CHASE_ATR_MULT(2)
+      support: 0.098, resistance: 0.153,
+      vpVal: null, vpVah: null, targetDirection: null, targetPrice: null,
+      liqGravityDirection: null, liqGravityClusterPrice: null, targetMagnets: [],
+    };
+    const mrEvent = { venues: { mexc: { contract: true, premium: 0.9, spread: 0.003, funding: -0.05 } } };
+    const sig = buildMrExperimentalSignal({ matureEntry, result, mrEvent, now: NOW });
+    expect(sig.extension.tier).toBe('extended');
+    expect(sig.extension.alreadyMovedAtr).toBeGreaterThan(MR_NO_CHASE_ATR_MULT);
+    expect(sig.reversalRisk.fundingAgainstPosition).toBe(true); // short + funding<0
+    expect(sig.mexc.executablePrice).toBeCloseTo(0.0998 * 1.009, 6);
+    expect(sig.mexc.premiumPct).toBe(0.9);
+    expect(sig.costs.spreadPct).toBeCloseTo(0.3, 6); // 0.003 fraction -> 0.3%
+  });
+
+  it('свеж вход (малко изминато разстояние спрямо ATR) -> extension.tier="fresh"', () => {
+    const matureEntry = { direction: 'long', mode: 'mean_reversion', triggerClose: 100, structRef: null };
+    const result = { price: 100, atr1h: 5, support: 98, resistance: null, vpVal: null, vpVah: null, targetDirection: null, targetPrice: null, liqGravityDirection: null, liqGravityClusterPrice: null, targetMagnets: [] };
+    const sig = buildMrExperimentalSignal({ matureEntry, result, mrEvent: null, now: NOW });
+    expect(sig.extension.tier).toBe('fresh'); // (100-98)/5 = 0.4x << MR_NO_CHASE_ATR_MULT
+  });
+
+  it('няма mrEvent/venues.mexc -> mexc полета null, dataQuality съдържа no_mexc_venue_data', () => {
+    const matureEntry = { direction: 'long', mode: 'mean_reversion', triggerClose: 100, structRef: 90 };
+    const result = { price: 100, atr1h: 2, support: 95, resistance: null, vpVal: null, vpVah: null, targetDirection: null, targetPrice: null, liqGravityDirection: null, liqGravityClusterPrice: null, targetMagnets: [] };
+    const sig = buildMrExperimentalSignal({ matureEntry, result, mrEvent: null, now: NOW });
+    expect(sig.mexc.executablePrice).toBeNull();
+    expect(sig.dataQuality).toContain('no_mexc_venue_data');
+  });
+
+  it('processMrPoolMember извиква buildMrExperimentalSignal и пази резултата в episode.experimental (структурна проверка)', () => {
+    const idx = workerSrc.indexOf('async function processMrPoolMember(');
+    const block = workerSrc.slice(idx, idx + 6000);
+    expect(block).toContain('buildMrExperimentalSignal(');
+    expect(block).toContain('episode.experimental = experimental;');
+  });
+});
+
 describe('(E) buildMrEpisodeSummary - агрегирана статистика за /mr-episodes', () => {
   it('брои already_in по категория + средни метрики + missed opportunity count', () => {
     const records = [
@@ -542,6 +706,16 @@ describe('(E) buildMrEpisodeSummary - агрегирана статистика 
     const summary = buildMrEpisodeSummary([]);
     expect(summary.total).toBe(0);
     expect(summary.queueWaitMsAvg).toBe(null);
+  });
+  it('вето (ss.vetoCount) - брои епизоди с поне 1 вето + общ сбор (Ф4 нужда "SETUP, ARMED, ENTRY, VETO")', () => {
+    const records = [
+      { status: 'armed', already_in: null, metrics: null, ss: { vetoCount: 2 } },
+      { status: 'setup', already_in: null, metrics: null, ss: { vetoCount: 1 } },
+      { status: 'mature', already_in: null, metrics: null, ss: { vetoCount: 0 } },
+      { status: 'queued', already_in: null, metrics: null, ss: {} },
+    ];
+    const summary = buildMrEpisodeSummary(records);
+    expect(summary.veto).toEqual({ episodeCount: 2, totalCount: 3 });
   });
 });
 

@@ -1452,10 +1452,11 @@ describe('carryForwardCoinExtras', () => {
 });
 
 describe('isScanNowTab', () => {
-  it('връща true за filter200, capitulation и spark - собствен скан, не минават през renderList()', () => {
+  it('връща true за filter200, capitulation, spark и mrradar - собствен скан, не минават през renderList()', () => {
     expect(isScanNowTab('filter200')).toBe(true);
     expect(isScanNowTab('capitulation')).toBe(true);
     expect(isScanNowTab('spark')).toBe(true);
+    expect(isScanNowTab('mrradar')).toBe(true);
   });
   it('връща false за обикновените табове, филтрирани през renderList()', () => {
     expect(isScanNowTab('all')).toBe(false);

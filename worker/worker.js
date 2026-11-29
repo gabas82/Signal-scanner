@@ -9584,6 +9584,9 @@ export {
   loadMrPool, saveMrPool, buildMrEpisodeFromEvent, saveMrEpisode, loadMrEpisode,
   processMrCandidateEvent, processMrPoolMember, runMrPoolAnalysis, admitMrCandidatesAndAnalyze,
   addMrShadowEntry, runMrShadowTracking, buildMrEpisodeSummary, MR_MISSED_OPPORTUNITY_PCT_THRESHOLD,
+  extractMrSetupArmed, buildMrExperimentalSignal,
+  MR_SIGNAL_SL_ATR_MULT, MR_SIGNAL_TP_ATR_MULT, MR_SIGNAL_ENTRY_ZONE_ATR_MULT,
+  MR_SIGNAL_VALID_HOURS, MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE,
 };
 
 // Transport mitigation (виж discussion-а "Provider rate-limit root-cause
@@ -9773,7 +9776,7 @@ function buildMrEpisodeFromEvent(event, binanceSymbol, now) {
       sent: event.times?.sent ?? null,
       price: event.price ?? null, score: event.score ?? null,
     },
-    ss: { received: now, first_analysis: null, setup: null, armed: null, entry: null, signal_sent: null },
+    ss: { received: now, first_analysis: null, setup: null, armed: null, entry: null, signal_sent: null, vetoCount: 0, lastVeto: null },
     already_in: null, status: 'queued', exitReason: null, exitedAt: null,
   };
 }
@@ -9832,6 +9835,184 @@ async function processMrCandidateEvent(env, event, now) {
   };
 }
 
+// ---- MR INTEGRATION - setup/armed capture (mean_reversion ИЛИ trend_continuation) -
+// ПОПРАВКА (30.11, по бележка на собственика след GRVT теста) - episode.ss.setup/
+// armed четеше САМО sigstate.setup/sigstate.armed (mean_reversion state machine-а).
+// GRVT мина по TREND CONTINUATION пътя (state.trendSetup/state.trendArmed - ОТДЕЛНИ
+// полета, виж calcTrendContinuationSetupState/calcEntryTrigger по-горе), затова
+// episode.ss.setup/armed останаха null въпреки реален entry - това беше пропуск в
+// улавянето на телеметрия, НЕ "директен преход без междинни състояния": вътрешно
+// Entry Engine-ът МИНАВА през trendSetup→trendArmed→entry и за двата режима,
+// просто episode builder-ът не четеше вторите имена на полетата. Фиксът е чисто
+// допълнително улавяне (четем, не пишем в sigstate; Entry Engine логиката изобщо
+// не е пипната) - предпочита mean_reversion, ако и двата режима случайно са
+// активни едновременно (виж "bothQuality"/"TC+MR едновременно" другаде във файла).
+function extractMrSetupArmed(sigstate) {
+  if (sigstate.setup || sigstate.armed) {
+    return {
+      mode: 'mean_reversion',
+      setup: sigstate.setup ? { at: sigstate.setup.at, price: sigstate.setup.price ?? null, direction: sigstate.setup.direction ?? null } : null,
+      armed: sigstate.armed ? { at: sigstate.armed.at, price: sigstate.armed.priceAtArm ?? null, direction: sigstate.armed.direction ?? null } : null,
+    };
+  }
+  if (sigstate.trendSetup || sigstate.trendArmed) {
+    return {
+      mode: 'trend_continuation',
+      setup: sigstate.trendSetup ? { at: sigstate.trendSetup.at, price: sigstate.trendSetup.price ?? null, direction: sigstate.trendSetup.direction ?? null } : null,
+      armed: sigstate.trendArmed ? { at: sigstate.trendArmed.at, price: sigstate.trendArmed.priceAtArm ?? null, direction: sigstate.trendArmed.direction ?? null } : null,
+    };
+  }
+  return { mode: null, setup: null, armed: null };
+}
+
+// ---- MR INTEGRATION - Ф3: ЕКСПЕРИМЕНТАЛЕН МОДУЛ ЗА ЗРЯЛ СИГНАЛ -------------
+// Директива на собственика (29.11, след успешния GRVT end-to-end тест) -
+// посока LONG/SHORT (САМО от Entry Engine, виж коментара над
+// processMrPoolMember - НИКОГА преизмисляна тук), входна цена/зона, MAX CHASE,
+// SL/TP/ниво на обезсилване ОТ РЕАЛНИ НИВА (order-book стени/ликвидационни
+// магнити/POC/VAH/VAL/swing high-low - виж scanSymbolSignals-ия вече изчислен
+// vpPoc/vpVah/vpVal/liqGravityClusterPrice/support/resistance/targetMagnets -
+// НУЛЕВИ нови мрежови заявки, чисто синтез на вече получени данни), R:R,
+// валидност, такси/финансиране/спред/приплъзване, разлика между аналитичната
+// Binance цена (от scanSymbolSignals) и изпълнимата MEXC цена (от
+// mrevent.venues.mexc - РЕАЛНИ per-venue данни, подадени още при приемането на
+// събитието, виж processMrCandidateEvent/buildMrEpisodeFromEvent). ЧИСТО
+// аналитичен/телеметричен слой върху ВЕЧЕ взетото решение - НЕ участва в Entry
+// Engine-а и не отваря позиции (виж "🧪 MR → SS ЕКСПЕРИМЕНТАЛЕН" по-долу).
+//
+// Праговете по-долу (SL/TP ATR множители, входна зона, валидност, такса
+// оценка) са ПЪРВОНАЧАЛНИ/ЕКСПЕРИМЕНТАЛНИ - изрично по директива "сравняваме
+// различните варианти експериментално, без преждевременно фиксиране на
+// прагове": функцията връща ВСИЧКИ реални кандидати за SL/TP (slVariants/
+// tpVariants), не само избраната "primary" двойка - калибрирането предстои да
+// се обсъди в issue #64 след натрупване на практически резултати.
+const MR_SIGNAL_SL_ATR_MULT = 1.0;
+const MR_SIGNAL_TP_ATR_MULT = 3.0;
+const MR_SIGNAL_ENTRY_ZONE_ATR_MULT = 0.25;
+const MR_SIGNAL_VALID_HOURS = { mean_reversion: 4, trend_continuation: 2 };
+// MEXC USDM taker fee - статична оценка (НЕ fetch-ната на живо от борсата),
+// виж dataQuality:'fee_estimate_static_not_live' по-долу - честна флагировка.
+const MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE = 0.05;
+
+function buildMrExperimentalSignal({ matureEntry, result, mrEvent, now }) {
+  const direction = matureEntry.direction;
+  if (direction !== 'long' && direction !== 'short') return null;
+  const entryPrice = matureEntry.triggerClose ?? result.price;
+  if (entryPrice == null) return null;
+  const sign = direction === 'long' ? 1 : -1;
+  const atr = result.atr1h;
+  const dataQuality = [];
+
+  const entryZone = (atr > 0)
+    ? { low: entryPrice - MR_SIGNAL_ENTRY_ZONE_ATR_MULT * atr, high: entryPrice + MR_SIGNAL_ENTRY_ZONE_ATR_MULT * atr }
+    : { low: entryPrice, high: entryPrice };
+  if (!(atr > 0)) dataQuality.push('no_atr_entry_zone_degraded');
+
+  const maxChase = matureEntry.structRef ?? null;
+  if (maxChase == null) dataQuality.push('no_struct_ref_max_chase');
+
+  // SL кандидати (срещу посоката) - реални структурни нива + ATR fallback,
+  // винаги наличен (виж коментара над функцията - "сравняваме варианти").
+  const slCandidates = [];
+  const pushSl = (price, source) => { if (price != null && Number.isFinite(price) && sign * (entryPrice - price) > 0) slCandidates.push({ price, source }); };
+  if (direction === 'long') { pushSl(result.support, 'support'); pushSl(result.vpVal, 'vp_val'); }
+  else { pushSl(result.resistance, 'resistance'); pushSl(result.vpVah, 'vp_vah'); }
+  if (atr > 0) pushSl(entryPrice - sign * MR_SIGNAL_SL_ATR_MULT * atr, 'atr_fallback');
+  const structuralSl = slCandidates.filter(c => c.source !== 'atr_fallback').sort((a, b) => sign * (b.price - a.price));
+  const primarySl = structuralSl[0] || slCandidates.find(c => c.source === 'atr_fallback') || null;
+  if (!structuralSl.length) dataQuality.push('sl_atr_fallback_only');
+
+  // TP кандидати (по посока) - vp POC target / liq gravity магнит / HVN
+  // магнити по пътя / ATR fallback.
+  const tpCandidates = [];
+  const pushTp = (price, source, extra) => { if (price != null && Number.isFinite(price) && sign * (price - entryPrice) > 0) tpCandidates.push({ price, source, ...extra }); };
+  if (result.targetDirection === direction) pushTp(result.targetPrice, 'vp_poc_target');
+  if (result.liqGravityDirection === direction) pushTp(result.liqGravityClusterPrice, 'liq_gravity', { usd: result.liqGravityClusterUsd });
+  for (const m of (result.targetMagnets || [])) pushTp(m.price, 'hvn_magnet');
+  if (atr > 0) pushTp(entryPrice + sign * MR_SIGNAL_TP_ATR_MULT * atr, 'atr_fallback');
+  const structuralTp = tpCandidates.filter(c => c.source !== 'atr_fallback').sort((a, b) => sign * (a.price - b.price));
+  const primaryTp = structuralTp[0] || tpCandidates.find(c => c.source === 'atr_fallback') || null;
+  if (!structuralTp.length) dataQuality.push('tp_atr_fallback_only');
+
+  // Нивото на ОБЕЗСИЛВАНЕ е по-широкото структурно ниво (вече ползвано от
+  // самия Entry Engine за преценка на setup-а, виж structRef/MAX CHASE по-горе)
+  // - умишлено РАЗЛИЧНО от SL (по-тесен, оперативен stop за рязане на загуба).
+  const invalidation = maxChase ?? (primarySl ? primarySl.price : null);
+
+  // ЗАКЪСНЯЛ ВХОД / ИЗЧЕРПАН ИМПУЛС (добавено по конкретна бележка на
+  // собственика, 29.11, GRVT референтен случай - виж 5-те MEXC графики в
+  // discussion-а: SHORT сигналът дойде след ВЕЧЕ реализиран голям спад,
+  // 8 мин по-късно цената вече отскачаше обратно). Сравнява ВЕЧЕ изминатото
+  // разстояние от последния близък екстремум (resistance/support, 20ч
+  // прозорец - СЪЩИЯТ, който Entry Engine-ът вече ползва другаде, НЕ нов
+  // lookback) до entry спрямо ATR - ПРЕИЗПОЛЗВА MR_NO_CHASE_ATR_MULT (вече
+  // съществуващ праг на pool ниво за "не гоним"), НЕ нов изфабрикуван праг.
+  // Чисто информативно поле (extensionTier) - НЕ veto/гейт, само за преценка
+  // "остатъчен потенциал" vs "риск от рязко обръщане" при сравнение на варианти.
+  const extremeRef = direction === 'short' ? result.resistance : result.support;
+  const alreadyMovedPct = (extremeRef != null && extremeRef > 0) ? Math.abs((entryPrice - extremeRef) / extremeRef) * 100 : null;
+  const alreadyMovedAtr = (extremeRef != null && atr > 0) ? Math.abs(entryPrice - extremeRef) / atr : null;
+  const extensionTier = alreadyMovedAtr != null ? (alreadyMovedAtr >= MR_NO_CHASE_ATR_MULT ? 'extended' : 'fresh') : null;
+  if (extremeRef == null) dataQuality.push('no_recent_extreme_extension_unknown');
+
+  const riskPct = primarySl ? Math.abs(entryPrice - primarySl.price) / entryPrice * 100 : null;
+  const rewardPct = primaryTp ? Math.abs(primaryTp.price - entryPrice) / entryPrice * 100 : null;
+  const riskRewardRatio = (riskPct != null && rewardPct != null && riskPct > 0) ? rewardPct / riskPct : null;
+
+  const validityHours = MR_SIGNAL_VALID_HOURS[matureEntry.mode] ?? 3;
+  const validUntil = now + validityHours * 3600000;
+
+  // БИНАНС (аналитична) СРЕЩУ MEXC (изпълнима) ЦЕНА - РЕАЛНИ per-venue данни от
+  // mrevent.venues.mexc (spread/premium/funding - виж MR спецификацията), НЕ
+  // оценка/предположение.
+  const mexcVenue = mrEvent?.venues?.mexc ?? null;
+  let mexcExecutablePrice = null, mexcPremiumPct = null, mexcSpreadPct = null, mexcFundingPct = null;
+  if (mexcVenue && mexcVenue.contract) {
+    mexcPremiumPct = mexcVenue.premium ?? null;
+    mexcSpreadPct = mexcVenue.spread != null ? mexcVenue.spread * 100 : null;
+    mexcFundingPct = mexcVenue.funding ?? null;
+    mexcExecutablePrice = mexcPremiumPct != null ? entryPrice * (1 + mexcPremiumPct / 100) : null;
+  } else {
+    dataQuality.push('no_mexc_venue_data');
+  }
+
+  const slippagePctEstimate = mexcSpreadPct != null ? mexcSpreadPct / 2 : null;
+  if (slippagePctEstimate == null) dataQuality.push('slippage_estimate_unavailable');
+  dataQuality.push('fee_estimate_static_not_live');
+  const totalCostPct = MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE * 2 + (mexcSpreadPct || 0) + (slippagePctEstimate || 0);
+  const netRewardPct = rewardPct != null ? rewardPct - totalCostPct : null;
+  const netRiskPct = riskPct != null ? riskPct + totalCostPct : null;
+  const netRiskRewardRatio = (netRewardPct != null && netRiskPct != null && netRiskPct > 0) ? netRewardPct / netRiskPct : null;
+
+  // "ТЪЛПА"/CROWDING - риск от рязко обръщане (squeeze): реално financing
+  // (mexcFundingPct, виж по-горе) в посока, която предполага ПРЕКАЛЕНО много
+  // участници вече на същата страна - знаков тест, БЕЗ изфабрикуван праг за
+  // величина (виж директивата "без преждевременно фиксиране на прагове").
+  // SHORT + отрицателно финансиране = шортовете плащат лонговете = вече
+  // пренаселен шорт -> по-висок риск от squeeze нагоре (точно GRVT риска).
+  const fundingAgainstPosition = mexcFundingPct != null
+    ? (direction === 'short' ? mexcFundingPct < 0 : mexcFundingPct > 0)
+    : null;
+
+  return {
+    direction, mode: matureEntry.mode,
+    entryPriceBinance: entryPrice, entryZone, maxChase, invalidation,
+    slVariants: slCandidates, tpVariants: tpCandidates,
+    primarySl: primarySl ? primarySl.price : null, primarySlSource: primarySl ? primarySl.source : null,
+    primaryTp: primaryTp ? primaryTp.price : null, primaryTpSource: primaryTp ? primaryTp.source : null,
+    riskRewardRatio, riskPct, rewardPct,
+    extension: { alreadyMovedPct, alreadyMovedAtr, extremeRef, tier: extensionTier },
+    reversalRisk: { fundingAgainstPosition },
+    validUntil, validityHours,
+    costs: {
+      feePctPerLeg: MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE, fundingPct: mexcFundingPct, spreadPct: mexcSpreadPct,
+      slippagePctEstimate, totalCostPct, netRiskRewardRatio, netRewardPct, netRiskPct,
+    },
+    mexc: { executablePrice: mexcExecutablePrice, premiumPct: mexcPremiumPct, spreadPct: mexcSpreadPct },
+    dataQuality,
+  };
+}
+
 // ---- MR INTEGRATION - анализ на ЕДИН pool член (ENTRY ENGINE, mrsigstate) --
 // Вика scanSymbolSignals ДИРЕКТНО (НЕ processWatchlistSymbol) - MR кандидатите
 // НЕ минават през обичайния CORE WhatsApp batch/известия (виж спецификацията
@@ -9875,8 +10056,8 @@ async function processMrPoolMember(env, member, now) {
   // sigstate (mrsigstate: namespace) - четем СЛЕД scanSymbolSignals по-горе,
   // за да видим ТОЧНО състоянието, което тоя тик произведе (setup/armed/null).
   const sigstate = await loadSymbolState(env, member.symbol, 'mrsigstate');
-  const hasSetupOrArmed = !!(sigstate.setup || sigstate.armed);
-  if (sigstate.setup || sigstate.armed) updated.everHadSetup = true;
+  const hasSetupOrArmed = !!(sigstate.setup || sigstate.armed || sigstate.trendSetup || sigstate.trendArmed);
+  if (hasSetupOrArmed) updated.everHadSetup = true;
   // invalidation detection - SETUP/ARMED е имало предишен тик (everHadSetup),
   // но сега пак е null, БЕЗ entry да се е случил между двете - Entry Engine
   // state machine-ът сам е invalidate-нал/нулирал SETUP/ARMED (виж
@@ -9886,13 +10067,27 @@ async function processMrPoolMember(env, member, now) {
   }
 
   if (episode) {
-    if (!episode.ss.setup && sigstate.setup) {
-      episode.ss.setup = { at: sigstate.setup.at, price: sigstate.setup.price ?? null, direction: sigstate.setup.direction ?? null };
+    const { mode: ssMode, setup: ssSetup, armed: ssArmed } = extractMrSetupArmed(sigstate);
+    if (!episode.ss.setup && ssSetup) {
+      episode.ss.setup = { ...ssSetup, mode: ssMode };
       episode.status = 'setup';
     }
-    if (!episode.ss.armed && sigstate.armed) {
-      episode.ss.armed = { at: sigstate.armed.at, price: sigstate.armed.priceAtArm ?? null, direction: sigstate.armed.direction ?? null };
+    if (!episode.ss.armed && ssArmed) {
+      episode.ss.armed = { ...ssArmed, mode: ssMode };
       episode.status = 'armed';
+    }
+    // VETO (Ф4 нужда - собственикът изрично поиска "SETUP, ARMED, ENTRY, VETO
+    // и приключени епизоди" видими в новия MR таб) - entryResult/trendEntryResult
+    // status==='veto' е ВРЕМЕНЕН блок на trigger-а (flow/liq veto), НЕ финално
+    // изваждане от пула - episode.status умишлено НЕ се презаписва (setup/armed
+    // state machine-ът продължава да живее, следващ тик пак може да confirm-не),
+    // само брояч+последен детайл за observability.
+    const vetoResult = (result.entryResult && result.entryResult.status === 'veto') ? { mode: 'mean_reversion', ...result.entryResult }
+      : (result.trendEntryResult && result.trendEntryResult.status === 'veto') ? { mode: 'trend_continuation', ...result.trendEntryResult }
+      : null;
+    if (vetoResult) {
+      episode.ss.vetoCount = (episode.ss.vetoCount || 0) + 1;
+      episode.ss.lastVeto = { at: now, direction: vetoResult.direction ?? null, mode: vetoResult.mode, vetoSource: vetoResult.vetoSource ?? null };
     }
   }
 
@@ -9910,12 +10105,36 @@ async function processMrPoolMember(env, member, now) {
     episode.status = 'mature';
     const symbolNoUsdt = member.symbol.replace('USDT', '');
     const dirIcon = matureEntry.direction === 'long' ? '🟢 LONG' : '🔴 SHORT';
+    // Ф3 - ЕКСПЕРИМЕНТАЛЕН МОДУЛ ЗА ЗРЯЛ СИГНАЛ (виж buildMrExperimentalSignal
+    // по-горе) - mrevent е нужен САМО тук (venues.mexc за Binance-vs-MEXC
+    // ценовото разграничение), 1 допълнителен KV read, само при зрял сигнал.
+    let mrEvent = null;
+    if (env.ALERT_STATE) {
+      const rawEvent = await env.ALERT_STATE.get(`mrevent:${member.id}`);
+      if (rawEvent) { try { mrEvent = JSON.parse(rawEvent); } catch (e) { mrEvent = null; } }
+    }
+    const experimental = buildMrExperimentalSignal({ matureEntry, result, mrEvent, now });
+    episode.experimental = experimental;
     const text = [
       '🧪 MR → SS ЕКСПЕРИМЕНТАЛЕН',
       `${symbolNoUsdt} - ${dirIcon}`,
-      `Цена: $${result.price}`,
+      `Цена (Binance): $${formatPrice(result.price)}`,
       `Режим: ${matureEntry.mode === 'trend_continuation' ? 'TREND CONTINUATION' : 'MEAN REVERSION'}`,
       `MR приоритет: ${member.priority} · kind: ${member.kind ?? '?'}`,
+      ...(experimental ? [
+        '',
+        `Входна зона: ${formatPrice(experimental.entryZone.low)} - ${formatPrice(experimental.entryZone.high)}`,
+        experimental.maxChase != null ? `⚠️ MAX CHASE: ${formatPrice(experimental.maxChase)}` : null,
+        experimental.primarySl != null ? `🛑 SL: ${formatPrice(experimental.primarySl)} (${experimental.primarySlSource})` : null,
+        experimental.primaryTp != null ? `🎯 TP: ${formatPrice(experimental.primaryTp)} (${experimental.primaryTpSource})` : null,
+        experimental.invalidation != null ? `❌ Обезсилване: ${formatPrice(experimental.invalidation)}` : null,
+        experimental.riskRewardRatio != null ? `R:R: ${experimental.riskRewardRatio.toFixed(2)} (нето след такси: ${experimental.costs.netRiskRewardRatio != null ? experimental.costs.netRiskRewardRatio.toFixed(2) : '—'})` : null,
+        `Валидност: ${experimental.validityHours}ч`,
+        experimental.extension.tier ? `Разширение: ${experimental.extension.tier === 'extended' ? '⚠️ ВЕЧЕ ИЗТЕГЛЕН (' + experimental.extension.alreadyMovedAtr.toFixed(1) + 'x ATR)' : 'свеж (' + experimental.extension.alreadyMovedAtr.toFixed(1) + 'x ATR)'}` : null,
+        experimental.reversalRisk.fundingAgainstPosition ? '⚠️ Финансирането подсказва пренаселена позиция (риск от squeeze)' : null,
+        experimental.mexc.executablePrice != null ? `MEXC изпълнима цена: ~$${formatPrice(experimental.mexc.executablePrice)} (премия ${experimental.mexc.premiumPct?.toFixed(2)}%)` : 'MEXC цена: няма данни',
+        experimental.dataQuality.length ? `🔎 ${experimental.dataQuality.join(', ')}` : null,
+      ].filter(Boolean) : []),
     ].join('\n');
     episode.ss.signal_sent = now;
     await sendWhatsApp(env, text);
@@ -10032,14 +10251,11 @@ async function runMrShadowTracking(env, now = Date.now()) {
       const sigstate = await loadSymbolState(env, entry.symbol); // default 'sigstate' - ЧЕТЕМ реалното CORE/DISCOVERY състояние, НЕ пишем никъде
       const episode = await loadMrEpisode(env, entry.id);
       if (episode) {
-        if (!episode.ss.setup && sigstate.setup) {
-          episode.ss.setup = { at: sigstate.setup.at, price: sigstate.setup.price ?? null, direction: sigstate.setup.direction ?? null };
-        }
-        if (!episode.ss.armed && sigstate.armed) {
-          episode.ss.armed = { at: sigstate.armed.at, price: sigstate.armed.priceAtArm ?? null, direction: sigstate.armed.direction ?? null };
-        }
-        if (sigstate.armed) episode.status = 'armed';
-        else if (sigstate.setup) episode.status = 'setup';
+        const { setup: ssSetup, armed: ssArmed, mode: ssMode } = extractMrSetupArmed(sigstate);
+        if (!episode.ss.setup && ssSetup) episode.ss.setup = { ...ssSetup, mode: ssMode };
+        if (!episode.ss.armed && ssArmed) episode.ss.armed = { ...ssArmed, mode: ssMode };
+        if (ssArmed) episode.status = 'armed';
+        else if (ssSetup) episode.status = 'setup';
         await saveMrEpisode(env, episode);
       }
       survivors.push({ ...entry, nextCheckAt: now + MR_CHECK_INTERVAL_LATE_MIN * 60000 });
@@ -10058,11 +10274,13 @@ const MR_MISSED_OPPORTUNITY_PCT_THRESHOLD = 2;
 function buildMrEpisodeSummary(records) {
   const byStatus = {};
   let alreadyInCore = 0, alreadyInDiscovery = 0;
+  let vetoedEpisodeCount = 0, totalVetoCount = 0;
   const queueWaits = [], analysisLags = [], pctMoves = [];
   for (const r of records) {
     byStatus[r.status] = (byStatus[r.status] || 0) + 1;
     if (r.already_in === 'core') alreadyInCore++;
     else if (r.already_in === 'discovery') alreadyInDiscovery++;
+    if (r.ss && r.ss.vetoCount) { vetoedEpisodeCount++; totalVetoCount += r.ss.vetoCount; }
     if (r.metrics) {
       if (r.metrics.queueWaitMs != null) queueWaits.push(r.metrics.queueWaitMs);
       if (r.metrics.analysisLagMs != null) analysisLags.push(r.metrics.analysisLagMs);
@@ -10073,6 +10291,7 @@ function buildMrEpisodeSummary(records) {
   return {
     total: records.length, byStatus,
     alreadyIn: { core: alreadyInCore, discovery: alreadyInDiscovery },
+    veto: { episodeCount: vetoedEpisodeCount, totalCount: totalVetoCount },
     queueWaitMsAvg: avg(queueWaits), analysisLagMsAvg: avg(analysisLags),
     pctMoveWhileQueuedAvg: avg(pctMoves),
     missedOpportunityCount: pctMoves.filter(v => Math.abs(v) >= MR_MISSED_OPPORTUNITY_PCT_THRESHOLD).length,
@@ -10330,6 +10549,29 @@ export default {
         count: records.length, truncated,
         records: records.slice(0, limit),
         summary: buildMrEpisodeSummary(records),
+      }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
+    }
+
+    // MR INTEGRATION - GET /mr-pool?token=TELEMETRY_TOKEN - Ф4 нуждата от
+    // "активно наблюдавани/чакащи в опашката" (виж signal-scanner.html новия MR
+    // таб) - mrpool е ЕДИН KV ключ (единичен JSON масив, НЕ 500-ключово
+    // сканиране като /mr-episodes по-горе), затова нулева пагинация тук -
+    // огледална TELEMETRY_TOKEN защита на останалите диагностични ендпойнти.
+    if (path === "/mr-pool" && request.method === "GET") {
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      if (!expectedToken || suppliedToken !== expectedToken) {
+        return new Response(JSON.stringify({ error: "Unauthorized" }), {
+          status: 401, headers: { "Content-Type": "application/json" }
+        });
+      }
+      const pool = await loadMrPool(env);
+      const active = pool.filter(m => m.active);
+      const queued = pool.filter(m => !m.active);
+      return new Response(JSON.stringify({
+        capacity: MR_POOL_CAPACITY,
+        activeCount: active.length, queuedCount: queued.length,
+        active, queued,
       }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
     }
 

@@ -1811,7 +1811,7 @@ function getValueMigrationTier(score, hasHardFactor) {
 // презаписване при auto-refresh), и от loadAll() (кой handler да викне) в
 // signal-scanner.html.
 function isScanNowTab(filter) {
-  return filter === 'filter200' || filter === 'capitulation' || filter === 'spark';
+  return filter === 'filter200' || filter === 'capitulation' || filter === 'spark' || filter === 'mrradar';
 }
 
 // ТОП 200+ таб - geckoCoins е подреден по market_cap_desc, значи idx е рангът
