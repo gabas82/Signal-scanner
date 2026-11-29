@@ -10646,6 +10646,23 @@ export default {
       }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
     }
 
+    // MR INTEGRATION - POST /test-telegram?token=TELEMETRY_TOKEN - еднократна
+    // диагностика на TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID конфигурацията
+    // (собственикът поиска, 30.11, след "chat not found" при ръчен тест) -
+    // вика РЕАЛНИЯ sendTelegram с вече конфигурираните secrets, БЕЗ да ги
+    // разкрива никъде - връща само sendTelegram-ия {ok, status, body/error}.
+    if (path === "/test-telegram" && request.method === "POST") {
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      if (!expectedToken || suppliedToken !== expectedToken) {
+        return new Response(JSON.stringify({ error: "Unauthorized" }), {
+          status: 401, headers: { "Content-Type": "application/json" }
+        });
+      }
+      const result = await sendTelegram(env, '🧪 Тестово съобщение от Signal-scanner (/test-telegram) - ако виждаш това, Telegram каналът работи коректно.');
+      return new Response(JSON.stringify(result), { headers: { "Content-Type": "application/json" } });
+    }
+
     if (path === "/tv-alert" && (request.method === "POST" || request.method === "GET")) {
       const suppliedToken = (url.searchParams.get("token") || "").trim();
       const expectedToken = (env.TV_ALERT_TOKEN || "").trim();
