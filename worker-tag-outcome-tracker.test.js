@@ -212,7 +212,7 @@ describe('scanSymbolSignals wiring (structural)', () => {
     const needle = 'if (state.pendingTagOutcomes && state.pendingTagOutcomes.length && env.ALERT_STATE) {';
     const idx = WORKER_SRC.indexOf(needle);
     expect(idx).toBeGreaterThan(-1);
-    const saveIdx = WORKER_SRC.indexOf('await saveSymbolState(env, symbol, state);');
+    const saveIdx = WORKER_SRC.indexOf('await saveSymbolState(env, symbol, state, kvPrefix);');
     expect(saveIdx).toBeGreaterThan(idx);
   });
   it('НЕ пипа longScore/shortScore/activeSignals - изцяло observational, нулево влияние върху WhatsApp съобщението', () => {

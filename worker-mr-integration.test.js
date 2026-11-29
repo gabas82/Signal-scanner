@@ -1,0 +1,449 @@
+// MR INTEGRATION (Migration Radar → Signal-scanner, 2026-11-29) - собственикът
+// одобри интеграцията (виж docs/17-mr-ss-handoff.md в gabas82/migration-radar
+// за пълната спецификация, mr-event-0.1). ПРИНЦИП: MR само насочва вниманието
+// (POST /mr-candidate) - SS решава САМО СИ, със СЪЩИЯ ENTRY ENGINE
+// (scanSymbolSignals), дали е LONG/SHORT/нищо. Тестовете тук покриват:
+// (A) HMAC подпис проверка (verifyMrSignature) - fail-closed, replay защита.
+// (B) Event validation + already_in dedup (processMrCandidateEvent).
+// (C) mrpool ранкиране/капацитет/adaptive interval/early-exit (чисти функции).
+// (D) /mr-candidate endpoint - auth + shape + dedup.
+// (E) /mr-episodes endpoint - auth + filtering + БЕЗОПАСНА пагинация (виж
+//     worker-diagnostics-pagination.test.js за установения прецедент).
+// (F) Изолация на sigstate - MR анализ НИКОГА не пипа sigstate: (само
+//     mrsigstate:), за да не разваля DISCOVERY контролната статистика.
+import { describe, it, expect, afterEach } from 'vitest';
+import {
+  verifyMrSignature, isValidMrEvent, mrBinanceUsdmSymbol, findMrAlreadyActive,
+  computeMrRank, computeMrCheckIntervalMin, shouldMrMemberExit, computeMrPoolUpdate,
+  loadMrPool, saveMrPool, buildMrEpisodeFromEvent, processMrCandidateEvent,
+  processMrPoolMember, runMrPoolAnalysis, admitMrCandidatesAndAnalyze,
+  MR_POOL_CAPACITY, MR_POOL_MAX_AGE_MS, MR_EARLY_PHASE_MS, MR_NO_CHASE_ATR_MULT,
+  MR_WEAK_STREAK_LIMIT, MR_CHECK_INTERVAL_EARLY_MIN, MR_CHECK_INTERVAL_LATE_MIN,
+} from './worker/worker.js';
+import worker from './worker/worker.js';
+import fs from 'fs';
+
+const workerSrc = fs.readFileSync('./worker/worker.js', 'utf8');
+const realFetch = globalThis.fetch;
+const realNow = Date.now;
+afterEach(() => { globalThis.fetch = realFetch; Date.now = realNow; });
+
+function makeKv(seed = {}) {
+  const m = new Map(Object.entries(seed));
+  return {
+    m,
+    get: async (k) => (m.has(k) ? m.get(k) : null),
+    put: async (k, v) => { m.set(k, v); },
+    delete: async (k) => { m.delete(k); },
+    list: async ({ prefix = '', cursor, limit = 1000 } = {}) => {
+      const allKeys = [...m.keys()].filter(k => k.startsWith(prefix)).sort();
+      const start = cursor ? parseInt(cursor, 10) : 0;
+      const page = allKeys.slice(start, start + limit);
+      const nextStart = start + limit;
+      const list_complete = nextStart >= allKeys.length;
+      return { keys: page.map(name => ({ name })), list_complete, cursor: list_complete ? undefined : String(nextStart) };
+    },
+  };
+}
+
+async function hmacHex(secret, message) {
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(message));
+  return [...new Uint8Array(sig)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+function sampleEvent(overrides = {}) {
+  return {
+    schema: 'mr-event-0.1', id: 'evt-1', kind: 'anomaly', level: 'anomaly', priority: 2,
+    upgrade_of: null, coin: 'thena', base: 'THE',
+    symbols: { binance_usdm: 'THEUSDT' },
+    signs: ['oi_jump'], score: 5, phase: 'early', price: 0.0324,
+    times: { first_sign: 1000, detected: 2000, sent: 3000 },
+    ...overrides,
+  };
+}
+
+describe('(A) verifyMrSignature - HMAC-SHA256, fail-closed, replay защита', () => {
+  const SECRET = 'test-mr-secret';
+  it('валиден подпис + свеж timestamp -> true', async () => {
+    const now = 1795900000000;
+    const tsSec = Math.floor(now / 1000);
+    const body = '{"schema":"mr-event-0.1","events":[]}';
+    const sig = await hmacHex(SECRET, `${tsSec}.${body}`);
+    expect(await verifyMrSignature({ MIGRATION_RADAR_SS_SECRET: SECRET }, String(tsSec), body, sig, now)).toBe(true);
+  });
+  it('липсващ MIGRATION_RADAR_SS_SECRET -> fail-closed false, дори с иначе валиден подпис', async () => {
+    const now = 1795900000000;
+    const tsSec = Math.floor(now / 1000);
+    const body = '{}';
+    const sig = await hmacHex(SECRET, `${tsSec}.${body}`);
+    expect(await verifyMrSignature({}, String(tsSec), body, sig, now)).toBe(false);
+  });
+  it('грешен подпис -> false', async () => {
+    const now = 1795900000000;
+    const tsSec = Math.floor(now / 1000);
+    expect(await verifyMrSignature({ MIGRATION_RADAR_SS_SECRET: SECRET }, String(tsSec), '{}', 'deadbeef', now)).toBe(false);
+  });
+  it('променено тяло СЛЕД подписването -> false (подписът вече не съвпада)', async () => {
+    const now = 1795900000000;
+    const tsSec = Math.floor(now / 1000);
+    const sig = await hmacHex(SECRET, `${tsSec}.{"a":1}`);
+    expect(await verifyMrSignature({ MIGRATION_RADAR_SS_SECRET: SECRET }, String(tsSec), '{"a":2}', sig, now)).toBe(false);
+  });
+  it('timestamp по-стар от 10 мин (replay) -> false, дори с валиден подпис за ТОЗИ timestamp', async () => {
+    const now = 1795900000000;
+    const oldTsSec = Math.floor(now / 1000) - 700; // >600s
+    const body = '{}';
+    const sig = await hmacHex(SECRET, `${oldTsSec}.${body}`);
+    expect(await verifyMrSignature({ MIGRATION_RADAR_SS_SECRET: SECRET }, String(oldTsSec), body, sig, now)).toBe(false);
+  });
+  it('timestamp от бъдещето (>10 мин напред) -> false', async () => {
+    const now = 1795900000000;
+    const futureTsSec = Math.floor(now / 1000) + 700;
+    const body = '{}';
+    const sig = await hmacHex(SECRET, `${futureTsSec}.${body}`);
+    expect(await verifyMrSignature({ MIGRATION_RADAR_SS_SECRET: SECRET }, String(futureTsSec), body, sig, now)).toBe(false);
+  });
+  it('нечислов/липсващ timestamp header -> false', async () => {
+    expect(await verifyMrSignature({ MIGRATION_RADAR_SS_SECRET: SECRET }, 'not-a-number', '{}', 'ab', 1795900000000)).toBe(false);
+    expect(await verifyMrSignature({ MIGRATION_RADAR_SS_SECRET: SECRET }, '', '{}', 'ab', 1795900000000)).toBe(false);
+  });
+});
+
+describe('(B) isValidMrEvent / mrBinanceUsdmSymbol', () => {
+  it('валиден event -> true', () => { expect(isValidMrEvent(sampleEvent())).toBe(true); });
+  it('липсва id/symbols/priority -> false', () => {
+    expect(isValidMrEvent({ ...sampleEvent(), id: undefined })).toBe(false);
+    expect(isValidMrEvent({ ...sampleEvent(), symbols: undefined })).toBe(false);
+    expect(isValidMrEvent({ ...sampleEvent(), priority: undefined })).toBe(false);
+    expect(isValidMrEvent(null)).toBe(false);
+  });
+  it('mrBinanceUsdmSymbol - валиден USDT символ -> връща го; липсващ/невалиден -> null', () => {
+    expect(mrBinanceUsdmSymbol(sampleEvent())).toBe('THEUSDT');
+    expect(mrBinanceUsdmSymbol(sampleEvent({ symbols: {} }))).toBe(null);
+    expect(mrBinanceUsdmSymbol(sampleEvent({ symbols: { binance_usdm: 'invalid!!' } }))).toBe(null);
+  });
+});
+
+describe('(B) findMrAlreadyActive - дедуп спрямо CORE/DISCOVERY (спецификация т.4)', () => {
+  it('символ от CORE WATCHLIST -> "core"', async () => {
+    expect(await findMrAlreadyActive({ ALERT_STATE: makeKv() }, 'BTCUSDT')).toBe('core');
+  });
+  it('символ в discoverypool -> "discovery"', async () => {
+    const kv = makeKv({ discoverypool: JSON.stringify([{ symbol: 'THEUSDT' }]) });
+    expect(await findMrAlreadyActive({ ALERT_STATE: kv }, 'THEUSDT')).toBe('discovery');
+  });
+  it('нов, никъде незасечен символ -> null', async () => {
+    const kv = makeKv({ discoverypool: JSON.stringify([{ symbol: 'OTHERUSDT' }]) });
+    expect(await findMrAlreadyActive({ ALERT_STATE: kv }, 'THEUSDT')).toBe(null);
+  });
+});
+
+describe('(C) computeMrRank - приоритет доминира, score+свежест като tie-break', () => {
+  it('по-нисък priority (по-силен MR сигнал) винаги печели по-добър (по-нисък) rank', () => {
+    const now = 1795900000000;
+    const strong = { priority: 1, enteredAt: now, lastScore: 0 };
+    const weak = { priority: 4, enteredAt: now, lastScore: 10 }; // дори с много по-висок SS score
+    expect(computeMrRank(strong, now)).toBeLessThan(computeMrRank(weak, now));
+  });
+  it('в рамките на СЪЩИЯ priority, по-висок SS score подобрява (намалява) rank-а', () => {
+    const now = 1795900000000;
+    const a = { priority: 2, enteredAt: now, lastScore: 5 };
+    const b = { priority: 2, enteredAt: now, lastScore: 0 };
+    expect(computeMrRank(a, now)).toBeLessThan(computeMrRank(b, now));
+  });
+});
+
+describe('(C) computeMrCheckIntervalMin - адаптивен график (спецификация т.2.6)', () => {
+  it("kind==='early' -> ВИНАГИ 15 мин, независимо от възрастта", () => {
+    const now = 1795900000000;
+    expect(computeMrCheckIntervalMin({ kind: 'early', enteredAt: now }, now)).toBe(MR_CHECK_INTERVAL_LATE_MIN);
+    expect(computeMrCheckIntervalMin({ kind: 'early', enteredAt: now - 10 * 3600000 }, now)).toBe(MR_CHECK_INTERVAL_LATE_MIN);
+  });
+  it('другите kind - 5 мин първите 2ч, после 15 мин', () => {
+    const now = 1795900000000;
+    expect(computeMrCheckIntervalMin({ kind: 'anomaly', enteredAt: now }, now)).toBe(MR_CHECK_INTERVAL_EARLY_MIN);
+    expect(computeMrCheckIntervalMin({ kind: 'anomaly', enteredAt: now - (MR_EARLY_PHASE_MS - 1) }, now)).toBe(MR_CHECK_INTERVAL_EARLY_MIN);
+    expect(computeMrCheckIntervalMin({ kind: 'anomaly', enteredAt: now - (MR_EARLY_PHASE_MS + 1) }, now)).toBe(MR_CHECK_INTERVAL_LATE_MIN);
+  });
+});
+
+describe('(C) shouldMrMemberExit - трите exit причини + 48ч абсолютен таван', () => {
+  const now = 1795900000000;
+  it('48ч таван -> "max_age", дори за locked (активен SETUP/ARMED) член', () => {
+    const member = { enteredAt: now - MR_POOL_MAX_AGE_MS - 1 };
+    expect(shouldMrMemberExit(member, now, true)).toBe('max_age');
+    expect(shouldMrMemberExit(member, now, false)).toBe('max_age');
+  });
+  it('locked (SETUP/ARMED активен) член под 48ч -> никога не излиза за другите причини', () => {
+    const member = { enteredAt: now - 1000, everHadSetup: false, weakStreak: 99, setupInvalidatedCount: 99 };
+    expect(shouldMrMemberExit(member, now, true)).toBe(null);
+  });
+  it('"не гоним" - цена отишла >=2xATR(1ч) БЕЗ НИКОГА SETUP -> "no_chase"', () => {
+    const member = {
+      enteredAt: now - 1000, everHadSetup: false,
+      firstAnalysisPrice: 100, firstAnalysisAtr1h: 1, lastPrice: 100 + MR_NO_CHASE_ATR_MULT * 1,
+    };
+    expect(shouldMrMemberExit(member, now, false)).toBe('no_chase');
+  });
+  it('цена отишла далеч, НО вече е имало SETUP поне веднъж -> "не гоним" не важи', () => {
+    const member = {
+      enteredAt: now - 1000, everHadSetup: true,
+      firstAnalysisPrice: 100, firstAnalysisAtr1h: 1, lastPrice: 110,
+    };
+    expect(shouldMrMemberExit(member, now, false)).toBe(null);
+  });
+  it('обезсилване - SETUP invalidate-нат >=2 пъти без НИКОГА entry -> "invalidated"', () => {
+    const member = { enteredAt: now - 1000, everHadSetup: true, everHadEntry: false, setupInvalidatedCount: 2 };
+    expect(shouldMrMemberExit(member, now, false)).toBe('invalidated');
+  });
+  it('поредица слаби оценки -> "weak_streak"', () => {
+    const member = { enteredAt: now - 1000, everHadSetup: true, weakStreak: MR_WEAK_STREAK_LIMIT };
+    expect(shouldMrMemberExit(member, now, false)).toBe('weak_streak');
+  });
+  it('нищо от горното -> null (продължава да се следи)', () => {
+    const member = { enteredAt: now - 1000, everHadSetup: true, weakStreak: 0, setupInvalidatedCount: 0 };
+    expect(shouldMrMemberExit(member, now, false)).toBe(null);
+  });
+});
+
+describe('(C) computeMrPoolUpdate - капацитет/active флаг/locked защита (огледално на DISCOVERY_POOL, различна механика)', () => {
+  const now = 1795900000000;
+  it(`над капацитет (${MR_POOL_CAPACITY}) - само първите ${MR_POOL_CAPACITY} по rank стават active:true, останалите active:false (queued), НИКОЙ не се изхвърля`, () => {
+    const currentPool = Array.from({ length: MR_POOL_CAPACITY + 3 }, (_, i) => ({
+      id: `m${i}`, symbol: `COIN${i}USDT`, priority: 2, enteredAt: now, lastScore: MR_POOL_CAPACITY + 3 - i, // по-ранните = по-силен score
+    }));
+    const { newPool, exited } = computeMrPoolUpdate({ currentPool, newCandidates: [], lockedSymbols: new Set(), now });
+    expect(newPool.length).toBe(MR_POOL_CAPACITY + 3); // нищо не изчезва
+    expect(exited.length).toBe(0);
+    const activeCount = newPool.filter(m => m.active).length;
+    expect(activeCount).toBe(MR_POOL_CAPACITY);
+    // най-силните (най-нисък индекс, най-висок lastScore) трябва да са active
+    for (let i = 0; i < MR_POOL_CAPACITY; i++) expect(newPool.find(m => m.id === `m${i}`).active).toBe(true);
+    for (let i = MR_POOL_CAPACITY; i < MR_POOL_CAPACITY + 3; i++) expect(newPool.find(m => m.id === `m${i}`).active).toBe(false);
+  });
+  it('locked член винаги active:true, дори с лош rank - но все пак заема един от капацитетните слотове (огледално на DISCOVERY_POOL: openSlots = capacity - locked.length)', () => {
+    const currentPool = [
+      { id: 'locked1', symbol: 'LOCKEDUSDT', priority: 4, enteredAt: now, lastScore: 0 }, // лош rank
+      ...Array.from({ length: MR_POOL_CAPACITY }, (_, i) => ({ id: `m${i}`, symbol: `COIN${i}USDT`, priority: 1, enteredAt: now, lastScore: 10 })),
+    ];
+    const { newPool } = computeMrPoolUpdate({ currentPool, newCandidates: [], lockedSymbols: new Set(['LOCKEDUSDT']), now });
+    expect(newPool.find(m => m.id === 'locked1').active).toBe(true);
+    // 1 locked + (MR_POOL_CAPACITY - 1) най-силни незаключени = точно MR_POOL_CAPACITY активни общо
+    expect(newPool.filter(m => m.active).length).toBe(MR_POOL_CAPACITY);
+    expect(newPool.filter(m => m.active && m.id !== 'locked1').length).toBe(MR_POOL_CAPACITY - 1);
+  });
+  it('нови кандидати влизат в ranking-а наравно със survivors', () => {
+    const currentPool = [{ id: 'old1', symbol: 'OLDUSDT', priority: 3, enteredAt: now, lastScore: 0 }];
+    const newCandidates = [{ id: 'new1', symbol: 'NEWUSDT', priority: 1, enteredAt: now, lastScore: 0 }];
+    const { newPool } = computeMrPoolUpdate({ currentPool, newCandidates, lockedSymbols: new Set(), now });
+    expect(newPool.length).toBe(2);
+    expect(newPool.find(m => m.id === 'new1').active).toBe(true); // по-силен priority
+  });
+  it('explicit exit причина премахва члена от пула и се вижда в exited[]', () => {
+    const currentPool = [{ id: 'dead1', symbol: 'DEADUSDT', priority: 2, enteredAt: now - MR_POOL_MAX_AGE_MS - 1, lastScore: 5 }];
+    const { newPool, exited } = computeMrPoolUpdate({ currentPool, newCandidates: [], lockedSymbols: new Set(), now });
+    expect(newPool.length).toBe(0);
+    expect(exited).toHaveLength(1);
+    expect(exited[0].exitReason).toBe('max_age');
+  });
+});
+
+describe('(D) processMrCandidateEvent - дедуп/no_binance_contract/already_in/accepted', () => {
+  it('нов, валиден, никъде активен event -> "accepted" + пълен candidate обект + mrevent/mrepisode записани', async () => {
+    const kv = makeKv();
+    const now = 1795900000000;
+    const result = await processMrCandidateEvent({ ALERT_STATE: kv }, sampleEvent(), now);
+    expect(result.status).toBe('accepted');
+    expect(result.binanceSymbol).toBe('THEUSDT');
+    expect(result.candidate).toMatchObject({ id: 'evt-1', symbol: 'THEUSDT', priority: 2, active: false, enteredAt: now });
+    expect(JSON.parse(kv.m.get('mrevent:evt-1')).status).toBe('accepted');
+    expect(JSON.parse(kv.m.get('mrepisode:evt-1')).status).toBe('queued');
+  });
+  it('повтарящ се event.id -> "duplicate", не презаписва mrevent', async () => {
+    const kv = makeKv({ 'mrevent:evt-1': JSON.stringify({ status: 'accepted' }) });
+    const result = await processMrCandidateEvent({ ALERT_STATE: kv }, sampleEvent(), 1795900000000);
+    expect(result.status).toBe('duplicate');
+  });
+  it('липсва binance_usdm -> "no_binance_contract", архивира се, НЕ влиза в пула', async () => {
+    const kv = makeKv();
+    const result = await processMrCandidateEvent({ ALERT_STATE: kv }, sampleEvent({ symbols: {} }), 1795900000000);
+    expect(result.status).toBe('no_binance_contract');
+    expect(JSON.parse(kv.m.get('mrevent:evt-1')).status).toBe('no_binance_contract');
+  });
+  it('символ вече в CORE -> "already_in_core", mrepisode маркиран already_in=core, НЕ връща candidate', async () => {
+    const kv = makeKv();
+    const result = await processMrCandidateEvent({ ALERT_STATE: kv }, sampleEvent({ symbols: { binance_usdm: 'BTCUSDT' } }), 1795900000000);
+    expect(result.status).toBe('already_in_core');
+    expect(result.candidate).toBeUndefined();
+    const episode = JSON.parse(kv.m.get('mrepisode:evt-1'));
+    expect(episode.already_in).toBe('core');
+    expect(episode.status).toBe('skipped_already_active');
+  });
+});
+
+describe('(E) POST /mr-candidate - HTTP ендпойнт', () => {
+  const SECRET = 'webhook-secret';
+  async function signedRequest(env, body) {
+    const now = Date.now();
+    const tsSec = Math.floor(now / 1000);
+    const rawBody = JSON.stringify(body);
+    const sig = await hmacHex(SECRET, `${tsSec}.${rawBody}`);
+    return new Request('https://w.mock/mr-candidate', {
+      method: 'POST', body: rawBody,
+      headers: { 'X-MR-Timestamp': String(tsSec), 'X-MR-Signature': sig, 'Content-Type': 'application/json' },
+    });
+  }
+  it('грешен/липсващ подпис -> 401', async () => {
+    const kv = makeKv();
+    const req = new Request('https://w.mock/mr-candidate', { method: 'POST', body: '{}' });
+    const res = await worker.fetch(req, { ALERT_STATE: kv, MIGRATION_RADAR_SS_SECRET: SECRET }, { waitUntil() {} });
+    expect(res.status).toBe(401);
+  });
+  it('валиден подпис, невалидно тяло (грешна schema) -> 400', async () => {
+    const kv = makeKv();
+    const req = await signedRequest({ ALERT_STATE: kv }, { schema: 'wrong', events: [] });
+    const res = await worker.fetch(req, { ALERT_STATE: kv, MIGRATION_RADAR_SS_SECRET: SECRET }, { waitUntil() {} });
+    expect(res.status).toBe(400);
+  });
+  it('валиден подпис + 1 валиден нов event -> 200 {received:1,accepted:1,queued:1}, ctx.waitUntil извикан', async () => {
+    const kv = makeKv();
+    let waitUntilCalled = false;
+    const ctx = { waitUntil(p) { waitUntilCalled = true; p.catch(() => {}); } };
+    globalThis.fetch = async () => new Response(JSON.stringify({ code: -1, msg: 'mock unavailable' }), { status: 503 });
+    const req = await signedRequest({}, { schema: 'mr-event-0.1', events: [sampleEvent()] });
+    const res = await worker.fetch(req, { ALERT_STATE: kv, MIGRATION_RADAR_SS_SECRET: SECRET }, ctx);
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body).toEqual({ received: 1, accepted: 1, queued: 1 });
+    expect(waitUntilCalled).toBe(true);
+  });
+  it('event вече активен в CORE -> 200 {received:1,accepted:0,queued:0}', async () => {
+    const kv = makeKv();
+    const req = await signedRequest({}, { schema: 'mr-event-0.1', events: [sampleEvent({ symbols: { binance_usdm: 'BTCUSDT' } })] });
+    const res = await worker.fetch(req, { ALERT_STATE: kv, MIGRATION_RADAR_SS_SECRET: SECRET }, { waitUntil() {} });
+    const body = await res.json();
+    expect(body).toEqual({ received: 1, accepted: 0, queued: 0 });
+  });
+});
+
+describe('(E) GET /mr-episodes - auth + пагинация (огледално на /discovery-episodes)', () => {
+  it('без/грешен token -> 401', async () => {
+    const kv = makeKv();
+    const res = await worker.fetch(new Request('https://w.mock/mr-episodes'), { ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, { waitUntil() {} });
+    expect(res.status).toBe(401);
+  });
+  it('валиден token, 3 записа -> count:3, truncated:false', async () => {
+    const seed = {};
+    for (let i = 0; i < 3; i++) {
+      seed[`mrepisode:evt-${i}`] = JSON.stringify({ id: `evt-${i}`, symbol: 'THEUSDT', status: 'queued', ss: { received: 1000 + i } });
+    }
+    const kv = makeKv(seed);
+    const res = await worker.fetch(new Request('https://w.mock/mr-episodes?token=secret'), { ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, { waitUntil() {} });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.count).toBe(3);
+    expect(body.truncated).toBe(false);
+  });
+  it('над 500 записа -> НЕ хвърля грешка, честно капва на 500 с truncated:true (виж worker-diagnostics-pagination.test.js прецедент)', async () => {
+    const seed = {};
+    for (let i = 0; i < 700; i++) {
+      seed[`mrepisode:evt-${i}`] = JSON.stringify({ id: `evt-${i}`, symbol: 'THEUSDT', status: 'queued', ss: { received: 1000 + i } });
+    }
+    const kv = makeKv(seed);
+    const res = await worker.fetch(new Request('https://w.mock/mr-episodes?token=secret&limit=500'), { ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, { waitUntil() {} });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.count).toBe(500);
+    expect(body.truncated).toBe(true);
+  });
+  it('symbol/status филтри работят', async () => {
+    const kv = makeKv({
+      'mrepisode:a': JSON.stringify({ id: 'a', symbol: 'THEUSDT', status: 'mature', ss: { received: 1000 } }),
+      'mrepisode:b': JSON.stringify({ id: 'b', symbol: 'OTHERUSDT', status: 'queued', ss: { received: 1000 } }),
+    });
+    const res = await worker.fetch(new Request('https://w.mock/mr-episodes?token=secret&symbol=THEUSDT'), { ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, { waitUntil() {} });
+    const body = await res.json();
+    expect(body.count).toBe(1);
+    expect(body.records[0].id).toBe('a');
+  });
+});
+
+describe('(F) processMrPoolMember - sigstate изолация (mrsigstate:, НИКОГА sigstate:)', () => {
+  const FIXED_NOW = 1800000000000;
+  const IV = { '5m': 300000, '15m': 900000, '1h': 3600000, '4h': 14400000, '1d': 86400000 };
+  function klines(interval, limit) {
+    const step = IV[interval] || 60000;
+    const out = [];
+    for (let i = limit - 1; i >= 0; i--) {
+      const t = FIXED_NOW - (i + 1) * step;
+      const base = 100 + Math.sin((limit - i) / 7) * 2 + (limit - i) * 0.003;
+      out.push([t, String(base), String(base * 1.004), String(base * 0.996), String(base * 1.001), '1234.5', t + step - 1, '123450000', 1000, '600', '60000000', '0']);
+    }
+    return out;
+  }
+  function router() {
+    return async (url) => {
+      const s = String(url);
+      if (s.includes('/klines')) {
+        const u = new URL(s);
+        return new Response(JSON.stringify(klines(u.searchParams.get('interval'), Number(u.searchParams.get('limit')))), { status: 200 });
+      }
+      return new Response(JSON.stringify({ code: -1, msg: 'mock unavailable' }), { status: 503 });
+    };
+  }
+
+  it('scanSymbolSignals се вика с kvPrefix="mrsigstate" (структурна проверка, пази от бъдеща регресия)', () => {
+    const idx = workerSrc.indexOf('async function processMrPoolMember(');
+    expect(idx).toBeGreaterThan(-1);
+    const block = workerSrc.slice(idx, idx + 800);
+    expect(block).toContain("await scanSymbolSignals(env, member.symbol, 'mrsigstate')");
+  });
+
+  it('след анализ - пише в mrsigstate:SYMBOL, НЕ пипа sigstate:SYMBOL', async () => {
+    Date.now = () => FIXED_NOW;
+    globalThis.fetch = router();
+    const kv = makeKv();
+    const env = { ALERT_STATE: kv, RELAY_URL: 'https://relay.mock', RELAY_TOKEN: 'secret' };
+    const member = {
+      id: 'evt-1', symbol: 'THEUSDT', priority: 2, kind: 'anomaly', enteredAt: FIXED_NOW,
+      active: true, lastScore: null, lastPrice: null, weakStreak: 0,
+      everHadSetup: false, everHadEntry: false, setupInvalidatedCount: 0,
+      firstAnalysisPrice: null, firstAnalysisAtr1h: null, lastCheckedAt: null, nextCheckAt: FIXED_NOW,
+    };
+    await kv.put('mrepisode:evt-1', JSON.stringify(buildMrEpisodeFromEvent(sampleEvent(), 'THEUSDT', FIXED_NOW)));
+    const updated = await processMrPoolMember(env, member, FIXED_NOW);
+    expect(kv.m.has('mrsigstate:THEUSDT')).toBe(true);
+    expect(kv.m.has('sigstate:THEUSDT')).toBe(false); // КЛЮЧОВА изолация - виж спецификацията т.2.5
+    expect(updated.lastPrice).not.toBeNull();
+    expect(updated.firstAnalysisPrice).not.toBeNull();
+    expect(updated.firstAnalysisAtr1h).toBeGreaterThan(0);
+    const episode = JSON.parse(kv.m.get('mrepisode:evt-1'));
+    expect(episode.ss.first_analysis).toBe(FIXED_NOW);
+  });
+
+  it('runMrPoolAnalysis - обхожда само active членове, чиито nextCheckAt е изтекъл', async () => {
+    Date.now = () => FIXED_NOW;
+    globalThis.fetch = router();
+    const notDue = {
+      id: 'evt-notdue', symbol: 'NOTDUEUSDT', priority: 2, kind: 'anomaly', enteredAt: FIXED_NOW - 1000,
+      active: true, lastScore: 0, lastPrice: 1, weakStreak: 0, everHadSetup: false, everHadEntry: false,
+      setupInvalidatedCount: 0, firstAnalysisPrice: 1, firstAnalysisAtr1h: 0.01,
+      lastCheckedAt: FIXED_NOW - 1000, nextCheckAt: FIXED_NOW + 999999, // в бъдещето - НЕ е due
+    };
+    const due = {
+      id: 'evt-due', symbol: 'DUEUSDT', priority: 2, kind: 'anomaly', enteredAt: FIXED_NOW - 1000,
+      active: true, lastScore: 0, lastPrice: 1, weakStreak: 0, everHadSetup: false, everHadEntry: false,
+      setupInvalidatedCount: 0, firstAnalysisPrice: null, firstAnalysisAtr1h: null,
+      lastCheckedAt: null, nextCheckAt: FIXED_NOW - 1, // вече due
+    };
+    const kv = makeKv({ mrpool: JSON.stringify([notDue, due]) });
+    const env = { ALERT_STATE: kv, RELAY_URL: 'https://relay.mock', RELAY_TOKEN: 'secret' };
+    await runMrPoolAnalysis(env, FIXED_NOW);
+    expect(kv.m.has('mrsigstate:DUEUSDT')).toBe(true);
+    expect(kv.m.has('mrsigstate:NOTDUEUSDT')).toBe(false); // не е due -> не се анализира тоя тик
+    const pool = JSON.parse(kv.m.get('mrpool'));
+    expect(pool.find(m => m.id === 'evt-due').lastCheckedAt).toBe(FIXED_NOW);
+    expect(pool.find(m => m.id === 'evt-notdue').lastCheckedAt).toBe(FIXED_NOW - 1000); // непроменен
+  });
+});

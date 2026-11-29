@@ -209,7 +209,7 @@ describe('scanSymbolSignals wiring (structural)', () => {
     const needle = 'if (state.pendingTrendObservations && state.pendingTrendObservations.length && env.ALERT_STATE) {';
     const idx = WORKER_SRC.indexOf(needle);
     expect(idx).toBeGreaterThan(-1);
-    const saveIdx = WORKER_SRC.indexOf('await saveSymbolState(env, symbol, state);');
+    const saveIdx = WORKER_SRC.indexOf('await saveSymbolState(env, symbol, state, kvPrefix);');
     expect(saveIdx).toBeGreaterThan(idx);
   });
   it('resolveTargetHits се извиква в резолюционния блок (за всяка налична свещ, виж VETO RETROSPECTIVE STAGE 2 т.2 - gap backfill)', () => {
