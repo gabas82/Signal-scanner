@@ -17,6 +17,7 @@ import {
   computeMrRank, computeMrCheckIntervalMin, shouldMrMemberExit, computeMrPoolUpdate,
   loadMrPool, saveMrPool, buildMrEpisodeFromEvent, processMrCandidateEvent,
   processMrPoolMember, runMrPoolAnalysis, admitMrCandidatesAndAnalyze,
+  addMrShadowEntry, runMrShadowTracking, buildMrEpisodeSummary, MR_MISSED_OPPORTUNITY_PCT_THRESHOLD,
   MR_POOL_CAPACITY, MR_POOL_MAX_AGE_MS, MR_EARLY_PHASE_MS, MR_NO_CHASE_ATR_MULT,
   MR_WEAK_STREAK_LIMIT, MR_CHECK_INTERVAL_EARLY_MIN, MR_CHECK_INTERVAL_LATE_MIN,
 } from './worker/worker.js';
@@ -445,5 +446,111 @@ describe('(F) processMrPoolMember - sigstate изолация (mrsigstate:, НИ
     const pool = JSON.parse(kv.m.get('mrpool'));
     expect(pool.find(m => m.id === 'evt-due').lastCheckedAt).toBe(FIXED_NOW);
     expect(pool.find(m => m.id === 'evt-notdue').lastCheckedAt).toBe(FIXED_NOW - 1000); // непроменен
+  });
+
+  it('метрики (queueWaitMs/analysisLagMs/pctMoveWhileQueued) се записват в episode.metrics при първия анализ', async () => {
+    Date.now = () => FIXED_NOW;
+    globalThis.fetch = router();
+    const kv = makeKv();
+    const env = { ALERT_STATE: kv, RELAY_URL: 'https://relay.mock', RELAY_TOKEN: 'secret' };
+    const enteredAt = FIXED_NOW - 20 * 60000; // влязъл в пула преди 20 мин
+    const firstActiveAt = FIXED_NOW - 5 * 60000; // получил активен слот преди 5 мин (15 мин чакане в опашка)
+    const member = {
+      id: 'evt-metrics', symbol: 'THEUSDT', priority: 2, kind: 'anomaly', enteredAt, firstActiveAt,
+      active: true, lastScore: null, lastPrice: null, weakStreak: 0,
+      everHadSetup: false, everHadEntry: false, setupInvalidatedCount: 0,
+      firstAnalysisPrice: null, firstAnalysisAtr1h: null, lastCheckedAt: null, nextCheckAt: FIXED_NOW,
+    };
+    const episode = buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-metrics', price: 100 }), 'THEUSDT', enteredAt);
+    await kv.put('mrepisode:evt-metrics', JSON.stringify(episode));
+    await processMrPoolMember(env, member, FIXED_NOW);
+    const saved = JSON.parse(kv.m.get('mrepisode:evt-metrics'));
+    expect(saved.metrics.queueWaitMs).toBe(firstActiveAt - enteredAt);
+    expect(saved.metrics.analysisLagMs).toBe(FIXED_NOW - firstActiveAt);
+    expect(typeof saved.metrics.pctMoveWhileQueued).toBe('number'); // mr.price=100, реалната цена от klines fixture-а е различна
+  });
+});
+
+describe('(F) SHADOW TRACKING - "не дублираме анализа, но не губим информацията" (директива на собственика, 29.11)', () => {
+  it('addMrShadowEntry добавя запис в mrshadow', async () => {
+    const kv = makeKv();
+    await addMrShadowEntry({ ALERT_STATE: kv }, 'evt-1', 'THEUSDT', 1795900000000);
+    const list = JSON.parse(kv.m.get('mrshadow'));
+    expect(list).toHaveLength(1);
+    expect(list[0]).toMatchObject({ id: 'evt-1', symbol: 'THEUSDT', enteredAt: 1795900000000 });
+  });
+
+  it('processMrCandidateEvent вече записва в mrshadow при already_in (не само mrepisode)', async () => {
+    const kv = makeKv();
+    const now = 1795900000000;
+    await processMrCandidateEvent({ ALERT_STATE: kv }, sampleEvent({ symbols: { binance_usdm: 'BTCUSDT' } }), now);
+    const list = JSON.parse(kv.m.get('mrshadow'));
+    expect(list).toHaveLength(1);
+    expect(list[0].symbol).toBe('BTCUSDT');
+  });
+
+  it('runMrShadowTracking чете РЕАЛНОТО sigstate:SYMBOL (CORE/DISCOVERY, НЕ mrsigstate:) read-only - НИКОГА не вика scanSymbolSignals', async () => {
+    const now = 1795900000000;
+    const kv = makeKv({
+      mrshadow: JSON.stringify([{ id: 'evt-1', symbol: 'THEUSDT', enteredAt: now - 1000, nextCheckAt: now - 1 }]),
+      'sigstate:THEUSDT': JSON.stringify({ setup: { at: now - 500, price: 99, direction: 'long' } }),
+    });
+    await kv.put('mrepisode:evt-1', JSON.stringify(buildMrEpisodeFromEvent(sampleEvent(), 'THEUSDT', now - 1000)));
+    await runMrShadowTracking({ ALERT_STATE: kv }, now);
+    const episode = JSON.parse(kv.m.get('mrepisode:evt-1'));
+    expect(episode.ss.setup).toEqual({ at: now - 500, price: 99, direction: 'long' });
+    expect(episode.status).toBe('setup');
+    // sigstate:THEUSDT остава НЕПРОМЕНЕН - чисто четене
+    expect(JSON.parse(kv.m.get('sigstate:THEUSDT')).setup.at).toBe(now - 500);
+    expect(kv.m.has('mrsigstate:THEUSDT')).toBe(false);
+  });
+
+  it('структурна проверка - runMrShadowTracking НИКОГА не вика scanSymbolSignals', () => {
+    const idx = workerSrc.indexOf('async function runMrShadowTracking(');
+    expect(idx).toBeGreaterThan(-1);
+    const block = workerSrc.slice(idx, idx + 1500);
+    expect(block).not.toContain('scanSymbolSignals(');
+  });
+
+  it('48ч таван - shadow запис се архивира (маха се от mrshadow), episode-ът остава с каквото е уловено', async () => {
+    const now = 1795900000000;
+    const kv = makeKv({
+      mrshadow: JSON.stringify([{ id: 'evt-old', symbol: 'OLDUSDT', enteredAt: now - MR_POOL_MAX_AGE_MS - 1, nextCheckAt: now - 1 }]),
+    });
+    await runMrShadowTracking({ ALERT_STATE: kv }, now);
+    expect(JSON.parse(kv.m.get('mrshadow'))).toHaveLength(0);
+  });
+});
+
+describe('(E) buildMrEpisodeSummary - агрегирана статистика за /mr-episodes', () => {
+  it('брои already_in по категория + средни метрики + missed opportunity count', () => {
+    const records = [
+      { status: 'mature', already_in: null, metrics: { queueWaitMs: 100, analysisLagMs: 10, pctMoveWhileQueued: 3 } },
+      { status: 'setup', already_in: null, metrics: { queueWaitMs: 300, analysisLagMs: 20, pctMoveWhileQueued: 0.5 } },
+      { status: 'skipped_already_active', already_in: 'core', metrics: null },
+      { status: 'skipped_already_active', already_in: 'discovery', metrics: null },
+    ];
+    const summary = buildMrEpisodeSummary(records);
+    expect(summary.total).toBe(4);
+    expect(summary.byStatus).toEqual({ mature: 1, setup: 1, skipped_already_active: 2 });
+    expect(summary.alreadyIn).toEqual({ core: 1, discovery: 1 });
+    expect(summary.queueWaitMsAvg).toBe(200);
+    expect(summary.missedOpportunityCount).toBe(1); // само 3% >= MR_MISSED_OPPORTUNITY_PCT_THRESHOLD(2)
+    expect(summary.missedOpportunityThresholdPct).toBe(MR_MISSED_OPPORTUNITY_PCT_THRESHOLD);
+  });
+  it('празен списък -> нулеви/null стойности, не хвърля грешка', () => {
+    const summary = buildMrEpisodeSummary([]);
+    expect(summary.total).toBe(0);
+    expect(summary.queueWaitMsAvg).toBe(null);
+  });
+});
+
+describe('(E) GET /mr-episodes връща summary полето', () => {
+  it('отговорът включва summary обект', async () => {
+    const kv = makeKv({ 'mrepisode:a': JSON.stringify({ id: 'a', symbol: 'THEUSDT', status: 'mature', already_in: null, ss: { received: 1000 } }) });
+    const res = await worker.fetch(new Request('https://w.mock/mr-episodes?token=secret'), { ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, { waitUntil() {} });
+    const body = await res.json();
+    expect(body.summary).toBeDefined();
+    expect(body.summary.total).toBe(1);
   });
 });

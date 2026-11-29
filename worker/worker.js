@@ -9583,6 +9583,7 @@ export {
   computeMrRank, computeMrCheckIntervalMin, shouldMrMemberExit, computeMrPoolUpdate,
   loadMrPool, saveMrPool, buildMrEpisodeFromEvent, saveMrEpisode, loadMrEpisode,
   processMrCandidateEvent, processMrPoolMember, runMrPoolAnalysis, admitMrCandidatesAndAnalyze,
+  addMrShadowEntry, runMrShadowTracking, buildMrEpisodeSummary, MR_MISSED_OPPORTUNITY_PCT_THRESHOLD,
 };
 
 // Transport mitigation (виж discussion-а "Provider rate-limit root-cause
@@ -9735,9 +9736,17 @@ function computeMrPoolUpdate({ currentPool, newCandidates, lockedSymbols, now, c
   const unlockedMembers = pool.filter(m => !m.locked)
     .sort((a, b) => computeMrRank(a, now) - computeMrRank(b, now));
   const openSlots = Math.max(0, capacity - lockedMembers.length);
+  // firstActiveAt - еднократен timestamp (виж директивата на собственика
+  // "измерваме реалното време в опашката... при необходимост ще оптимизираме
+  // капацитета") - маркира МОМЕНТА, в който членът за ПЪРВИ път получава
+  // активен слот. Заедно с enteredAt дава queueWaitMs (виж processMrPoolMember/
+  // admitMrCandidatesAndAnalyze по-долу, където се ползва за episode.metrics).
+  const stampActive = (m, isActive) => (isActive && m.firstActiveAt == null)
+    ? { ...m, active: true, firstActiveAt: now }
+    : { ...m, active: isActive };
   const newPool = [
-    ...lockedMembers.map(m => ({ ...m, active: true })),
-    ...unlockedMembers.map((m, idx) => ({ ...m, active: idx < openSlots })),
+    ...lockedMembers.map(m => stampActive(m, true)),
+    ...unlockedMembers.map((m, idx) => stampActive(m, idx < openSlots)),
   ];
   return { newPool, exited };
 }
@@ -9801,6 +9810,13 @@ async function processMrCandidateEvent(env, event, now) {
     episode.already_in = alreadyIn;
     episode.status = 'skipped_already_active';
     await saveMrEpisode(env, episode);
+    // SHADOW TRACKING (директива на собственика, 29.11) - "не дублираме
+    // анализа, но не трябва да губим информацията за съвпадението, времето
+    // на откриване от всяка система и последващото развитие" - виж
+    // runMrShadowTracking по-долу: read-only snapshot на ВЕЧЕ съществуващото
+    // sigstate:{symbol} (CORE/DISCOVERY-ното, НЕ mrsigstate:) - нулев нов
+    // анализ, нулева нова мрежова заявка.
+    await addMrShadowEntry(env, event.id, binanceSymbol, now);
     return { status: `already_in_${alreadyIn}` };
   }
   await env.ALERT_STATE.put(`mrevent:${event.id}`, JSON.stringify({ ...event, receivedAt: now, status: 'accepted' }));
@@ -9834,7 +9850,26 @@ async function processMrPoolMember(env, member, now) {
   if (updated.firstAnalysisPrice == null) {
     updated.firstAnalysisPrice = result.price;
     updated.firstAnalysisAtr1h = result.atr1h;
-    if (episode) { episode.ss.first_analysis = now; }
+    if (episode) {
+      episode.ss.first_analysis = now;
+      // МЕТРИКИ по директивата на собственика (29.11) - "измерваме реалното
+      // време в опашката, времето до първия анализ и пропуснатите/закъснелите
+      // възможности". queueWaitMs - колко е чакал за активен слот (0, ако е
+      // получил слот веднага); analysisLagMs - между активирането и реалния
+      // анализ (очаквано ~0, виж admitMrCandidatesAndAnalyze/runMrPoolAnalysis
+      // - анализът тръгва СЪЩИЯ тик, в който членът стане active); pctMoveWhile
+      // Queued - движение на цената от MR засичането до първия ни поглед -
+      // количествена "цена на чакането" (положително/отрицателно спрямо
+      // блокираната от MR посока не е известно тук - просто % промяна).
+      const firstActiveAt = member.firstActiveAt ?? now;
+      const mrPrice = episode.mr.price;
+      episode.metrics = {
+        queueWaitMs: firstActiveAt - member.enteredAt,
+        analysisLagMs: now - firstActiveAt,
+        pctMoveWhileQueued: (mrPrice != null && mrPrice > 0 && result.price != null)
+          ? ((result.price - mrPrice) / mrPrice) * 100 : null,
+      };
+    }
   }
 
   // sigstate (mrsigstate: namespace) - четем СЛЕД scanSymbolSignals по-горе,
@@ -9959,6 +9994,90 @@ async function admitMrCandidatesAndAnalyze(env, candidates, now = Date.now()) {
       await saveMrPool(env, newPool.map(m => byId.get(m.id) || m));
     }
   } catch (e) { console.error(`MR INTEGRATION candidate admission error: ${e.message}`); }
+}
+
+// ---- MR INTEGRATION - SHADOW TRACKING (директива на собственика, 29.11) ---
+// "Когато MR подаде монета, вече в CORE/DISCOVERY, не дублираме анализа, но
+// не трябва да губим информацията за съвпадението, времето на откриване от
+// всяка система и последващото развитие." - mrshadow (аналогичен на mrpool,
+// но МНОГО по-лек масив) пази кои mrepisode:-и чакат read-only snapshot на
+// вече съществуващото sigstate:{symbol} (CORE/DISCOVERY-ното, БЕЗ mrsigstate:
+// префикс тук - нарочно четем реалното състояние, не MR-овото изолирано) -
+// нулев нов анализ (scanSymbolSignals НИКОГА не се вика оттук), нулева нова
+// мрежова заявка. 48ч таван (MR_POOL_MAX_AGE_MS), огледално на mrpool.
+// ОГРАНИЧЕНИЕ (документирано съзнателно, виж discussion-а с MR сесията,
+// issue #64 в migration-radar): улавяме setup/armed timing (евтино, O(1)
+// четене), но НЕ финалния ENTRY/MISSED/VETO резултат за shadow-натите
+// символи - това би изисквало неограничено сканиране на telemetry: записи за
+// ПОСТОЯННО следени CORE символи (точно класът бъг от SUBREQUEST LIMIT
+// HOTFIX-а, виж worker-diagnostics-pagination.test.js) - готови сме да го
+// добавим с rate-limited lookup, ако изследването му даде достатъчна стойност.
+async function addMrShadowEntry(env, id, symbol, now) {
+  if (!env.ALERT_STATE) return;
+  const raw = await env.ALERT_STATE.get('mrshadow');
+  const list = raw ? JSON.parse(raw) : [];
+  list.push({ id, symbol, enteredAt: now, nextCheckAt: now });
+  await env.ALERT_STATE.put('mrshadow', JSON.stringify(list));
+}
+async function runMrShadowTracking(env, now = Date.now()) {
+  if (!env.ALERT_STATE) return;
+  try {
+    const raw = await env.ALERT_STATE.get('mrshadow');
+    const shadowList = raw ? JSON.parse(raw) : [];
+    if (!shadowList.length) return;
+    const survivors = [];
+    for (const entry of shadowList) {
+      if (now - entry.enteredAt >= MR_POOL_MAX_AGE_MS) continue; // архивирано - episode-ът пази каквото сме уловили дотук
+      if (now < (entry.nextCheckAt ?? 0)) { survivors.push(entry); continue; }
+      const sigstate = await loadSymbolState(env, entry.symbol); // default 'sigstate' - ЧЕТЕМ реалното CORE/DISCOVERY състояние, НЕ пишем никъде
+      const episode = await loadMrEpisode(env, entry.id);
+      if (episode) {
+        if (!episode.ss.setup && sigstate.setup) {
+          episode.ss.setup = { at: sigstate.setup.at, price: sigstate.setup.price ?? null, direction: sigstate.setup.direction ?? null };
+        }
+        if (!episode.ss.armed && sigstate.armed) {
+          episode.ss.armed = { at: sigstate.armed.at, price: sigstate.armed.priceAtArm ?? null, direction: sigstate.armed.direction ?? null };
+        }
+        if (sigstate.armed) episode.status = 'armed';
+        else if (sigstate.setup) episode.status = 'setup';
+        await saveMrEpisode(env, episode);
+      }
+      survivors.push({ ...entry, nextCheckAt: now + MR_CHECK_INTERVAL_LATE_MIN * 60000 });
+    }
+    await env.ALERT_STATE.put('mrshadow', JSON.stringify(survivors));
+  } catch (e) { console.error(`MR INTEGRATION shadow tracking error: ${e.message}`); }
+}
+
+// ---- MR INTEGRATION - /mr-episodes обобщена статистика ---------------------
+// Директива на собственика (29.11) - "нека измерваме реалното време в
+// опашката, времето до първия анализ и броя на пропуснатите/закъснелите
+// възможности" - агрегира episode.metrics (виж processMrPoolMember) + already_in
+// разпределението. missedOpportunity прагът (2%) е ПЪРВА версия, не фиксиран -
+// виж discussion-а с MR сесията (issue #64) за финалната стойност.
+const MR_MISSED_OPPORTUNITY_PCT_THRESHOLD = 2;
+function buildMrEpisodeSummary(records) {
+  const byStatus = {};
+  let alreadyInCore = 0, alreadyInDiscovery = 0;
+  const queueWaits = [], analysisLags = [], pctMoves = [];
+  for (const r of records) {
+    byStatus[r.status] = (byStatus[r.status] || 0) + 1;
+    if (r.already_in === 'core') alreadyInCore++;
+    else if (r.already_in === 'discovery') alreadyInDiscovery++;
+    if (r.metrics) {
+      if (r.metrics.queueWaitMs != null) queueWaits.push(r.metrics.queueWaitMs);
+      if (r.metrics.analysisLagMs != null) analysisLags.push(r.metrics.analysisLagMs);
+      if (r.metrics.pctMoveWhileQueued != null) pctMoves.push(r.metrics.pctMoveWhileQueued);
+    }
+  }
+  const avg = (arr) => arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : null;
+  return {
+    total: records.length, byStatus,
+    alreadyIn: { core: alreadyInCore, discovery: alreadyInDiscovery },
+    queueWaitMsAvg: avg(queueWaits), analysisLagMsAvg: avg(analysisLags),
+    pctMoveWhileQueuedAvg: avg(pctMoves),
+    missedOpportunityCount: pctMoves.filter(v => Math.abs(v) >= MR_MISSED_OPPORTUNITY_PCT_THRESHOLD).length,
+    missedOpportunityThresholdPct: MR_MISSED_OPPORTUNITY_PCT_THRESHOLD,
+  };
 }
 
 export default {
@@ -10210,6 +10329,7 @@ export default {
       return new Response(JSON.stringify({
         count: records.length, truncated,
         records: records.slice(0, limit),
+        summary: buildMrEpisodeSummary(records),
       }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
     }
 
@@ -10932,6 +11052,6 @@ export default {
     // lastWhatsAppSendAt (обикновено число, не Promise/IO обект) остава както си
     // е, за да пази реалното темпо между тиковете.
     whatsAppChain = Promise.resolve();
-    ctx.waitUntil(Promise.all([checkDcaLevels(env), checkMarketSignals(env), checkMacroSqueeze(env), checkPriceLevels(env), updateDiscoverySnapshotState(env), runDiscoveryFullAnalysis(env), trackCoinRotation(env).then(() => maybeSendDailyRotationDigest(env)), runMrPoolAnalysis(env)]));
+    ctx.waitUntil(Promise.all([checkDcaLevels(env), checkMarketSignals(env), checkMacroSqueeze(env), checkPriceLevels(env), updateDiscoverySnapshotState(env), runDiscoveryFullAnalysis(env), trackCoinRotation(env).then(() => maybeSendDailyRotationDigest(env)), runMrPoolAnalysis(env), runMrShadowTracking(env)]));
   }
 };
