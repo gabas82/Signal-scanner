@@ -713,6 +713,34 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
   });
 });
 
+describe('(H) POST /test-telegram - диагностичен ендпойнт (собственикът поиска, 30.11, "chat not found" проверка)', () => {
+  afterEach(() => { globalThis.fetch = undefined; });
+
+  it('без/грешен token -> 401', async () => {
+    const res = await worker.fetch(new Request('https://w.mock/test-telegram', { method: 'POST' }), { TELEMETRY_TOKEN: 'secret' }, { waitUntil() {} });
+    expect(res.status).toBe(401);
+  });
+
+  it('валиден token -> вика sendTelegram с конфигурираните secrets, връща резултата', async () => {
+    let capturedUrl = null;
+    globalThis.fetch = async (url) => {
+      capturedUrl = String(url);
+      return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
+    };
+    const env = { TELEMETRY_TOKEN: 'secret', TELEGRAM_BOT_TOKEN: 'tok123', TELEGRAM_CHAT_ID: '999' };
+    const res = await worker.fetch(new Request('https://w.mock/test-telegram?token=secret', { method: 'POST' }), env, { waitUntil() {} });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.ok).toBe(true);
+    expect(capturedUrl).toBe('https://api.telegram.org/bottok123/sendMessage');
+  });
+
+  it('само POST - GET не минава', async () => {
+    const res = await worker.fetch(new Request('https://w.mock/test-telegram?token=secret', { method: 'GET' }), { TELEMETRY_TOKEN: 'secret' }, { waitUntil() {} });
+    expect(res.status).not.toBe(200);
+  });
+});
+
 describe('(G) buildMrExperimentalSignal - Ф3 (SL/TP/invalidation/R:R/validity/costs/MEXC price)', () => {
   const NOW = 1801000000000;
 
