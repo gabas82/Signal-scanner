@@ -212,9 +212,11 @@ describe('(E) END-TO-END scanSymbolSignals - LIQ_LIVE_ENABLED', () => {
 
       // Новите полета (liquidationCascade/liquidationHasData/liqLiveEnabled,
       // плюс flushFired/baseFired от CAPITULATION ALERT - виж flushCanFire/
-      // baseCanFire) са добавка към resultа - премахваме ги преди сравнение,
-      // останалото трябва да е 100% същото като старата production логика.
-      const { liquidationCascade, liquidationHasData, liqLiveEnabled, flushFired, baseFired, ...newResultOldShape } = newResult;
+      // baseCanFire, плюс atr1h - чисто адитивно върнато поле за MR
+      // INTEGRATION-а, виж discussion-а "29.11") са добавка към resultа -
+      // премахваме ги преди сравнение, останалото трябва да е 100% същото
+      // като старата production логика.
+      const { liquidationCascade, liquidationHasData, liqLiveEnabled, flushFired, baseFired, atr1h, ...newResultOldShape } = newResult;
       expect(JSON.stringify(newResultOldShape)).toBe(JSON.stringify(oldResult));
       expect(liqLiveEnabled).toBe(false);
       // legacy пътят (CoinGlass, без CG_API_KEY) си остава мъртъв - потвърждение,

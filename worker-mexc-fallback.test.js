@@ -187,7 +187,7 @@ describe('buildTelemetryRecord - priceSource (observability-only, не учас�
 
 describe('scanSymbolSignals wiring - структурна проверка (fixture-ниво end-to-end е извън обхват, виж другите *-integrity.test.js)', () => {
   it('scanSymbolSignals използва fetchAllKlinesForSymbol (НЕ директни inline fetchKlinesWorker извиквания)', () => {
-    const idx = workerSrc.indexOf('async function scanSymbolSignals(env, symbol) {');
+    const idx = workerSrc.indexOf("async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {");
     expect(idx).toBeGreaterThan(-1);
     const block = workerSrc.slice(idx, idx + 1200);
     expect(block).toContain('await fetchAllKlinesForSymbol(env, symbol)');

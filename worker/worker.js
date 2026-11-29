@@ -6161,14 +6161,22 @@ function computeDirectionConfidence(longScore, shortScore) {
   return { direction, confident, longPct, shortPct, longScore, shortScore, total, majority, ratioOK, enoughScore };
 }
 
-async function loadSymbolState(env, symbol) {
+// kvPrefix (по избор, default 'sigstate' - 100% същото поведение за всеки
+// съществуващ caller) - MR INTEGRATION (29.11, виж discussion-а "MR→SS
+// независимост на статистиката") подава 'mrsigstate' за кандидатите от
+// Migration Radar пула, за да НЕ споделя cooldown/SETUP/ARMED състояние със
+// CORE/DISCOVERY - иначе MR-driven анализ би променил sigstate, което по-късно
+// DISCOVERY вижда за СЪЩИЯ символ, развалящ контролната статистика "би ли я
+// открил SS сам". Телеметрията (telemetry:/tagoutcome:/tclifecycle:) остава
+// СПОДЕЛЕНА (неадресирана тук) - изолацията е само за sigstate.
+async function loadSymbolState(env, symbol, kvPrefix = 'sigstate') {
   if (!env.ALERT_STATE) return {};
-  const raw = await env.ALERT_STATE.get(`sigstate:${symbol}`);
+  const raw = await env.ALERT_STATE.get(`${kvPrefix}:${symbol}`);
   return raw ? JSON.parse(raw) : {};
 }
-async function saveSymbolState(env, symbol, state) {
+async function saveSymbolState(env, symbol, state, kvPrefix = 'sigstate') {
   if (!env.ALERT_STATE) return;
-  await env.ALERT_STATE.put(`sigstate:${symbol}`, JSON.stringify(state));
+  await env.ALERT_STATE.put(`${kvPrefix}:${symbol}`, JSON.stringify(state));
 }
 
 // Сканира един символ, обновява/пази неговото cooldown+ACTIVE SIGNAL MEMORY
@@ -6179,7 +6187,12 @@ async function saveSymbolState(env, symbol, state) {
 // обиколка"); activeFired са ВСИЧКИ още неизтекли активни сигнали (текущо
 // верни ОТ ТОЗИ тик, нови И продължаващи, + запомнени от предишни тикове),
 // от които реално се смятат longScore/shortScore.
-async function scanSymbolSignals(env, symbol) {
+// kvPrefix (по избор, default 'sigstate') - виж бележката при
+// loadSymbolState/saveSymbolState по-горе. Подаден чак дотук от
+// checkMarketSignals -> processWatchlistSymbol -> тук, за да позволи на MR
+// INTEGRATION-а собствен, изолиран sigstate namespace (mrsigstate) - 100%
+// същото поведение за всеки съществуващ caller (CORE/DISCOVERY), които не го подават.
+async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
   // т.8 от анализа - увеличена история (от 60/40/60/210/20) за по-стабилно
   // Wilder RSI/ATR "warm-up" (Wilder RMA носи затихваща памет от ЦЯЛАТА
   // подадена история, не само последния period+1 прозорец - колкото повече
@@ -6225,7 +6238,13 @@ async function scanSymbolSignals(env, symbol) {
   const impulseAtrCandleTime = c5Closed.length ? c5Closed[c5Closed.length - 1].openTime : null;
   const buildUpCandleTime = c4hClosed.length ? c4hClosed[c4hClosed.length - 1].openTime : null;
 
-  const state = await loadSymbolState(env, symbol);
+  const state = await loadSymbolState(env, symbol, kvPrefix);
+  // ATR(1ч) - чисто адитивно връщано поле (виж return-а по-долу), нужно на MR
+  // INTEGRATION-а за адаптивния "не гоним" early-exit (>2xATR без SETUP, виж
+  // discussion-а) - реюзва СЪЩИТЕ вече изтеглени c1hClosed свещи, БЕЗ нова
+  // мрежова заявка. Никой съществуващ caller не чете полето -> нулева промяна
+  // в поведението за CORE/DISCOVERY.
+  const atr1h = calcATR(c1hClosed, 14);
 
   // CAPITULATION ALERT (виж flushCanFire/baseCanFire по-горе) - собствено
   // известие за FLUSH/BASE, независимо от majority/MIN_NOTIFY_SCORE гейта на
@@ -7461,10 +7480,11 @@ async function scanSymbolSignals(env, symbol) {
     } catch (e) { /* виж коментара по-горе - никога не пипа scanSymbolSignals за символа */ }
   }
 
-  await saveSymbolState(env, symbol, state);
+  await saveSymbolState(env, symbol, state, kvPrefix);
 
   return {
     newFired: newFired.map(sig => sig.label),
+    atr1h,
     activeFired: activeSignals.map(sig => sig.label),
     price, support, resistance, ...confidence,
     cyclePhase, cyclePhaseChanged, cycleLongScore, cycleShortScore,
@@ -9554,6 +9574,16 @@ export {
   trendObsHasTrendTargetKey, trendObsMagnetAboveKey, buildTrendObservationHitStats,
   buildTrendObservationSummary, TREND_OBS_SYMBOL_RE, TREND_OBS_VALID_TIERS,
   TREND_OBS_RATE_LIMIT_PER_MIN, TREND_OBS_DEDUP_MS,
+  // MR INTEGRATION (Migration Radar → Signal-scanner) - изложени само за
+  // unit тестове.
+  MR_POOL_CAPACITY, MR_POOL_MAX_AGE_MS, MR_REPLAY_WINDOW_SEC,
+  MR_CHECK_INTERVAL_EARLY_MIN, MR_CHECK_INTERVAL_LATE_MIN, MR_EARLY_PHASE_MS,
+  MR_NO_CHASE_ATR_MULT, MR_WEAK_STREAK_LIMIT, MR_WEAK_SCORE_THRESHOLD,
+  verifyMrSignature, isValidMrEvent, mrBinanceUsdmSymbol, findMrAlreadyActive,
+  computeMrRank, computeMrCheckIntervalMin, shouldMrMemberExit, computeMrPoolUpdate,
+  loadMrPool, saveMrPool, buildMrEpisodeFromEvent, saveMrEpisode, loadMrEpisode,
+  processMrCandidateEvent, processMrPoolMember, runMrPoolAnalysis, admitMrCandidatesAndAnalyze,
+  addMrShadowEntry, runMrShadowTracking, buildMrEpisodeSummary, MR_MISSED_OPPORTUNITY_PCT_THRESHOLD,
 };
 
 // Transport mitigation (виж discussion-а "Provider rate-limit root-cause
@@ -9571,8 +9601,487 @@ export {
 // заявки в кратък прозорец, независимо от произхода им.
 let apisportsLiveAllInflightPromise = null;
 
+// ═══ MR INTEGRATION (Migration Radar → Signal-scanner, 2026-11-29) ══════════
+// Собственикът одобри (29.11) интеграция с отделния проект Migration Radar
+// (MR, repo gabas82/migration-radar) - виж docs/17-mr-ss-handoff.md там за
+// пълната спецификация (mr-event-0.1). ПРИНЦИП: MR само насочва вниманието
+// (POST /mr-candidate по-долу) - SS решава САМО СИ, със СЪЩИЯ ENTRY ENGINE
+// (scanSymbolSignals), дали е LONG/SHORT/нищо. Нулев допир до CORE WATCHLIST/
+// DISCOVERY RADAR/ENTRY ENGINE логиката по-горе - само нов, успореден пул
+// (mrpool) + собствен sigstate namespace (mrsigstate: - виж kvPrefix
+// параметъра на loadSymbolState/saveSymbolState/scanSymbolSignals по-горе),
+// за да НЕ размества cooldown/SETUP/ARMED състоянието, което DISCOVERY по-късно
+// би видяло за същия символ (контролна статистика "би ли я открил SS сам").
+const MR_POOL_CAPACITY = 8; // начален капацитет (виж спецификацията) - "без твърд таван": над това candidates чакат в опашка (active:false), не се изхвърлят
+const MR_POOL_MAX_AGE_MS = 48 * 3600000; // абсолютен таван - важи дори за locked (активен SETUP/ARMED) членове, виж спецификацията т.2.6
+const MR_REPLAY_WINDOW_SEC = 600; // 10 мин - защита от повторно пращане на подписано тяло
+const MR_CHECK_INTERVAL_EARLY_MIN = 5; // първите 2ч
+const MR_CHECK_INTERVAL_LATE_MIN = 15; // 2ч-12ч, и докато остава locked (SETUP/ARMED), до 48ч таван
+const MR_EARLY_PHASE_MS = 2 * 3600000;
+const MR_NO_CHASE_ATR_MULT = 2; // "не гоним" - цената отишла >2xATR(1ч) без НИКОГА да е имало SETUP
+const MR_WEAK_STREAK_LIMIT = 6; // поредни тикове с score под прага -> ранен край (огледално на DISCOVERY_WEAK_TICK_LIMIT, но по-щедро - MR кандидатите тръгват от външен сигнал, не от собствен SS score)
+const MR_WEAK_SCORE_THRESHOLD = 1;
+
+// HMAC-SHA256 подпис проверка (X-MR-Timestamp + "." + сурово тяло) - виж
+// спецификацията т.1. Fail-closed: липсващ MIGRATION_RADAR_SS_SECRET или
+// подпис/timestamp несъответствие -> false. Timing-safe сравнение на hex
+// низовете (байт по байт, не "early exit" `===`) - подписът е таен материал,
+// за разлика от обикновените token сравнения другаде във файла (isValidTvAlertToken).
+function timingSafeEqualHex(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+function bufferToHex(buf) {
+  return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+async function verifyMrSignature(env, timestampHeader, rawBody, suppliedSignatureHex, now = Date.now()) {
+  const secret = (env.MIGRATION_RADAR_SS_SECRET || '').trim();
+  if (!secret) return false; // fail-closed - виж коментара при isValidTvAlertToken по-горе за установения прецедент
+  const timestampSec = Number(timestampHeader);
+  if (!Number.isFinite(timestampSec)) return false;
+  if (Math.abs(now / 1000 - timestampSec) > MR_REPLAY_WINDOW_SEC) return false;
+  if (typeof suppliedSignatureHex !== 'string' || !suppliedSignatureHex) return false;
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(`${timestampSec}.${rawBody}`));
+  return timingSafeEqualHex(bufferToHex(sig).toLowerCase(), suppliedSignatureHex.trim().toLowerCase());
+}
+
+// Валидира само формата, нужен на SS, за да реши прием/анализ - МНОГО по-тясно
+// от пълната mr-event-0.1 схема (MR пази пълната си валидация от своя страна).
+function isValidMrEvent(event) {
+  if (!event || typeof event !== 'object') return false;
+  if (!event.id || typeof event.id !== 'string') return false;
+  if (!event.symbols || typeof event.symbols !== 'object') return false;
+  if (!event.priority || typeof event.priority !== 'number') return false;
+  return true;
+}
+function mrBinanceUsdmSymbol(event) {
+  const s = event.symbols && event.symbols.binance_usdm;
+  return (typeof s === 'string' && /^[A-Z0-9]{2,20}USDT?$/.test(s)) ? s : null;
+}
+
+// ---- MR INTEGRATION - вече активен другаде (без дублиране, спецификация т.4) --
+async function findMrAlreadyActive(env, symbol) {
+  if (WATCHLIST.some(w => w.symbol === symbol)) return 'core';
+  if (env.ALERT_STATE) {
+    try {
+      const rawPool = await env.ALERT_STATE.get('discoverypool');
+      const pool = rawPool ? JSON.parse(rawPool) : [];
+      if (pool.some(m => m.symbol === symbol)) return 'discovery';
+    } catch (e) { /* не блокира mr-candidate обработката заради счупен discoverypool запис */ }
+  }
+  return null;
+}
+
+// ---- MR INTEGRATION - mrpool ранкиране/капацитет (чиста функция) -----------
+// Приоритет 1 = най-силен (съвпадение A+B) - виж спецификацията т.1. Ниският
+// rank печели активен слот. ПЪРВА ВЕРСИЯ на формулата (виж export-ите по-долу -
+// изрично изложена за единични тестове/бъдещо тюнинг с MR сесията, не е
+// фиксирана завинаги): priority доминира, score-ът на SS (веднъж изчислен)
+// леко измества нагоре по-силните кандидати в рамките на същия priority tier,
+// свежестта (ageMin, капнато на 12ч) е финалният tie-break.
+function computeMrRank(member, now) {
+  const ageMin = Math.min((now - member.enteredAt) / 60000, 720);
+  const scoreBonus = (member.lastScore ?? 0) * 5;
+  return member.priority * 1000 + ageMin - scoreBonus;
+}
+
+// kind==='early' (най-слабия MR tier, под прага) - ВИНАГИ лек режим (15 мин),
+// независимо от възрастта - виж спецификацията т.2.6.
+function computeMrCheckIntervalMin(member, now) {
+  if (member.kind === 'early') return MR_CHECK_INTERVAL_LATE_MIN;
+  return (now - member.enteredAt) < MR_EARLY_PHASE_MS ? MR_CHECK_INTERVAL_EARLY_MIN : MR_CHECK_INTERVAL_LATE_MIN;
+}
+
+// Три early-exit причини от спецификацията т.6: "не гоним" (>2xATR без НИКОГА
+// да е имало SETUP), "обезсилване" (SETUP е стартирал и бил invalidate-нат от
+// самия Entry Engine state machine ≥2 пъти, без нито веднъж да стигне ENTRY -
+// member.setupInvalidatedCount, инкрементиран в processMrPoolMember по-долу),
+// "поредица слаби оценки" (MR_WEAK_STREAK_LIMIT поредни тика под прага).
+// 48ч таванът (MR_POOL_MAX_AGE_MS) е АБСОЛЮТЕН - важи дори за locked членове
+// (виж спецификацията т.2.6 "най-много до 48 ч"), затова се проверява ПРЕДИ
+// isLocked guard-а, за разлика от DISCOVERY_POOL дизайна, където locked
+// членовете са напълно имунизирани (виж computeDiscoveryPoolUpdate по-горе).
+function shouldMrMemberExit(member, now, isLocked) {
+  if (now - member.enteredAt >= MR_POOL_MAX_AGE_MS) return 'max_age';
+  if (isLocked) return null;
+  if (!member.everHadSetup && member.firstAnalysisPrice != null && member.firstAnalysisAtr1h > 0 && member.lastPrice != null) {
+    const movedAtr = Math.abs(member.lastPrice - member.firstAnalysisPrice) / member.firstAnalysisAtr1h;
+    if (movedAtr >= MR_NO_CHASE_ATR_MULT) return 'no_chase';
+  }
+  if ((member.setupInvalidatedCount || 0) >= 2 && !member.everHadEntry) return 'invalidated';
+  if ((member.weakStreak || 0) >= MR_WEAK_STREAK_LIMIT) return 'weak_streak';
+  return null;
+}
+
+// Орестратор, огледален на computeDiscoveryPoolUpdate по-горе, но с различна
+// механика (виж коментарите по-горе защо): без TTL/score-ranking eviction на
+// самите queued кандидати - само explicit exit причини по-горе премахват
+// член от пула; capacity-то решава САМО active:true/false (queued членове
+// остават в пула, "не се изхвърлят", виж спецификацията т.2.3).
+function computeMrPoolUpdate({ currentPool, newCandidates, lockedSymbols, now, capacity = MR_POOL_CAPACITY }) {
+  const isLocked = (symbol) => !!(lockedSymbols && lockedSymbols.has(symbol));
+  const survivors = [];
+  const exited = [];
+  for (const member of currentPool) {
+    const locked = isLocked(member.symbol);
+    const exitReason = shouldMrMemberExit(member, now, locked);
+    if (exitReason) { exited.push({ ...member, locked, exitReason }); continue; }
+    survivors.push({ ...member, locked });
+  }
+  const pool = [...survivors, ...newCandidates.map(c => ({ ...c, locked: isLocked(c.symbol) }))];
+  const lockedMembers = pool.filter(m => m.locked);
+  const unlockedMembers = pool.filter(m => !m.locked)
+    .sort((a, b) => computeMrRank(a, now) - computeMrRank(b, now));
+  const openSlots = Math.max(0, capacity - lockedMembers.length);
+  // firstActiveAt - еднократен timestamp (виж директивата на собственика
+  // "измерваме реалното време в опашката... при необходимост ще оптимизираме
+  // капацитета") - маркира МОМЕНТА, в който членът за ПЪРВИ път получава
+  // активен слот. Заедно с enteredAt дава queueWaitMs (виж processMrPoolMember/
+  // admitMrCandidatesAndAnalyze по-долу, където се ползва за episode.metrics).
+  const stampActive = (m, isActive) => (isActive && m.firstActiveAt == null)
+    ? { ...m, active: true, firstActiveAt: now }
+    : { ...m, active: isActive };
+  const newPool = [
+    ...lockedMembers.map(m => stampActive(m, true)),
+    ...unlockedMembers.map((m, idx) => stampActive(m, idx < openSlots)),
+  ];
+  return { newPool, exited };
+}
+
+async function loadMrPool(env) {
+  if (!env.ALERT_STATE) return [];
+  const raw = await env.ALERT_STATE.get('mrpool');
+  return raw ? JSON.parse(raw) : [];
+}
+async function saveMrPool(env, pool) {
+  if (!env.ALERT_STATE) return;
+  await env.ALERT_STATE.put('mrpool', JSON.stringify(pool));
+}
+
+// ---- MR INTEGRATION - mrepisode telemetry (огледално на discoveryepisode) --
+function buildMrEpisodeFromEvent(event, binanceSymbol, now) {
+  return {
+    id: event.id, symbol: binanceSymbol, coin: event.coin ?? null, base: event.base ?? null,
+    kind: event.kind ?? null, level: event.level ?? null, priority: event.priority ?? null,
+    signs: event.signs ?? null,
+    mr: {
+      first_sign: event.times?.first_sign ?? null,
+      detected: event.times?.detected ?? null,
+      sent: event.times?.sent ?? null,
+      price: event.price ?? null, score: event.score ?? null,
+    },
+    ss: { received: now, first_analysis: null, setup: null, armed: null, entry: null, signal_sent: null },
+    already_in: null, status: 'queued', exitReason: null, exitedAt: null,
+  };
+}
+async function saveMrEpisode(env, episode) {
+  if (!env.ALERT_STATE) return;
+  await env.ALERT_STATE.put(`mrepisode:${episode.id}`, JSON.stringify(episode));
+}
+async function loadMrEpisode(env, id) {
+  if (!env.ALERT_STATE) return null;
+  const raw = await env.ALERT_STATE.get(`mrepisode:${id}`);
+  return raw ? JSON.parse(raw) : null;
+}
+
+// ---- MR INTEGRATION - приемане на нови кандидати от /mr-candidate ----------
+// Дедуп по event.id (виж спецификацията т.2.1 "повтарящ се id не се обработва
+// втори път") - собствен mrevent:{id} архивен запис за ВСЕКИ получен event,
+// независимо дали е приет за анализ. upgrade_of (по-високо ниво за вече
+// известена монета) се третира като нов event.id (ново mrevent/mrepisode) -
+// MR страната отговаря за решението кога праща upgrade_of (виж спецификацията
+// т.1 "Повторения"), SS само приема каквото получи.
+async function processMrCandidateEvent(env, event, now) {
+  if (!env.ALERT_STATE) return { status: 'no_kv' };
+  const existingRaw = await env.ALERT_STATE.get(`mrevent:${event.id}`);
+  if (existingRaw) return { status: 'duplicate' };
+  const binanceSymbol = mrBinanceUsdmSymbol(event);
+  if (!binanceSymbol) {
+    await env.ALERT_STATE.put(`mrevent:${event.id}`, JSON.stringify({ ...event, receivedAt: now, status: 'no_binance_contract' }));
+    return { status: 'no_binance_contract' };
+  }
+  const alreadyIn = await findMrAlreadyActive(env, binanceSymbol);
+  if (alreadyIn) {
+    await env.ALERT_STATE.put(`mrevent:${event.id}`, JSON.stringify({ ...event, receivedAt: now, status: `already_in_${alreadyIn}` }));
+    const episode = buildMrEpisodeFromEvent(event, binanceSymbol, now);
+    episode.already_in = alreadyIn;
+    episode.status = 'skipped_already_active';
+    await saveMrEpisode(env, episode);
+    // SHADOW TRACKING (директива на собственика, 29.11) - "не дублираме
+    // анализа, но не трябва да губим информацията за съвпадението, времето
+    // на откриване от всяка система и последващото развитие" - виж
+    // runMrShadowTracking по-долу: read-only snapshot на ВЕЧЕ съществуващото
+    // sigstate:{symbol} (CORE/DISCOVERY-ното, НЕ mrsigstate:) - нулев нов
+    // анализ, нулева нова мрежова заявка.
+    await addMrShadowEntry(env, event.id, binanceSymbol, now);
+    return { status: `already_in_${alreadyIn}` };
+  }
+  await env.ALERT_STATE.put(`mrevent:${event.id}`, JSON.stringify({ ...event, receivedAt: now, status: 'accepted' }));
+  await saveMrEpisode(env, buildMrEpisodeFromEvent(event, binanceSymbol, now));
+  return {
+    status: 'accepted', binanceSymbol,
+    candidate: {
+      id: event.id, symbol: binanceSymbol, kind: event.kind ?? null, priority: event.priority,
+      enteredAt: now, active: false, lastScore: null, lastPrice: event.price ?? null,
+      weakStreak: 0, everHadSetup: false, everHadEntry: false, setupInvalidatedCount: 0,
+      firstAnalysisPrice: null, firstAnalysisAtr1h: null, lastCheckedAt: null, nextCheckAt: now,
+    },
+  };
+}
+
+// ---- MR INTEGRATION - анализ на ЕДИН pool член (ENTRY ENGINE, mrsigstate) --
+// Вика scanSymbolSignals ДИРЕКТНО (НЕ processWatchlistSymbol) - MR кандидатите
+// НЕ минават през обичайния CORE WhatsApp batch/известия (виж спецификацията
+// т.2.8 "отделно от обичайните известия на SS") - собствено известие по-долу,
+// само при зрял сигнал (entryResult/trendEntryResult.status === 'entry',
+// точно каквото ENTRY ENGINE нарича "CONFIRMED" другаде във файла - виж
+// decision = entryResult.status === 'entry' ? 'confirmed' : ... по-горе).
+// Посоката идва САМО от entryResult/trendEntryResult (Entry Engine) - НИКОГА
+// от MR (виж спецификацията т.3 "посока от Entry Engine, никога от MR").
+async function processMrPoolMember(env, member, now) {
+  const episode = await loadMrEpisode(env, member.id);
+  const result = await scanSymbolSignals(env, member.symbol, 'mrsigstate');
+  const updated = { ...member, lastPrice: result.price, lastCheckedAt: now };
+  updated.lastScore = Math.max(result.longScore || 0, result.shortScore || 0);
+  updated.weakStreak = updated.lastScore < MR_WEAK_SCORE_THRESHOLD ? (member.weakStreak || 0) + 1 : 0;
+  if (updated.firstAnalysisPrice == null) {
+    updated.firstAnalysisPrice = result.price;
+    updated.firstAnalysisAtr1h = result.atr1h;
+    if (episode) {
+      episode.ss.first_analysis = now;
+      // МЕТРИКИ по директивата на собственика (29.11) - "измерваме реалното
+      // време в опашката, времето до първия анализ и пропуснатите/закъснелите
+      // възможности". queueWaitMs - колко е чакал за активен слот (0, ако е
+      // получил слот веднага); analysisLagMs - между активирането и реалния
+      // анализ (очаквано ~0, виж admitMrCandidatesAndAnalyze/runMrPoolAnalysis
+      // - анализът тръгва СЪЩИЯ тик, в който членът стане active); pctMoveWhile
+      // Queued - движение на цената от MR засичането до първия ни поглед -
+      // количествена "цена на чакането" (положително/отрицателно спрямо
+      // блокираната от MR посока не е известно тук - просто % промяна).
+      const firstActiveAt = member.firstActiveAt ?? now;
+      const mrPrice = episode.mr.price;
+      episode.metrics = {
+        queueWaitMs: firstActiveAt - member.enteredAt,
+        analysisLagMs: now - firstActiveAt,
+        pctMoveWhileQueued: (mrPrice != null && mrPrice > 0 && result.price != null)
+          ? ((result.price - mrPrice) / mrPrice) * 100 : null,
+      };
+    }
+  }
+
+  // sigstate (mrsigstate: namespace) - четем СЛЕД scanSymbolSignals по-горе,
+  // за да видим ТОЧНО състоянието, което тоя тик произведе (setup/armed/null).
+  const sigstate = await loadSymbolState(env, member.symbol, 'mrsigstate');
+  const hasSetupOrArmed = !!(sigstate.setup || sigstate.armed);
+  if (sigstate.setup || sigstate.armed) updated.everHadSetup = true;
+  // invalidation detection - SETUP/ARMED е имало предишен тик (everHadSetup),
+  // но сега пак е null, БЕЗ entry да се е случил между двете - Entry Engine
+  // state machine-ът сам е invalidate-нал/нулирал SETUP/ARMED (виж
+  // discussion-а "структурна невалидация" другаде във файла).
+  if (member.everHadSetup && !hasSetupOrArmed && !member.everHadEntry) {
+    updated.setupInvalidatedCount = (member.setupInvalidatedCount || 0) + 1;
+  }
+
+  if (episode) {
+    if (!episode.ss.setup && sigstate.setup) {
+      episode.ss.setup = { at: sigstate.setup.at, price: sigstate.setup.price ?? null, direction: sigstate.setup.direction ?? null };
+      episode.status = 'setup';
+    }
+    if (!episode.ss.armed && sigstate.armed) {
+      episode.ss.armed = { at: sigstate.armed.at, price: sigstate.armed.priceAtArm ?? null, direction: sigstate.armed.direction ?? null };
+      episode.status = 'armed';
+    }
+  }
+
+  // ЗРЯЛ СИГНАЛ - entryResult (mean_reversion) или trendEntryResult (trend
+  // continuation), status==='entry' - виж коментара над функцията. mrTelemetry
+  // записите (telemetry:{symbol}:...) вече са написани от scanSymbolSignals
+  // по-горе (споделена телеметрия, виж discussion-а "независимост само за
+  // sigstate") - тук само детектираме момента за собственото WhatsApp известие.
+  const matureEntry = (result.entryResult && result.entryResult.status === 'entry') ? { mode: 'mean_reversion', ...result.entryResult }
+    : (result.trendEntryResult && result.trendEntryResult.status === 'entry') ? { mode: 'trend_continuation', ...result.trendEntryResult }
+    : null;
+  if (matureEntry && episode && !episode.ss.entry) {
+    updated.everHadEntry = true;
+    episode.ss.entry = { at: now, price: result.price, direction: matureEntry.direction ?? null, mode: matureEntry.mode };
+    episode.status = 'mature';
+    const symbolNoUsdt = member.symbol.replace('USDT', '');
+    const dirIcon = matureEntry.direction === 'long' ? '🟢 LONG' : '🔴 SHORT';
+    const text = [
+      '🧪 MR → SS ЕКСПЕРИМЕНТАЛЕН',
+      `${symbolNoUsdt} - ${dirIcon}`,
+      `Цена: $${result.price}`,
+      `Режим: ${matureEntry.mode === 'trend_continuation' ? 'TREND CONTINUATION' : 'MEAN REVERSION'}`,
+      `MR приоритет: ${member.priority} · kind: ${member.kind ?? '?'}`,
+    ].join('\n');
+    episode.ss.signal_sent = now;
+    await sendWhatsApp(env, text);
+  }
+
+  if (episode) await saveMrEpisode(env, episode);
+  return updated;
+}
+
+// ---- MR INTEGRATION - tick orchestrator (извиква се от scheduled()) -------
+// На ВСЕКИ CORE cron tick (5 мин) - вътрешната adaptive gate
+// (computeMrCheckIntervalMin, nextCheckAt) решава кои active членове РЕАЛНО
+// се анализират тоя тик, огледално на DISCOVERY RADAR Stage E (виж
+// runDiscoveryFullAnalysis по-горе за същия "pool-ът решава членство рядко,
+// анализът тече на CORE честота" принцип) - само тук gate-ът е per-member
+// (5/15 мин), не фиксиран за целия pool.
+async function runMrPoolAnalysis(env, now = Date.now()) {
+  if (!env.ALERT_STATE) return;
+  try {
+    const pool = await loadMrPool(env);
+    if (!pool.length) return;
+
+    const lockedSymbols = new Set();
+    for (const member of pool) {
+      const sigstate = await loadSymbolState(env, member.symbol, 'mrsigstate');
+      if (sigstate.setup || sigstate.armed) lockedSymbols.add(member.symbol);
+    }
+
+    const dueActive = pool.filter(m => m.active && now >= (m.nextCheckAt ?? 0));
+    const processed = new Map();
+    for (const member of dueActive) {
+      const updated = await processMrPoolMember(env, member, now);
+      updated.nextCheckAt = now + computeMrCheckIntervalMin(updated, now) * 60000;
+      processed.set(member.id, updated);
+    }
+    const mergedPool = pool.map(m => processed.get(m.id) || m);
+
+    const { newPool, exited } = computeMrPoolUpdate({ currentPool: mergedPool, newCandidates: [], lockedSymbols, now });
+    await saveMrPool(env, newPool);
+    for (const m of exited) {
+      const episode = await loadMrEpisode(env, m.id);
+      if (episode && episode.status !== 'exited') {
+        episode.status = 'exited'; episode.exitReason = m.exitReason; episode.exitedAt = now;
+        await saveMrEpisode(env, episode);
+      }
+    }
+  } catch (e) { console.error(`MR INTEGRATION pool analysis error: ${e.message}`); }
+}
+
+// Добавя новоприетите /mr-candidate кандидати към mrpool (ranking+capacity
+// веднага, виж computeMrPoolUpdate) - извиква се от ctx.waitUntil на самия
+// webhook handler, НЕ чака следващия CORE tick (виж спецификацията т.2.2
+// "незабавен анализ"). Самият ПЪРВИ анализ на новоприетите (за да видим
+// first_analysis колкото се може по-рано) се пуска веднага след add-а.
+async function admitMrCandidatesAndAnalyze(env, candidates, now = Date.now()) {
+  if (!env.ALERT_STATE || !candidates.length) return;
+  try {
+    const pool = await loadMrPool(env);
+    const lockedSymbols = new Set();
+    for (const member of pool) {
+      const sigstate = await loadSymbolState(env, member.symbol, 'mrsigstate');
+      if (sigstate.setup || sigstate.armed) lockedSymbols.add(member.symbol);
+    }
+    const { newPool } = computeMrPoolUpdate({ currentPool: pool, newCandidates: candidates, lockedSymbols, now });
+    await saveMrPool(env, newPool);
+    const admittedIds = new Set(candidates.map(c => c.id));
+    const toAnalyzeNow = newPool.filter(m => admittedIds.has(m.id) && m.active);
+    const processed = [];
+    for (const member of toAnalyzeNow) {
+      const updated = await processMrPoolMember(env, member, now);
+      updated.nextCheckAt = now + computeMrCheckIntervalMin(updated, now) * 60000;
+      processed.push(updated);
+    }
+    if (processed.length) {
+      const byId = new Map(processed.map(m => [m.id, m]));
+      await saveMrPool(env, newPool.map(m => byId.get(m.id) || m));
+    }
+  } catch (e) { console.error(`MR INTEGRATION candidate admission error: ${e.message}`); }
+}
+
+// ---- MR INTEGRATION - SHADOW TRACKING (директива на собственика, 29.11) ---
+// "Когато MR подаде монета, вече в CORE/DISCOVERY, не дублираме анализа, но
+// не трябва да губим информацията за съвпадението, времето на откриване от
+// всяка система и последващото развитие." - mrshadow (аналогичен на mrpool,
+// но МНОГО по-лек масив) пази кои mrepisode:-и чакат read-only snapshot на
+// вече съществуващото sigstate:{symbol} (CORE/DISCOVERY-ното, БЕЗ mrsigstate:
+// префикс тук - нарочно четем реалното състояние, не MR-овото изолирано) -
+// нулев нов анализ (scanSymbolSignals НИКОГА не се вика оттук), нулева нова
+// мрежова заявка. 48ч таван (MR_POOL_MAX_AGE_MS), огледално на mrpool.
+// ОГРАНИЧЕНИЕ (документирано съзнателно, виж discussion-а с MR сесията,
+// issue #64 в migration-radar): улавяме setup/armed timing (евтино, O(1)
+// четене), но НЕ финалния ENTRY/MISSED/VETO резултат за shadow-натите
+// символи - това би изисквало неограничено сканиране на telemetry: записи за
+// ПОСТОЯННО следени CORE символи (точно класът бъг от SUBREQUEST LIMIT
+// HOTFIX-а, виж worker-diagnostics-pagination.test.js) - готови сме да го
+// добавим с rate-limited lookup, ако изследването му даде достатъчна стойност.
+async function addMrShadowEntry(env, id, symbol, now) {
+  if (!env.ALERT_STATE) return;
+  const raw = await env.ALERT_STATE.get('mrshadow');
+  const list = raw ? JSON.parse(raw) : [];
+  list.push({ id, symbol, enteredAt: now, nextCheckAt: now });
+  await env.ALERT_STATE.put('mrshadow', JSON.stringify(list));
+}
+async function runMrShadowTracking(env, now = Date.now()) {
+  if (!env.ALERT_STATE) return;
+  try {
+    const raw = await env.ALERT_STATE.get('mrshadow');
+    const shadowList = raw ? JSON.parse(raw) : [];
+    if (!shadowList.length) return;
+    const survivors = [];
+    for (const entry of shadowList) {
+      if (now - entry.enteredAt >= MR_POOL_MAX_AGE_MS) continue; // архивирано - episode-ът пази каквото сме уловили дотук
+      if (now < (entry.nextCheckAt ?? 0)) { survivors.push(entry); continue; }
+      const sigstate = await loadSymbolState(env, entry.symbol); // default 'sigstate' - ЧЕТЕМ реалното CORE/DISCOVERY състояние, НЕ пишем никъде
+      const episode = await loadMrEpisode(env, entry.id);
+      if (episode) {
+        if (!episode.ss.setup && sigstate.setup) {
+          episode.ss.setup = { at: sigstate.setup.at, price: sigstate.setup.price ?? null, direction: sigstate.setup.direction ?? null };
+        }
+        if (!episode.ss.armed && sigstate.armed) {
+          episode.ss.armed = { at: sigstate.armed.at, price: sigstate.armed.priceAtArm ?? null, direction: sigstate.armed.direction ?? null };
+        }
+        if (sigstate.armed) episode.status = 'armed';
+        else if (sigstate.setup) episode.status = 'setup';
+        await saveMrEpisode(env, episode);
+      }
+      survivors.push({ ...entry, nextCheckAt: now + MR_CHECK_INTERVAL_LATE_MIN * 60000 });
+    }
+    await env.ALERT_STATE.put('mrshadow', JSON.stringify(survivors));
+  } catch (e) { console.error(`MR INTEGRATION shadow tracking error: ${e.message}`); }
+}
+
+// ---- MR INTEGRATION - /mr-episodes обобщена статистика ---------------------
+// Директива на собственика (29.11) - "нека измерваме реалното време в
+// опашката, времето до първия анализ и броя на пропуснатите/закъснелите
+// възможности" - агрегира episode.metrics (виж processMrPoolMember) + already_in
+// разпределението. missedOpportunity прагът (2%) е ПЪРВА версия, не фиксиран -
+// виж discussion-а с MR сесията (issue #64) за финалната стойност.
+const MR_MISSED_OPPORTUNITY_PCT_THRESHOLD = 2;
+function buildMrEpisodeSummary(records) {
+  const byStatus = {};
+  let alreadyInCore = 0, alreadyInDiscovery = 0;
+  const queueWaits = [], analysisLags = [], pctMoves = [];
+  for (const r of records) {
+    byStatus[r.status] = (byStatus[r.status] || 0) + 1;
+    if (r.already_in === 'core') alreadyInCore++;
+    else if (r.already_in === 'discovery') alreadyInDiscovery++;
+    if (r.metrics) {
+      if (r.metrics.queueWaitMs != null) queueWaits.push(r.metrics.queueWaitMs);
+      if (r.metrics.analysisLagMs != null) analysisLags.push(r.metrics.analysisLagMs);
+      if (r.metrics.pctMoveWhileQueued != null) pctMoves.push(r.metrics.pctMoveWhileQueued);
+    }
+  }
+  const avg = (arr) => arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : null;
+  return {
+    total: records.length, byStatus,
+    alreadyIn: { core: alreadyInCore, discovery: alreadyInDiscovery },
+    queueWaitMsAvg: avg(queueWaits), analysisLagMsAvg: avg(analysisLags),
+    pctMoveWhileQueuedAvg: avg(pctMoves),
+    missedOpportunityCount: pctMoves.filter(v => Math.abs(v) >= MR_MISSED_OPPORTUNITY_PCT_THRESHOLD).length,
+    missedOpportunityThresholdPct: MR_MISSED_OPPORTUNITY_PCT_THRESHOLD,
+  };
+}
+
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const path = url.pathname;
     const search = url.search;
@@ -9735,6 +10244,93 @@ export default {
           "Access-Control-Allow-Origin": "*"
         }
       });
+    }
+
+    // MR INTEGRATION (виж секцията по-горе) - POST /mr-candidate, HMAC подпис
+    // (X-MR-Timestamp + X-MR-Signature), виж verifyMrSignature. Веднага 200
+    // {received, accepted, queued} (спецификация т.2.1) - истинският анализ
+    // тръгва СЛЕД отговора, през ctx.waitUntil (т.2.2 "незабавен анализ",
+    // без да чака следващия cron tick).
+    if (path === "/mr-candidate" && request.method === "POST") {
+      const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { "Content-Type": "application/json" } });
+      const rawBody = await request.text();
+      const timestampHeader = request.headers.get("X-MR-Timestamp") || "";
+      const suppliedSignature = request.headers.get("X-MR-Signature") || "";
+      if (!(await verifyMrSignature(env, timestampHeader, rawBody, suppliedSignature))) {
+        return json({ error: "Unauthorized" }, 401);
+      }
+      let payload;
+      try { payload = JSON.parse(rawBody); } catch (e) { return json({ error: "Invalid JSON body" }, 400); }
+      if (payload?.schema !== "mr-event-0.1" || !Array.isArray(payload.events)) {
+        return json({ error: "Invalid payload - expected {schema:'mr-event-0.1', events:[...]}" }, 400);
+      }
+      const now = Date.now();
+      let received = 0, accepted = 0, queued = 0;
+      const admitted = [];
+      for (const event of payload.events) {
+        received++;
+        if (!isValidMrEvent(event)) continue;
+        const result = await processMrCandidateEvent(env, event, now);
+        if (result.status === "accepted") {
+          accepted++;
+          admitted.push(result.candidate);
+        }
+      }
+      queued = admitted.length;
+      if (admitted.length && ctx && typeof ctx.waitUntil === "function") {
+        ctx.waitUntil(admitMrCandidatesAndAnalyze(env, admitted, now));
+      }
+      return json({ received, accepted, queued });
+    }
+
+    // MR INTEGRATION - GET /mr-episodes?token=TELEMETRY_TOKEN, огледално на
+    // /discovery-episodes по-горе - само за четене, MR страната го ползва за
+    // собственото си изследване (спецификация т.2.9).
+    if (path === "/mr-episodes" && request.method === "GET") {
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      if (!expectedToken || suppliedToken !== expectedToken) {
+        return new Response(JSON.stringify({ error: "Unauthorized" }), {
+          status: 401, headers: { "Content-Type": "application/json" }
+        });
+      }
+      if (!env.ALERT_STATE) {
+        return new Response(JSON.stringify({ error: "ALERT_STATE not configured" }), {
+          status: 500, headers: { "Content-Type": "application/json" }
+        });
+      }
+      const symbolFilter = url.searchParams.get("symbol");
+      const statusFilter = url.searchParams.get("status");
+      const since = url.searchParams.get("since") ? Number(url.searchParams.get("since")) : null;
+      const until = url.searchParams.get("until") ? Number(url.searchParams.get("until")) : null;
+      const limit = Math.min(parseInt(url.searchParams.get("limit") || "100", 10) || 100, 500);
+      // MAX_KEYS_SCANNED=500 (не 2000) - виж worker-diagnostics-pagination.test.js
+      // (SUBREQUEST LIMIT HOTFIX, 2026-11-25): всеки .get() по-долу е отделна
+      // Worker subrequest, Cloudflare капва ~1000/invocation - 500 е доказаният
+      // безопасен марж, реюзвайки СЪЩИЯ listKvKeysWithTruncation helper.
+      const MAX_KEYS_SCANNED = 500;
+      const { keys: allKeys, truncated } = await listKvKeysWithTruncation(env.ALERT_STATE, "mrepisode:", MAX_KEYS_SCANNED);
+
+      const records = [];
+      for (const k of allKeys) {
+        const raw = await env.ALERT_STATE.get(k.name);
+        if (!raw) continue;
+        let rec;
+        try { rec = JSON.parse(raw); } catch (e) { continue; }
+        if (symbolFilter && rec.symbol !== symbolFilter) continue;
+        if (statusFilter && rec.status !== statusFilter) continue;
+        const receivedAt = rec.ss ? rec.ss.received : null;
+        if (since != null && (receivedAt == null || receivedAt < since)) continue;
+        if (until != null && (receivedAt == null || receivedAt > until)) continue;
+        records.push(rec);
+      }
+      records.sort((a, b) => (b.ss ? b.ss.received : 0) - (a.ss ? a.ss.received : 0));
+
+      return new Response(JSON.stringify({
+        count: records.length, truncated,
+        records: records.slice(0, limit),
+        summary: buildMrEpisodeSummary(records),
+      }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
     }
 
     if (path === "/tv-alert" && (request.method === "POST" || request.method === "GET")) {
@@ -10456,6 +11052,6 @@ export default {
     // lastWhatsAppSendAt (обикновено число, не Promise/IO обект) остава както си
     // е, за да пази реалното темпо между тиковете.
     whatsAppChain = Promise.resolve();
-    ctx.waitUntil(Promise.all([checkDcaLevels(env), checkMarketSignals(env), checkMacroSqueeze(env), checkPriceLevels(env), updateDiscoverySnapshotState(env), runDiscoveryFullAnalysis(env), trackCoinRotation(env).then(() => maybeSendDailyRotationDigest(env))]));
+    ctx.waitUntil(Promise.all([checkDcaLevels(env), checkMarketSignals(env), checkMacroSqueeze(env), checkPriceLevels(env), updateDiscoverySnapshotState(env), runDiscoveryFullAnalysis(env), trackCoinRotation(env).then(() => maybeSendDailyRotationDigest(env)), runMrPoolAnalysis(env), runMrShadowTracking(env)]));
   }
 };
