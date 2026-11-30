@@ -9776,6 +9776,10 @@ export {
   extractMrSetupArmed, buildMrExperimentalSignal,
   MR_SIGNAL_SL_ATR_MULT, MR_SIGNAL_TP_ATR_MULT, MR_SIGNAL_ENTRY_ZONE_ATR_MULT,
   MR_SIGNAL_VALID_HOURS, MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE,
+  // MR REWATCH/RE-ARM - изложени само за unit тестове.
+  MR_REWATCH_CAPACITY, MR_REWATCH_CHECK_INTERVAL_MIN, MR_REWATCH_MAX_AGE_MS,
+  shouldEnterRewatch, buildRewatchListEntry, buildRewatchEpisode,
+  loadMrRewatchList, saveMrRewatchList, addRewatchEntry, runMrRewatchAnalysis,
 };
 
 // Transport mitigation (виж discussion-а "Provider rate-limit root-cause
@@ -9951,6 +9955,138 @@ async function loadMrPool(env) {
 async function saveMrPool(env, pool) {
   if (!env.ALERT_STATE) return;
   await env.ALERT_STATE.put('mrpool', JSON.stringify(pool));
+}
+
+// ═══ MR REWATCH/RE-ARM (2026-11-30, директива на собственика след EUL
+// случая - "NO_CHASE да забранява преследването на цената, но да не
+// прекратява окончателно наблюдението") ════════════════════════════════════
+// ПРИНЦИПИ (одобрени от собственика):
+// (1) Прилага се САМО за no_chase изходи БЕЗ нито един SETUP до момента
+//     (точно EUL случая - движението изпреварва анализа, не Entry Engine-ът
+//     го е разгледал и отхвърлил - виж shouldEnterRewatch по-долу).
+// (2) Отделен, капацитет-декуплиран "пул" (собствен KV ключ `mrrewatch`,
+//     НЕ пипа mrpool/MR_POOL_CAPACITY=8) - rewatch кандидатите НЕ се борят
+//     за капацитет с активните/нови MR кандидати.
+// (3) НУЛЕВА нова detection логика - всеки due rewatch член минава през
+//     СЪЩИЯ processMrPoolMember(env, member, now), което вече реюзва
+//     scanSymbolSignals('mrsigstate') + целия SETUP/ARMED/ENTRY/Ф3 път.
+//     Re-admission-ът е само ВРЕМЕВА възможност за нов поглед - решението
+//     дали условията наистина са узрели си остава 100% на Entry Engine-а
+//     (без автоматично отваряне на позиция, без нов изфабрикуван "change
+//     score").
+// (4) Двупосочно - matureEntry/Entry Engine-ът решава LONG/SHORT наново,
+//     напълно независимо от посоката на оригиналното "прегонено" движение.
+// (5) Ограничен жизнен цикъл (MR_REWATCH_MAX_AGE_MS, по-кратък от MR_POOL_
+//     MAX_AGE_MS) + отделен капацитет (MR_REWATCH_CAPACITY) - "без
+//     безкрайни цикли": `shouldEnterRewatch` се вика САМО от runMrPoolAnalysis
+//     (основния pool-изход), НИКОГА от самия rewatch тик - структурно
+//     гарантира "най-много ЕДИН rewatch цикъл на оригинален епизод".
+// (6) Нов, отделен child епизод (rewatchOf линк) - оригиналният епизод си
+//     пази историята ("exited"/"no_chase") непокътната, виж спецификацията
+//     "пазим натрупаните данни".
+// (7) findMrAlreadyActive проверка преди всеки re-check - "без дублирани
+//     входове", ако символът вече е активен другаде (core/discovery/mrpool).
+const MR_REWATCH_CAPACITY = 20;
+const MR_REWATCH_CHECK_INTERVAL_MIN = MR_CHECK_INTERVAL_LATE_MIN; // реюз на съществуващата по-бавна cadence (15мин), без нова magic константа
+const MR_REWATCH_MAX_AGE_MS = 24 * 3600000; // половината от MR_POOL_MAX_AGE_MS(48ч) - по-кратък, изрично ограничен прозорец
+
+// Чиста функция - кога изход от основния пул квалифицира за rewatch.
+function shouldEnterRewatch(exitedMember) {
+  return exitedMember.exitReason === 'no_chase' && !exitedMember.everHadSetup && !exitedMember.everHadEntry;
+}
+
+// Чист "member"-shaped обект, съвместим директно с processMrPoolMember -
+// нулева нова обработваща логика, само ново място за влизане в нея.
+function buildRewatchListEntry(rewatchEpisodeId, originalEpisodeId, exitedMember, now) {
+  return {
+    id: rewatchEpisodeId, originalEpisodeId, symbol: exitedMember.symbol,
+    priority: exitedMember.priority, kind: exitedMember.kind,
+    enteredAt: now, firstActiveAt: now, active: true,
+    lastScore: null, lastPrice: null, lastCheckedAt: null, weakStreak: 0,
+    everHadSetup: false, everHadEntry: false, setupInvalidatedCount: 0,
+    firstAnalysisPrice: null, firstAnalysisAtr1h: null,
+    nextCheckAt: now, expiresAt: now + MR_REWATCH_MAX_AGE_MS,
+    // baseline - само observability (виж runMrRewatchAnalysis) - НЕ гейтва
+    // дали се прави re-check, само пази "откъде тръгнахме" за бъдещ анализ.
+    baseline: { price: exitedMember.lastPrice ?? null, atr1h: exitedMember.firstAnalysisAtr1h ?? null, exitedAt: now },
+  };
+}
+
+// Нов, ОТДЕЛЕН child епизод - виж принцип (6) по-горе. Пази пълния
+// оригинален MR context (mr.*, coin/base/signs) за справка, собствено ss
+// жизнено поле, rewatchOf линк за проследимост в двете посоки.
+function buildRewatchEpisode(originalEpisode, rewatchEpisodeId, now) {
+  return {
+    id: rewatchEpisodeId, symbol: originalEpisode.symbol, coin: originalEpisode.coin, base: originalEpisode.base,
+    kind: originalEpisode.kind, level: originalEpisode.level, priority: originalEpisode.priority,
+    signs: originalEpisode.signs, mr: { ...originalEpisode.mr },
+    ss: { received: now, first_analysis: null, setup: null, armed: null, entry: null, signal_sent: null, vetoCount: 0, lastVeto: null },
+    already_in: null, status: 'queued', exitReason: null, exitedAt: null,
+    rewatchOf: originalEpisode.id,
+  };
+}
+
+async function loadMrRewatchList(env) {
+  if (!env.ALERT_STATE) return [];
+  const raw = await env.ALERT_STATE.get('mrrewatch');
+  return raw ? JSON.parse(raw) : [];
+}
+async function saveMrRewatchList(env, list) {
+  if (!env.ALERT_STATE) return;
+  await env.ALERT_STATE.put('mrrewatch', JSON.stringify(list));
+}
+
+// Чиста функция - капацитет + "без дублирани входове" (вече има rewatch за
+// СЪЩИЯ оригинален епизод -> игнорира тихо, НЕ презаписва).
+function addRewatchEntry(currentList, newEntry, capacity = MR_REWATCH_CAPACITY) {
+  if (currentList.some(e => e.originalEpisodeId === newEntry.originalEpisodeId)) return currentList;
+  if (currentList.length >= capacity) return currentList;
+  return [...currentList, newEntry];
+}
+
+// Орестратор за scheduled() - огледален на runMrPoolAnalysis, но върху
+// mrrewatch списъка (НЕ mrpool), със собствени капацитет/живот/cooldown
+// правила. API разход = ТОЧНО 1 scanSymbolSignals извикване на due член,
+// същото като при обикновен активен pool член - без нови fetch функции.
+async function runMrRewatchAnalysis(env, now = Date.now()) {
+  if (!env.ALERT_STATE) return;
+  try {
+    let list = await loadMrRewatchList(env);
+    if (!list.length) return;
+    // findMrAlreadyActive проверява само core(WATCHLIST)/discovery - НЕ
+    // собствения ни mrpool, затова го четем отделно тук ("без дублирани
+    // входове" трябва да включва и активните MR кандидати, не само CORE/
+    // DISCOVERY).
+    const mrPoolSymbols = new Set((await loadMrPool(env)).filter(m => m.active).map(m => m.symbol));
+    const survivors = [];
+    for (const entry of list) {
+      if (now >= entry.expiresAt) {
+        const ep = await loadMrEpisode(env, entry.id);
+        if (ep && ep.status !== 'mature' && !ep.exitReason) { ep.status = 'exited'; ep.exitReason = 'rewatch_expired'; ep.exitedAt = now; await saveMrEpisode(env, ep); }
+        continue; // изтекъл жизнен цикъл - премахва се от списъка, НЕ влиза пак (виж принцип 5).
+      }
+      if (now < (entry.nextCheckAt ?? 0)) { survivors.push(entry); continue; }
+      const alreadyIn = mrPoolSymbols.has(entry.symbol) ? 'mrpool' : await findMrAlreadyActive(env, entry.symbol);
+      if (alreadyIn) {
+        const ep = await loadMrEpisode(env, entry.id);
+        if (ep && ep.status !== 'mature' && !ep.exitReason) { ep.status = 'exited'; ep.exitReason = `already_in_${alreadyIn}`; ep.exitedAt = now; await saveMrEpisode(env, ep); }
+        continue; // "без дублирани входове" - символът вече е активен другаде.
+      }
+      const sigstate = await loadSymbolState(env, entry.symbol, 'mrsigstate');
+      const locked = !!(sigstate.setup || sigstate.armed || sigstate.trendSetup || sigstate.trendArmed);
+      const updated = await processMrPoolMember(env, entry, now);
+      if (updated.everHadEntry) continue; // узрял - episode вече 'mature', излиза от rewatch обвивката.
+      const exitReason = shouldMrMemberExit(updated, now, locked);
+      if (exitReason) {
+        const ep = await loadMrEpisode(env, entry.id);
+        if (ep && ep.status !== 'mature' && !ep.exitReason) { ep.status = 'exited'; ep.exitReason = exitReason; ep.exitedAt = now; await saveMrEpisode(env, ep); }
+        continue;
+      }
+      updated.nextCheckAt = now + MR_REWATCH_CHECK_INTERVAL_MIN * 60000;
+      survivors.push(updated);
+    }
+    await saveMrRewatchList(env, survivors);
+  } catch (e) { console.error(`MR REWATCH analysis error: ${e.message}`); }
 }
 
 // ---- MR INTEGRATION - mrepisode telemetry (огледално на discoveryepisode) --
@@ -10410,6 +10546,16 @@ async function runMrPoolAnalysis(env, now = Date.now()) {
       const episode = await loadMrEpisode(env, m.id);
       if (episode && episode.status !== 'exited') {
         episode.status = 'exited'; episode.exitReason = m.exitReason; episode.exitedAt = now;
+        // REWATCH/RE-ARM (виж секцията по-горе) - само no_chase изходи БЕЗ
+        // нито един SETUP (shouldEnterRewatch), само от ТОЗИ изход от
+        // основния пул - структурно гарантира "най-много веднъж".
+        if (episode && shouldEnterRewatch(m)) {
+          const rewatchId = `${m.id}_rewatch`;
+          episode.rewatchChildId = rewatchId;
+          await saveMrEpisode(env, buildRewatchEpisode(episode, rewatchId, now));
+          const list = await loadMrRewatchList(env);
+          await saveMrRewatchList(env, addRewatchEntry(list, buildRewatchListEntry(rewatchId, m.id, m, now)));
+        }
         await saveMrEpisode(env, episode);
       }
     }
@@ -10817,6 +10963,22 @@ export default {
         capacity: MR_POOL_CAPACITY,
         activeCount: active.length, queuedCount: queued.length,
         active, queued,
+      }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
+    }
+
+    // MR REWATCH/RE-ARM - read-only, огледален на /mr-pool по-горе.
+    if (path === "/mr-rewatch" && request.method === "GET") {
+      const corsHeaders = { "Access-Control-Allow-Origin": "*" };
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      if (!expectedToken || suppliedToken !== expectedToken) {
+        return new Response(JSON.stringify({ error: "Unauthorized" }), {
+          status: 401, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      const list = await loadMrRewatchList(env);
+      return new Response(JSON.stringify({
+        capacity: MR_REWATCH_CAPACITY, count: list.length, entries: list,
       }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
     }
 
@@ -11596,6 +11758,6 @@ export default {
     // lastWhatsAppSendAt (обикновено число, не Promise/IO обект) остава както си
     // е, за да пази реалното темпо между тиковете.
     whatsAppChain = Promise.resolve();
-    ctx.waitUntil(Promise.all([checkDcaLevels(env), checkMarketSignals(env), checkMacroSqueeze(env), checkPriceLevels(env), updateDiscoverySnapshotState(env), runDiscoveryFullAnalysis(env), trackCoinRotation(env).then(() => maybeSendDailyRotationDigest(env)), runMrPoolAnalysis(env), runMrShadowTracking(env), checkLiqRelayHealth(env)]));
+    ctx.waitUntil(Promise.all([checkDcaLevels(env), checkMarketSignals(env), checkMacroSqueeze(env), checkPriceLevels(env), updateDiscoverySnapshotState(env), runDiscoveryFullAnalysis(env), trackCoinRotation(env).then(() => maybeSendDailyRotationDigest(env)), runMrPoolAnalysis(env), runMrShadowTracking(env), checkLiqRelayHealth(env), runMrRewatchAnalysis(env)]));
   }
 };
