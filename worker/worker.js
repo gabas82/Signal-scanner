@@ -10164,6 +10164,14 @@ function buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelay
   } else {
     dataQuality.push('no_mexc_venue_data');
   }
+  // СВЕЖЕСТ на MEXC venue данните (находка от AKE случая, 30.11 - собственикът
+  // отбеляза, че premium/spread идват от mrEvent.venues.mexc, снимка от МОМЕНТА
+  // НА ДЕТЕКЦИЯ - mrEvent.times.sent, секунди), а не от момента на реалния
+  // ENTRY (`now`), който може да дойде часове по-късно (AKE: ~3.8ч). Честен
+  // observability флаг, реюзва СЪЩИЯ validityHours праг, вече дефиниран за
+  // самия сигнал - НЕ нов изфабрикуван праг.
+  const mexcVenueAgeMs = mrEvent?.times?.sent != null ? now - mrEvent.times.sent * 1000 : null;
+  if (mexcVenueAgeMs != null && mexcVenueAgeMs > validityHours * 3600000) dataQuality.push('mexc_venue_data_stale');
 
   const slippagePctEstimate = mexcSpreadPct != null ? mexcSpreadPct / 2 : null;
   if (slippagePctEstimate == null) dataQuality.push('slippage_estimate_unavailable');
@@ -10200,7 +10208,7 @@ function buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelay
       feePctPerLeg: MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE, fundingPct: mexcFundingPct, spreadPct: mexcSpreadPct,
       slippagePctEstimate, totalCostPct, netRiskRewardRatio, netRewardPct, netRiskPct,
     },
-    mexc: { executablePrice: mexcExecutablePrice, premiumPct: mexcPremiumPct, spreadPct: mexcSpreadPct },
+    mexc: { executablePrice: mexcExecutablePrice, premiumPct: mexcPremiumPct, spreadPct: mexcSpreadPct, dataAgeMs: mexcVenueAgeMs },
     liqContextUnavailable,
     dataQuality,
   };
@@ -10301,7 +10309,8 @@ async function processMrPoolMember(env, member, now) {
     : null;
   if (matureEntry && episode && !episode.ss.entry) {
     updated.everHadEntry = true;
-    episode.ss.entry = { at: now, price: result.price, direction: matureEntry.direction ?? null, mode: matureEntry.mode };
+    // AKE находка (30.11) - entry.price = същата цена като experimental.entryPriceBinance (triggerClose), не отделен result.price snapshot.
+    episode.ss.entry = { at: now, price: matureEntry.triggerClose ?? result.price, direction: matureEntry.direction ?? null, mode: matureEntry.mode };
     episode.status = 'mature';
     const symbolNoUsdt = member.symbol.replace('USDT', '');
     const dirIcon = matureEntry.direction === 'long' ? '🟢 LONG' : '🔴 SHORT';
