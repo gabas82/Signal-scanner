@@ -9815,6 +9815,9 @@ export {
   // вече закачени (чисто допълнително поле) към buildMrExperimentalSignal.
   TP_LADDER_SPLIT_PCT, RUNNER_TRAIL_ATR_MULT, RUNNER_ACTIVATION_LEVEL,
   buildTpLadder, buildRunnerPlan, simulateSingleTp, simulateTpLadderRunner,
+  // §8 - SL политика след частично затваряне - изложени за unit тестове и
+  // /tp-sl-policy-compare.
+  computeProtectiveSlPct, simulateTpLadderRunnerWithSlPolicy, compareSlPoliciesAfterPartialClose,
 };
 
 // Transport mitigation (виж discussion-а "Provider rate-limit root-cause
@@ -10980,6 +10983,87 @@ function simulateTpLadderRunner({ candles, entryPrice, direction, slPrice, tpLad
   return { outcome: 'open', realizedPct: realizedWeightedPct, rMultiple: riskPct > 0 ? realizedWeightedPct / riskPct : null, levelsHit: levelIdx, remainingPct };
 }
 
+// ═══ §8 - SL ЗАЩИТА СЛЕД ЧАСТИЧНО ЗАТВАРЯНЕ (2026-11-30, директива на
+// собственика - STO референтен случай: TP1 удари печалба, после остатъкът
+// (60%) удари НЕПРОМЕНЕНИЯ оригинален SL, резултат - ОБЩА загуба). НАД
+// вече съществуващия simulateTpLadderRunner (buildTpLadder/buildRunnerPlan,
+// v283) - НЕ го променя (остава base case 'original'), добавя САМО
+// алтернативни SL политики ЗА ОСТАТЪКА, прилагани СЛЕД всяко частично
+// затваряне (TP ниво):
+//   'original'  - SL остава непроменен (ТОЧНОТО съществуващо поведение).
+//   'breakeven' - SL се мести на входната цена.
+//   'dynamic'   - SL се РЕШАВА (затворена формула) така, че дори
+//                 остатъкът да удари SL, ОБЩИЯТ %PnL (вече реализиран +
+//                 хипотетичен на остатъка) остава >= protectionFloorPct
+//                 (default 0 - "не допускаме обща загуба СЛЕД частична
+//                 печалба", точно STO проблемът).
+function computeProtectiveSlPct({ realizedWeightedPct, remainingPct, protectionFloorPct = 0 }) {
+  if (!(remainingPct > 0)) return null;
+  return (protectionFloorPct - realizedWeightedPct) * 100 / remainingPct;
+}
+
+function simulateTpLadderRunnerWithSlPolicy({ candles, entryPrice, direction, slPrice, tpLadder, atr, trailAtrMult = RUNNER_TRAIL_ATR_MULT, activationLevel = RUNNER_ACTIVATION_LEVEL, slPolicy = 'original', protectionFloorPct = 0 }) {
+  if (!(entryPrice > 0) || !(slPrice > 0) || !tpLadder?.length) return null;
+  const sign = direction === 'long' ? 1 : -1;
+  let remainingPct = 100, realizedWeightedPct = 0, levelIdx = 0, runnerActive = false, extremum = entryPrice;
+  let effectiveSlPrice = slPrice;
+  const slAdjustments = [];
+  const recomputeSl = () => {
+    if (slPolicy === 'breakeven') {
+      effectiveSlPrice = entryPrice;
+    } else if (slPolicy === 'dynamic') {
+      const neededPct = computeProtectiveSlPct({ realizedWeightedPct, remainingPct, protectionFloorPct });
+      effectiveSlPrice = neededPct != null ? entryPrice * (1 + sign * neededPct / 100) : slPrice;
+    }
+    slAdjustments.push({ afterLevel: levelIdx, effectiveSlPrice });
+  };
+
+  for (const c of candles) {
+    const high = Number(c[2]), low = Number(c[3]);
+    const slHit = direction === 'long' ? low <= effectiveSlPrice : high >= effectiveSlPrice;
+    if (slHit && remainingPct > 0) {
+      const exitPct = sign * (effectiveSlPrice - entryPrice) / entryPrice * 100;
+      realizedWeightedPct += (remainingPct / 100) * exitPct;
+      return { outcome: 'sl_before_full_ladder', realizedPct: realizedWeightedPct, levelsHit: levelIdx, slPolicy, effectiveSlPriceAtExit: effectiveSlPrice, slAdjustments };
+    }
+    while (levelIdx < tpLadder.length && remainingPct > 0) {
+      const lvl = tpLadder[levelIdx];
+      if (lvl.price == null) break;
+      const hit = direction === 'long' ? high >= lvl.price : low <= lvl.price;
+      if (!hit) break;
+      const lvlPct = sign * (lvl.price - entryPrice) / entryPrice * 100;
+      realizedWeightedPct += (lvl.closePct / 100) * lvlPct;
+      remainingPct -= lvl.closePct;
+      levelIdx++;
+      if (levelIdx === activationLevel) runnerActive = true;
+      recomputeSl();
+    }
+    if (remainingPct <= 0) return { outcome: 'ladder_fully_closed', realizedPct: realizedWeightedPct, levelsHit: levelIdx, slPolicy, slAdjustments };
+    if (runnerActive && atr > 0) {
+      extremum = direction === 'long' ? Math.max(extremum, high) : Math.min(extremum, low);
+      const trailStop = direction === 'long' ? extremum - trailAtrMult * atr : extremum + trailAtrMult * atr;
+      const trailHit = direction === 'long' ? low <= trailStop : high >= trailStop;
+      if (trailHit) {
+        const runnerRealizedPct = sign * (trailStop - entryPrice) / entryPrice * 100;
+        realizedWeightedPct += (remainingPct / 100) * runnerRealizedPct;
+        return { outcome: 'runner_trailed_out', realizedPct: realizedWeightedPct, levelsHit: levelIdx, slPolicy, slAdjustments };
+      }
+    }
+  }
+  return { outcome: 'open', realizedPct: realizedWeightedPct, levelsHit: levelIdx, remainingPct, slPolicy, slAdjustments };
+}
+
+// Сравнение на трите SL политики, при ИДЕНТИЧНИ candles/entry/SL/ladder -
+// "аргументирано сравнение" за §8.
+function compareSlPoliciesAfterPartialClose({ candles, entryPrice, direction, slPrice, tpLadder, atr, trailAtrMult = RUNNER_TRAIL_ATR_MULT, activationLevel = RUNNER_ACTIVATION_LEVEL, protectionFloorPct = 0 }) {
+  if (!(entryPrice > 0) || !(slPrice > 0) || !tpLadder?.length) return null;
+  const results = {};
+  for (const slPolicy of ['original', 'breakeven', 'dynamic']) {
+    results[slPolicy] = simulateTpLadderRunnerWithSlPolicy({ candles, entryPrice, direction, slPrice, tpLadder, atr, trailAtrMult, activationLevel, slPolicy, protectionFloorPct });
+  }
+  return { entryPrice, direction, slPrice, protectionFloorPct, results };
+}
+
 function buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelayLiveState = null }) {
   const direction = matureEntry.direction;
   if (direction !== 'long' && direction !== 'short') return null;
@@ -12046,6 +12130,81 @@ export default {
           rawPctDelta: ladder.realizedPct - single.realizedPct,
           afterCostsPctDelta: afterCosts(ladder.realizedPct) - afterCosts(single.realizedPct),
         } : null,
+      }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
+    }
+
+    // §8 - SL ПОЛИТИКА СЛЕД ЧАСТИЧНО ЗАТВАРЯНЕ - СРАВНЕНИЕ (2026-11-30, STO
+    // референтен случай). Огледално на /tp-ladder-compare по-горе -
+    // episodeId реюзва РЕАЛНИЯ запис, или ръчни параметри; реални свещи през
+    // fetchKlinesWorker.
+    if (path === "/tp-sl-policy-compare" && request.method === "GET") {
+      const corsHeaders = { "Access-Control-Allow-Origin": "*" };
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      if (!expectedToken || suppliedToken !== expectedToken) {
+        return new Response(JSON.stringify({ error: "Unauthorized" }), {
+          status: 401, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      const num = (name, def = null) => { const v = url.searchParams.get(name); return v != null && v !== "" ? Number(v) : def; };
+      const episodeId = url.searchParams.get("episodeId");
+      const interval = url.searchParams.get("interval") || "15m";
+      const limit = Math.min(parseInt(url.searchParams.get("limit") || "200", 10) || 200, 500);
+      const protectionFloorPct = num("protectionFloorPct", 0);
+      let symbol, entryPrice, direction, slPrice, tpVariants, atr;
+      if (episodeId) {
+        const raw = env.ALERT_STATE ? await env.ALERT_STATE.get(`mrepisode:${episodeId}`) : null;
+        if (!raw) {
+          return new Response(JSON.stringify({ error: `episode ${episodeId} not found` }), {
+            status: 404, headers: { "Content-Type": "application/json", ...corsHeaders }
+          });
+        }
+        const ep = JSON.parse(raw);
+        if (!ep.experimental || !ep.ss?.entry) {
+          return new Response(JSON.stringify({ error: `episode ${episodeId} has no mature experimental entry yet` }), {
+            status: 400, headers: { "Content-Type": "application/json", ...corsHeaders }
+          });
+        }
+        symbol = ep.symbol;
+        entryPrice = ep.ss.entry.price;
+        direction = ep.ss.entry.direction;
+        slPrice = ep.experimental.primarySl;
+        tpVariants = ep.experimental.tpVariants || [];
+        const zone = ep.experimental.entryZone;
+        atr = (zone && zone.high > zone.low) ? (zone.high - zone.low) / (2 * MR_SIGNAL_ENTRY_ZONE_ATR_MULT) : 0;
+      } else {
+        symbol = (url.searchParams.get("symbol") || "").toUpperCase();
+        entryPrice = num("entryPrice");
+        direction = (url.searchParams.get("direction") || "").toLowerCase();
+        slPrice = num("slPrice");
+        atr = num("atr") || 0;
+        const tpRaw = url.searchParams.get("tpVariants");
+        try { tpVariants = tpRaw ? JSON.parse(tpRaw) : []; } catch (e) { tpVariants = []; }
+      }
+      if (!symbol || !(entryPrice > 0) || (direction !== "long" && direction !== "short") || !(slPrice > 0)) {
+        return new Response(JSON.stringify({ error: "symbol, entryPrice(>0), direction(long|short), slPrice(>0) required - directly, or via episodeId" }), {
+          status: 400, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      const klineSymbol = symbol.endsWith("USDT") ? symbol : `${symbol}USDT`;
+      let candles;
+      try {
+        const raw = await fetchKlinesWorker(env, klineSymbol, interval, limit);
+        candles = raw.map(k => [k[0], Number(k[1]), Number(k[2]), Number(k[3]), Number(k[4])]);
+      } catch (e) {
+        return new Response(JSON.stringify({ error: "klines fetch failed", detail: String(e?.message || e) }), {
+          status: 502, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      const tpLadder = buildTpLadder({ tpVariants, entryPrice, direction, atr });
+      if (!tpLadder) {
+        return new Response(JSON.stringify({ error: "could not build a TP ladder from the given tpVariants/atr" }), {
+          status: 400, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      const comparison = compareSlPoliciesAfterPartialClose({ candles, entryPrice, direction, slPrice, tpLadder, atr, protectionFloorPct });
+      return new Response(JSON.stringify({
+        ...comparison, symbol, candlesUsed: candles.length, episodeId: episodeId || null, tpLadder,
       }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
     }
 
