@@ -9801,6 +9801,11 @@ export {
   // DCA RESEARCH EXTENSION - изложени само за unit тестове (НЕ закачени към
   // live Ф3 известието - виж discussion-а за избор на notional).
   buildDcaResearchVariants, annotateDcaLadderSafety,
+  // TP1/TP2/TP3 + RUNNER + dynamic trailing stop (експериментално) -
+  // изложени за unit тестове и исторически симулации; tpLadder/runnerPlan са
+  // вече закачени (чисто допълнително поле) към buildMrExperimentalSignal.
+  TP_LADDER_SPLIT_PCT, RUNNER_TRAIL_ATR_MULT, RUNNER_ACTIVATION_LEVEL,
+  buildTpLadder, buildRunnerPlan, simulateSingleTp, simulateTpLadderRunner,
 };
 
 // Transport mitigation (виж discussion-а "Provider rate-limit root-cause
@@ -10310,6 +10315,125 @@ function annotateDcaLadderSafety(steps, { structuralSl = null, primaryTp = null,
   });
 }
 
+// ═══ TP1/TP2/TP3 + RUNNER с динамичен TRAILING STOP (2026-11-30, директива
+// на собственика - "експериментален режим", "не искам изкуствено ограничаване
+// на потенциала при движения като EVAA/FIGHT/EUL") ═══════════════════════════
+// ЧИСТИ функции, НАД вече изчислените tpVariants в buildMrExperimentalSignal
+// (vp_poc_target/hvn_magnet/liq_gravity/atr_fallback) - НЕ нова detection
+// логика, НЕ пипа primaryTp/риск гейтовете там. Вместо ЕДИН TP, частично
+// затваряне на до 3 последователни реални структурни нива + остатък
+// ("runner") на ATR-базиран trailing stop след TP2 - за движения, които
+// продължават отвъд видимите структурни цели. Shadow/experimental - само
+// план/симулация, никога реална позиция.
+const TP_LADDER_SPLIT_PCT = [40, 35, 25]; // дял от позицията на TP1/TP2/TP3 - конвенция за управление на риска, не нов ценови праг
+const RUNNER_TRAIL_ATR_MULT = 2.0; // trailing дистанция от extremum-а СЛЕД активация - реюзва ATR, не нов ценови праг
+const RUNNER_ACTIVATION_LEVEL = 2; // trailing се активира СЛЕД TP ниво #2 (index 1)
+
+// Строи до 3 TP нива от вече наличните кандидати (sort по разстояние,
+// dedup в рамките на 5% от ATR) - липсващите по-далечни нива се допълват
+// като ATR разширения ОТ ПОСЛЕДНОТО реално ниво (synthetic:true, честно
+// маркирано), вместо да спрем на по-малко от 3.
+function buildTpLadder({ tpVariants, entryPrice, direction, atr }) {
+  if (!(entryPrice > 0) || (direction !== 'long' && direction !== 'short') || !tpVariants?.length) return null;
+  const sign = direction === 'long' ? 1 : -1;
+  const sorted = [...tpVariants].sort((a, b) => sign * (a.price - b.price));
+  const unique = [];
+  for (const c of sorted) {
+    if (!unique.some(u => Math.abs(u.price - c.price) < (atr > 0 ? atr * 0.05 : 0))) unique.push(c);
+  }
+  const levels = [];
+  for (let i = 0; i < 3; i++) {
+    if (unique[i]) { levels.push({ price: unique[i].price, source: unique[i].source, synthetic: false }); continue; }
+    const prevPrice = levels.length ? levels[levels.length - 1].price : entryPrice;
+    const price = atr > 0 ? prevPrice + sign * atr * 1.5 : null;
+    levels.push({ price, source: 'atr_extension', synthetic: true });
+  }
+  return levels.map((lvl, i) => ({
+    level: i + 1, price: lvl.price, source: lvl.source, synthetic: lvl.synthetic,
+    closePct: TP_LADDER_SPLIT_PCT[i],
+    rewardPct: lvl.price != null ? Math.abs(lvl.price - entryPrice) / entryPrice * 100 : null,
+  }));
+}
+
+// Плана за остатъка (100% - TP1% - TP2%) след активационното ниво - чисто
+// описателен обект, НЕ изпълнява нищо сам по себе си (виж simulateTpLadderRunner
+// по-долу за реалната пътна симулация спрямо исторически свещи).
+function buildRunnerPlan({ tpLadder, atr }) {
+  if (!tpLadder || tpLadder.length < RUNNER_ACTIVATION_LEVEL) return null;
+  const activationLevel = tpLadder[RUNNER_ACTIVATION_LEVEL - 1];
+  const remainingPct = 100 - TP_LADDER_SPLIT_PCT.slice(0, RUNNER_ACTIVATION_LEVEL).reduce((a, b) => a + b, 0);
+  return {
+    activationPrice: activationLevel.price, activationLevel: RUNNER_ACTIVATION_LEVEL,
+    trailAtrMult: RUNNER_TRAIL_ATR_MULT, remainingPct, atr,
+  };
+}
+
+// Симулира ЕДИНИЧЕН TP (оригиналната Ф3 логика) срещу исторически свещи
+// (klines-формат редове [time,open,high,low,close,...]) - затваря ЦЯЛАТА
+// позиция на SL ИЛИ TP, което дойде първо. rMultiple = реализиран % / риск %.
+function simulateSingleTp({ candles, entryPrice, direction, slPrice, tpPrice }) {
+  if (!(entryPrice > 0) || !(slPrice > 0) || !(tpPrice > 0)) return null;
+  const riskPct = Math.abs(entryPrice - slPrice) / entryPrice * 100;
+  for (const c of candles) {
+    const high = Number(c[2]), low = Number(c[3]);
+    const slHit = direction === 'long' ? low <= slPrice : high >= slPrice;
+    const tpHit = direction === 'long' ? high >= tpPrice : low <= tpPrice;
+    if (slHit && tpHit) return { outcome: 'ambiguous_same_candle', realizedPct: null, rMultiple: null };
+    if (slHit) return { outcome: 'sl', realizedPct: -riskPct, rMultiple: -1 };
+    if (tpHit) {
+      const realizedPct = Math.abs(tpPrice - entryPrice) / entryPrice * 100;
+      return { outcome: 'tp', realizedPct, rMultiple: riskPct > 0 ? realizedPct / riskPct : null };
+    }
+  }
+  return { outcome: 'open', realizedPct: null, rMultiple: null };
+}
+
+// Симулира TP ladder + runner trailing stop срещу СЪЩИТЕ свещи, СЪЩИЯ SL
+// (еднакъв общ риск спрямо simulateSingleTp - за честно сравнение). Частично
+// затваря при всяко TP ниво по ред; след RUNNER_ACTIVATION_LEVEL - ATR
+// trailing за остатъка, БЕЗ фиксиран горен таван.
+function simulateTpLadderRunner({ candles, entryPrice, direction, slPrice, tpLadder, atr, trailAtrMult = RUNNER_TRAIL_ATR_MULT, activationLevel = RUNNER_ACTIVATION_LEVEL }) {
+  if (!(entryPrice > 0) || !(slPrice > 0) || !tpLadder?.length) return null;
+  const sign = direction === 'long' ? 1 : -1;
+  const riskPct = Math.abs(entryPrice - slPrice) / entryPrice * 100;
+  let remainingPct = 100, realizedWeightedPct = 0, levelIdx = 0, runnerActive = false, extremum = entryPrice;
+  for (const c of candles) {
+    const high = Number(c[2]), low = Number(c[3]);
+    const slHit = direction === 'long' ? low <= slPrice : high >= slPrice;
+    if (slHit && remainingPct > 0) {
+      realizedWeightedPct += (remainingPct / 100) * -riskPct;
+      return { outcome: 'sl_before_full_ladder', realizedPct: realizedWeightedPct, rMultiple: riskPct > 0 ? realizedWeightedPct / riskPct : null, levelsHit: levelIdx };
+    }
+    while (levelIdx < tpLadder.length && remainingPct > 0) {
+      const lvl = tpLadder[levelIdx];
+      if (lvl.price == null) break;
+      const hit = direction === 'long' ? high >= lvl.price : low <= lvl.price;
+      if (!hit) break;
+      // Пресмята % директно от lvl.price (НЕ разчита на предварително
+      // изчислено lvl.rewardPct) - симулацията приема произволно построена
+      // стълба (напр. ръчно подадена при историческо тестване), не само
+      // точния изход на buildTpLadder.
+      const lvlPct = sign * (lvl.price - entryPrice) / entryPrice * 100;
+      realizedWeightedPct += (lvl.closePct / 100) * lvlPct;
+      remainingPct -= lvl.closePct;
+      levelIdx++;
+      if (levelIdx === activationLevel) runnerActive = true;
+    }
+    if (remainingPct <= 0) return { outcome: 'ladder_fully_closed', realizedPct: realizedWeightedPct, rMultiple: riskPct > 0 ? realizedWeightedPct / riskPct : null, levelsHit: levelIdx };
+    if (runnerActive && atr > 0) {
+      extremum = direction === 'long' ? Math.max(extremum, high) : Math.min(extremum, low);
+      const trailStop = direction === 'long' ? extremum - trailAtrMult * atr : extremum + trailAtrMult * atr;
+      const trailHit = direction === 'long' ? low <= trailStop : high >= trailStop;
+      if (trailHit) {
+        const runnerRealizedPct = sign * (trailStop - entryPrice) / entryPrice * 100;
+        realizedWeightedPct += (remainingPct / 100) * runnerRealizedPct;
+        return { outcome: 'runner_trailed_out', realizedPct: realizedWeightedPct, rMultiple: riskPct > 0 ? realizedWeightedPct / riskPct : null, levelsHit: levelIdx };
+      }
+    }
+  }
+  return { outcome: 'open', realizedPct: realizedWeightedPct, rMultiple: riskPct > 0 ? realizedWeightedPct / riskPct : null, levelsHit: levelIdx, remainingPct };
+}
+
 function buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelayLiveState = null }) {
   const direction = matureEntry.direction;
   if (direction !== 'long' && direction !== 'short') return null;
@@ -10429,6 +10553,13 @@ function buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelay
   const liqContextUnavailable = isLiqContextUnavailable(now, liqRelayLiveState);
   if (liqContextUnavailable) dataQuality.push('liq_context_unavailable');
 
+  // TP1/TP2/TP3 + RUNNER (експериментално, 30.11 - "не искам изкуствено
+  // ограничаване на потенциала" при устойчиви импулси като EVAA/FIGHT/EUL).
+  // ЧИСТО ДОПЪЛНИТЕЛНО поле - НЕ заменя primaryTp/riskRewardRatio по-горе,
+  // които остават единствената база за текущите veto/гейт решения.
+  const tpLadder = buildTpLadder({ tpVariants: tpCandidates, entryPrice, direction, atr });
+  const runnerPlan = tpLadder ? buildRunnerPlan({ tpLadder, atr }) : null;
+
   return {
     direction, mode: matureEntry.mode,
     entryPriceBinance: entryPrice, entryZone, maxChase, invalidation,
@@ -10436,6 +10567,7 @@ function buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelay
     primarySl: primarySl ? primarySl.price : null, primarySlSource: primarySl ? primarySl.source : null,
     primaryTp: primaryTp ? primaryTp.price : null, primaryTpSource: primaryTp ? primaryTp.source : null,
     riskRewardRatio, riskPct, rewardPct,
+    tpLadder, runnerPlan,
     extension: { alreadyMovedPct, alreadyMovedAtr, extremeRef, tier: extensionTier },
     reversalRisk: { fundingAgainstPosition },
     validUntil, validityHours,
@@ -11136,6 +11268,96 @@ export default {
         input: { entryPrice, side, symbol: symbol || null, structuralSl, primaryTp },
         firstLevelVariants: buildDcaResearchVariants({ entryPrice, side, symbol, structuralSl, primaryTp }),
         fullLadder: annotateDcaLadderSafety(fullLadder, { structuralSl, primaryTp, side }),
+      }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
+    }
+
+    // TP ЛАДЕР/RUNNER - СРАВНЕНИЕ СРЕЩУ ЕДИНИЧНА TP (2026-11-30, директива на
+    // собственика - "сравни новата логика срещу оригинален единичен TP при
+    // ИДЕНТИЧНИ входни данни, същ общ риск, СЛЕД разходи"). Read-only, не
+    // пипа KV, никаква production логика. С `episodeId` - реюзва РЕАЛНИТЕ
+    // записани входни данни (entry price/direction/SL/TP варианти/costs) на
+    // вече узрял MR епизод (виж /mr-episodes), вместо ръчно подадени - за
+    // EUL/EVAA/FIGHT и останалите референтни случаи. Реалните свещи идват
+    // СЪЩО през вече съществуващия fetchKlinesWorker (relay passthrough към
+    // Binance) - НЕ фабрикувана ценова серия.
+    if (path === "/tp-ladder-compare" && request.method === "GET") {
+      const corsHeaders = { "Access-Control-Allow-Origin": "*" };
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      if (!expectedToken || suppliedToken !== expectedToken) {
+        return new Response(JSON.stringify({ error: "Unauthorized" }), {
+          status: 401, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      const num = (name) => { const v = url.searchParams.get(name); return v != null && v !== "" ? Number(v) : null; };
+      const episodeId = url.searchParams.get("episodeId");
+      const interval = url.searchParams.get("interval") || "15m";
+      const limit = Math.min(parseInt(url.searchParams.get("limit") || "200", 10) || 200, 500);
+      let symbol, entryPrice, direction, slPrice, tpVariants, atr, costsTotalPct = 0;
+      if (episodeId) {
+        const raw = env.ALERT_STATE ? await env.ALERT_STATE.get(`mrepisode:${episodeId}`) : null;
+        if (!raw) {
+          return new Response(JSON.stringify({ error: `episode ${episodeId} not found` }), {
+            status: 404, headers: { "Content-Type": "application/json", ...corsHeaders }
+          });
+        }
+        const ep = JSON.parse(raw);
+        if (!ep.experimental || !ep.ss?.entry) {
+          return new Response(JSON.stringify({ error: `episode ${episodeId} has no mature experimental entry yet` }), {
+            status: 400, headers: { "Content-Type": "application/json", ...corsHeaders }
+          });
+        }
+        symbol = ep.symbol;
+        entryPrice = ep.ss.entry.price;
+        direction = ep.ss.entry.direction;
+        slPrice = ep.experimental.primarySl;
+        tpVariants = ep.experimental.tpVariants || [];
+        const zone = ep.experimental.entryZone;
+        atr = (zone && zone.high > zone.low) ? (zone.high - zone.low) / (2 * MR_SIGNAL_ENTRY_ZONE_ATR_MULT) : 0;
+        costsTotalPct = ep.experimental.costs?.totalCostPct || 0;
+      } else {
+        symbol = (url.searchParams.get("symbol") || "").toUpperCase();
+        entryPrice = num("entryPrice");
+        direction = (url.searchParams.get("direction") || "").toLowerCase();
+        slPrice = num("slPrice");
+        atr = num("atr") || 0;
+        const tpRaw = url.searchParams.get("tpVariants");
+        try { tpVariants = tpRaw ? JSON.parse(tpRaw) : []; } catch (e) { tpVariants = []; }
+      }
+      if (!symbol || !(entryPrice > 0) || (direction !== "long" && direction !== "short") || !(slPrice > 0)) {
+        return new Response(JSON.stringify({ error: "symbol, entryPrice(>0), direction(long|short), slPrice(>0) required - directly, or via episodeId" }), {
+          status: 400, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      const klineSymbol = symbol.endsWith("USDT") ? symbol : `${symbol}USDT`;
+      let candles;
+      try {
+        const raw = await fetchKlinesWorker(env, klineSymbol, interval, limit);
+        candles = raw.map(k => [k[0], Number(k[1]), Number(k[2]), Number(k[3]), Number(k[4])]);
+      } catch (e) {
+        return new Response(JSON.stringify({ error: "klines fetch failed", detail: String(e?.message || e) }), {
+          status: 502, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      const tpLadder = buildTpLadder({ tpVariants, entryPrice, direction, atr });
+      const primaryTp = (tpVariants && tpVariants[0] && tpVariants[0].price != null) ? tpVariants[0].price : (tpLadder ? tpLadder[0].price : null);
+      const single = primaryTp != null ? simulateSingleTp({ candles, entryPrice, direction, slPrice, tpPrice: primaryTp }) : null;
+      const ladder = tpLadder ? simulateTpLadderRunner({ candles, entryPrice, direction, slPrice, tpLadder, atr }) : null;
+      // Разходите (totalCostPct, виж buildMrExperimentalSignal) са round-trip
+      // оценка за ЕДНА двойка вход/изход - прилагаме СИМЕТРИЧНО на двата
+      // сценария за apples-to-apples сравнение; НЕ моделираме допълнителна
+      // такса за всяко отделно частично затваряне на ладера (пренебрежимо
+      // спрямо целта на сравнението - виж коментара над ендпойнта).
+      const afterCosts = (pct) => (pct != null ? pct - costsTotalPct : null);
+      return new Response(JSON.stringify({
+        input: { symbol, entryPrice, direction, slPrice, atr, primaryTp, costsTotalPct, candlesUsed: candles.length, episodeId: episodeId || null },
+        tpLadder,
+        single: single ? { ...single, realizedPctAfterCosts: afterCosts(single.realizedPct) } : null,
+        ladder: ladder ? { ...ladder, realizedPctAfterCosts: afterCosts(ladder.realizedPct) } : null,
+        improvement: (single?.realizedPct != null && ladder?.realizedPct != null) ? {
+          rawPctDelta: ladder.realizedPct - single.realizedPct,
+          afterCostsPctDelta: afterCosts(ladder.realizedPct) - afterCosts(single.realizedPct),
+        } : null,
       }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
     }
 
