@@ -9804,6 +9804,10 @@ export {
   // DCA CAPITAL RECOVERY STRATEGY (собствена независима теория) - изложени
   // само за unit тестове и /dca-capital-recovery.
   buildCapitalRecoveryDcaLadder, computeDcaRequiredBouncePct, compareDcaCapitalStrategies,
+  // DCA PnL-RECOVERY COMPARISON FRAMEWORK v2 - изложени само за unit тестове
+  // и /dca-pnl-recovery-compare.
+  computeRoiTriggerPrice, simulateDcaPnlRecovery, compareDcaPnlRecoveryStrategies,
+  DCA_V2_STRATEGIES, DCA2_ROI_TRIGGER_PCT, DCA2_MIN_PROFIT_BUFFER_PCT, DCA2_TOTAL_BUDGET_MULT,
   // TP1/TP2/TP3 + RUNNER + dynamic trailing stop (експериментално) -
   // изложени за unit тестове и исторически симулации; tpLadder/runnerPlan са
   // вече закачени (чисто допълнително поле) към buildMrExperimentalSignal.
@@ -10436,6 +10440,192 @@ function compareDcaCapitalStrategies({ entryPrice, side, symbol, structuralSl = 
     };
   });
   return { entryPrice, side, symbol: symbol || null, targetBouncePct, rows };
+}
+
+// ═══ DCA PnL-RECOVERY COMPARISON FRAMEWORK v2 (2026-11-30, директива на
+// собственика - надграждане на v284 "DCA Capital Recovery Strategy") ════════
+// Строи НАД calcLiquidationPrice/getMaintenanceRate/DCA_LEVERAGE/
+// buildCapitalRecoveryDcaLadder/computeDcaRequiredBouncePct (v284) - НЕ ги
+// дублира. Три нови идеи по изричната директива:
+//
+// (1) ЕДНАКЪВ trigger за ВСИЧКИ стратегии - computeRoiTriggerPrice смята
+//     "-40% ROI при текущия ливъридж" спрямо ТЕКУЩАТА средна цена (не
+//     спрямо оригиналния вход) - собственикът поиска точно "DCA2 и DCA3 да
+//     бъдат математически оптимизирани, а не предварително фиксирани".
+//     Това прави сравнението честно - четирите стратегии се различават
+//     САМО по РАЗМЕРА на добавката, никога по WHERE/кога тя се задейства.
+// (2) ЧЕТИРИ сравними РАЗМЕР-стратегии (DCA_V2_STRATEGIES) - production
+//     удвояване / фиксирани reverse-progressive дялове (3 варианта) /
+//     v284 fixed-bounce closed-form (вече с МАСИВ от targetBouncePct -
+//     различен праг на всяко ниво, точка 5 от директивата) / капитал-
+//     ограничена комбинация (C-формулата, но тавана ограничен от общ
+//     капиталов бюджет).
+// (3) ЧАСТИЧНО ЗАТВАРЯНЕ + преизчисление (simulateDcaPnlRecovery) -
+//     "най-важното допълнение": при достигане на положителен PnL (малък
+//     буфер над чист breakeven) затваря 50% от позицията, освобождава
+//     маржин, преизчислява оставащо количество/средна/ликвидация. Два
+//     семейства сценарии чрез recoverThroughLevel: възстановяване СЛЕД
+//     DCA1 директно, ИЛИ цената стига DCA2/DCA3 БЕЗ никакъв междинен
+//     отскок и ВЕДНЪГА след това ниво идва възстановяването - точно
+//     двата сценария от директивата.
+//
+// Portfolio-ниво (1/4/6/10 позиции), реален исторически тест с MEXC такси/
+// slippage, и TP1/TP2/TP3+RUNNER SL interaction - следващи стъпки (виж
+// доклада до собственика - твърде голям обем за еднократна промяна).
+const DCA2_ROI_TRIGGER_PCT = 40; // СЪЩИЯТ "-40% ROI" праг като buildDcaResearchVariants.roi40pctAt3x (v284), приложен СПРЯМО ТЕКУЩАТА средна на всяко следващо ниво
+const DCA2_MIN_PROFIT_BUFFER_PCT = 0.3; // малък буфер над чист breakeven - PnL="положителен", не просто 0
+const DCA2_TOTAL_BUDGET_MULT = 10; // фиксиран общ капиталов таван за B/D стратегиите (baseMargin*10) - 10% дял на ВХОД-а, огледално на B-дяловите варианти
+
+// Trigger цена спрямо ПОДАДЕНАТА средна (прилага се и на ВХОД->DCA1, и на
+// всяко следващо ниво спрямо НОВАТА средна - това прави DCA2/DCA3 "мат.
+// оптимизирани", не предварително фиксирани проценти от оригиналния вход).
+function computeRoiTriggerPrice(avgPrice, side, leverage, roiPct) {
+  if (!(avgPrice > 0) || !(leverage > 0) || !(roiPct > 0)) return null;
+  const priceMovePct = roiPct / leverage / 100;
+  return side === 'long' ? avgPrice * (1 - priceMovePct) : avgPrice * (1 + priceMovePct);
+}
+
+// --- Стратегия A: production-стил геометрично удвояване (2x/4x/8x margin,
+// огледално на calcDCALevels-овите addAmount множители) -------------------
+function dcaSizeProductionDoubling({ level, baseMargin }) {
+  return baseMargin * Math.pow(2, level);
+}
+
+// --- Стратегия B: фиксирани reverse-progressive дялове от ОБЩ капиталов
+// бюджет (ВХОД е ПЪРВИЯТ дял, остатъкът обслужва DCA1/DCA2/DCA3) - размерът
+// на добавката е ФИКСИРАН предварително, независим от trigger разстоянието.
+const DCA2_B_SHARE_VARIANTS = {
+  b1_10_45_25_20: [0.10, 0.45, 0.25, 0.20],
+  b2_10_50_25_15: [0.10, 0.50, 0.25, 0.15],
+  b3_10_60_20_10: [0.10, 0.60, 0.20, 0.10],
+};
+function makeDcaSizeFixedAllocation(shares) {
+  return ({ level, baseMargin }) => (baseMargin / shares[0]) * shares[level];
+}
+
+// --- Стратегия C: v284 fixed-bounce closed-form (виж buildCapitalRecoveryDcaLadder
+// извода) - сега с МАСИВ targetBouncePctByLevel (различен праг на всяко
+// ниво, т.5 от директивата), изразена през margin (notional=margin*leverage,
+// leverage константа през цялата позиция -> формулата е структурно
+// идентична на v284, само margin-скалирана).
+function dcaSizeFixedBounceRecovery({ level, prevAvg, prevTotalMargin, prevTotalQty, triggerPrice, leverage, side, targetBouncePctByLevel }) {
+  const bouncePct = targetBouncePctByLevel[level - 1] ?? targetBouncePctByLevel[targetBouncePctByLevel.length - 1];
+  if (!(bouncePct > 0) || !(triggerPrice > 0)) return null;
+  const b = bouncePct / 100;
+  const targetAvg = side === 'long' ? triggerPrice * (1 + b) : triggerPrice * (1 - b);
+  const prevTotalNotional = prevTotalMargin * leverage;
+  const denom = targetAvg / triggerPrice - 1;
+  if (!denom) return null;
+  const addNotional = (prevTotalNotional - targetAvg * prevTotalQty) / denom;
+  return addNotional > 0 ? addNotional / leverage : null;
+}
+
+// --- Стратегия D: комбинирана - С-формулата, ограничена от ФИКСИРАН общ
+// капиталов таван (приоритет - да не изчерпва бюджета рано, "приоритетно
+// освобождаване на средства след DCA1").
+function dcaSizeCappedCombined(ctx) {
+  const ideal = dcaSizeFixedBounceRecovery(ctx);
+  if (ideal == null) return null;
+  const totalBudget = ctx.baseMargin * (ctx.totalBudgetMult ?? DCA2_TOTAL_BUDGET_MULT);
+  const remainingBudget = totalBudget - ctx.prevTotalMargin;
+  if (!(remainingBudget > 0)) return null;
+  return Math.min(ideal, remainingBudget);
+}
+
+const DCA_V2_STRATEGIES = {
+  a_production_doubling: dcaSizeProductionDoubling,
+  b1_10_45_25_20: makeDcaSizeFixedAllocation(DCA2_B_SHARE_VARIANTS.b1_10_45_25_20),
+  b2_10_50_25_15: makeDcaSizeFixedAllocation(DCA2_B_SHARE_VARIANTS.b2_10_50_25_15),
+  b3_10_60_20_10: makeDcaSizeFixedAllocation(DCA2_B_SHARE_VARIANTS.b3_10_60_20_10),
+  c_fixed_bounce_recovery: dcaSizeFixedBounceRecovery,
+  d_capped_combined: dcaSizeCappedCombined,
+};
+
+// Пълна симулация на ЕДНА стратегия - до `recoverThroughLevel` DCA нива
+// (без междинен отскок преди това ниво), после частично затваряне 50% при
+// достигане на положителен PnL (малък буфер над breakeven) - "най-важното
+// допълнение" от директивата. Безопасност - СЪЩАТА като v284 (никога отвъд
+// structuralSl/собствения liqPrice).
+function simulateDcaPnlRecovery({
+  entryPrice, side, symbol, baseMargin, leverage = DCA_LEVERAGE, strategyKey,
+  targetBouncePctByLevel = [5, 5, 5], structuralSl = null, recoverThroughLevel = 1,
+  totalBudgetMult = DCA2_TOTAL_BUDGET_MULT, roiTriggerPct = DCA2_ROI_TRIGGER_PCT,
+  minProfitBufferPct = DCA2_MIN_PROFIT_BUFFER_PCT,
+}) {
+  if (!(entryPrice > 0) || (side !== 'long' && side !== 'short') || !(baseMargin > 0) || !(leverage > 0)) return null;
+  const sizeFn = DCA_V2_STRATEGIES[strategyKey];
+  if (!sizeFn) return null;
+  const maintenanceRate = getMaintenanceRate(symbol);
+  let totalMargin = baseMargin, totalQty = (baseMargin * leverage) / entryPrice, avgPrice = entryPrice, frozen = false;
+  const levels = [{
+    level: 0, label: 'ВХОД', triggerPrice: entryPrice, addMargin: baseMargin, totalMargin, avgPrice,
+    liqPrice: calcLiquidationPrice(entryPrice, avgPrice, totalMargin * leverage, leverage, side, maintenanceRate),
+    requiredBouncePct: 0, applicable: true, reason: null,
+  }];
+
+  const targetLevels = Math.max(1, Math.min(3, recoverThroughLevel));
+  for (let level = 1; level <= targetLevels; level++) {
+    const prevAvg = avgPrice, prevLiq = levels[levels.length - 1].liqPrice;
+    const triggerPrice = computeRoiTriggerPrice(prevAvg, side, leverage, roiTriggerPct);
+    const beyondSl = structuralSl != null && triggerPrice != null && (side === 'long' ? triggerPrice <= structuralSl : triggerPrice >= structuralSl);
+    const beyondLiq = triggerPrice != null && (side === 'long' ? triggerPrice <= prevLiq : triggerPrice >= prevLiq);
+    if (frozen || !(triggerPrice > 0) || beyondSl || beyondLiq) {
+      const reason = frozen ? levels[levels.length - 1].reason : (!(triggerPrice > 0) ? 'invalid_trigger_price' : beyondSl ? 'beyond_structural_sl' : 'beyond_liquidation');
+      frozen = true;
+      levels.push({ level, label: `DCA ${level}`, triggerPrice, addMargin: 0, totalMargin, avgPrice: prevAvg, liqPrice: prevLiq, requiredBouncePct: null, applicable: false, reason });
+      continue;
+    }
+    const addMargin = sizeFn({ level, baseMargin, prevAvg, prevTotalMargin: totalMargin, prevTotalQty: totalQty, triggerPrice, leverage, side, targetBouncePctByLevel, totalBudgetMult });
+    if (!(addMargin > 0)) {
+      frozen = true;
+      levels.push({ level, label: `DCA ${level}`, triggerPrice, addMargin: 0, totalMargin, avgPrice: prevAvg, liqPrice: prevLiq, requiredBouncePct: null, applicable: false, reason: 'zero_or_negative_add' });
+      continue;
+    }
+    const addNotional = addMargin * leverage;
+    totalMargin += addMargin;
+    totalQty += addNotional / triggerPrice;
+    avgPrice = (totalMargin * leverage) / totalQty;
+    const liqPrice = calcLiquidationPrice(entryPrice, avgPrice, totalMargin * leverage, leverage, side, maintenanceRate);
+    levels.push({
+      level, label: `DCA ${level}`, triggerPrice, addMargin, totalMargin, avgPrice, liqPrice,
+      requiredBouncePct: computeDcaRequiredBouncePct(avgPrice, triggerPrice, side), applicable: true, reason: null,
+    });
+  }
+
+  const last = levels[levels.length - 1];
+  let recovery = null;
+  if (last.applicable) {
+    const recoverPrice = side === 'long' ? last.avgPrice * (1 + minProfitBufferPct / 100) : last.avgPrice * (1 - minProfitBufferPct / 100);
+    const closedQty = totalQty * 0.5;
+    const realizedPnl = closedQty * (side === 'long' ? (recoverPrice - last.avgPrice) : (last.avgPrice - recoverPrice));
+    const freedMargin = (closedQty * last.avgPrice) / leverage;
+    recovery = {
+      recoverPrice, requiredBouncePctFromLastTrigger: last.requiredBouncePct,
+      closedQty, realizedPnl, freedMargin,
+      remainingQty: totalQty - closedQty, remainingMargin: totalMargin - freedMargin,
+      remainingAvgPrice: last.avgPrice, remainingLiqPrice: last.liqPrice,
+    };
+  }
+  return { strategyKey, side, entryPrice, baseMargin, leverage, recoverThroughLevel: targetLevels, levels, recovery, frozen };
+}
+
+// Сравнение на всичките DCA_V2_STRATEGIES, при ЕДНАКВИ входни условия
+// (margin 5/10, LONG/SHORT, до 3 нива, recoverThroughLevel 1/2/3) -
+// "сравнителна таблица" от т.9 на директивата.
+function compareDcaPnlRecoveryStrategies({ entryPrice, side, symbol, baseMargins = [5, 10], structuralSl = null, targetBouncePctByLevel = [5, 5, 5], totalBudgetMult = DCA2_TOTAL_BUDGET_MULT }) {
+  if (!(entryPrice > 0) || (side !== 'long' && side !== 'short')) return null;
+  const rows = [];
+  for (const baseMargin of baseMargins) {
+    for (const recoverThroughLevel of [1, 2, 3]) {
+      for (const strategyKey of Object.keys(DCA_V2_STRATEGIES)) {
+        rows.push({
+          baseMargin, recoverThroughLevel, strategyKey,
+          sim: simulateDcaPnlRecovery({ entryPrice, side, symbol, baseMargin, strategyKey, targetBouncePctByLevel, structuralSl, recoverThroughLevel, totalBudgetMult }),
+        });
+      }
+    }
+  }
+  return { entryPrice, side, symbol: symbol || null, targetBouncePctByLevel, rows };
 }
 
 // ═══ TP1/TP2/TP3 + RUNNER с динамичен TRAILING STOP (2026-11-30, директива
@@ -11416,6 +11606,37 @@ export default {
         });
       }
       const comparison = compareDcaCapitalStrategies({ entryPrice, side, symbol, structuralSl, targetBouncePct });
+      return new Response(JSON.stringify(comparison), {
+        headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders }
+      });
+    }
+
+    // DCA PnL-RECOVERY COMPARISON v2 - сравнителна таблица (margin 5/10,
+    // LONG/SHORT, A/B1-3/C/D стратегии, recoverThroughLevel 1/2/3).
+    if (path === "/dca-pnl-recovery-compare" && request.method === "GET") {
+      const corsHeaders = { "Access-Control-Allow-Origin": "*" };
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      if (!expectedToken || suppliedToken !== expectedToken) {
+        return new Response(JSON.stringify({ error: "Unauthorized" }), {
+          status: 401, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      const num = (name, def = null) => { const v = url.searchParams.get(name); return v != null && v !== "" ? Number(v) : def; };
+      const entryPrice = num("entryPrice"), side = (url.searchParams.get("side") || "").toLowerCase();
+      const symbol = (url.searchParams.get("symbol") || "").toUpperCase().replace("USDT", "");
+      const structuralSl = num("structuralSl");
+      const baseMarginsRaw = url.searchParams.get("baseMargins");
+      const baseMargins = baseMarginsRaw ? baseMarginsRaw.split(",").map(Number).filter(n => n > 0) : [5, 10];
+      const bounceRaw = url.searchParams.get("targetBouncePctByLevel");
+      let targetBouncePctByLevel = [5, 5, 5];
+      if (bounceRaw) { try { const parsed = bounceRaw.split(",").map(Number); if (parsed.every(n => n > 0)) targetBouncePctByLevel = parsed; } catch (e) {} }
+      if (!(entryPrice > 0) || (side !== "long" && side !== "short")) {
+        return new Response(JSON.stringify({ error: "entryPrice (>0) and side (long|short) required" }), {
+          status: 400, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      const comparison = compareDcaPnlRecoveryStrategies({ entryPrice, side, symbol, baseMargins, structuralSl, targetBouncePctByLevel });
       return new Response(JSON.stringify(comparison), {
         headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders }
       });
