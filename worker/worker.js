@@ -9780,6 +9780,9 @@ export {
   MR_REWATCH_CAPACITY, MR_REWATCH_CHECK_INTERVAL_MIN, MR_REWATCH_MAX_AGE_MS,
   shouldEnterRewatch, buildRewatchListEntry, buildRewatchEpisode,
   loadMrRewatchList, saveMrRewatchList, addRewatchEntry, runMrRewatchAnalysis,
+  // DCA RESEARCH EXTENSION - изложени само за unit тестове (НЕ закачени към
+  // live Ф3 известието - виж discussion-а за избор на notional).
+  buildDcaResearchVariants, annotateDcaLadderSafety,
 };
 
 // Transport mitigation (виж discussion-а "Provider rate-limit root-cause
@@ -10218,6 +10221,66 @@ const MR_SIGNAL_VALID_HOURS = { mean_reversion: 4, trend_continuation: 2 };
 // MEXC USDM taker fee - статична оценка (НЕ fetch-ната на живо от борсата),
 // виж dataQuality:'fee_estimate_static_not_live' по-долу - честна флагировка.
 const MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE = 0.05;
+
+// ═══ DCA RESEARCH EXTENSION (2026-11-30, директива на собственика -
+// "изследователски варианти, не задължителни входни нива") ═══════════════════
+// НАД съществуващия calcDCALevels/calcLiquidationPrice/getMaintenanceRate
+// (виж началото на файла - byte-identical копие от signal-logic.js, вече
+// използвано от production DCA таба на dashboard-а) - НЕ ги променя/пипа.
+// Добавя само: (1) сравнение на ДВА алтернативни definition-а за ПЪРВОТО DCA
+// ниво - "-40% ROI при ×3 ливъридж" (DCA_LEVERAGE, вече съществуваща
+// константа) срещу "-40% директно ценово движение" (числово СЪЩОТО като
+// вече съществуващото DCA2 ниво в calcDCALevels, [0.24, 0.40]); (2) safety
+// анотация ВЪРХУ вече построена стълбица (calcDCALevels-ов изход) - R:R
+// спрямо подаден primaryTp + "applicable" флаг, никога отвъд структурен SL
+// или реалния liqPrice на СЪЩОТО ниво - calcDCALevels самото НЯМА тази
+// проверка (строи фиксирани 3 нива безусловно), тук само я добавяме отгоре.
+function buildDcaResearchVariants({ entryPrice, side, symbol, structuralSl = null, primaryTp = null }) {
+  if (!(entryPrice > 0) || (side !== 'long' && side !== 'short')) return null;
+  const maintenanceRate = getMaintenanceRate(symbol);
+  const variant = (dropPct, isRoi) => {
+    const priceMovePct = isRoi ? dropPct / DCA_LEVERAGE : dropPct;
+    const triggerPrice = side === 'long' ? entryPrice * (1 - priceMovePct / 100) : entryPrice * (1 + priceMovePct / 100);
+    const addAmount = DCA_ENTRY * 2; // огледално на calcDCALevels-ия DCA1 добавка (DCA_ENTRY*2^1)
+    const totalUSDT = DCA_ENTRY + addAmount;
+    const totalQty = DCA_ENTRY / entryPrice + addAmount / triggerPrice;
+    const avgPrice = totalUSDT / totalQty;
+    const liqPrice = calcLiquidationPrice(entryPrice, avgPrice, totalUSDT, DCA_LEVERAGE, side, maintenanceRate);
+    const beyondSl = structuralSl != null && (side === 'long' ? triggerPrice <= structuralSl : triggerPrice >= structuralSl);
+    const beyondLiq = side === 'long' ? triggerPrice <= liqPrice : triggerPrice >= liqPrice;
+    const riskPct = structuralSl != null ? Math.abs(avgPrice - structuralSl) / avgPrice * 100 : null;
+    const rewardPct = primaryTp != null ? Math.abs(primaryTp - avgPrice) / avgPrice * 100 : null;
+    return {
+      triggerPct: dropPct, triggerType: isRoi ? 'roi' : 'price', priceMovePct,
+      triggerPrice, addAmount, totalUSDT, avgPrice, liqPrice,
+      applicable: !(beyondSl || beyondLiq),
+      reason: beyondSl ? 'beyond_structural_sl' : beyondLiq ? 'beyond_liquidation' : null,
+      riskPct, rewardPct, riskRewardRatio: (riskPct > 0 && rewardPct != null) ? rewardPct / riskPct : null,
+    };
+  };
+  return {
+    side, entryPrice, leverage: DCA_LEVERAGE, maintenanceRate,
+    roi40pctAt3x: variant(40, true), price40pct: variant(40, false),
+  };
+}
+
+// Анотира ВЕЧЕ построена calcDCALevels стълбица - добавя applicable/reason/
+// R:R след факта, БЕЗ да променя levelPrice/addAmount/avgPrice/liqPrice на
+// нито едно съществуващо стъпало.
+function annotateDcaLadderSafety(steps, { structuralSl = null, primaryTp = null, side } = {}) {
+  return steps.map(s => {
+    if (s.step === 0) return { ...s, applicable: true, reason: null, riskPct: null, rewardPct: null, riskRewardRatio: null };
+    const beyondSl = structuralSl != null && (side === 'long' ? s.levelPrice <= structuralSl : s.levelPrice >= structuralSl);
+    const beyondLiq = side === 'long' ? s.levelPrice <= s.liqPrice : s.levelPrice >= s.liqPrice;
+    const riskPct = structuralSl != null ? Math.abs(s.avgPrice - structuralSl) / s.avgPrice * 100 : null;
+    const rewardPct = primaryTp != null ? Math.abs(primaryTp - s.avgPrice) / s.avgPrice * 100 : null;
+    return {
+      ...s, applicable: !(beyondSl || beyondLiq),
+      reason: beyondSl ? 'beyond_structural_sl' : beyondLiq ? 'beyond_liquidation' : null,
+      riskPct, rewardPct, riskRewardRatio: (riskPct > 0 && rewardPct != null) ? rewardPct / riskPct : null,
+    };
+  });
+}
 
 function buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelayLiveState = null }) {
   const direction = matureEntry.direction;
@@ -10979,6 +11042,40 @@ export default {
       const list = await loadMrRewatchList(env);
       return new Response(JSON.stringify({
         capacity: MR_REWATCH_CAPACITY, count: list.length, entries: list,
+      }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
+    }
+
+    // DCA RESEARCH - РЪЧЕН изследователски калкулатор (2026-11-30, директива
+    // на собственика). Read-only, не пипа никакви KV данни, никаква
+    // production логика - над вече съществуващия calcDCALevels/
+    // calcLiquidationPrice (виж началото на файла, вече ползван от DCA таба
+    // на dashboard-а) - НЕ ги променя. Връща (1) пряко сравнение на двата
+    // именувани варианта за ПЪРВОТО DCA ниво ("-40% ROI @×3" срещу "-40%
+    // реално ценово движение") и (2) safety-анотираната пълна 3-нивова
+    // production стълбица (applicable/R:R спрямо подаден structuralSl/primaryTp).
+    if (path === "/dca-calc" && request.method === "GET") {
+      const corsHeaders = { "Access-Control-Allow-Origin": "*" };
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      if (!expectedToken || suppliedToken !== expectedToken) {
+        return new Response(JSON.stringify({ error: "Unauthorized" }), {
+          status: 401, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      const num = (name, def = null) => { const v = url.searchParams.get(name); return v != null && v !== "" ? Number(v) : def; };
+      const entryPrice = num("entryPrice"), side = (url.searchParams.get("side") || "").toLowerCase();
+      const symbol = (url.searchParams.get("symbol") || "").toUpperCase().replace("USDT", "");
+      const structuralSl = num("structuralSl"), primaryTp = num("primaryTp");
+      if (!(entryPrice > 0) || (side !== "long" && side !== "short")) {
+        return new Response(JSON.stringify({ error: "entryPrice (>0) and side (long|short) required" }), {
+          status: 400, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      const fullLadder = calcDCALevels(entryPrice, side, symbol);
+      return new Response(JSON.stringify({
+        input: { entryPrice, side, symbol: symbol || null, structuralSl, primaryTp },
+        firstLevelVariants: buildDcaResearchVariants({ entryPrice, side, symbol, structuralSl, primaryTp }),
+        fullLadder: annotateDcaLadderSafety(fullLadder, { structuralSl, primaryTp, side }),
       }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
     }
 
