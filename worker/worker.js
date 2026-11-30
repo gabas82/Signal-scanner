@@ -9801,6 +9801,9 @@ export {
   // DCA RESEARCH EXTENSION - изложени само за unit тестове (НЕ закачени към
   // live Ф3 известието - виж discussion-а за избор на notional).
   buildDcaResearchVariants, annotateDcaLadderSafety,
+  // DCA CAPITAL RECOVERY STRATEGY (собствена независима теория) - изложени
+  // само за unit тестове и /dca-capital-recovery.
+  buildCapitalRecoveryDcaLadder, computeDcaRequiredBouncePct, compareDcaCapitalStrategies,
   // TP1/TP2/TP3 + RUNNER + dynamic trailing stop (експериментално) -
   // изложени за unit тестове и исторически симулации; tpLadder/runnerPlan са
   // вече закачени (чисто допълнително поле) към buildMrExperimentalSignal.
@@ -10313,6 +10316,126 @@ function annotateDcaLadderSafety(steps, { structuralSl = null, primaryTp = null,
       riskPct, rewardPct, riskRewardRatio: (riskPct > 0 && rewardPct != null) ? rewardPct / riskPct : null,
     };
   });
+}
+
+// ═══ DCA CAPITAL RECOVERY STRATEGY - СОБСТВЕНА независима теория (2026-11-30,
+// изрична директива: "не ограничавай изследването до нашите предложени
+// комбинации, очаквам твоята независима теория и аргументирано сравнение") ═══
+// Строи НАД вече съществуващия calcDCALevels/calcLiquidationPrice/
+// getMaintenanceRate/DCA_ENTRY/DCA_LEVERAGE - НЕ ги променя/дублира.
+//
+// ПРОБЛЕМ с production ladder-а (calcDCALevels): РАЗМЕРЪТ на всяко ниво е
+// ФИКСИРАН предварително (геометрично удвояване 1x/2x/4x/8x) - какъв bounce%
+// е нужен за breakeven на средната цена е РЕЗУЛТАТ, не контролирана цел, и
+// расте неконтролируемо при по-дълбок спад (виж compareDcaCapitalStrategies
+// по-долу за конкретните числа).
+//
+// ТЕОРИЯТА ТУК обръща логиката: ФИКСИРАМЕ предварително избран целеви
+// bounce% (targetBouncePct) нужен за breakeven на новата средна цена - и
+// РЕШАВАМЕ (затворена формула, извод по-долу) за нужния addAmount в $ на
+// всяко ниво, вместо да го фиксираме. "Капиталово ВЪЗСТАНОВЯВАНЕ" тук
+// буквално значи: контролиран, ПОСТОЯНЕН bounce праг за връщане на капитала
+// на breakeven при ВСЯКО ниво - без значение колко дълбоко е паднала цената
+// - вместо неконтролирано растящо изискване, или неограничено растящ капитал.
+//
+// Извод на формулата: позиция C=totalUSDT, Q=totalQty (avg=C/Q). Ново ниво
+// се задейства на цена P (P<avg LONG / P>avg SHORT) с добавка A$. Целим нова
+// средна avg' такава, че bounce от P до avg' = точно targetBouncePct (b):
+//   LONG:  avg' = P*(1+b)      (bounce НАГОРЕ от новия P до breakeven)
+//   SHORT: avg' = P*(1-b)      (bounce НАДОЛУ от новия P до breakeven)
+// avg' = (C+A)/(Q+A/P)  =>  A*(avg'/P - 1) = C - avg'*Q
+//   =>  A = (C - avg'*Q) / (avg'/P - 1)
+// (Формулата е ЕДНА И СЪЩА за LONG/SHORT - знакът на avg'/P-1 автоматично
+// излиза правилен от начина, по който е избрано avg' по-горе - проверено с
+// unit тестове и за двете посоки.)
+//
+// Безопасност (изрична директива - "не допускаме усредняване отвъд валидния
+// стоп или ликвидационната граница; ако условията не позволяват безопасно
+// DCA, системата трябва да го обозначи като неприложимо") - СЪЩАТА проверка
+// като annotateDcaLadderSafety по-горе: ниво отвъд structuralSl ИЛИ отвъд
+// вече построения liqPrice -> applicable:false, спира да наслагва нататък
+// (замразява на последното валидно състояние).
+function buildCapitalRecoveryDcaLadder({ entryPrice, side, symbol, triggerPrices, targetBouncePct = 5, structuralSl = null }) {
+  if (!(entryPrice > 0) || (side !== 'long' && side !== 'short') || !Array.isArray(triggerPrices) || !triggerPrices.length) return null;
+  if (!(targetBouncePct > 0)) return null;
+  const maintenanceRate = getMaintenanceRate(symbol);
+  const b = targetBouncePct / 100;
+  let totalUSDT = DCA_ENTRY, totalQty = DCA_ENTRY / entryPrice, frozen = false;
+  const entryLiq = calcLiquidationPrice(entryPrice, entryPrice, totalUSDT, DCA_LEVERAGE, side, maintenanceRate);
+  const steps = [{
+    step: 0, label: 'ВХОД', triggerPrice: entryPrice, addAmount: DCA_ENTRY, totalUSDT,
+    avgPrice: entryPrice, liqPrice: entryLiq, requiredBouncePct: 0,
+    capitalMultiple: 1, applicable: true, reason: null,
+  }];
+
+  for (let i = 0; i < triggerPrices.length; i++) {
+    const P = triggerPrices[i];
+    const prevAvg = totalUSDT / totalQty;
+    const prevLiq = steps[steps.length - 1].liqPrice;
+    const validDirection = Number.isFinite(P) && P > 0 && (side === 'long' ? P < prevAvg : P > prevAvg);
+    const beyondSl = structuralSl != null && (side === 'long' ? P <= structuralSl : P >= structuralSl);
+    const beyondLiq = side === 'long' ? P <= prevLiq : P >= prevLiq;
+    if (frozen || !validDirection || beyondSl || beyondLiq) {
+      frozen = true;
+      steps.push({
+        step: i + 1, label: `CR ${i + 1}`, triggerPrice: P, addAmount: 0, totalUSDT,
+        avgPrice: prevAvg, liqPrice: prevLiq, requiredBouncePct: null,
+        capitalMultiple: totalUSDT / DCA_ENTRY, applicable: false,
+        reason: !validDirection ? 'invalid_trigger_price' : beyondSl ? 'beyond_structural_sl' : 'beyond_liquidation',
+      });
+      continue;
+    }
+    const targetAvg = side === 'long' ? P * (1 + b) : P * (1 - b);
+    const addAmount = (totalUSDT - targetAvg * totalQty) / (targetAvg / P - 1);
+    totalUSDT += addAmount;
+    totalQty += addAmount / P;
+    const avgPrice = totalUSDT / totalQty;
+    const liqPrice = calcLiquidationPrice(entryPrice, avgPrice, totalUSDT, DCA_LEVERAGE, side, maintenanceRate);
+    steps.push({
+      step: i + 1, label: `CR ${i + 1}`, triggerPrice: P, addAmount, totalUSDT, avgPrice, liqPrice,
+      requiredBouncePct: computeDcaRequiredBouncePct(avgPrice, P, side),
+      capitalMultiple: totalUSDT / DCA_ENTRY, applicable: true, reason: null,
+    });
+  }
+  return steps;
+}
+
+// Bounce% нужен от `triggerPrice` до `avgPrice` за breakeven - за LONG
+// avgPrice е НАД triggerPrice (чакаме цената да се вдигне обратно), за SHORT
+// е под (чакаме да падне обратно). Ползвана и от production сравнението
+// по-долу (calcDCALevels самото НЕ го смята).
+function computeDcaRequiredBouncePct(avgPrice, triggerPrice, side) {
+  if (!(avgPrice > 0) || !(triggerPrice > 0)) return null;
+  return side === 'long' ? (avgPrice / triggerPrice - 1) * 100 : (1 - avgPrice / triggerPrice) * 100;
+}
+
+// Сравнение НА СЪЩИТЕ trigger цени (production calcDCALevels-ови DCA1/DCA2/
+// DCA3 нива) - production геометрично удвояване (1x/2x/4x/8x, bounce% РЕЗУЛТАТ)
+// срещу capital-recovery (addAmount РЕШЕН, bounce% ЦЕЛ) - "аргументирано
+// сравнение на резултатите" по изричната директива.
+function compareDcaCapitalStrategies({ entryPrice, side, symbol, structuralSl = null, targetBouncePct = 5 }) {
+  if (!(entryPrice > 0) || (side !== 'long' && side !== 'short')) return null;
+  const productionSteps = calcDCALevels(entryPrice, side, symbol);
+  const triggerPrices = productionSteps.slice(1).map(s => s.levelPrice);
+  const recoverySteps = buildCapitalRecoveryDcaLadder({ entryPrice, side, symbol, triggerPrices, targetBouncePct, structuralSl });
+  const rows = productionSteps.slice(1).map((prod, i) => {
+    const rec = recoverySteps ? recoverySteps[i + 1] : null;
+    return {
+      level: i + 1, triggerPrice: prod.levelPrice,
+      production: {
+        addAmount: prod.addAmount, totalUSDT: prod.totalUSDT, avgPrice: prod.avgPrice,
+        requiredBouncePct: computeDcaRequiredBouncePct(prod.avgPrice, prod.levelPrice, side),
+        capitalMultiple: prod.totalUSDT / DCA_ENTRY,
+      },
+      capitalRecovery: rec && {
+        addAmount: rec.addAmount, totalUSDT: rec.totalUSDT, avgPrice: rec.avgPrice,
+        requiredBouncePct: rec.requiredBouncePct, capitalMultiple: rec.capitalMultiple,
+        applicable: rec.applicable, reason: rec.reason,
+      },
+      capitalDeltaUsdt: rec ? rec.totalUSDT - prod.totalUSDT : null,
+    };
+  });
+  return { entryPrice, side, symbol: symbol || null, targetBouncePct, rows };
 }
 
 // ═══ TP1/TP2/TP3 + RUNNER с динамичен TRAILING STOP (2026-11-30, директива
@@ -11269,6 +11392,33 @@ export default {
         firstLevelVariants: buildDcaResearchVariants({ entryPrice, side, symbol, structuralSl, primaryTp }),
         fullLadder: annotateDcaLadderSafety(fullLadder, { structuralSl, primaryTp, side }),
       }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
+    }
+
+    // DCA CAPITAL RECOVERY - сравнение срещу production ladder-а (2026-11-30,
+    // "твоя независима теория и аргументирано сравнение"). Read-only, не
+    // пипа KV. targetBouncePct по избор (default 5%).
+    if (path === "/dca-capital-recovery" && request.method === "GET") {
+      const corsHeaders = { "Access-Control-Allow-Origin": "*" };
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      if (!expectedToken || suppliedToken !== expectedToken) {
+        return new Response(JSON.stringify({ error: "Unauthorized" }), {
+          status: 401, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      const num = (name, def = null) => { const v = url.searchParams.get(name); return v != null && v !== "" ? Number(v) : def; };
+      const entryPrice = num("entryPrice"), side = (url.searchParams.get("side") || "").toLowerCase();
+      const symbol = (url.searchParams.get("symbol") || "").toUpperCase().replace("USDT", "");
+      const structuralSl = num("structuralSl"), targetBouncePct = num("targetBouncePct", 5);
+      if (!(entryPrice > 0) || (side !== "long" && side !== "short")) {
+        return new Response(JSON.stringify({ error: "entryPrice (>0) and side (long|short) required" }), {
+          status: 400, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      const comparison = compareDcaCapitalStrategies({ entryPrice, side, symbol, structuralSl, targetBouncePct });
+      return new Response(JSON.stringify(comparison), {
+        headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders }
+      });
     }
 
     // TP ЛАДЕР/RUNNER - СРАВНЕНИЕ СРЕЩУ ЕДИНИЧНА TP (2026-11-30, директива на
