@@ -3810,7 +3810,24 @@ function buildRecentTelemetryIndexEntry(record) {
   };
 }
 
-async function appendRecentTelemetryIndex(env, record) {
+// СЕРИАЛИЗАЦИЯ (30.11, проверка по директива на собственика - "загубени
+// записи при конкурентни обновявания") - read-modify-write на ЕДИН KV ключ
+// от МНОГО символи паралелно (Promise.all в scheduled(), виж checkMarketSignals
+// и т.н.) е класическа race condition: два паралелни append-а четат СЪЩИЯ
+// стар списък, всеки добавя своя запис, последният write "печели" и трие
+// добавката на другия. Огледално на whatsAppChain по-горе (confirmed реален
+// бъг там, 2026-11-xx) - синхронно закачане към module-scope опашка ВЕДНАГА
+// при извикване, ПРЕДИ какъвто и да е await, сериализира ВСИЧКИ append-и в
+// рамките на ЕДНА scheduled() инвокация (JS е single-threaded, затова самото
+// закачане е атомарно). НЕ решава risk между ДВЕ отделни invocations (рядко,
+// само при overlap отвъд cron интервала) - приемливо за observability индекс.
+let telemetryRecentIndexChain = Promise.resolve();
+function appendRecentTelemetryIndex(env, record) {
+  const p = telemetryRecentIndexChain.then(() => appendRecentTelemetryIndexSerialized(env, record));
+  telemetryRecentIndexChain = p.catch(() => {});
+  return p;
+}
+async function appendRecentTelemetryIndexSerialized(env, record) {
   try {
     if (!env?.ALERT_STATE) return;
     const raw = await env.ALERT_STATE.get(TELEMETRY_RECENT_INDEX_KEY);
@@ -9994,8 +10011,18 @@ const MR_REWATCH_CHECK_INTERVAL_MIN = MR_CHECK_INTERVAL_LATE_MIN; // реюз н
 const MR_REWATCH_MAX_AGE_MS = 24 * 3600000; // половината от MR_POOL_MAX_AGE_MS(48ч) - по-кратък, изрично ограничен прозорец
 
 // Чиста функция - кога изход от основния пул квалифицира за rewatch.
+// Разширено 30.11 (отворен въпрос на собственика) - вече и 'invalidated'
+// изходи (SETUP/ARMED е имало, но Entry Engine state machine-ът сам го е
+// нулирал >=2 пъти без ENTRY) - "ако последващата пазарна структура
+// оправдава нова оценка". НЕ въвеждаме нов "структурна промяна" score тук -
+// same принцип както при no_chase: не гейтваме с изфабрикуван праг, просто
+// даваме на Entry Engine нов, ограничен прозорец да прецени САМ (виж
+// runMrRewatchAnalysis - същата scanSymbolSignals/processMrPoolMember пътека).
 function shouldEnterRewatch(exitedMember) {
-  return exitedMember.exitReason === 'no_chase' && !exitedMember.everHadSetup && !exitedMember.everHadEntry;
+  if (exitedMember.everHadEntry) return false; // никога, ако вече е стигнало до реален ENTRY
+  if (exitedMember.exitReason === 'no_chase') return !exitedMember.everHadSetup;
+  if (exitedMember.exitReason === 'invalidated') return !!exitedMember.everHadSetup;
+  return false;
 }
 
 // Чист "member"-shaped обект, съвместим директно с processMrPoolMember -
@@ -10370,7 +10397,15 @@ function buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelay
   // observability флаг, реюзва СЪЩИЯ validityHours праг, вече дефиниран за
   // самия сигнал - НЕ нов изфабрикуван праг.
   const mexcVenueAgeMs = mrEvent?.times?.sent != null ? now - mrEvent.times.sent * 1000 : null;
-  if (mexcVenueAgeMs != null && mexcVenueAgeMs > validityHours * 3600000) dataQuality.push('mexc_venue_data_stale');
+  const mexcVenueStale = mexcVenueAgeMs != null && mexcVenueAgeMs > validityHours * 3600000;
+  if (mexcVenueStale) dataQuality.push('mexc_venue_data_stale');
+  // ПО-СИЛНО от observability флага по-горе (30.11, изрична директива -
+  // "проверка на актуалността на MEXC цените, ПРЕДИ да бъдат използвани за
+  // изпълними входове и R:R") - executablePriceReliable=false НЕ скрива
+  // числото (пазим го за прозрачност), но явно маркира, че не бива да се
+  // трети като текущо изпълнима цена. true само когато ИМАМЕ venue данни И
+  // те не са остарели.
+  const mexcExecutablePriceReliable = mexcVenue != null && mexcVenue.contract === true && !mexcVenueStale;
 
   const slippagePctEstimate = mexcSpreadPct != null ? mexcSpreadPct / 2 : null;
   if (slippagePctEstimate == null) dataQuality.push('slippage_estimate_unavailable');
@@ -10407,7 +10442,7 @@ function buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelay
       feePctPerLeg: MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE, fundingPct: mexcFundingPct, spreadPct: mexcSpreadPct,
       slippagePctEstimate, totalCostPct, netRiskRewardRatio, netRewardPct, netRiskPct,
     },
-    mexc: { executablePrice: mexcExecutablePrice, premiumPct: mexcPremiumPct, spreadPct: mexcSpreadPct, dataAgeMs: mexcVenueAgeMs },
+    mexc: { executablePrice: mexcExecutablePrice, premiumPct: mexcPremiumPct, spreadPct: mexcSpreadPct, dataAgeMs: mexcVenueAgeMs, executablePriceReliable: mexcExecutablePriceReliable },
     liqContextUnavailable,
     dataQuality,
   };
@@ -10541,7 +10576,7 @@ async function processMrPoolMember(env, member, now) {
         `Валидност: ${experimental.validityHours}ч`,
         experimental.extension.tier ? `Разширение: ${experimental.extension.tier === 'extended' ? '⚠️ ВЕЧЕ ИЗТЕГЛЕН (' + experimental.extension.alreadyMovedAtr.toFixed(1) + 'x ATR)' : 'свеж (' + experimental.extension.alreadyMovedAtr.toFixed(1) + 'x ATR)'}` : null,
         experimental.reversalRisk.fundingAgainstPosition ? '⚠️ Финансирането подсказва пренаселена позиция (риск от squeeze)' : null,
-        experimental.mexc.executablePrice != null ? `MEXC изпълнима цена: ~$${formatPrice(experimental.mexc.executablePrice)} (премия ${experimental.mexc.premiumPct?.toFixed(2)}%)` : 'MEXC цена: няма данни',
+        experimental.mexc.executablePrice != null ? `MEXC изпълнима цена: ~$${formatPrice(experimental.mexc.executablePrice)} (премия ${experimental.mexc.premiumPct?.toFixed(2)}%)${experimental.mexc.executablePriceReliable === false ? ' ⚠️ ОСТАРЯЛА, не е текуща' : ''}` : 'MEXC цена: няма данни',
         experimental.dataQuality.length ? `🔎 ${experimental.dataQuality.join(', ')}` : null,
       ].filter(Boolean) : []),
     ].join('\n');
@@ -11855,6 +11890,8 @@ export default {
     // lastWhatsAppSendAt (обикновено число, не Promise/IO обект) остава както си
     // е, за да пази реалното темпо между тиковете.
     whatsAppChain = Promise.resolve();
+    // Огледално на whatsAppChain по-горе - виж appendRecentTelemetryIndex.
+    telemetryRecentIndexChain = Promise.resolve();
     ctx.waitUntil(Promise.all([checkDcaLevels(env), checkMarketSignals(env), checkMacroSqueeze(env), checkPriceLevels(env), updateDiscoverySnapshotState(env), runDiscoveryFullAnalysis(env), trackCoinRotation(env).then(() => maybeSendDailyRotationDigest(env)), runMrPoolAnalysis(env), runMrShadowTracking(env), checkLiqRelayHealth(env), runMrRewatchAnalysis(env)]));
   }
 };

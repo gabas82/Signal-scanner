@@ -75,8 +75,17 @@ describe('(A) shouldEnterRewatch', () => {
   it('no_chase, но вече е имало SETUP -> false (вече е бил реално разгледан)', () => {
     expect(shouldEnterRewatch(exitedMember({ everHadSetup: true }))).toBe(false);
   });
-  it('друга exitReason (invalidated/weak_streak/max_age) -> false', () => {
-    expect(shouldEnterRewatch(exitedMember({ exitReason: 'invalidated' }))).toBe(false);
+  it('invalidated + е имало SETUP (определение) -> true (30.11, разширение)', () => {
+    expect(shouldEnterRewatch(exitedMember({ exitReason: 'invalidated', everHadSetup: true }))).toBe(true);
+  });
+  it('invalidated, но everHadSetup=false (несъгласувано състояние) -> false', () => {
+    expect(shouldEnterRewatch(exitedMember({ exitReason: 'invalidated', everHadSetup: false }))).toBe(false);
+  });
+  it('everHadEntry=true -> винаги false, независимо от exitReason', () => {
+    expect(shouldEnterRewatch(exitedMember({ exitReason: 'no_chase', everHadEntry: true }))).toBe(false);
+    expect(shouldEnterRewatch(exitedMember({ exitReason: 'invalidated', everHadSetup: true, everHadEntry: true }))).toBe(false);
+  });
+  it('друга exitReason (weak_streak/max_age) -> false', () => {
     expect(shouldEnterRewatch(exitedMember({ exitReason: 'weak_streak' }))).toBe(false);
     expect(shouldEnterRewatch(exitedMember({ exitReason: 'max_age' }))).toBe(false);
   });
@@ -226,6 +235,26 @@ describe('(E) runMrPoolAnalysis - wiring на REWATCH при no_chase изход
     const childEpisode = JSON.parse(kv.m.get('mrepisode:evt-1_rewatch'));
     expect(childEpisode.rewatchOf).toBe('evt-1');
     expect(childEpisode.status).toBe('queued');
+  });
+
+  it('invalidated изход (SETUP е имало, >=2 пъти нулиран без entry) -> СЪЩО създава rewatch запис (30.11, разширение)', async () => {
+    Date.now = () => FIXED_NOW;
+    const member = {
+      id: 'evt-3', symbol: 'THEUSDT', active: true, nextCheckAt: FIXED_NOW - 1000,
+      enteredAt: FIXED_NOW - 1000, everHadSetup: true, everHadEntry: false,
+      firstAnalysisPrice: 100, firstAnalysisAtr1h: 1, lastPrice: 100,
+      weakStreak: 0, setupInvalidatedCount: 2, priority: 2, kind: 'anomaly',
+    };
+    const kv = makeKv({
+      mrpool: JSON.stringify([member]),
+      'mrepisode:evt-3': JSON.stringify(originalEpisode({ id: 'evt-3' })),
+    });
+    globalThis.fetch = router();
+    await runMrPoolAnalysis({ ALERT_STATE: kv, RELAY_URL: 'https://relay.mock', RELAY_TOKEN: 'secret' }, FIXED_NOW);
+    const original = JSON.parse(kv.m.get('mrepisode:evt-3'));
+    expect(original.exitReason).toBe('invalidated');
+    expect(original.rewatchChildId).toBe('evt-3_rewatch');
+    expect(kv.m.has('mrrewatch')).toBe(true);
   });
 
   it('weak_streak изход (НЕ no_chase) -> НЕ създава rewatch запис', async () => {

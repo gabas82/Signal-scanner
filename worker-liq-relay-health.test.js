@@ -320,6 +320,26 @@ describe('appendRecentTelemetryIndex', () => {
     const badKv = { get: async () => { throw new Error('kv down'); }, put: async () => {} };
     await expect(appendRecentTelemetryIndex({ ALERT_STATE: badKv }, { symbol: 'X', at: 1 })).resolves.toBeUndefined();
   });
+
+  it('30.11 проверка по директива на собственика - КОНКУРЕНТНИ извиквания (Promise.all стил, без await между тях) НЕ губят записи', async () => {
+    // Бавен KV mock - get()/put() с изкуствено забавяне, за да отвори реален
+    // race прозорец между read-modify-write на различни символи (имитира
+    // реалния сценарий: много символи пишат телеметрия в СЪЩИЯ тик).
+    let store = null;
+    const slowKv = {
+      get: async (k) => { await new Promise(r => setTimeout(r, 5)); return store; },
+      put: async (k, v) => { await new Promise(r => setTimeout(r, 5)); store = v; },
+    };
+    const env = { ALERT_STATE: slowKv };
+    const N = 10;
+    const calls = Array.from({ length: N }, (_, i) =>
+      appendRecentTelemetryIndex(env, { symbol: `SYM${i}`, direction: 'long', decision: 'confirmed', setupMode: 'mean_reversion', at: i }));
+    await Promise.all(calls); // НЕ await-ваме едно по едно - точно сценарият, който чупи read-modify-write без сериализация
+    const list = JSON.parse(store);
+    expect(list).toHaveLength(N); // нито един изгубен запис
+    const symbols = new Set(list.map(e => e.symbol));
+    expect(symbols.size).toBe(N); // всичките N са различни и присъстват
+  });
 });
 
 describe('/telemetry-recent ендпойнт - бърз path без пълно KV сканиране', () => {
