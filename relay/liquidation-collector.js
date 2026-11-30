@@ -173,6 +173,13 @@ class LiquidationCollector {
     this.evictedBefore = new Map(); // symbol -> newest evicted time (coverage)
     this.dedupe = new Map();   // key -> expiresAt
     this.lastSecond = new Map(); // symbol -> last event second (saturation indicator)
+    // symbol -> timestamp it was added to `symbols` AFTER construction (viz.
+    // addWatchSymbol() below). Absent for symbols present from construction -
+    // their coverage start is the collector's own firstOpenAt, as before.
+    // Needed so coverage() honestly flags the window before a dynamically
+    // added symbol started being retained, instead of silently claiming
+    // complete coverage for it.
+    this.symbolWatchedSince = new Map();
 
     this.stats = {
       startedAt: null, firstOpenAt: null,
@@ -208,6 +215,23 @@ class LiquidationCollector {
     this.ws = null; this.pendingWs = null;
     this.conn.state = 'stopped';
     this._openGap('stopped', this.now());
+  }
+
+  // Dynamic watch-list growth (2026-11-30, собственикът поиска LIQ покритие
+  // за значими MR кандидати извън фиксираните 35 символа) - ЗЕРО нов мрежов
+  // трафик: `!forceOrder@arr` вече доставя ВСИЧКИ USDⓈ-M символи, DEFAULT_
+  // SYMBOLS/this.symbols е само ФИЛТЪР за кое да се задържи в паметта (виж
+  // _onMessage по-долу, filteredSymbol). Добавянето е просто разширяване на
+  // тоя филтър - никакъв допълнителен REST/WS разход. symbolWatchedSince
+  // пази кога точно - за честен coverage() за прозореца преди добавянето
+  // (виж по-долу), не защото събитията преди туй се губят мистериозно.
+  // Връща false ако символът вече се наблюдава (без ефект) или е невалиден.
+  addWatchSymbol(symbol) {
+    const sym = String(symbol || '').trim().toUpperCase();
+    if (!sym || this.symbols.has(sym)) return false;
+    this.symbols.add(sym);
+    this.symbolWatchedSince.set(sym, this.now());
+    return true;
   }
 
   _createSocket() {
@@ -445,6 +469,8 @@ class LiquidationCollector {
     const reasons = [];
     if (!this.stats.firstOpenAt) reasons.push('never_connected');
     else if (since < this.stats.firstOpenAt) reasons.push('before_collector_start');
+    const watchedSince = this.symbolWatchedSince.get(symbol);
+    if (watchedSince != null && since < watchedSince) reasons.push('before_symbol_watched');
     if (since < t - this.opts.retentionMs) reasons.push('beyond_retention');
     const ev = this.evictedBefore.get(symbol);
     if (ev != null && since <= ev) reasons.push('evicted_by_cap');
