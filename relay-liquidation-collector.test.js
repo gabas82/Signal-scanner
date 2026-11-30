@@ -187,6 +187,72 @@ describe('нормална работа', () => {
   });
 });
 
+// ---- addWatchSymbol (2026-11-30, динамично LIQ покритие извън фиксираните
+// 35 символа, по директива на собственика) ----------------------------------
+describe('addWatchSymbol - динамично разширяване на watch-листа', () => {
+  it('нов символ -> добавя се, идемпотентно при повторно добавяне, upper-case нормализация', () => {
+    const { c } = setup();
+    expect(c.symbols.has('NEWCOINUSDT')).toBe(false);
+    expect(c.addWatchSymbol('newcoinusdt')).toBe(true);
+    expect(c.symbols.has('NEWCOINUSDT')).toBe(true);
+    expect(c.addWatchSymbol('NEWCOINUSDT')).toBe(false); // вече наблюдаван - без ефект
+    expect(c.addWatchSymbol('')).toBe(false);
+    expect(c.addWatchSymbol(null)).toBe(false);
+  });
+
+  it('символ, вече в DEFAULT_SYMBOLS -> addWatchSymbol връща false (вече наблюдаван от конструкцията)', () => {
+    const { c } = setup();
+    expect(c.addWatchSymbol('BTCUSDT')).toBe(false);
+  });
+
+  it('НУЛЕВ нов мрежов трафик - добавянето само разширява this.symbols филтъра, не отваря нова връзка/заявка', () => {
+    const { c, instances } = setup();
+    c.start(); instances[0].open();
+    expect(instances).toHaveLength(1);
+    c.addWatchSymbol('NEWCOINUSDT');
+    expect(instances).toHaveLength(1); // все същата единствена WebSocket връзка
+    c.stop();
+  });
+
+  it('coverage() честно флагира "before_symbol_watched" за прозореца ПРЕДИ динамичното добавяне', () => {
+    const { c, clock, instances } = setup();
+    c.start(); instances[0].open();
+    const beforeAdd = clock.now();
+    clock.advance(5000);
+    c.addWatchSymbol('NEWCOINUSDT');
+    const watchedAt = clock.now();
+    clock.advance(5000);
+    instances[0].send(fo({ s: 'NEWCOINUSDT', T: clock.now() }));
+    // заявка за прозорец ПРЕДИ добавянето - честно "непълно", не мълчаливо "complete"
+    const qBefore = c.query('NEWCOINUSDT', beforeAdd);
+    expect(qBefore.coverage.complete).toBe(false);
+    expect(qBefore.coverage.reasons).toContain('before_symbol_watched');
+    // заявка за прозорец СЛЕД добавянето - пълно покритие (нормален случай)
+    const qAfter = c.query('NEWCOINUSDT', watchedAt);
+    expect(qAfter.coverage.reasons).not.toContain('before_symbol_watched');
+    c.stop();
+  });
+
+  it('символ от DEFAULT_SYMBOLS - coverage() НЕ флагира before_symbol_watched (непроменено поведение)', () => {
+    const { c, clock, instances } = setup();
+    c.start(); instances[0].open();
+    const q = c.query('BTCUSDT', clock.now());
+    expect(q.coverage.reasons).not.toContain('before_symbol_watched');
+    c.stop();
+  });
+
+  it('динамично добавен символ реално приема и задържа събития, еднакво с DEFAULT_SYMBOLS', () => {
+    const { c, clock, instances } = setup();
+    c.start(); instances[0].open();
+    c.addWatchSymbol('NEWCOINUSDT');
+    const t = clock.now();
+    instances[0].send(fo({ s: 'NEWCOINUSDT', T: t }));
+    const q = c.query('NEWCOINUSDT', t - 1000);
+    expect(q.events).toHaveLength(1);
+    c.stop();
+  });
+});
+
 // ---- duplicates ------------------------------------------------------------
 describe('дублирани събития', () => {
   it('едно и също събитие два пъти -> записано веднъж, броено като duplicate', () => {

@@ -219,6 +219,33 @@ describe('relay/server.js процес - изолация на колектор�
     } finally { await relay.stop(); }
   });
 
+  it('/watch-symbol (30.11, динамично LIQ покритие извън фиксираните 35) - auth, добавя нов символ, идемпотентно, 503 при изключен колектор', { skip: !HAS_WS, timeout: 20000 }, async () => {
+    const fb = await startFakeBinance();
+    const relay = await startRelay({ LIQ_COLLECTOR_ENABLED: '1', LIQ_WS_URL: fb.url });
+    try {
+      await waitFor(async () => (await relay.get('/liquidations/stats?token=tkn')).body.connection?.state === 'open');
+      expect((await relay.get('/watch-symbol?symbol=NEWCOINUSDT')).status).toBe(401); // без token
+      expect((await relay.get('/liquidations?symbol=NEWCOINUSDT&token=tkn')).status).toBe(400); // още не е наблюдаван
+      const r1 = await relay.get('/watch-symbol?symbol=newcoinusdt&token=tkn'); // малки букви -> upper
+      expect(r1.status).toBe(200);
+      expect(r1.body).toEqual({ symbol: 'NEWCOINUSDT', added: true, alreadyWatched: false });
+      expect((await relay.get('/liquidations?symbol=NEWCOINUSDT&token=tkn')).status).toBe(200); // вече наблюдаван
+      const r2 = await relay.get('/watch-symbol?symbol=NEWCOINUSDT&token=tkn'); // повторно - идемпотентно
+      expect(r2.body).toEqual({ symbol: 'NEWCOINUSDT', added: false, alreadyWatched: true });
+      expect((await relay.get('/watch-symbol?token=tkn')).status).toBe(400); // без symbol
+      fb.conns[0].send(fo({ s: 'NEWCOINUSDT', S: 'SELL', ap: '1', z: '100', T: Date.now() }));
+      const q = await waitFor(async () => { const r = await relay.get(`/liquidations?symbol=NEWCOINUSDT&since=${Date.now() - 60000}&token=tkn`); return r.body.count === 1 && r; });
+      expect(q.body.events).toHaveLength(1); // реално получава/задържа събития за новия символ
+    } finally { await relay.stop(); }
+  });
+
+  it('/watch-symbol при изключен колектор -> 503', async () => {
+    const relay = await startRelay({});
+    try {
+      expect((await relay.get('/watch-symbol?symbol=XUSDT&token=tkn')).status).toBe(503);
+    } finally { await relay.stop(); }
+  });
+
   it('включен: събира от фалшив Binance; Binance пада -> /health остава 200, relay-ят работи', { skip: !HAS_WS, timeout: 20000 }, async () => {
     const fb = await startFakeBinance();
     const relay = await startRelay({ LIQ_COLLECTOR_ENABLED: '1', LIQ_WS_URL: fb.url });

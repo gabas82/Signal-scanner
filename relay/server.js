@@ -234,6 +234,22 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  // Динамично LIQ покритие за значими MR кандидати извън фиксирания 35-
+  // символен watchlist (2026-11-30, собственикът поиска - "без необосновано
+  // увеличение на API разходите"). ЗЕРО нов мрежов разход - !forceOrder@arr
+  // вече носи ВСИЧКИ символи, addWatchSymbol само разширява кой филтър се
+  // задържа в паметта (виж liquidation-collector.js). Същата RELAY_TOKEN защита.
+  if (url.pathname === '/watch-symbol') {
+    if (!requireToken(url, res)) return;
+    const send = (status, obj) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); };
+    if (!liq.collector) { send(503, { enabled: false, reason: liq.disabledReason }); return; }
+    const symbol = (url.searchParams.get('symbol') || '').trim().toUpperCase();
+    if (!symbol) { send(400, { error: 'symbol is required' }); return; }
+    const added = liq.collector.addWatchSymbol(symbol);
+    send(200, { symbol, added, alreadyWatched: !added && liq.collector.symbols.has(symbol) });
+    return;
+  }
+
   res.writeHead(404, { 'Content-Type': 'application/json' });
   res.end(JSON.stringify({ error: 'Not found' }));
 });

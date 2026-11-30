@@ -21,6 +21,7 @@ import {
   MR_POOL_CAPACITY, MR_POOL_MAX_AGE_MS, MR_EARLY_PHASE_MS, MR_NO_CHASE_ATR_MULT,
   MR_WEAK_STREAK_LIMIT, MR_CHECK_INTERVAL_EARLY_MIN, MR_CHECK_INTERVAL_LATE_MIN,
   extractMrSetupArmed, buildMrExperimentalSignal, sendTelegram,
+  isSignificantMrCandidateForLiqWatch, registerLiqWatchSymbol,
 } from './worker/worker.js';
 import worker from './worker/worker.js';
 import fs from 'fs';
@@ -923,5 +924,81 @@ describe('(E) GET /mr-episodes връща summary полето', () => {
     const body = await res.json();
     expect(body.summary).toBeDefined();
     expect(body.summary.total).toBe(1);
+  });
+});
+
+// ---- (H) ДИНАМИЧНО LIQ ПОКРИТИЕ извън фиксираните 35 символа (30.11) -------
+describe('isSignificantMrCandidateForLiqWatch', () => {
+  it('priority 1 (coincidence) / 2 (significant) -> true', () => {
+    expect(isSignificantMrCandidateForLiqWatch({ priority: 1 })).toBe(true);
+    expect(isSignificantMrCandidateForLiqWatch({ priority: 2 })).toBe(true);
+  });
+  it('priority 3 (anomaly) / 4 (precursor) -> false', () => {
+    expect(isSignificantMrCandidateForLiqWatch({ priority: 3 })).toBe(false);
+    expect(isSignificantMrCandidateForLiqWatch({ priority: 4 })).toBe(false);
+  });
+  it('липсващ priority / null candidate -> false, не хвърля', () => {
+    expect(isSignificantMrCandidateForLiqWatch({})).toBe(false);
+    expect(isSignificantMrCandidateForLiqWatch(null)).toBe(false);
+  });
+});
+
+describe('registerLiqWatchSymbol', () => {
+  it('извиква relay /watch-symbol с правилния URL (символ + token), никога не хвърля при успех', async () => {
+    const calls = [];
+    globalThis.fetch = async (url) => { calls.push(String(url)); return new Response(JSON.stringify({ symbol: 'NEWCOINUSDT', added: true }), { status: 200 }); };
+    await registerLiqWatchSymbol({ RELAY_URL: 'https://relay.mock', RELAY_TOKEN: 'secret' }, 'NEWCOINUSDT');
+    expect(calls).toHaveLength(1);
+    const u = new URL(calls[0]);
+    expect(u.pathname).toBe('/watch-symbol');
+    expect(u.searchParams.get('symbol')).toBe('NEWCOINUSDT');
+    expect(u.searchParams.get('token')).toBe('secret');
+  });
+  it('без RELAY_URL/RELAY_TOKEN -> no-op, не хвърля', async () => {
+    const calls = [];
+    globalThis.fetch = async (url) => { calls.push(String(url)); return new Response('{}', { status: 200 }); };
+    await registerLiqWatchSymbol({}, 'X');
+    expect(calls).toHaveLength(0);
+  });
+  it('мрежова грешка/timeout -> поглъща, никога не хвърля навън (best-effort)', async () => {
+    globalThis.fetch = async () => { throw new Error('network down'); };
+    await expect(registerLiqWatchSymbol({ RELAY_URL: 'https://relay.mock', RELAY_TOKEN: 'secret' }, 'X')).resolves.toBeUndefined();
+  });
+});
+
+describe('admitMrCandidatesAndAnalyze - регистрира LIQ покритие за значимите кандидати (30.11)', () => {
+  const FIXED_NOW = 1800000000000;
+  const IV = { '5m': 300000, '15m': 900000, '1h': 3600000, '4h': 14400000, '1d': 86400000 };
+  function klines(interval, limit) {
+    const step = IV[interval] || 60000;
+    const out = [];
+    for (let i = limit - 1; i >= 0; i--) {
+      const t = FIXED_NOW - (i + 1) * step;
+      const base = 100 + Math.sin((limit - i) / 7) * 2;
+      out.push([t, String(base), String(base * 1.004), String(base * 0.996), String(base * 1.001), '1234.5', t + step - 1, '123450000', 1000, '600', '60000000', '0']);
+    }
+    return out;
+  }
+  it('priority 1/2 кандидат -> /watch-symbol извикан; priority 4 кандидат -> НЕ извикан', async () => {
+    Date.now = () => FIXED_NOW;
+    const watchCalls = [];
+    globalThis.fetch = async (url) => {
+      const s = String(url);
+      if (s.includes('/watch-symbol')) { watchCalls.push(s); return new Response('{}', { status: 200 }); }
+      if (s.includes('/klines')) {
+        const u = new URL(s);
+        return new Response(JSON.stringify(klines(u.searchParams.get('interval'), Number(u.searchParams.get('limit')))), { status: 200 });
+      }
+      return new Response(JSON.stringify({ code: -1 }), { status: 503 });
+    };
+    const kv = makeKv({});
+    const env = { ALERT_STATE: kv, RELAY_URL: 'https://relay.mock', RELAY_TOKEN: 'secret' };
+    const candidates = [
+      { id: 'sig-1', symbol: 'SIGUSDT', priority: 1, kind: 'anomaly', enteredAt: FIXED_NOW, active: false, lastScore: null, lastPrice: null, weakStreak: 0, everHadSetup: false, everHadEntry: false, setupInvalidatedCount: 0, firstAnalysisPrice: null, firstAnalysisAtr1h: null, lastCheckedAt: null, nextCheckAt: FIXED_NOW },
+      { id: 'low-1', symbol: 'LOWUSDT', priority: 4, kind: 'early', enteredAt: FIXED_NOW, active: false, lastScore: null, lastPrice: null, weakStreak: 0, everHadSetup: false, everHadEntry: false, setupInvalidatedCount: 0, firstAnalysisPrice: null, firstAnalysisAtr1h: null, lastCheckedAt: null, nextCheckAt: FIXED_NOW },
+    ];
+    await admitMrCandidatesAndAnalyze(env, candidates, FIXED_NOW);
+    expect(watchCalls).toHaveLength(1);
+    expect(watchCalls[0]).toContain('symbol=SIGUSDT');
   });
 });

@@ -9728,6 +9728,7 @@ export {
   isLiqContextUnavailable, KNOWN_LIQ_OUTAGE_WINDOWS, classifyLiqRelayHealthTick,
   checkLiqRelayHealth, LIQ_RELAY_HEALTH_KV_KEY, LIQ_RELAY_DOWN_FRACTION_THRESHOLD,
   LIQ_RELAY_DOWN_STREAK_THRESHOLD, loadLiqRelayLiveState,
+  isSignificantMrCandidateForLiqWatch, registerLiqWatchSymbol,
   // TELEMETRY RECENT INDEX - изложени само за unit тестове.
   TELEMETRY_RECENT_INDEX_KEY, TELEMETRY_RECENT_INDEX_MAX,
   buildRecentTelemetryIndexEntry, appendRecentTelemetryIndex,
@@ -10665,9 +10666,33 @@ async function runMrPoolAnalysis(env, now = Date.now()) {
 // webhook handler, НЕ чака следващия CORE tick (виж спецификацията т.2.2
 // "незабавен анализ"). Самият ПЪРВИ анализ на новоприетите (за да видим
 // first_analysis колкото се може по-рано) се пуска веднага след add-а.
+// ДИНАМИЧНО LIQ ПОКРИТИЕ извън фиксираните 35 символа (2026-11-30, собственикът
+// поиска - "за най-значимите MR кандидати, без необосновано увеличение на API
+// разходите"). ЗЕРО нов мрежов разход - !forceOrder@arr вече носи ВСИЧКИ
+// символи, relay-ят само разширява кой филтър да задържи (виж addWatchSymbol в
+// relay/liquidation-collector.js). "Най-значими" реюзва СЪЩОТО priority
+// кодиране, което MR вече праща (1=coincidence, 2=significant - виж
+// LEVEL_PRIORITY в handoff.py) - НЕ нов изфабрикуван праг. Еднократен
+// best-effort POST при ПЪРВОТО приемане на кандидата - никога retry/poll,
+// никога не блокира pool admission-а (виж wiring-а по-долу - паралелно,
+// изхвърлени грешки).
+function isSignificantMrCandidateForLiqWatch(candidate) {
+  return candidate?.priority != null && candidate.priority <= 2;
+}
+async function registerLiqWatchSymbol(env, symbol) {
+  try {
+    if (!env?.RELAY_URL || !env?.RELAY_TOKEN) return;
+    await fetchWithTimeout(`${env.RELAY_URL}/watch-symbol?symbol=${encodeURIComponent(symbol)}&token=${encodeURIComponent(env.RELAY_TOKEN)}`);
+  } catch (e) {
+    // best-effort - никога не хвърля навън, никога не блокира MR admission-а.
+  }
+}
+
 async function admitMrCandidatesAndAnalyze(env, candidates, now = Date.now()) {
   if (!env.ALERT_STATE || !candidates.length) return;
   try {
+    const toWatch = candidates.filter(isSignificantMrCandidateForLiqWatch);
+    if (toWatch.length) await Promise.all(toWatch.map(c => registerLiqWatchSymbol(env, c.symbol)));
     const pool = await loadMrPool(env);
     const lockedSymbols = new Set();
     for (const member of pool) {
