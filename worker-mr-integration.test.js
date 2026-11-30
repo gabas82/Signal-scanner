@@ -828,6 +828,32 @@ describe('(G) buildMrExperimentalSignal - Ф3 (SL/TP/invalidation/R:R/validity/c
     expect(sig.dataQuality).not.toContain('mexc_venue_data_stale');
   });
 
+  it("30.11 разширение - mexc.executablePriceReliable=false при остарели данни (НЕ крие числото, само маркира ненадеждно)", () => {
+    const matureEntry = { direction: 'long', mode: 'trend_continuation', triggerClose: 100, structRef: 95 };
+    const result = { price: 100, atr1h: 2, support: 95, resistance: null, vpVal: 90, vpVah: null, targetDirection: 'long', targetPrice: 110, liqGravityDirection: null, liqGravityClusterPrice: null, targetMagnets: [] };
+    const sentAtSec = Math.floor((NOW - 3.8 * 3600000) / 1000);
+    const mrEvent = { times: { sent: sentAtSec }, venues: { mexc: { contract: true, premium: 0.1, spread: 0.001, funding: 0 } } };
+    const sig = buildMrExperimentalSignal({ matureEntry, result, mrEvent, now: NOW });
+    expect(sig.mexc.executablePriceReliable).toBe(false);
+    expect(sig.mexc.executablePrice).not.toBe(null); // числото си стои, само флагирано
+  });
+
+  it('executablePriceReliable=true когато venue данните са свежи', () => {
+    const matureEntry = { direction: 'long', mode: 'trend_continuation', triggerClose: 100, structRef: 95 };
+    const result = { price: 100, atr1h: 2, support: 95, resistance: null, vpVal: 90, vpVah: null, targetDirection: 'long', targetPrice: 110, liqGravityDirection: null, liqGravityClusterPrice: null, targetMagnets: [] };
+    const sentAtSec = Math.floor((NOW - 10 * 60000) / 1000);
+    const mrEvent = { times: { sent: sentAtSec }, venues: { mexc: { contract: true, premium: 0.1, spread: 0.001, funding: 0 } } };
+    const sig = buildMrExperimentalSignal({ matureEntry, result, mrEvent, now: NOW });
+    expect(sig.mexc.executablePriceReliable).toBe(true);
+  });
+
+  it('без venue данни изобщо -> executablePriceReliable=false (не може да е "надеждно" без данни)', () => {
+    const matureEntry = { direction: 'long', mode: 'trend_continuation', triggerClose: 100, structRef: 95 };
+    const result = { price: 100, atr1h: 2, support: 95, resistance: null, vpVal: 90, vpVah: null, targetDirection: 'long', targetPrice: 110, liqGravityDirection: null, liqGravityClusterPrice: null, targetMagnets: [] };
+    const sig = buildMrExperimentalSignal({ matureEntry, result, mrEvent: null, now: NOW });
+    expect(sig.mexc.executablePriceReliable).toBe(false);
+  });
+
   it('свеж вход (малко изминато разстояние спрямо ATR) -> extension.tier="fresh"', () => {
     const matureEntry = { direction: 'long', mode: 'mean_reversion', triggerClose: 100, structRef: null };
     const result = { price: 100, atr1h: 5, support: 98, resistance: null, vpVal: null, vpVah: null, targetDirection: null, targetPrice: null, liqGravityDirection: null, liqGravityClusterPrice: null, targetMagnets: [] };
