@@ -799,6 +799,35 @@ describe('(G) buildMrExperimentalSignal - Ф3 (SL/TP/invalidation/R:R/validity/c
     expect(sig.costs.spreadPct).toBeCloseTo(0.3, 6); // 0.003 fraction -> 0.3%
   });
 
+  it('AKE находка (30.11) - mexc.premium взет 3.8ч преди реалния ENTRY -> mexc_venue_data_stale (validityHours за trend_continuation=2ч)', () => {
+    const matureEntry = { direction: 'long', mode: 'trend_continuation', triggerClose: 0.000882, structRef: 0.000881 };
+    const result = { price: 0.000885, atr1h: 0.00001, support: 0.000786, resistance: null, vpVal: 0.000868, vpVah: null, targetDirection: 'long', targetPrice: 0.00104047, liqGravityDirection: null, liqGravityClusterPrice: null, targetMagnets: [] };
+    const sentAtSec = Math.floor((NOW - 3.8 * 3600000) / 1000); // mrEvent.times.sent, секунди
+    const mrEvent = { times: { sent: sentAtSec }, venues: { mexc: { contract: true, premium: 0, spread: 0.00122, funding: 0.005 } } };
+    const sig = buildMrExperimentalSignal({ matureEntry, result, mrEvent, now: NOW });
+    expect(sig.dataQuality).toContain('mexc_venue_data_stale');
+    expect(sig.mexc.dataAgeMs).toBeCloseTo(3.8 * 3600000, -3);
+  });
+
+  it('mexc данни взети ПРЕДИ изтичане на validityHours -> НЯМА mexc_venue_data_stale', () => {
+    const matureEntry = { direction: 'long', mode: 'trend_continuation', triggerClose: 100, structRef: 95 };
+    const result = { price: 100, atr1h: 2, support: 95, resistance: null, vpVal: 90, vpVah: null, targetDirection: 'long', targetPrice: 110, liqGravityDirection: null, liqGravityClusterPrice: null, targetMagnets: [] };
+    const sentAtSec = Math.floor((NOW - 30 * 60000) / 1000); // 30мин преди now, под 2ч validityHours
+    const mrEvent = { times: { sent: sentAtSec }, venues: { mexc: { contract: true, premium: 0.1, spread: 0.001, funding: 0 } } };
+    const sig = buildMrExperimentalSignal({ matureEntry, result, mrEvent, now: NOW });
+    expect(sig.dataQuality).not.toContain('mexc_venue_data_stale');
+    expect(sig.mexc.dataAgeMs).toBeCloseTo(30 * 60000, -2);
+  });
+
+  it('без mrEvent.times.sent -> dataAgeMs null, никога не флагира mexc_venue_data_stale (само no_mexc_venue_data при липса на venue)', () => {
+    const matureEntry = { direction: 'short', mode: 'trend_continuation', triggerClose: 0.0998, structRef: 0.1055 };
+    const result = { price: 0.0998, atr1h: 0.003, support: 0.098, resistance: 0.153, vpVal: null, vpVah: null, targetDirection: null, targetPrice: null, liqGravityDirection: null, liqGravityClusterPrice: null, targetMagnets: [] };
+    const mrEvent = { venues: { mexc: { contract: true, premium: 0.9, spread: 0.003, funding: -0.05 } } };
+    const sig = buildMrExperimentalSignal({ matureEntry, result, mrEvent, now: NOW });
+    expect(sig.mexc.dataAgeMs).toBe(null);
+    expect(sig.dataQuality).not.toContain('mexc_venue_data_stale');
+  });
+
   it('свеж вход (малко изминато разстояние спрямо ATR) -> extension.tier="fresh"', () => {
     const matureEntry = { direction: 'long', mode: 'mean_reversion', triggerClose: 100, structRef: null };
     const result = { price: 100, atr1h: 5, support: 98, resistance: null, vpVal: null, vpVah: null, targetDirection: null, targetPrice: null, liqGravityDirection: null, liqGravityClusterPrice: null, targetMagnets: [] };
@@ -819,6 +848,12 @@ describe('(G) buildMrExperimentalSignal - Ф3 (SL/TP/invalidation/R:R/validity/c
     const block = workerSrc.slice(idx, idx + 9000);
     expect(block).toContain('buildMrExperimentalSignal(');
     expect(block).toContain('episode.experimental = experimental;');
+  });
+
+  it('AKE находка (30.11) - episode.ss.entry.price е СЪЩАТА цена като experimental.entryPriceBinance (matureEntry.triggerClose), не отделен result.price (структурна проверка)', () => {
+    const idx = workerSrc.indexOf('async function processMrPoolMember(');
+    const block = workerSrc.slice(idx, idx + 9000);
+    expect(block).toContain('episode.ss.entry = { at: now, price: matureEntry.triggerClose ?? result.price,');
   });
 });
 
