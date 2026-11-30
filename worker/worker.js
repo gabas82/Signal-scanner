@@ -2671,6 +2671,10 @@ function buildTelemetryRecord({
     // (виж доклада "Binance Liquidation Integration - Етап 2") - не участва
     // в decision/score логиката по-горе.
     liqConfirm: liqConfirm ?? null,
+    // LIQ_CONTEXT_UNAVAILABLE (виж isLiqContextUnavailable по-горе) - true
+    // само когато ЦЕЛИЯТ запис пада в потвърден relay-outage прозорец.
+    // Observability-only, за статистическо разделяне - НЕ влияе на decision.
+    liqContextUnavailable: isLiqContextUnavailable(Date.now()),
     // BINANCE LIQUIDATION LIVE - ЕТАП 3 (виж calcLiqVeto/calcEntryTrigger
     // по-горе) - 'flow' | 'liq' | 'both' | null, само когато decision='veto'.
     // Разграничава кой veto източник реално е спрял входа - за бъдещ анализ
@@ -5325,6 +5329,24 @@ async function processCmeGapWebhook(env, rawText) {
 // (4) Пише САМО в собствен KV prefix `liqdiag:` (отделен от `sigstate:` и
 //     `telemetry:`), чете се единствено от /liq-diagnostics ендпойнта.
 // (5) API ключът НИКОГА не се записва/връща - пазим само code/msg/count/coin.
+// LIQ_CONTEXT_UNAVAILABLE (2026-11-30, директива на собственика след RELAY_TOKEN
+// 401 инцидента) - append-only регистър на ПОТВЪРДЕНИ продължителни прозорци,
+// в които relay-ят е бил недостъпен/с непълно покритие. САМО за маркиране при
+// статистически анализ ("пазим всички сигнали, не ги трием/смесваме със
+// статистиката при пълен контекст") - НИКОГА не пипа ENTRY/VETO/SETUP/ARMED
+// логиката. Добавяме нов запис при всеки бъдещ потвърден инцидент; старите
+// никога не се трият/презаписват.
+const KNOWN_LIQ_OUTAGE_WINDOWS = [
+  // RELAY_TOKEN mismatch след env var ротация - виж "LIQ relay 401" инцидента,
+  // открит в 12ч доклада от собственика. Край = първият потвърден
+  // coverageComplete:true след фикса (деплой на версия f2a33935).
+  { startMs: Date.parse('2026-11-29T22:45:00Z'), endMs: Date.parse('2026-11-30T07:36:00Z'), reason: 'relay_token_mismatch_401' },
+];
+function isLiqContextUnavailable(timestampMs) {
+  if (timestampMs == null || !Number.isFinite(timestampMs)) return false;
+  return KNOWN_LIQ_OUTAGE_WINDOWS.some(w => timestampMs >= w.startMs && timestampMs <= w.endMs);
+}
+
 const LIQ_DIAG_KV_PREFIX = 'liqdiag:';
 const LIQ_DIAG_LOOKBACK_MS = 20 * 60000; // 15-мин CASCADE прозорец + запас за cron jitter
 const LIQ_DIAG_MAX_EVENTS = 200;
@@ -5735,6 +5757,61 @@ async function runLiqDiagProbe(env, symbol, { coinOverride = null, fetchImpl = n
   else if (legacy.status === 'ok') verdict = 'legacy_pair_returns_data';
   else if (legacy.status === 'empty' && coin.status === 'empty') verdict = 'both_empty_quiet_market_or_other';
   return { symbol, verdict, legacy: strip(legacy), coin: strip(coin) };
+}
+
+// ═══ LIQ_RELAY_DOWN / LIQ_RELAY_RECOVERED - автоматично предупреждение
+// (2026-11-30, директива на собственика след RELAY_TOKEN 401 инцидента -
+// "трябва ни известие, не ръчно откриване 8ч+ по-късно") ═══════════════════
+// НАРОЧНО ИЗВЪН shadow-диагностичния модул по-горе (виж guard теста "shadow
+// модулът... не праща известия") - тази функция Е нов, самостоятелен alerting
+// слой, не част от observability-only контракта на shadow диагностиката.
+// Чиста функция: класифицира ЕДИН scheduled() тик като "down" (>=80% от
+// WATCHLIST символите в http_error/timeout/network - не разчита на нито една
+// нова fetch заявка, само вече записаното в liqdiag: KV от обичайния scan).
+const LIQ_RELAY_DOWN_FRACTION_THRESHOLD = 0.8;
+function classifyLiqRelayHealthTick(entries) {
+  const withLast = entries.filter(e => e?.diag?.last);
+  const total = withLast.length;
+  const badStatuses = new Set(['http_error', 'timeout', 'network']);
+  const badSymbols = withLast.filter(e => badStatuses.has(e.diag.last.status)).map(e => e.symbol);
+  const bad = badSymbols.length;
+  return { down: total > 0 && (bad / total) >= LIQ_RELAY_DOWN_FRACTION_THRESHOLD, total, bad, badSymbols };
+}
+
+// Streak-базирано (не единичен лош тик) - 3 последователни "down" тика
+// (~15мин при 5-мин cron) преди да пратим LIQ_RELAY_DOWN, за да не вдигаме
+// фалшива тревога от еднократен blip. Известява ЕДНЪЖ при down, ЕДНЪЖ при
+// възстановяване (не на всеки следващ тик) - състоянието живее в ALERT_STATE.
+const LIQ_RELAY_DOWN_STREAK_THRESHOLD = 3;
+const LIQ_RELAY_HEALTH_KV_KEY = 'liqRelayHealth:v1';
+async function checkLiqRelayHealth(env) {
+  try {
+    if (!isLiqDiagEnabled(env) || !env?.ALERT_STATE) return;
+    const symbols = WATCHLIST.map(w => w.symbol);
+    const entries = await Promise.all(symbols.map(async symbol => ({ symbol, diag: await loadLiqDiagState(env, symbol) })));
+    const tick = classifyLiqRelayHealthTick(entries);
+    const raw = await env.ALERT_STATE.get(LIQ_RELAY_HEALTH_KV_KEY);
+    const state = raw ? JSON.parse(raw) : { streak: 0, alerted: false, downSince: null };
+    if (tick.down) {
+      state.streak = (state.streak || 0) + 1;
+      if (!state.downSince) state.downSince = Date.now();
+      if (state.streak >= LIQ_RELAY_DOWN_STREAK_THRESHOLD && !state.alerted) {
+        await sendWhatsApp(env, `🚨 LIQ_RELAY_DOWN: ${tick.bad}/${tick.total} символа без валиден отговор от relay-я от ${new Date(state.downSince).toISOString()}. VETO/CONFIRM/SOFTENED работят с no_data fallback (без фалшиво потвърждение), но без реален LIQ контекст.`);
+        state.alerted = true;
+      }
+    } else {
+      if (state.alerted) {
+        const downSince = state.downSince;
+        await sendWhatsApp(env, `✅ LIQ_RELAY_RECOVERED: relay-ят отговаря нормално отново (${tick.total - tick.bad}/${tick.total} символа). Прекъсване: ${downSince ? new Date(downSince).toISOString() : '?'} → ${new Date().toISOString()}.`);
+      }
+      state.streak = 0;
+      state.alerted = false;
+      state.downSince = null;
+    }
+    await env.ALERT_STATE.put(LIQ_RELAY_HEALTH_KV_KEY, JSON.stringify(state));
+  } catch (e) {
+    // diagnostics-only - никога не хвърля навън (огледално на runLiqShadowDiagnostics).
+  }
 }
 
 // ============================================================================
@@ -9555,6 +9632,11 @@ export {
   buildLiqDiagUrl, fetchLiquidationOrdersDiag, detectLiqDiagTruncation, applyLiqShadowStep,
   runLiqShadowDiagnostics, buildLiqDiagSummary, runLiqDiagProbe, WATCHLIST,
   fetchLiquidationOrdersRelayDiag, getLiqDiagSource, fetchLiquidationOrdersShadow,
+  loadLiqDiagState, saveLiqDiagState,
+  // LIQ_RELAY_DOWN / LIQ_CONTEXT_UNAVAILABLE - изложени само за unit тестове.
+  isLiqContextUnavailable, KNOWN_LIQ_OUTAGE_WINDOWS, classifyLiqRelayHealthTick,
+  checkLiqRelayHealth, LIQ_RELAY_HEALTH_KV_KEY, LIQ_RELAY_DOWN_FRACTION_THRESHOLD,
+  LIQ_RELAY_DOWN_STREAK_THRESHOLD,
   // BINANCE LIQUIDATION LIVE - изложени само за unit тестове.
   isLiqLiveEnabled, fetchLiquidationOrdersLive, liqConfirmStatus, LIQ_CONFIRM_LABELS,
   buildLiqConfirmLine, calcLiqVeto, calcLiqVetoDetail,
@@ -10024,6 +10106,9 @@ function buildMrExperimentalSignal({ matureEntry, result, mrEvent, now }) {
     ? (direction === 'short' ? mexcFundingPct < 0 : mexcFundingPct > 0)
     : null;
 
+  const liqContextUnavailable = isLiqContextUnavailable(now);
+  if (liqContextUnavailable) dataQuality.push('liq_context_unavailable');
+
   return {
     direction, mode: matureEntry.mode,
     entryPriceBinance: entryPrice, entryZone, maxChase, invalidation,
@@ -10039,6 +10124,7 @@ function buildMrExperimentalSignal({ matureEntry, result, mrEvent, now }) {
       slippagePctEstimate, totalCostPct, netRiskRewardRatio, netRewardPct, netRiskPct,
     },
     mexc: { executablePrice: mexcExecutablePrice, premiumPct: mexcPremiumPct, spreadPct: mexcSpreadPct },
+    liqContextUnavailable,
     dataQuality,
   };
 }
@@ -11382,6 +11468,6 @@ export default {
     // lastWhatsAppSendAt (обикновено число, не Promise/IO обект) остава както си
     // е, за да пази реалното темпо между тиковете.
     whatsAppChain = Promise.resolve();
-    ctx.waitUntil(Promise.all([checkDcaLevels(env), checkMarketSignals(env), checkMacroSqueeze(env), checkPriceLevels(env), updateDiscoverySnapshotState(env), runDiscoveryFullAnalysis(env), trackCoinRotation(env).then(() => maybeSendDailyRotationDigest(env)), runMrPoolAnalysis(env), runMrShadowTracking(env)]));
+    ctx.waitUntil(Promise.all([checkDcaLevels(env), checkMarketSignals(env), checkMacroSqueeze(env), checkPriceLevels(env), updateDiscoverySnapshotState(env), runDiscoveryFullAnalysis(env), trackCoinRotation(env).then(() => maybeSendDailyRotationDigest(env)), runMrPoolAnalysis(env), runMrShadowTracking(env), checkLiqRelayHealth(env)]));
   }
 };
