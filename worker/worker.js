@@ -9809,6 +9809,7 @@ export {
   computeRoiTriggerPrice, simulateDcaPnlRecovery, compareDcaPnlRecoveryStrategies,
   DCA_V2_STRATEGIES, DCA2_ROI_TRIGGER_PCT, DCA2_MIN_PROFIT_BUFFER_PCT, DCA2_TOTAL_BUDGET_MULT,
   DCA2_SUGGESTED_PROGRESSIVE_BOUNCE, simulateDcaPortfolio, compareDcaPortfolioStrategies,
+  runDcaHistoricalWalkForward, backtestDcaStrategiesOnEpisode,
   // TP1/TP2/TP3 + RUNNER + dynamic trailing stop (експериментално) -
   // изложени за unit тестове и исторически симулации; tpLadder/runnerPlan са
   // вече закачени (чисто допълнително поле) към buildMrExperimentalSignal.
@@ -10734,6 +10735,130 @@ function compareDcaPortfolioStrategies({ entryPrice, side, symbol, baseMargins =
     }
   }
   return { entryPrice, side, symbol: symbol || null, adverseLevels, targetBouncePctByLevel, rows };
+}
+
+// ═══ DCA РЕАЛЕН ИСТОРИЧЕСКИ WALK-FORWARD ТЕСТ §7 (2026-11-30, директива на
+// собственика - "реална последователност на движенията... не фабрикувана
+// ценова серия... без future lookahead") ═══════════════════════════════════
+// Чиста функция - приема РЕАЛНИ свещи (вече изтеглени от caller-а, виж
+// backtestDcaStrategiesOnEpisode по-долу - fetchKlinesWorker, СЪЩИЯТ relay
+// passthrough като /tp-ladder-compare), минава ПОСЛЕДОВАТЕЛНО свещ по свещ
+// (НИКОГА не поглежда напред) - trigger/recovery се проверяват в РЕАЛНИЯ
+// ред, в който биха се случили. structuralSl е ФИКСИРАН вход - НИКОГА не се
+// разширява, за да "побере" допълнителни нива (изрична директива).
+function runDcaHistoricalWalkForward({
+  candles, entryIndex = 0, entryPrice, side, symbol, baseMargin, leverage = DCA_LEVERAGE,
+  strategyKey, targetBouncePctByLevel = [5, 5, 5], structuralSl = null, totalBudgetMult = DCA2_TOTAL_BUDGET_MULT,
+  roiTriggerPct = DCA2_ROI_TRIGGER_PCT, minProfitBufferPct = DCA2_MIN_PROFIT_BUFFER_PCT,
+  includeCosts = false, feePctPerLeg = MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE, slippagePctEstimate = 0.05,
+  minOrderNotionalUsd = null,
+}) {
+  if (!(entryPrice > 0) || (side !== 'long' && side !== 'short') || !(baseMargin > 0) || !candles?.length) return null;
+  const sizeFn = DCA_V2_STRATEGIES[strategyKey];
+  if (!sizeFn) return null;
+  const maintenanceRate = getMaintenanceRate(symbol);
+  const sign = side === 'long' ? 1 : -1;
+  const costPctRoundTrip = includeCosts ? (feePctPerLeg * 2 + slippagePctEstimate) : 0;
+
+  let totalMargin = baseMargin, totalQty = (baseMargin * leverage) / entryPrice, avgPrice = entryPrice, level = 0;
+  let triggerPrice = computeRoiTriggerPrice(avgPrice, side, leverage, roiTriggerPct);
+  let liqPrice = calcLiquidationPrice(entryPrice, avgPrice, totalMargin * leverage, leverage, side, maintenanceRate);
+  const events = [{ type: 'entry', level: 0, atIndex: entryIndex, atTime: candles[entryIndex]?.[0] ?? null, price: entryPrice, addMargin: baseMargin, totalMargin, avgPrice, liqPrice }];
+
+  for (let i = entryIndex + 1; i < candles.length; i++) {
+    const c = candles[i];
+    const high = Number(c[2]), low = Number(c[3]), time = c[0];
+
+    // Структурен SL - ПЪРВО (никога не разширяван), преди DCA/recovery проверки.
+    const slHit = structuralSl != null && (side === 'long' ? low <= structuralSl : high >= structuralSl);
+    if (slHit) {
+      const exitPrice = structuralSl;
+      const realizedPnl = totalQty * sign * (exitPrice - avgPrice) - (includeCosts ? (totalQty * avgPrice * costPctRoundTrip / 100) : 0);
+      events.push({ type: 'structural_sl_hit', level, atIndex: i, atTime: time, price: exitPrice, realizedPnl });
+      return { strategyKey, side, entryPrice, baseMargin, leverage, outcome: 'structural_sl_hit', events, finalRealizedPnl: realizedPnl, finalFreedMargin: totalMargin, recoveredAtIndex: null, recoveredAtTime: null };
+    }
+
+    // Възстановяване (положителен PnL буфер над breakeven) - проверено ПРЕДИ
+    // следващото DCA ниво (ако цената бие recovery-то, никога не стигаме до
+    // ненужна допълнителна добавка).
+    const recoverPrice = side === 'long' ? avgPrice * (1 + minProfitBufferPct / 100) : avgPrice * (1 - minProfitBufferPct / 100);
+    const recoveryHit = side === 'long' ? high >= recoverPrice : low <= recoverPrice;
+    if (recoveryHit) {
+      const closedQty = totalQty * 0.5;
+      const realizedPnl = closedQty * sign * (recoverPrice - avgPrice) - (includeCosts ? (closedQty * avgPrice * costPctRoundTrip / 100) : 0);
+      const freedMargin = (closedQty * avgPrice) / leverage;
+      events.push({ type: 'recovery_partial_close', level, atIndex: i, atTime: time, price: recoverPrice, closedQty, realizedPnl, freedMargin, remainingQty: totalQty - closedQty, remainingMargin: totalMargin - freedMargin });
+      return {
+        strategyKey, side, entryPrice, baseMargin, leverage, outcome: 'recovered', events,
+        finalRealizedPnl: realizedPnl, finalFreedMargin: freedMargin,
+        recoveredAtIndex: i, recoveredAtTime: time, candlesToRecovery: i - entryIndex,
+      };
+    }
+
+    // Следващо DCA ниво - до 3 допълнителни.
+    if (level < 3 && triggerPrice != null) {
+      const triggerHit = side === 'long' ? low <= triggerPrice : high >= triggerPrice;
+      if (triggerHit) {
+        const nextLevel = level + 1;
+        const beyondLiq = side === 'long' ? triggerPrice <= liqPrice : triggerPrice >= liqPrice;
+        if (beyondLiq) {
+          events.push({ type: 'frozen', level: nextLevel, atIndex: i, atTime: time, price: triggerPrice, reason: 'beyond_liquidation' });
+          return { strategyKey, side, entryPrice, baseMargin, leverage, outcome: 'frozen_beyond_liquidation', events, finalRealizedPnl: null, finalFreedMargin: 0, recoveredAtIndex: null, recoveredAtTime: null };
+        }
+        const addMargin = sizeFn({ level: nextLevel, baseMargin, prevAvg: avgPrice, prevTotalMargin: totalMargin, prevTotalQty: totalQty, triggerPrice, leverage, side, targetBouncePctByLevel, totalBudgetMult });
+        if (!(addMargin > 0)) {
+          events.push({ type: 'frozen', level: nextLevel, atIndex: i, atTime: time, price: triggerPrice, reason: 'zero_or_negative_add' });
+          return { strategyKey, side, entryPrice, baseMargin, leverage, outcome: 'frozen_zero_add', events, finalRealizedPnl: null, finalFreedMargin: 0, recoveredAtIndex: null, recoveredAtTime: null };
+        }
+        const addNotional = addMargin * leverage;
+        if (minOrderNotionalUsd != null && addNotional < minOrderNotionalUsd) {
+          events.push({ type: 'frozen', level: nextLevel, atIndex: i, atTime: time, price: triggerPrice, reason: 'below_min_order_size', addNotional });
+          return { strategyKey, side, entryPrice, baseMargin, leverage, outcome: 'frozen_below_min_order_size', events, finalRealizedPnl: null, finalFreedMargin: 0, recoveredAtIndex: null, recoveredAtTime: null };
+        }
+        totalMargin += addMargin;
+        totalQty += addNotional / triggerPrice;
+        avgPrice = (totalMargin * leverage) / totalQty;
+        liqPrice = calcLiquidationPrice(entryPrice, avgPrice, totalMargin * leverage, leverage, side, maintenanceRate);
+        level = nextLevel;
+        events.push({ type: 'dca_add', level, atIndex: i, atTime: time, price: triggerPrice, addMargin, totalMargin, avgPrice, liqPrice });
+        triggerPrice = level < 3 ? computeRoiTriggerPrice(avgPrice, side, leverage, roiTriggerPct) : null;
+      }
+    }
+  }
+
+  // Свещите свършиха, без възстановяване/SL - позицията остава отворена.
+  const lastPrice = Number(candles[candles.length - 1][4]);
+  const unrealizedPnl = totalQty * sign * (lastPrice - avgPrice);
+  return {
+    strategyKey, side, entryPrice, baseMargin, leverage, outcome: 'still_open', events,
+    finalRealizedPnl: null, finalFreedMargin: 0, unrealizedPnl, recoveredAtIndex: null, recoveredAtTime: null,
+  };
+}
+
+// Удобна обвивка - РЕАЛЕН mrepisode (entry/SL/symbol - виж /mr-episodes) +
+// РЕАЛНИ свещи (fetchKlinesWorker, relay passthrough) - сравнява всички
+// DCA_V2_STRATEGIES walk-forward, без future lookahead.
+async function backtestDcaStrategiesOnEpisode(env, { episode, interval = '15m', limit = 500, baseMargin = 10, targetBouncePctByLevel = [5, 5, 5], includeCosts = false, minOrderNotionalUsd = null }) {
+  if (!episode?.ss?.entry || !episode?.experimental) return null;
+  const symbol = episode.symbol;
+  const entryPrice = episode.ss.entry.price;
+  const side = episode.ss.entry.direction;
+  const structuralSl = episode.experimental.primarySl ?? null;
+  const klineSymbol = symbol.endsWith('USDT') ? symbol : `${symbol}USDT`;
+  const raw = await fetchKlinesWorker(env, klineSymbol, interval, limit);
+  const candles = raw.map(k => [k[0], Number(k[1]), Number(k[2]), Number(k[3]), Number(k[4])]);
+  // entryIndex=0 - реална ограничeние на този ендпойнт: само ПОСЛЕДНИТЕ
+  // `limit` свещи СЕГА са достъпни (relay-ят не archivира историята отвъд
+  // това), затова walk-forward тръгва от началото на изтегления прозорец,
+  // НЕ от реалния entry timestamp (episode.ss.entry.at) - честно флагирано
+  // в отговора (candlesCoverFullHistory=false, когато прозорецът е по-кратък
+  // от времето между entry и сега).
+  const coversFullHistory = candles.length && candles[0][0] <= episode.ss.entry.at;
+  const results = {};
+  for (const strategyKey of Object.keys(DCA_V2_STRATEGIES)) {
+    results[strategyKey] = runDcaHistoricalWalkForward({ candles, entryIndex: 0, entryPrice, side, symbol, baseMargin, strategyKey, targetBouncePctByLevel, structuralSl, includeCosts, minOrderNotionalUsd });
+  }
+  return { episodeId: episode.id, symbol, entryPrice, side, structuralSl, candlesUsed: candles.length, coversFullHistory, baseMargin, includeCosts, results };
 }
 
 // ═══ TP1/TP2/TP3 + RUNNER с динамичен TRAILING STOP (2026-11-30, директива
@@ -11779,6 +11904,57 @@ export default {
       }
       const comparison = compareDcaPortfolioStrategies({ entryPrice, side, symbol, baseMargins, portfolioSizes, adverseLevels, structuralSl, targetBouncePctByLevel, totalCapitalPool });
       return new Response(JSON.stringify(comparison), {
+        headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders }
+      });
+    }
+
+    // DCA РЕАЛЕН ИСТОРИЧЕСКИ WALK-FORWARD ТЕСТ §7 - GET /dca-historical-
+    // backtest?episodeId=... - реюзва РЕАЛНИЯ mrepisode (entry/SL) + РЕАЛНИ
+    // свещи (fetchKlinesWorker), сравнява всички DCA_V2_STRATEGIES walk-
+    // forward, без future lookahead.
+    if (path === "/dca-historical-backtest" && request.method === "GET") {
+      const corsHeaders = { "Access-Control-Allow-Origin": "*" };
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      if (!expectedToken || suppliedToken !== expectedToken) {
+        return new Response(JSON.stringify({ error: "Unauthorized" }), {
+          status: 401, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      const episodeId = url.searchParams.get("episodeId");
+      if (!episodeId) {
+        return new Response(JSON.stringify({ error: "episodeId required" }), {
+          status: 400, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      const raw = env.ALERT_STATE ? await env.ALERT_STATE.get(`mrepisode:${episodeId}`) : null;
+      if (!raw) {
+        return new Response(JSON.stringify({ error: `episode ${episodeId} not found` }), {
+          status: 404, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      const episode = JSON.parse(raw);
+      if (!episode.experimental || !episode.ss?.entry) {
+        return new Response(JSON.stringify({ error: `episode ${episodeId} has no mature experimental entry yet` }), {
+          status: 400, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      const num = (name, def = null) => { const v = url.searchParams.get(name); return v != null && v !== "" ? Number(v) : def; };
+      const baseMargin = num("baseMargin", 10);
+      const includeCosts = url.searchParams.get("includeCosts") === "true";
+      const minOrderNotionalUsd = num("minOrderNotionalUsd");
+      const bounceRaw = url.searchParams.get("targetBouncePctByLevel");
+      let targetBouncePctByLevel = [5, 5, 5];
+      if (bounceRaw) { try { const parsed = bounceRaw.split(",").map(Number); if (parsed.every(n => n > 0)) targetBouncePctByLevel = parsed; } catch (e) {} }
+      let result;
+      try {
+        result = await backtestDcaStrategiesOnEpisode(env, { episode, baseMargin, targetBouncePctByLevel, includeCosts, minOrderNotionalUsd });
+      } catch (e) {
+        return new Response(JSON.stringify({ error: "klines fetch failed", detail: String(e?.message || e) }), {
+          status: 502, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      return new Response(JSON.stringify(result), {
         headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders }
       });
     }
