@@ -3777,6 +3777,52 @@ function buildEpisodeSummary(records, truncated) {
   };
 }
 
+// ═══ TELEMETRY RECENT INDEX (2026-11-30, одобрено от собственика - "лек
+// хронологичен индекс за последните N записа, без сканиране на цялата KV
+// история") ═══════════════════════════════════════════════════════════════
+// Проблем, установен тази нощ: /telemetry?since=... трябва да прочете ВСЕКИ
+// ключ под telemetry: префикса (или под telemetry:{symbol}: за даден
+// символ), защото since/until филтрите се прилагат СЛЕД fetch-а на всяка
+// стойност - за символи с продължителна (седмици) история това означава
+// хиляди KV четения само за да се намерят последните няколко записа, и опира
+// или в MAX_KEYS_SCANNED (връща стари, лексикографски първи записи вместо
+// скорошни) или в самия CPU/wall-time лимит на Worker-а (timeout).
+//
+// Решение: отделен, МАЛЪК KV ключ (не ново пространство, само ЕДИН ключ),
+// пазещ последните TELEMETRY_RECENT_INDEX_MAX записа като леки "показалци"
+// (не целия record) - append-on-write, cap на дължината. Историческите
+// пълни telemetry: записи НЕ се пипат/трият - индексът е ДОПЪЛНИТЕЛЕН бърз
+// path, не замества ги. Съзнателен компромис: при конкурентни записи на
+// различни символи в същия тик (Promise.all) last-write-wins може да изгуби
+// отделен индексен запис - приемливо, защото индексът е observability-only
+// бърз path, НЕ единствен източник на истина (пълният telemetry: запис за
+// същото решение си стои непокътнат).
+const TELEMETRY_RECENT_INDEX_KEY = 'telemetry:recent:index';
+const TELEMETRY_RECENT_INDEX_MAX = 300;
+
+// Чиста функция - малък "показалец" обект от вече построен telemetry record.
+function buildRecentTelemetryIndexEntry(record) {
+  return {
+    symbol: record.symbol, direction: record.direction, decision: record.decision,
+    setupMode: record.setupMode, at: record.at,
+    liqConfirm: record.liqConfirm ?? null, liqContextUnavailable: record.liqContextUnavailable === true,
+    vetoSource: record.vetoSource ?? null,
+  };
+}
+
+async function appendRecentTelemetryIndex(env, record) {
+  try {
+    if (!env?.ALERT_STATE) return;
+    const raw = await env.ALERT_STATE.get(TELEMETRY_RECENT_INDEX_KEY);
+    const list = raw ? JSON.parse(raw) : [];
+    list.unshift(buildRecentTelemetryIndexEntry(record));
+    if (list.length > TELEMETRY_RECENT_INDEX_MAX) list.length = TELEMETRY_RECENT_INDEX_MAX;
+    await env.ALERT_STATE.put(TELEMETRY_RECENT_INDEX_KEY, JSON.stringify(list));
+  } catch (e) {
+    // observability-only - никога не хвърля навън (огледално на другите diagnostics helper-и).
+  }
+}
+
 function buildTelemetrySummary(records) {
   const summary = {
     totalConfirmed: 0, totalMissed: 0, totalVeto: 0,
@@ -5342,8 +5388,17 @@ const KNOWN_LIQ_OUTAGE_WINDOWS = [
   // coverageComplete:true след фикса (деплой на версия f2a33935).
   { startMs: Date.parse('2026-11-29T22:45:00Z'), endMs: Date.parse('2026-11-30T07:36:00Z'), reason: 'relay_token_mismatch_401' },
 ];
-function isLiqContextUnavailable(timestampMs) {
+// liveState (по избор, 2026-11-30 - директива "маркирай докато е активно, не
+// само ръчно добавен прозорец после") - {downSince, alerted} снимка от
+// checkLiqRelayHealth's KV състояние (liqRelayHealth:v1), подадена от
+// извикващия (чиста функция - не прави собствено KV четене). Когато
+// alerted===true (вече потвърден, streak-базиран LIQ_RELAY_DOWN), всеки
+// timestamp >= downSince се третира като LIQ_CONTEXT_UNAVAILABLE В РЕАЛНО
+// ВРЕМЕ, без да чака ръчното добавяне на нов запис в KNOWN_LIQ_OUTAGE_WINDOWS
+// след приключване на инцидента.
+function isLiqContextUnavailable(timestampMs, liveState = null) {
   if (timestampMs == null || !Number.isFinite(timestampMs)) return false;
+  if (liveState?.alerted === true && liveState.downSince != null && timestampMs >= liveState.downSince) return true;
   return KNOWN_LIQ_OUTAGE_WINDOWS.some(w => timestampMs >= w.startMs && timestampMs <= w.endMs);
 }
 
@@ -5811,6 +5866,23 @@ async function checkLiqRelayHealth(env) {
     await env.ALERT_STATE.put(LIQ_RELAY_HEALTH_KV_KEY, JSON.stringify(state));
   } catch (e) {
     // diagnostics-only - никога не хвърля навън (огледално на runLiqShadowDiagnostics).
+  }
+}
+
+// Леко, read-only extraction на ЖИВОТО {downSince, alerted} състояние (виж
+// checkLiqRelayHealth по-горе) - за подаване в isLiqContextUnavailable's
+// liveState параметър, без да дублираме логиката за класификация тук. Никога
+// не хвърля - връща null при липса/грешка (isLiqContextUnavailable третира
+// null liveState като "само статичния регистър").
+async function loadLiqRelayLiveState(env) {
+  try {
+    if (!env?.ALERT_STATE) return null;
+    const raw = await env.ALERT_STATE.get(LIQ_RELAY_HEALTH_KV_KEY);
+    if (!raw) return null;
+    const state = JSON.parse(raw);
+    return { downSince: state.downSince ?? null, alerted: state.alerted === true };
+  } catch (e) {
+    return null;
   }
 }
 
@@ -7175,6 +7247,7 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
         // TREND CONTINUATION блок по-долу.
         const telemetryKey = `telemetry:${symbol}:${record.at}:${record.setupMode}`;
         await env.ALERT_STATE.put(telemetryKey, JSON.stringify(record));
+        await appendRecentTelemetryIndex(env, record);
         // VETO RETROSPECTIVE STAGE 2 (2026-11-26) - VETO решенията СЪЩО влизат
         // в pendingOutcomes от тук нататък (досега само confirmed/missed).
         // `direction` остава БЛОКИРАНАТА посока (entryDirection) - mfe{X}m/
@@ -7440,6 +7513,7 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
       if (env.ALERT_STATE) {
         const telemetryKey = `telemetry:${symbol}:${record.at}:${record.setupMode}`;
         await env.ALERT_STATE.put(telemetryKey, JSON.stringify(record));
+        await appendRecentTelemetryIndex(env, record);
         // VETO RETROSPECTIVE STAGE 2 (2026-11-26) - VETO решенията СЪЩО влизат
         // в pendingOutcomes от тук нататък (досега само confirmed/missed).
         // `direction` остава БЛОКИРАНАТА посока (entryDirection) - mfe{X}m/
@@ -9636,7 +9710,10 @@ export {
   // LIQ_RELAY_DOWN / LIQ_CONTEXT_UNAVAILABLE - изложени само за unit тестове.
   isLiqContextUnavailable, KNOWN_LIQ_OUTAGE_WINDOWS, classifyLiqRelayHealthTick,
   checkLiqRelayHealth, LIQ_RELAY_HEALTH_KV_KEY, LIQ_RELAY_DOWN_FRACTION_THRESHOLD,
-  LIQ_RELAY_DOWN_STREAK_THRESHOLD,
+  LIQ_RELAY_DOWN_STREAK_THRESHOLD, loadLiqRelayLiveState,
+  // TELEMETRY RECENT INDEX - изложени само за unit тестове.
+  TELEMETRY_RECENT_INDEX_KEY, TELEMETRY_RECENT_INDEX_MAX,
+  buildRecentTelemetryIndexEntry, appendRecentTelemetryIndex,
   // BINANCE LIQUIDATION LIVE - изложени само за unit тестове.
   isLiqLiveEnabled, fetchLiquidationOrdersLive, liqConfirmStatus, LIQ_CONFIRM_LABELS,
   buildLiqConfirmLine, calcLiqVeto, calcLiqVetoDetail,
@@ -10006,7 +10083,7 @@ const MR_SIGNAL_VALID_HOURS = { mean_reversion: 4, trend_continuation: 2 };
 // виж dataQuality:'fee_estimate_static_not_live' по-долу - честна флагировка.
 const MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE = 0.05;
 
-function buildMrExperimentalSignal({ matureEntry, result, mrEvent, now }) {
+function buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelayLiveState = null }) {
   const direction = matureEntry.direction;
   if (direction !== 'long' && direction !== 'short') return null;
   const entryPrice = matureEntry.triggerClose ?? result.price;
@@ -10106,7 +10183,7 @@ function buildMrExperimentalSignal({ matureEntry, result, mrEvent, now }) {
     ? (direction === 'short' ? mexcFundingPct < 0 : mexcFundingPct > 0)
     : null;
 
-  const liqContextUnavailable = isLiqContextUnavailable(now);
+  const liqContextUnavailable = isLiqContextUnavailable(now, liqRelayLiveState);
   if (liqContextUnavailable) dataQuality.push('liq_context_unavailable');
 
   return {
@@ -10236,7 +10313,8 @@ async function processMrPoolMember(env, member, now) {
       const rawEvent = await env.ALERT_STATE.get(`mrevent:${member.id}`);
       if (rawEvent) { try { mrEvent = JSON.parse(rawEvent); } catch (e) { mrEvent = null; } }
     }
-    const experimental = buildMrExperimentalSignal({ matureEntry, result, mrEvent, now });
+    const liqRelayLiveState = await loadLiqRelayLiveState(env);
+    const experimental = buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelayLiveState });
     episode.experimental = experimental;
     const text = [
       '🧪 MR → SS ЕКСПЕРИМЕНТАЛЕН',
@@ -10281,7 +10359,8 @@ async function processMrPoolMember(env, member, now) {
       const rawEvent = await env.ALERT_STATE.get(`mrevent:${member.id}`);
       if (rawEvent) { try { mrEvent = JSON.parse(rawEvent); } catch (e) { mrEvent = null; } }
     }
-    episode.experimental = buildMrExperimentalSignal({ matureEntry: backfillEntry, result, mrEvent, now });
+    const liqRelayLiveState = await loadLiqRelayLiveState(env);
+    episode.experimental = buildMrExperimentalSignal({ matureEntry: backfillEntry, result, mrEvent, now, liqRelayLiveState });
   }
 
   if (episode) await saveMrEpisode(env, episode);
@@ -11167,6 +11246,46 @@ export default {
         // ЕТАП 1 - ENTRY TELEMETRY INTEGRITY AUDIT (diagnostic-only) -
         // ДОПЪЛНИТЕЛЕН изглед, не заменя/променя summary/episodeSummary по-горе.
         diagnostics: buildTelemetryIntegrityDiagnostics(records, truncated),
+      }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
+    }
+
+    // TELEMETRY RECENT INDEX (виж appendRecentTelemetryIndex по-горе) - бърз
+    // path за "последните N записа" без пълно KV сканиране (решава timeout-а,
+    // установен при опит да се провери /telemetry?since=... след тазвечерния
+    // LIQ relay инцидент). Чете ЕДИН малък KV ключ, филтрира in-memory - няма
+    // MAX_KEYS_SCANNED риск. Индексът пази само ПОКАЗАЛЦИ (не пълния record);
+    // за пълните полета (setupBreakdown, chaseDistance, и т.н.) ползвай
+    // /telemetry със symbol+since, вече по-леко при тесен диапазон.
+    if (path === "/telemetry-recent" && request.method === "GET") {
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      if (!expectedToken || suppliedToken !== expectedToken) {
+        return new Response(JSON.stringify({ error: "Unauthorized" }), {
+          status: 401, headers: { "Content-Type": "application/json" }
+        });
+      }
+      if (!env.ALERT_STATE) {
+        return new Response(JSON.stringify({ error: "ALERT_STATE not configured" }), {
+          status: 500, headers: { "Content-Type": "application/json" }
+        });
+      }
+      const symbolFilter = url.searchParams.get("symbol");
+      const decisionFilter = url.searchParams.get("decision");
+      const directionFilter = url.searchParams.get("direction");
+      const since = url.searchParams.get("since") ? Number(url.searchParams.get("since")) : null;
+      const until = url.searchParams.get("until") ? Number(url.searchParams.get("until")) : null;
+      const limit = Math.min(parseInt(url.searchParams.get("limit") || "100", 10) || 100, TELEMETRY_RECENT_INDEX_MAX);
+      const raw = await env.ALERT_STATE.get(TELEMETRY_RECENT_INDEX_KEY);
+      const all = raw ? JSON.parse(raw) : [];
+      const filtered = all.filter(e =>
+        (!symbolFilter || e.symbol === symbolFilter) &&
+        (!decisionFilter || e.decision === decisionFilter) &&
+        (!directionFilter || e.direction === directionFilter) &&
+        (since == null || e.at >= since) &&
+        (until == null || e.at <= until));
+      return new Response(JSON.stringify({
+        indexLength: all.length, indexCapacity: TELEMETRY_RECENT_INDEX_MAX,
+        count: filtered.length, entries: filtered.slice(0, limit),
       }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
     }
 

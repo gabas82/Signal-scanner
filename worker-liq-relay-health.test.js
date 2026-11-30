@@ -6,9 +6,12 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import {
   isLiqContextUnavailable, KNOWN_LIQ_OUTAGE_WINDOWS, classifyLiqRelayHealthTick,
-  checkLiqRelayHealth, LIQ_RELAY_HEALTH_KV_KEY, WATCHLIST,
+  checkLiqRelayHealth, LIQ_RELAY_HEALTH_KV_KEY, WATCHLIST, loadLiqRelayLiveState,
   buildTelemetryRecord, buildMrExperimentalSignal,
+  TELEMETRY_RECENT_INDEX_KEY, TELEMETRY_RECENT_INDEX_MAX,
+  buildRecentTelemetryIndexEntry, appendRecentTelemetryIndex,
 } from './worker/worker.js';
+import worker from './worker/worker.js';
 
 const realFetch = globalThis.fetch;
 const realNow = Date.now;
@@ -225,5 +228,148 @@ describe('LIQ_CONTEXT_UNAVAILABLE маркиране в persisted записи',
     const sig = buildMrExperimentalSignal({ matureEntry, result, mrEvent: null, now });
     expect(sig.liqContextUnavailable).toBe(false);
     expect(sig.dataQuality).not.toContain('liq_context_unavailable');
+  });
+});
+
+describe('isLiqContextUnavailable - liveState (маркиране в реално време, докато инцидентът е активен)', () => {
+  const freshNow = OUTAGE.endMs + 7 * 24 * 3600000; // далеч извън статичния регистър
+
+  it('liveState.alerted=true + timestamp >= downSince -> true, дори извън статичния регистър', () => {
+    const downSince = freshNow - 600000;
+    expect(isLiqContextUnavailable(freshNow, { alerted: true, downSince })).toBe(true);
+  });
+  it('liveState.alerted=false -> не влияе, пада обратно на статичния регистър (false тук)', () => {
+    expect(isLiqContextUnavailable(freshNow, { alerted: false, downSince: freshNow - 600000 })).toBe(false);
+  });
+  it('timestamp ПРЕДИ downSince -> false (инцидентът още не е бил активен тогава)', () => {
+    const downSince = freshNow;
+    expect(isLiqContextUnavailable(downSince - 600000, { alerted: true, downSince })).toBe(false);
+  });
+  it('liveState=null (по подразбиране) -> поведението не се променя спрямо статичния регистър', () => {
+    expect(isLiqContextUnavailable(freshNow, null)).toBe(false);
+    expect(isLiqContextUnavailable(OUTAGE.startMs + 1000, null)).toBe(true);
+  });
+  it('buildMrExperimentalSignal подава liqRelayLiveState към isLiqContextUnavailable (жив инцидент, извън статичния прозорец)', () => {
+    const matureEntry = { direction: 'long', mode: 'mean_reversion', triggerClose: 100, structRef: 95 };
+    const result = { atr1h: 1, support: 95, resistance: 105 };
+    const liqRelayLiveState = { alerted: true, downSince: freshNow - 600000 };
+    const sig = buildMrExperimentalSignal({ matureEntry, result, mrEvent: null, now: freshNow, liqRelayLiveState });
+    expect(sig.liqContextUnavailable).toBe(true);
+    expect(sig.dataQuality).toContain('liq_context_unavailable');
+  });
+});
+
+describe('loadLiqRelayLiveState', () => {
+  it('без ALERT_STATE -> null, не хвърля', async () => {
+    await expect(loadLiqRelayLiveState({})).resolves.toBe(null);
+  });
+  it('без запазено състояние -> null', async () => {
+    const kv = { get: async () => null };
+    await expect(loadLiqRelayLiveState({ ALERT_STATE: kv })).resolves.toBe(null);
+  });
+  it('запазено състояние -> {downSince, alerted}, невалиден JSON -> null (никога не хвърля)', async () => {
+    const kv1 = { get: async () => JSON.stringify({ streak: 3, alerted: true, downSince: 123 }) };
+    await expect(loadLiqRelayLiveState({ ALERT_STATE: kv1 })).resolves.toEqual({ downSince: 123, alerted: true });
+    const kv2 = { get: async () => 'not json' };
+    await expect(loadLiqRelayLiveState({ ALERT_STATE: kv2 })).resolves.toBe(null);
+  });
+});
+
+describe('buildRecentTelemetryIndexEntry', () => {
+  it('извлича лек показалец от пълен telemetry record', () => {
+    const record = {
+      symbol: 'BTCUSDT', direction: 'long', decision: 'confirmed', setupMode: 'mean_reversion',
+      at: 123456, liqConfirm: 'confirm', liqContextUnavailable: true, vetoSource: null,
+      setupScore: 5, chaseDistance: 1, // други полета, не трябва да влизат в показалеца
+    };
+    expect(buildRecentTelemetryIndexEntry(record)).toEqual({
+      symbol: 'BTCUSDT', direction: 'long', decision: 'confirmed', setupMode: 'mean_reversion',
+      at: 123456, liqConfirm: 'confirm', liqContextUnavailable: true, vetoSource: null,
+    });
+  });
+  it('null-safe defaults (липсващи liqConfirm/vetoSource/liqContextUnavailable)', () => {
+    const entry = buildRecentTelemetryIndexEntry({ symbol: 'ETHUSDT', direction: 'short', decision: 'veto', setupMode: 'trend_continuation', at: 1 });
+    expect(entry.liqConfirm).toBe(null);
+    expect(entry.liqContextUnavailable).toBe(false);
+    expect(entry.vetoSource).toBe(null);
+  });
+});
+
+describe('appendRecentTelemetryIndex', () => {
+  function makeKv(seed = {}) {
+    const m = new Map(Object.entries(seed));
+    return { m, get: async (k) => (m.has(k) ? m.get(k) : null), put: async (k, v) => { m.set(k, v); } };
+  }
+  it('добавя нов запис НАЙ-ОТГОРЕ (най-скорошен пръв)', async () => {
+    const kv = makeKv({ [TELEMETRY_RECENT_INDEX_KEY]: JSON.stringify([{ symbol: 'OLD', at: 1 }]) });
+    await appendRecentTelemetryIndex({ ALERT_STATE: kv }, { symbol: 'NEW', direction: 'long', decision: 'confirmed', setupMode: 'mean_reversion', at: 2 });
+    const list = JSON.parse(kv.m.get(TELEMETRY_RECENT_INDEX_KEY));
+    expect(list[0].symbol).toBe('NEW');
+    expect(list[1].symbol).toBe('OLD');
+  });
+  it('капва дължината на TELEMETRY_RECENT_INDEX_MAX', async () => {
+    const seedList = Array.from({ length: TELEMETRY_RECENT_INDEX_MAX }, (_, i) => ({ symbol: `S${i}`, at: i }));
+    const kv = makeKv({ [TELEMETRY_RECENT_INDEX_KEY]: JSON.stringify(seedList) });
+    await appendRecentTelemetryIndex({ ALERT_STATE: kv }, { symbol: 'NEWEST', direction: 'long', decision: 'confirmed', setupMode: 'mean_reversion', at: 999 });
+    const list = JSON.parse(kv.m.get(TELEMETRY_RECENT_INDEX_KEY));
+    expect(list).toHaveLength(TELEMETRY_RECENT_INDEX_MAX);
+    expect(list[0].symbol).toBe('NEWEST');
+  });
+  it('без ALERT_STATE или при грешка -> не хвърля', async () => {
+    await expect(appendRecentTelemetryIndex({}, { symbol: 'X', at: 1 })).resolves.toBeUndefined();
+    const badKv = { get: async () => { throw new Error('kv down'); }, put: async () => {} };
+    await expect(appendRecentTelemetryIndex({ ALERT_STATE: badKv }, { symbol: 'X', at: 1 })).resolves.toBeUndefined();
+  });
+});
+
+describe('/telemetry-recent ендпойнт - бърз path без пълно KV сканиране', () => {
+  function makeKv(seed = {}) {
+    const m = new Map(Object.entries(seed));
+    return { get: async (k) => (m.has(k) ? m.get(k) : null), put: async () => { throw new Error('endpoint must not write'); } };
+  }
+  const call = (path, env) => worker.fetch(new Request(`https://w.mock${path}`), env, { waitUntil() {} });
+
+  it('без/грешен token -> 401', async () => {
+    expect((await call('/telemetry-recent', { TELEMETRY_TOKEN: 'tok', ALERT_STATE: makeKv({}) })).status).toBe(401);
+    expect((await call('/telemetry-recent?token=bad', { TELEMETRY_TOKEN: 'tok', ALERT_STATE: makeKv({}) })).status).toBe(401);
+  });
+  it('без ALERT_STATE -> 500', async () => {
+    expect((await call('/telemetry-recent?token=tok', { TELEMETRY_TOKEN: 'tok' })).status).toBe(500);
+  });
+  it('празен индекс -> count 0, indexLength 0', async () => {
+    const res = await call('/telemetry-recent?token=tok', { TELEMETRY_TOKEN: 'tok', ALERT_STATE: makeKv({}) });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.count).toBe(0);
+    expect(body.indexLength).toBe(0);
+    expect(body.indexCapacity).toBe(TELEMETRY_RECENT_INDEX_MAX);
+  });
+  it('филтрира по symbol/decision/direction/since/until, в-memory, без KV четене над индекса', async () => {
+    const index = [
+      { symbol: 'BTCUSDT', direction: 'long', decision: 'confirmed', setupMode: 'mean_reversion', at: 1000, liqConfirm: 'confirm', liqContextUnavailable: false, vetoSource: null },
+      { symbol: 'ETHUSDT', direction: 'short', decision: 'veto', setupMode: 'trend_continuation', at: 2000, liqConfirm: null, liqContextUnavailable: true, vetoSource: 'flow' },
+      { symbol: 'BTCUSDT', direction: 'short', decision: 'missed', setupMode: 'mean_reversion', at: 3000, liqConfirm: 'against', liqContextUnavailable: false, vetoSource: null },
+    ];
+    const env = { TELEMETRY_TOKEN: 'tok', ALERT_STATE: makeKv({ [TELEMETRY_RECENT_INDEX_KEY]: JSON.stringify(index) }) };
+    const resAll = await call('/telemetry-recent?token=tok', env);
+    expect((await resAll.json()).count).toBe(3);
+    const resSym = await call('/telemetry-recent?token=tok&symbol=BTCUSDT', env);
+    expect((await resSym.json()).count).toBe(2);
+    const resDec = await call('/telemetry-recent?token=tok&decision=veto', env);
+    expect((await resDec.json()).count).toBe(1);
+    const resSince = await call('/telemetry-recent?token=tok&since=1500', env);
+    const sinceBody = await resSince.json();
+    expect(sinceBody.count).toBe(2);
+    expect(sinceBody.entries.every(e => e.at >= 1500)).toBe(true);
+    const resUntil = await call('/telemetry-recent?token=tok&until=1500', env);
+    expect((await resUntil.json()).count).toBe(1);
+  });
+  it('limit се зачита, капнат на TELEMETRY_RECENT_INDEX_MAX', async () => {
+    const index = Array.from({ length: 5 }, (_, i) => ({ symbol: 'BTCUSDT', direction: 'long', decision: 'confirmed', setupMode: 'mean_reversion', at: i }));
+    const env = { TELEMETRY_TOKEN: 'tok', ALERT_STATE: makeKv({ [TELEMETRY_RECENT_INDEX_KEY]: JSON.stringify(index) }) };
+    const res = await call('/telemetry-recent?token=tok&limit=2', env);
+    const body = await res.json();
+    expect(body.entries).toHaveLength(2);
+    expect(body.count).toBe(5);
   });
 });
