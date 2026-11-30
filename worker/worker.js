@@ -9808,6 +9808,7 @@ export {
   // и /dca-pnl-recovery-compare.
   computeRoiTriggerPrice, simulateDcaPnlRecovery, compareDcaPnlRecoveryStrategies,
   DCA_V2_STRATEGIES, DCA2_ROI_TRIGGER_PCT, DCA2_MIN_PROFIT_BUFFER_PCT, DCA2_TOTAL_BUDGET_MULT,
+  DCA2_SUGGESTED_PROGRESSIVE_BOUNCE, simulateDcaPortfolio, compareDcaPortfolioStrategies,
   // TP1/TP2/TP3 + RUNNER + dynamic trailing stop (експериментално) -
   // изложени за unit тестове и исторически симулации; tpLadder/runnerPlan са
   // вече закачени (чисто допълнително поле) към buildMrExperimentalSignal.
@@ -10532,6 +10533,27 @@ function dcaSizeCappedCombined(ctx) {
   return Math.min(ideal, remainingBudget);
 }
 
+// --- Стратегия E: хибрид B3+D (2026-11-30, директива на собственика -
+// "комбиниран вариант между B3 и D") - С-формулата (ideal bounce-target
+// размер), ограничена от B3-овия дял за ТОВА КОНКРЕТНО ниво (фиксиран
+// таван на ниво, не споделен намаляващ пул като D) - различно поведение от
+// D при неравен разход между нивата.
+function makeDcaSizeHybridShareCapped(shares) {
+  return (ctx) => {
+    const ideal = dcaSizeFixedBounceRecovery(ctx);
+    if (ideal == null) return null;
+    const totalBudget = ctx.baseMargin / shares[0];
+    const levelCap = totalBudget * shares[ctx.level];
+    return Math.min(ideal, levelCap);
+  };
+}
+
+// Начални хипотези за НЕ-еднакъв целеви отскок по нива (директива на
+// собственика, "DCA1: 1.5-2.5%, DCA2: 3-4%, DCA3: 4-6%") - САМО примерен
+// default, НЕ фиксиран задължителен параметър - всеки caller може да подаде
+// собствен targetBouncePctByLevel масив.
+const DCA2_SUGGESTED_PROGRESSIVE_BOUNCE = [2, 3.5, 5];
+
 const DCA_V2_STRATEGIES = {
   a_production_doubling: dcaSizeProductionDoubling,
   b1_10_45_25_20: makeDcaSizeFixedAllocation(DCA2_B_SHARE_VARIANTS.b1_10_45_25_20),
@@ -10539,6 +10561,7 @@ const DCA_V2_STRATEGIES = {
   b3_10_60_20_10: makeDcaSizeFixedAllocation(DCA2_B_SHARE_VARIANTS.b3_10_60_20_10),
   c_fixed_bounce_recovery: dcaSizeFixedBounceRecovery,
   d_capped_combined: dcaSizeCappedCombined,
+  e_hybrid_b3_d: makeDcaSizeHybridShareCapped(DCA2_B_SHARE_VARIANTS.b3_10_60_20_10),
 };
 
 // Пълна симулация на ЕДНА стратегия - до `recoverThroughLevel` DCA нива
@@ -10626,6 +10649,91 @@ function compareDcaPnlRecoveryStrategies({ entryPrice, side, symbol, baseMargins
     }
   }
   return { entryPrice, side, symbol: symbol || null, targetBouncePctByLevel, rows };
+}
+
+// ═══ DCA ПОРТФЕЙЛЕН АНАЛИЗ §6 (2026-11-30, директива на собственика -
+// "сравнение на всички стратегии при 1/4/6/10 едновременно отворени
+// позиции") ═══════════════════════════════════════════════════════════════
+// Чисто агрегиращ слой НАД simulateDcaPnlRecovery - ПОВТАРЯ (не дублира) СЪЩАТА
+// per-position симулация N пъти, после смята портфейлни метрики. Не въвежда
+// нов случаен/статистически модел на цената (нямаме спецификация за такъв) -
+// детерминистичен sweep по `recoveredFraction` (0..1, дял от позициите, които
+// УСПЯВАТ да се възстановят на `adverseLevels`-то ниво) вместо измислена
+// вероятностна симулация.
+//
+// "Освободен маржин" НЕ се брои като "реализирана печалба" (изрична
+// директива) - двете се пазят в отделни полета навсякъде по-долу.
+function simulateDcaPortfolio({
+  numPositions, baseMargin, leverage = DCA_LEVERAGE, side, entryPrice, symbol,
+  strategyKey, targetBouncePctByLevel = [5, 5, 5], structuralSl = null,
+  adverseLevels = 3, recoveredFraction = 0, totalCapitalPool = null, totalBudgetMult = DCA2_TOTAL_BUDGET_MULT,
+}) {
+  if (!(numPositions > 0) || !(entryPrice > 0) || (side !== 'long' && side !== 'short')) return null;
+  const recoveredCount = Math.round(numPositions * Math.min(1, Math.max(0, recoveredFraction)));
+  const positions = [];
+  for (let i = 0; i < numPositions; i++) {
+    const sim = simulateDcaPnlRecovery({ entryPrice, side, symbol, baseMargin, leverage, strategyKey, targetBouncePctByLevel, structuralSl, recoverThroughLevel: adverseLevels, totalBudgetMult });
+    positions.push({ recovered: i < recoveredCount, sim });
+  }
+
+  let totalCapitalCommitted = 0, totalFreedMargin = 0, totalRealizedPnl = 0, totalUnrealizedPnl = 0;
+  let liquidationRiskCount = 0, recoveredLevelsSum = 0, recoveredCountActual = 0;
+  for (const { recovered, sim } of positions) {
+    if (!sim) continue;
+    const last = sim.levels[sim.levels.length - 1];
+    if (!last.applicable) liquidationRiskCount++;
+    if (recovered && sim.recovery) {
+      // Възстановена позиция - капиталът, оставащ ОТВОРЕН е remainingMargin
+      // (freedMargin вече е освободен, не "ангажиран"), печалбата е РЕАЛИЗИРАНА.
+      totalCapitalCommitted += sim.recovery.remainingMargin;
+      totalFreedMargin += sim.recovery.freedMargin;
+      totalRealizedPnl += sim.recovery.realizedPnl;
+      recoveredLevelsSum += sim.recoverThroughLevel;
+      recoveredCountActual++;
+    } else {
+      // Все още неблагоприятна/отворена позиция - ЦЕЛИЯТ margin е ангажиран,
+      // PnL е НЕреализиран (отрицателен, при цена = последния DCA trigger).
+      totalCapitalCommitted += last.totalMargin;
+      const sign = side === 'long' ? 1 : -1;
+      const totalQty = (last.totalMargin * leverage) / last.avgPrice;
+      totalUnrealizedPnl += totalQty * sign * (last.triggerPrice - last.avgPrice);
+    }
+  }
+  const maxDrawdownUsd = -totalUnrealizedPnl > 0 ? -totalUnrealizedPnl : 0; // неблагоприятните позиции - загуба в $ при последния trigger
+  const capitalExhausted = totalCapitalPool != null && totalCapitalCommitted > totalCapitalPool;
+  const freeCapitalAfterReserve = totalCapitalPool != null ? totalCapitalPool - totalCapitalCommitted : null;
+
+  return {
+    numPositions, strategyKey, baseMargin, side, adverseLevels, recoveredFraction, recoveredCount: recoveredCountActual,
+    totalCapitalCommitted, totalFreedMargin, totalRealizedPnl, totalUnrealizedPnl, maxDrawdownUsd,
+    liquidationRiskCount, liquidationRiskPct: (liquidationRiskCount / numPositions) * 100,
+    avgRecoveredLevel: recoveredCountActual > 0 ? recoveredLevelsSum / recoveredCountActual : null,
+    totalCapitalPool, capitalExhausted, freeCapitalAfterReserve,
+    capitalEfficiency: totalCapitalCommitted > 0 ? (totalRealizedPnl + totalFreedMargin) / totalCapitalCommitted : null,
+  };
+}
+
+// Сравнение на всички DCA_V2_STRATEGIES при 1/4/6/10 позиции, margin 5/10,
+// LONG/SHORT, sweep по recoveredFraction (0/0.25/0.5/0.75/1, "всички
+// неблагоприятни" до "всички се възстановяват") - вместо нито единично
+// предположение.
+function compareDcaPortfolioStrategies({ entryPrice, side, symbol, baseMargins = [5, 10], portfolioSizes = [1, 4, 6, 10], adverseLevels = 3, structuralSl = null, targetBouncePctByLevel = [5, 5, 5], totalCapitalPool = null }) {
+  if (!(entryPrice > 0) || (side !== 'long' && side !== 'short')) return null;
+  const recoveredFractions = [0, 0.25, 0.5, 0.75, 1];
+  const rows = [];
+  for (const baseMargin of baseMargins) {
+    for (const numPositions of portfolioSizes) {
+      for (const recoveredFraction of recoveredFractions) {
+        for (const strategyKey of Object.keys(DCA_V2_STRATEGIES)) {
+          rows.push({
+            baseMargin, numPositions, recoveredFraction, strategyKey,
+            portfolio: simulateDcaPortfolio({ numPositions, baseMargin, side, entryPrice, symbol, strategyKey, targetBouncePctByLevel, structuralSl, adverseLevels, recoveredFraction, totalCapitalPool }),
+          });
+        }
+      }
+    }
+  }
+  return { entryPrice, side, symbol: symbol || null, adverseLevels, targetBouncePctByLevel, rows };
 }
 
 // ═══ TP1/TP2/TP3 + RUNNER с динамичен TRAILING STOP (2026-11-30, директива
@@ -11637,6 +11745,39 @@ export default {
         });
       }
       const comparison = compareDcaPnlRecoveryStrategies({ entryPrice, side, symbol, baseMargins, structuralSl, targetBouncePctByLevel });
+      return new Response(JSON.stringify(comparison), {
+        headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders }
+      });
+    }
+
+    // DCA ПОРТФЕЙЛЕН АНАЛИЗ §6 - сравнение при 1/4/6/10 позиции (margin 5/10,
+    // sweep по recoveredFraction 0/0.25/0.5/0.75/1).
+    if (path === "/dca-portfolio-compare" && request.method === "GET") {
+      const corsHeaders = { "Access-Control-Allow-Origin": "*" };
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      if (!expectedToken || suppliedToken !== expectedToken) {
+        return new Response(JSON.stringify({ error: "Unauthorized" }), {
+          status: 401, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      const num = (name, def = null) => { const v = url.searchParams.get(name); return v != null && v !== "" ? Number(v) : def; };
+      const entryPrice = num("entryPrice"), side = (url.searchParams.get("side") || "").toLowerCase();
+      const symbol = (url.searchParams.get("symbol") || "").toUpperCase().replace("USDT", "");
+      const structuralSl = num("structuralSl"), adverseLevels = num("adverseLevels", 3), totalCapitalPool = num("totalCapitalPool");
+      const baseMarginsRaw = url.searchParams.get("baseMargins");
+      const baseMargins = baseMarginsRaw ? baseMarginsRaw.split(",").map(Number).filter(n => n > 0) : [5, 10];
+      const sizesRaw = url.searchParams.get("portfolioSizes");
+      const portfolioSizes = sizesRaw ? sizesRaw.split(",").map(Number).filter(n => n > 0) : [1, 4, 6, 10];
+      const bounceRaw = url.searchParams.get("targetBouncePctByLevel");
+      let targetBouncePctByLevel = [5, 5, 5];
+      if (bounceRaw) { try { const parsed = bounceRaw.split(",").map(Number); if (parsed.every(n => n > 0)) targetBouncePctByLevel = parsed; } catch (e) {} }
+      if (!(entryPrice > 0) || (side !== "long" && side !== "short")) {
+        return new Response(JSON.stringify({ error: "entryPrice (>0) and side (long|short) required" }), {
+          status: 400, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      const comparison = compareDcaPortfolioStrategies({ entryPrice, side, symbol, baseMargins, portfolioSizes, adverseLevels, structuralSl, targetBouncePctByLevel, totalCapitalPool });
       return new Response(JSON.stringify(comparison), {
         headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders }
       });
