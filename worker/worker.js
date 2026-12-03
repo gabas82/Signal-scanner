@@ -1213,9 +1213,13 @@ async function loadRotationEventsFromIndex(env, maxRecords = ROTATION_EVENT_READ
   const allKeys = raw ? JSON.parse(raw) : [];
   const truncated = allKeys.length > maxRecords;
   const keys = truncated ? allKeys.slice(allKeys.length - maxRecords) : allKeys;
+  // CONCURRENCY FIX (2026-12-04) - виж fetchKeysBatched (дефинирана по-долу,
+  // function hoisting прави извикването тук безопасно) - секвенциален
+  // .get() на хиляди ключове доведе до живи timeout-и/502 на идентични
+  // loaders (виж /tc-lifecycle/loadTelemetryRecordsByDayRange инцидента).
+  const raws = await fetchKeysBatched(env, keys);
   const records = [];
-  for (const k of keys) {
-    const raw2 = await env.ALERT_STATE.get(k);
+  for (const raw2 of raws) {
     if (!raw2) continue;
     try { records.push(JSON.parse(raw2)); } catch (e) { /* damaged record - skip */ }
   }
@@ -2896,9 +2900,12 @@ async function loadTagOutcomeRecordsByType(env, type, maxRecords = TAG_OUTCOME_T
   const allKeys = raw ? JSON.parse(raw) : [];
   const truncated = allKeys.length > maxRecords;
   const keys = truncated ? allKeys.slice(allKeys.length - maxRecords) : allKeys;
+  // CONCURRENCY FIX (2026-12-04) - виж loadRotationEventsFromIndex по-горе и
+  // fetchKeysBatched по-долу - живо потвърдено (mmX25 заявка отне 246с
+  // секвенциално, вместо секунди батчвано).
+  const raws = await fetchKeysBatched(env, keys);
   const records = [];
-  for (const k of keys) {
-    const raw2 = await env.ALERT_STATE.get(k);
+  for (const raw2 of raws) {
     if (!raw2) continue;
     try { records.push(JSON.parse(raw2)); } catch (e) { /* damaged record - skip */ }
   }
@@ -5360,9 +5367,10 @@ async function loadClusterEventsFromIndex(env, maxRecords = CLUSTER_EVENT_READ_M
   const allKeys = raw ? JSON.parse(raw) : [];
   const truncated = allKeys.length > maxRecords;
   const keys = truncated ? allKeys.slice(allKeys.length - maxRecords) : allKeys;
+  // CONCURRENCY FIX (2026-12-04) - виж loadRotationEventsFromIndex по-горе.
+  const raws = await fetchKeysBatched(env, keys);
   const records = [];
-  for (const k of keys) {
-    const raw2 = await env.ALERT_STATE.get(k);
+  for (const raw2 of raws) {
     if (!raw2) continue;
     try { records.push(JSON.parse(raw2)); } catch (e) { /* damaged record - skip */ }
   }
@@ -13305,9 +13313,15 @@ export default {
       // по-горе.
       const { keys: lifecycleKeys, truncated: lifecycleTruncated } =
         await listKvKeysWithTruncation(env.ALERT_STATE, lifecyclePrefix, MAX_KEYS_SCANNED);
+      // CONCURRENCY FIX (2026-12-04) - виж fetchKeysBatched/
+      // TELEMETRY_DAY_RANGE_BATCH_SIZE по-горе за пълния контекст (открито
+      // при живо изпълнение - 1ч since/until прозорец отне 248с, въпреки че
+      // самите telemetry: записи там бяха само десетки - истинското гърло
+      // беше ТОЗИ, непипнат тогава, секвенциален fetch, който тича на ВСЯКО
+      // извикване на /tc-lifecycle, независимо от since/until).
+      const lifecycleRaws = await fetchKeysBatched(env, lifecycleKeys.map(k => k.name));
       const lifecycleRecords = [];
-      for (const k of lifecycleKeys) {
-        const raw = await env.ALERT_STATE.get(k.name);
+      for (const raw of lifecycleRaws) {
         if (!raw) continue;
         let rec;
         try { rec = JSON.parse(raw); } catch (e) { continue; }
@@ -13330,10 +13344,11 @@ export default {
         // по-горе.
         const { keys: telemetryKeys, truncated: scanTruncated } =
           await listKvKeysWithTruncation(env.ALERT_STATE, telemetryPrefix, MAX_KEYS_SCANNED);
+        // CONCURRENCY FIX (2026-12-04) - виж fetchKeysBatched по-горе.
+        const tcKeyNames = telemetryKeys.map(k => k.name).filter(name => name.endsWith(':trend_continuation'));
+        const tcRaws = await fetchKeysBatched(env, tcKeyNames);
         tcEntryRecords = [];
-        for (const k of telemetryKeys) {
-          if (!k.name.endsWith(':trend_continuation')) continue;
-          const raw = await env.ALERT_STATE.get(k.name);
+        for (const raw of tcRaws) {
           if (!raw) continue;
           let rec;
           try { rec = JSON.parse(raw); } catch (e) { continue; }
