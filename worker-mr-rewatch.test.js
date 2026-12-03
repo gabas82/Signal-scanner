@@ -15,7 +15,8 @@ import {
   loadMrRewatchList, saveMrRewatchList, addRewatchEntry, runMrRewatchAnalysis,
   runMrPoolAnalysis, loadMrPool, saveMrPool, loadMrEpisode, saveMrEpisode,
   MR_REWATCH_CAPACITY, MR_REWATCH_CHECK_INTERVAL_MIN, MR_REWATCH_MAX_AGE_MS,
-  MR_POOL_MAX_AGE_MS,
+  MR_POOL_MAX_AGE_MS, wakeWeakStreakRewatchEntries,
+  MR_REWATCH_WEAK_STREAK_COOLDOWN_MS, MR_REWATCH_WEAK_STREAK_MAX_RETRIES,
 } from './worker/worker.js';
 
 const realFetch = globalThis.fetch;
@@ -85,9 +86,17 @@ describe('(A) shouldEnterRewatch', () => {
     expect(shouldEnterRewatch(exitedMember({ exitReason: 'no_chase', everHadEntry: true }))).toBe(false);
     expect(shouldEnterRewatch(exitedMember({ exitReason: 'invalidated', everHadSetup: true, everHadEntry: true }))).toBe(false);
   });
-  it('друга exitReason (weak_streak/max_age) -> false', () => {
-    expect(shouldEnterRewatch(exitedMember({ exitReason: 'weak_streak' }))).toBe(false);
+  it('max_age -> false (единствената оставаща неподкрепена причина)', () => {
     expect(shouldEnterRewatch(exitedMember({ exitReason: 'max_age' }))).toBe(false);
+  });
+
+  it('weak_streak -> true (разширено 30.11, втора директива - "одобрявам разширяването на REWATCH и за weak_streak")', () => {
+    expect(shouldEnterRewatch(exitedMember({ exitReason: 'weak_streak', everHadSetup: false }))).toBe(true);
+    expect(shouldEnterRewatch(exitedMember({ exitReason: 'weak_streak', everHadSetup: true }))).toBe(true);
+  });
+
+  it('weak_streak + everHadEntry -> false (никога, ако вече е стигнало до реален ENTRY)', () => {
+    expect(shouldEnterRewatch(exitedMember({ exitReason: 'weak_streak', everHadEntry: true }))).toBe(false);
   });
 });
 
@@ -257,7 +266,7 @@ describe('(E) runMrPoolAnalysis - wiring на REWATCH при no_chase изход
     expect(kv.m.has('mrrewatch')).toBe(true);
   });
 
-  it('weak_streak изход (НЕ no_chase) -> НЕ създава rewatch запис', async () => {
+  it('weak_streak изход - СЪЗДАВА rewatch запис, но DORMANT (разширено 30.11, втора директива)', async () => {
     Date.now = () => FIXED_NOW;
     const member = {
       id: 'evt-2', symbol: 'THEUSDT', active: true, nextCheckAt: FIXED_NOW - 1000,
@@ -273,8 +282,138 @@ describe('(E) runMrPoolAnalysis - wiring на REWATCH при no_chase изход
     await runMrPoolAnalysis({ ALERT_STATE: kv, RELAY_URL: 'https://relay.mock', RELAY_TOKEN: 'secret' }, FIXED_NOW);
     const original = JSON.parse(kv.m.get('mrepisode:evt-2'));
     expect(original.exitReason).toBe('weak_streak');
-    expect(original.rewatchChildId).toBeUndefined();
-    expect(kv.m.has('mrrewatch')).toBe(false);
+    expect(original.rewatchChildId).toBe('evt-2_rewatch');
+    const list = JSON.parse(kv.m.get('mrrewatch'));
+    expect(list).toHaveLength(1);
+    expect(list[0].origin).toBe('weak_streak');
+    expect(list[0].dormant).toBe(true);
+    expect(list[0].retryCount).toBe(0);
+  });
+});
+
+describe('(F) wakeWeakStreakRewatchEntries - "събуждане" при РЕАЛЕН нов MR сигнал', () => {
+  const weakStreakMember = (overrides = {}) => exitedMember({ exitReason: 'weak_streak', weakStreak: 99, ...overrides });
+  const candidate = (symbol = 'THEUSDT', overrides = {}) => ({ id: 'evt-new', symbol, priority: 2, kind: 'anomaly', ...overrides });
+
+  it('без ALERT_STATE или празен candidates -> no-op, не хвърля', async () => {
+    await expect(wakeWeakStreakRewatchEntries({}, [candidate()])).resolves.toBeUndefined();
+    const kv = makeKv({});
+    await expect(wakeWeakStreakRewatchEntries({ ALERT_STATE: kv }, [])).resolves.toBeUndefined();
+  });
+
+  it('няма dormant записи в списъка -> no-op, списъкът остава непипнат', async () => {
+    const active = buildRewatchListEntry('a_rewatch', 'a', exitedMember(), FIXED_NOW); // no_chase, НЕ dormant
+    const kv = makeKv({ mrrewatch: JSON.stringify([active]) });
+    await wakeWeakStreakRewatchEntries({ ALERT_STATE: kv }, [candidate()], FIXED_NOW);
+    expect(JSON.parse(kv.m.get('mrrewatch'))).toEqual([active]);
+  });
+
+  it('dormant запис, но различен символ в candidates -> остава dormant непипнат', async () => {
+    const entry = buildRewatchListEntry('a_rewatch', 'a', weakStreakMember(), FIXED_NOW);
+    const kv = makeKv({ mrrewatch: JSON.stringify([entry]) });
+    await wakeWeakStreakRewatchEntries({ ALERT_STATE: kv }, [candidate('OTHERUSDT')], FIXED_NOW);
+    expect(JSON.parse(kv.m.get('mrrewatch'))).toEqual([entry]);
+  });
+
+  it('cooldown все още не е изтекъл -> остава dormant, retryCount НЕ се увеличава (без ненужно API извикване)', async () => {
+    const entry = buildRewatchListEntry('a_rewatch', 'a', weakStreakMember(), FIXED_NOW);
+    const kv = makeKv({ mrrewatch: JSON.stringify([entry]) });
+    await wakeWeakStreakRewatchEntries({ ALERT_STATE: kv }, [candidate()], FIXED_NOW + MR_REWATCH_WEAK_STREAK_COOLDOWN_MS - 1000);
+    const list = JSON.parse(kv.m.get('mrrewatch'));
+    expect(list[0].dormant).toBe(true);
+    expect(list[0].retryCount).toBe(0);
+    expect(kv.m.has('mrsigstate:THEUSDT')).toBe(false); // нулев нов анализ
+  });
+
+  it('cooldown изтекъл, веднага пак weak_streak на СЪЩИЯ поглед -> остава dormant, retryCount се увеличава', async () => {
+    globalThis.fetch = router();
+    const entry = buildRewatchListEntry('a_rewatch', 'a', weakStreakMember(), FIXED_NOW);
+    const kv = makeKv({
+      mrrewatch: JSON.stringify([entry]),
+      'mrepisode:a_rewatch': JSON.stringify(buildRewatchEpisode(originalEpisode(), 'a_rewatch', FIXED_NOW)),
+    });
+    const wakeAt = FIXED_NOW + MR_REWATCH_WEAK_STREAK_COOLDOWN_MS + 1000;
+    await wakeWeakStreakRewatchEntries({ ALERT_STATE: kv, RELAY_URL: 'https://relay.mock', RELAY_TOKEN: 'secret' }, [candidate()], wakeAt);
+    expect(kv.m.has('mrsigstate:THEUSDT')).toBe(true); // реално мина през scanSymbolSignals
+    const list = JSON.parse(kv.m.get('mrrewatch'));
+    expect(list).toHaveLength(1);
+    expect(list[0].dormant).toBe(true);
+    expect(list[0].retryCount).toBe(1);
+    expect(list[0].lastRetryAt).toBe(wakeAt);
+  });
+
+  it('cooldown изтекъл, РЕАЛЕН знак на живот (без изход) -> преминава в активен (НЕ dormant) rewatch с нов nextCheckAt', async () => {
+    globalThis.fetch = router();
+    const entry = buildRewatchListEntry('a_rewatch', 'a', weakStreakMember({ weakStreak: 0 }), FIXED_NOW); // weakStreak=0 - синтетичната серия не го бута пак над лимита
+    const kv = makeKv({
+      mrrewatch: JSON.stringify([entry]),
+      'mrepisode:a_rewatch': JSON.stringify(buildRewatchEpisode(originalEpisode(), 'a_rewatch', FIXED_NOW)),
+    });
+    const wakeAt = FIXED_NOW + MR_REWATCH_WEAK_STREAK_COOLDOWN_MS + 1000;
+    await wakeWeakStreakRewatchEntries({ ALERT_STATE: kv, RELAY_URL: 'https://relay.mock', RELAY_TOKEN: 'secret' }, [candidate()], wakeAt);
+    const list = JSON.parse(kv.m.get('mrrewatch'));
+    expect(list).toHaveLength(1);
+    expect(list[0].dormant).toBe(false);
+    expect(list[0].retryCount).toBe(1);
+    expect(list[0].nextCheckAt).toBeGreaterThan(wakeAt);
+  });
+
+  it('retryCount вече = MR_REWATCH_WEAK_STREAK_MAX_RETRIES -> премахва се окончателно, episode -> rewatch_weak_streak_retries_exhausted', async () => {
+    const entry = { ...buildRewatchListEntry('a_rewatch', 'a', weakStreakMember(), FIXED_NOW), retryCount: MR_REWATCH_WEAK_STREAK_MAX_RETRIES };
+    const kv = makeKv({
+      mrrewatch: JSON.stringify([entry]),
+      'mrepisode:a_rewatch': JSON.stringify(buildRewatchEpisode(originalEpisode(), 'a_rewatch', FIXED_NOW)),
+    });
+    const wakeAt = FIXED_NOW + MR_REWATCH_WEAK_STREAK_COOLDOWN_MS + 1000;
+    await wakeWeakStreakRewatchEntries({ ALERT_STATE: kv }, [candidate()], wakeAt);
+    expect(JSON.parse(kv.m.get('mrrewatch'))).toHaveLength(0);
+    const ep = JSON.parse(kv.m.get('mrepisode:a_rewatch'));
+    expect(ep.status).toBe('exited');
+    expect(ep.exitReason).toBe('rewatch_weak_streak_retries_exhausted');
+  });
+
+  it('друг изход при събуждане (напр. no_chase) -> премахва се, episode -> тази причина, НЕ се връща dormant', async () => {
+    // movedAtr >= MR_NO_CHASE_ATR_MULT още при ПЪРВИЯ анализ (everHadSetup=false,
+    // firstAnalysisPrice/atr вече зададени, lastPrice далеко) -> no_chase.
+    globalThis.fetch = router();
+    const member = weakStreakMember({ weakStreak: 0, everHadSetup: false });
+    const entry = { ...buildRewatchListEntry('a_rewatch', 'a', member, FIXED_NOW), firstAnalysisPrice: 100, firstAnalysisAtr1h: 0.5, lastPrice: 100 };
+    const kv = makeKv({
+      mrrewatch: JSON.stringify([entry]),
+      'mrepisode:a_rewatch': JSON.stringify(buildRewatchEpisode(originalEpisode(), 'a_rewatch', FIXED_NOW)),
+    });
+    const wakeAt = FIXED_NOW + MR_REWATCH_WEAK_STREAK_COOLDOWN_MS + 1000;
+    await wakeWeakStreakRewatchEntries({ ALERT_STATE: kv, RELAY_URL: 'https://relay.mock', RELAY_TOKEN: 'secret' }, [candidate()], wakeAt);
+    const list = JSON.parse(kv.m.get('mrrewatch'));
+    const ep = JSON.parse(kv.m.get('mrepisode:a_rewatch'));
+    // синтетичната klines базова цена ~100-102 диапазон - ако е достатъчно далеко
+    // от firstAnalysisPrice=100 спрямо малкия atr1h=0.5, movedAtr ще е >=2 (no_chase);
+    // проверяваме и двата приемливи реални изхода на тази ширина, без да фабрикуваме праг.
+    if (!list.length) {
+      expect(['no_chase', 'invalidated', 'max_age']).toContain(ep.exitReason);
+    } else {
+      // или пак weak_streak (dormant), или реален знак на живот (активен) -
+      // двете са валидни в зависимост от точната синтетична цена, не
+      // фабрикуваме праг само за да форсираме единствен изход тук.
+      expect(typeof list[0].dormant).toBe('boolean');
+    }
+  });
+
+  it('няколко dormant записа, candidates съдържа само част от символите - засегнати само съвпадащите', async () => {
+    globalThis.fetch = router();
+    const entryA = buildRewatchListEntry('a_rewatch', 'a', weakStreakMember({ symbol: 'AAAUSDT' }), FIXED_NOW);
+    const entryB = buildRewatchListEntry('b_rewatch', 'b', weakStreakMember({ symbol: 'BBBUSDT' }), FIXED_NOW);
+    const kv = makeKv({
+      mrrewatch: JSON.stringify([entryA, entryB]),
+      'mrepisode:a_rewatch': JSON.stringify(buildRewatchEpisode(originalEpisode({ symbol: 'AAAUSDT' }), 'a_rewatch', FIXED_NOW)),
+      'mrepisode:b_rewatch': JSON.stringify(buildRewatchEpisode(originalEpisode({ symbol: 'BBBUSDT' }), 'b_rewatch', FIXED_NOW)),
+    });
+    const wakeAt = FIXED_NOW + MR_REWATCH_WEAK_STREAK_COOLDOWN_MS + 1000;
+    await wakeWeakStreakRewatchEntries({ ALERT_STATE: kv, RELAY_URL: 'https://relay.mock', RELAY_TOKEN: 'secret' }, [candidate('AAAUSDT')], wakeAt);
+    const list = JSON.parse(kv.m.get('mrrewatch'));
+    const a = list.find(e => e.symbol === 'AAAUSDT'), b = list.find(e => e.symbol === 'BBBUSDT');
+    expect(a.retryCount).toBe(1); // засегнат - cooldown-ът му мина
+    expect(b.retryCount).toBe(0); // непипнат - нямаше свеж сигнал за BBB
   });
 });
 

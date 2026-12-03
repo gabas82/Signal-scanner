@@ -1001,4 +1001,42 @@ describe('admitMrCandidatesAndAnalyze - регистрира LIQ покрити�
     expect(watchCalls).toHaveLength(1);
     expect(watchCalls[0]).toContain('symbol=SIGUSDT');
   });
+
+  it('wires wakeWeakStreakRewatchEntries - прясно приет candidate за символ с dormant weak_streak rewatch запис го събужда', async () => {
+    Date.now = () => FIXED_NOW;
+    globalThis.fetch = async (url) => {
+      const s = String(url);
+      if (s.includes('/klines')) {
+        const u = new URL(s);
+        return new Response(JSON.stringify(klines(u.searchParams.get('interval'), Number(u.searchParams.get('limit')))), { status: 200 });
+      }
+      return new Response(JSON.stringify({ code: -1 }), { status: 503 });
+    };
+    const rewatchEntry = {
+      id: 'orig-1_rewatch', originalEpisodeId: 'orig-1', symbol: 'WAKEUSDT', priority: 2, kind: 'anomaly',
+      enteredAt: FIXED_NOW - 7200000, firstActiveAt: FIXED_NOW - 7200000, active: true,
+      lastScore: null, lastPrice: null, lastCheckedAt: null, weakStreak: 0,
+      everHadSetup: false, everHadEntry: false, setupInvalidatedCount: 0,
+      firstAnalysisPrice: null, firstAnalysisAtr1h: null,
+      nextCheckAt: FIXED_NOW - 7200000, expiresAt: FIXED_NOW + 80000000,
+      origin: 'weak_streak', dormant: true, retryCount: 0, lastRetryAt: null,
+      baseline: { price: 100, atr1h: 1, exitedAt: FIXED_NOW - 7200000 },
+    };
+    const kv = makeKv({
+      mrrewatch: JSON.stringify([rewatchEntry]),
+      'mrepisode:orig-1_rewatch': JSON.stringify({
+        id: 'orig-1_rewatch', symbol: 'WAKEUSDT', coin: null, base: null, kind: 'anomaly', level: 'anomaly', priority: 2, signs: [],
+        mr: { first_sign: null, detected: 1, sent: 2, price: 100, score: 3 },
+        ss: { received: FIXED_NOW - 7200000, first_analysis: null, setup: null, armed: null, entry: null, signal_sent: null, vetoCount: 0, lastVeto: null },
+        already_in: null, status: 'queued', exitReason: null, exitedAt: null, rewatchOf: 'orig-1',
+      }),
+    });
+    const env = { ALERT_STATE: kv, RELAY_URL: 'https://relay.mock', RELAY_TOKEN: 'secret' };
+    const candidates = [
+      { id: 'wake-1', symbol: 'WAKEUSDT', priority: 2, kind: 'anomaly', enteredAt: FIXED_NOW, active: false, lastScore: null, lastPrice: null, weakStreak: 0, everHadSetup: false, everHadEntry: false, setupInvalidatedCount: 0, firstAnalysisPrice: null, firstAnalysisAtr1h: null, lastCheckedAt: null, nextCheckAt: FIXED_NOW },
+    ];
+    await admitMrCandidatesAndAnalyze(env, candidates, FIXED_NOW);
+    const list = JSON.parse(kv.m.get('mrrewatch'));
+    expect(list.find(e => e.symbol === 'WAKEUSDT').retryCount).toBe(1); // cooldown-ът (7200000ms от enteredAt) е изтекъл -> реално събуждане
+  });
 });
