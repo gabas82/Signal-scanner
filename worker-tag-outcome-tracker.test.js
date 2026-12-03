@@ -9,6 +9,7 @@ import {
   TAG_OUTCOME_TRACKED_TYPES, buildTagOutcomeRecord, tagTypeKey, tagSoloKey,
   buildTagOutcomeTypeSoloBreakdown, buildTagCoFireCounts, buildTagOutcomeSummary,
   calcImpulseAtrSignal, calcMMx25Entry,
+  TAG_OUTCOME_TYPE_INDEX_MAX, tagOutcomeTypeIndexKey, appendTagOutcomeTypeIndex, loadTagOutcomeRecordsByType,
 } from './worker/worker.js';
 import worker from './worker/worker.js';
 
@@ -229,6 +230,126 @@ describe('scanSymbolSignals wiring (structural)', () => {
     expect(WORKER_SRC).toContain("type: 'impulseAtr', magnitude: impulseAtr.atrPct");
     expect(WORKER_SRC).toContain("type: 'mmX25', magnitude: x25.emaDistancePct");
   });
+  it('веднага след tagOutcomeKey put, пише и в type index-а (2026-12-03 фикс - виж appendTagOutcomeTypeIndex)', () => {
+    const putIdx = WORKER_SRC.indexOf('await env.ALERT_STATE.put(tagOutcomeKey, JSON.stringify(record));');
+    const appendIdx = WORKER_SRC.indexOf('await appendTagOutcomeTypeIndex(env, sig.type, tagOutcomeKey);');
+    expect(putIdx).toBeGreaterThan(-1);
+    expect(appendIdx).toBeGreaterThan(putIdx);
+  });
+});
+
+// TYPE INDEX (2026-12-03) - виж mrsymidx/appendMrEpisodeSymbolIndex в
+// worker-mr-integration.test.js за идентичния прецедент.
+describe('TYPE INDEX - appendTagOutcomeTypeIndex / loadTagOutcomeRecordsByType', () => {
+  it('append + lookup basic round-trip', async () => {
+    const kv = makeKv();
+    await appendTagOutcomeTypeIndex({ ALERT_STATE: kv }, 'flush', 'tagoutcome:BTC:1000:flush');
+    const raw = await kv.get(tagOutcomeTypeIndexKey('flush'));
+    expect(JSON.parse(raw)).toEqual(['tagoutcome:BTC:1000:flush']);
+  });
+  it('dedup - повторен append на СЪЩИЯ ключ не дублира', async () => {
+    const kv = makeKv();
+    await appendTagOutcomeTypeIndex({ ALERT_STATE: kv }, 'flush', 'tagoutcome:BTC:1000:flush');
+    await appendTagOutcomeTypeIndex({ ALERT_STATE: kv }, 'flush', 'tagoutcome:BTC:1000:flush');
+    const raw = await kv.get(tagOutcomeTypeIndexKey('flush'));
+    expect(JSON.parse(raw)).toHaveLength(1);
+  });
+  it('FIFO cap при TAG_OUTCOME_TYPE_INDEX_MAX - пази последните, не първите', async () => {
+    const kv = makeKv({ [tagOutcomeTypeIndexKey('flush')]: JSON.stringify(Array.from({ length: TAG_OUTCOME_TYPE_INDEX_MAX }, (_, i) => `k${i}`)) });
+    await appendTagOutcomeTypeIndex({ ALERT_STATE: kv }, 'flush', 'kNEW');
+    const ids = JSON.parse(await kv.get(tagOutcomeTypeIndexKey('flush')));
+    expect(ids).toHaveLength(TAG_OUTCOME_TYPE_INDEX_MAX);
+    expect(ids[ids.length - 1]).toBe('kNEW');
+    expect(ids).not.toContain('k0');
+  });
+  it('loadTagOutcomeRecordsByType търпи "мъртви" ключове в индекса (вече изтрит/липсващ запис) - пропуска ги', async () => {
+    const kv = makeKv({
+      [tagOutcomeTypeIndexKey('flush')]: JSON.stringify(['tagoutcome:BTC:1000:flush', 'tagoutcome:BTC:GONE:flush']),
+      'tagoutcome:BTC:1000:flush': JSON.stringify({ symbol: 'BTC', type: 'flush', at: 1000 }),
+    });
+    const records = await loadTagOutcomeRecordsByType({ ALERT_STATE: kv }, 'flush');
+    expect(records).toHaveLength(1);
+    expect(records[0].at).toBe(1000);
+  });
+  it('липсващ env.ALERT_STATE/type -> []', async () => {
+    expect(await loadTagOutcomeRecordsByType({}, 'flush')).toEqual([]);
+    expect(await loadTagOutcomeRecordsByType({ ALERT_STATE: makeKv() }, '')).toEqual([]);
+  });
+});
+
+describe('/tag-outcome-diagnostics?type= - намира записи ОТВЪД първите 500 (регресионен тест за truncation фикса)', () => {
+  const call = (env, qs = '') => worker.fetch(new Request(`https://w.mock/tag-outcome-diagnostics${qs}`), env, { waitUntil() {} });
+  it('600 flush записа, индексирани - ВСИЧКИТЕ 600 се намират, truncated:false, без дублиране', async () => {
+    const seed = {};
+    const indexKeys = [];
+    for (let i = 0; i < 600; i++) {
+      const k = `tagoutcome:ETHUSDT:${1000 + i}:flush`;
+      seed[k] = JSON.stringify({ symbol: 'ETHUSDT', type: 'flush', direction: 'long', at: 1000 + i, concurrentTypes: [] });
+      indexKeys.push(k);
+    }
+    seed[tagOutcomeTypeIndexKey('flush')] = JSON.stringify(indexKeys);
+    const kv = makeKv(seed);
+    const res = await call({ ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, '?token=secret&type=flush&limit=5000');
+    const body = await res.json();
+    expect(body.count).toBe(600); // > старият MAX_KEYS_SCANNED=500 на no-filter клона
+    expect(body.truncated).toBe(false);
+    const uniqueAts = new Set(body.records.map(r => r.at));
+    expect(uniqueAts.size).toBe(600); // без дублиране
+  });
+});
+
+describe('POST /tag-outcome-type-index-backfill - еднократна поддръжка за данни отпреди фикса', () => {
+  const call = (qs, env) => worker.fetch(new Request(`https://w.mock/tag-outcome-type-index-backfill${qs}`, { method: 'POST' }), env, { waitUntil() {} });
+  it('без/грешен token -> 401', async () => {
+    expect((await call('', { TELEMETRY_TOKEN: 'tok' })).status).toBe(401);
+  });
+  it('индексира ВСИЧКИ съществуващи tagoutcome: записи на една страница, done:true', async () => {
+    const kv = makeKv({
+      'tagoutcome:BTC:1000:flush': JSON.stringify({ symbol: 'BTC', type: 'flush', at: 1000 }),
+      'tagoutcome:ETH:2000:mm': JSON.stringify({ symbol: 'ETH', type: 'mm', at: 2000 }),
+    });
+    const res = await call('?token=tok', { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.processed).toBe(2);
+    expect(body.indexed).toBe(2);
+    expect(body.done).toBe(true);
+    expect(body.nextCursor).toBeNull();
+    const flushRecords = await loadTagOutcomeRecordsByType({ ALERT_STATE: kv }, 'flush');
+    expect(flushRecords).toHaveLength(1);
+    expect(flushRecords[0].symbol).toBe('BTC');
+  });
+  it('повтаря се безопасно (dedup) - НЕ дублира при втори проход', async () => {
+    const kv = makeKv({ 'tagoutcome:BTC:1000:flush': JSON.stringify({ symbol: 'BTC', type: 'flush', at: 1000 }) });
+    await call('?token=tok', { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+    await call('?token=tok', { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+    const flushRecords = await loadTagOutcomeRecordsByType({ ALERT_STATE: kv }, 'flush');
+    expect(flushRecords).toHaveLength(1);
+  });
+  it('пагинира с cursor, когато страницата не е пълна', async () => {
+    const m = new Map(Object.entries({
+      'tagoutcome:BTC:1000:flush': JSON.stringify({ symbol: 'BTC', type: 'flush', at: 1000 }),
+      'tagoutcome:ETH:2000:mm': JSON.stringify({ symbol: 'ETH', type: 'mm', at: 2000 }),
+    }));
+    const kv = {
+      get: async (k) => (m.has(k) ? m.get(k) : null),
+      put: async (k, v) => { m.set(k, v); },
+      list: async ({ prefix = '', cursor } = {}) => {
+        const allKeys = [...m.keys()].filter(k => k.startsWith(prefix)).sort();
+        const start = cursor ? parseInt(cursor, 10) : 0;
+        const page = allKeys.slice(start, start + 1);
+        const list_complete = start + 1 >= allKeys.length;
+        return { keys: page.map(name => ({ name })), list_complete, cursor: list_complete ? undefined : String(start + 1) };
+      },
+    };
+    const res1 = await call('?token=tok', { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+    const body1 = await res1.json();
+    expect(body1.done).toBe(false);
+    expect(body1.nextCursor).toBeTruthy();
+    const res2 = await call(`?token=tok&cursor=${body1.nextCursor}`, { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+    const body2 = await res2.json();
+    expect(body2.done).toBe(true);
+  });
 });
 
 describe('/tag-outcome-diagnostics endpoint', () => {
@@ -262,17 +383,26 @@ describe('/tag-outcome-diagnostics endpoint', () => {
     expect(body.summary.coFireCounts).toEqual({ 'dumpSqueeze+flush': 1 });
   });
 
-  it('?type= филтрира records, но summary статистиката остава върху пресятите records (документирано поведение)', async () => {
+  it('?type= филтрира records през type index-а (2026-12-03 фикс), truncated:false', async () => {
     const r1 = { symbol: 'BTC', type: 'flush', direction: 'short', at: 1000, concurrentTypes: [] };
     const r2 = { symbol: 'BTC', type: 'mm', direction: 'long', at: 2000, concurrentTypes: [] };
     const kv = makeKv({
       'tagoutcome:BTC:1000:flush': JSON.stringify(r1),
       'tagoutcome:BTC:2000:mm': JSON.stringify(r2),
+      [tagOutcomeTypeIndexKey('flush')]: JSON.stringify(['tagoutcome:BTC:1000:flush']),
     });
     const res = await call({ ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, '?token=secret&type=flush');
     const body = await res.json();
     expect(body.count).toBe(1);
+    expect(body.truncated).toBe(false);
     expect(body.records[0].type).toBe('flush');
+  });
+
+  it('?type= без индексни записи (все още небекфилнати стари данни) -> count=0, не хвърля грешка', async () => {
+    const kv = makeKv({ 'tagoutcome:BTC:1000:flush': JSON.stringify({ symbol: 'BTC', type: 'flush', at: 1000, concurrentTypes: [] }) });
+    const res = await call({ ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, '?token=secret&type=flush');
+    const body = await res.json();
+    expect(body.count).toBe(0);
   });
 
   it('?limit= ограничава records, но summary отразява ВСИЧКИТЕ натрупани записи (не само sample-а)', async () => {
