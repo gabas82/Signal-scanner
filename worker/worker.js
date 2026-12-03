@@ -9789,6 +9789,7 @@ export {
   verifyMrSignature, isValidMrEvent, mrBinanceUsdmSymbol, findMrAlreadyActive,
   computeMrRank, computeMrCheckIntervalMin, shouldMrMemberExit, computeMrPoolUpdate,
   loadMrPool, saveMrPool, buildMrEpisodeFromEvent, saveMrEpisode, loadMrEpisode,
+  MR_EPISODE_SYMBOL_INDEX_MAX, mrEpisodeSymbolIndexKey, appendMrEpisodeSymbolIndex, loadMrEpisodesBySymbol,
   processMrCandidateEvent, processMrPoolMember, runMrPoolAnalysis, admitMrCandidatesAndAnalyze,
   addMrShadowEntry, runMrShadowTracking, buildMrEpisodeSummary, MR_MISSED_OPPORTUNITY_PCT_THRESHOLD,
   extractMrSetupArmed, buildMrExperimentalSignal,
@@ -10266,6 +10267,45 @@ async function loadMrEpisode(env, id) {
   return raw ? JSON.parse(raw) : null;
 }
 
+// SYMBOL INDEX (2026-12-03, РЕАЛНА находка - собственикът донесе реални
+// Telegram съобщения за CKB/GRVT/VANA, но /mr-episodes?symbol=... връщаше
+// 0/непълни резултати заради truncated:true - mrepisode: записите вече
+// надвишават MAX_KEYS_SCANNED=500, а KV .list() връща ключовете в
+// лексикографски, НЕ хронологичен ред, затова конкретен символ може изцяло
+// да падне извън "първите 500" без никаква връзка с реалното съществуване
+// на записа). ЧИСТО добавъчен, O(1) lookup механизъм ПО СИМВОЛ - НЕ пипа
+// съществуващата mrepisode:/mrevent: схема. Нарочно ДРУГ префикс
+// (`mrsymidx:`, НЕ `mrepisode:...`) - да не влиза в СЪЩИЯ listKvKeysWithTruncation
+// scan по-долу (би го замърсил/утежнил допълнително). Пишем САМО при
+// СЪЗДАВАНЕ на нов епизод (processMrCandidateEvent/REWATCH child), НЕ при
+// всяко следващо saveMrEpisode обновление - за да не утроим KV четене/запис
+// на всеки тик (виж "контрол на ресурсите").
+const MR_EPISODE_SYMBOL_INDEX_MAX = 30; // достатъчно за ВСИЧКИ независими опити на един символ досега наблюдавани (YB=3, FIGHT/EVAA и т.н.) - FIFO, най-старите отпадат първи
+function mrEpisodeSymbolIndexKey(symbol) {
+  return `mrsymidx:${symbol}`;
+}
+async function appendMrEpisodeSymbolIndex(env, symbol, episodeId) {
+  if (!env.ALERT_STATE || !symbol || !episodeId) return;
+  const key = mrEpisodeSymbolIndexKey(symbol);
+  const raw = await env.ALERT_STATE.get(key);
+  let ids = raw ? JSON.parse(raw) : [];
+  if (ids.includes(episodeId)) return;
+  ids.push(episodeId);
+  if (ids.length > MR_EPISODE_SYMBOL_INDEX_MAX) ids = ids.slice(ids.length - MR_EPISODE_SYMBOL_INDEX_MAX);
+  await env.ALERT_STATE.put(key, JSON.stringify(ids));
+}
+async function loadMrEpisodesBySymbol(env, symbol) {
+  if (!env.ALERT_STATE || !symbol) return [];
+  const raw = await env.ALERT_STATE.get(mrEpisodeSymbolIndexKey(symbol));
+  const ids = raw ? JSON.parse(raw) : [];
+  const episodes = [];
+  for (const id of ids) {
+    const ep = await loadMrEpisode(env, id);
+    if (ep) episodes.push(ep);
+  }
+  return episodes;
+}
+
 // ---- MR INTEGRATION - приемане на нови кандидати от /mr-candidate ----------
 // Дедуп по event.id (виж спецификацията т.2.1 "повтарящ се id не се обработва
 // втори път") - собствен mrevent:{id} архивен запис за ВСЕКИ получен event,
@@ -10289,6 +10329,7 @@ async function processMrCandidateEvent(env, event, now) {
     episode.already_in = alreadyIn;
     episode.status = 'skipped_already_active';
     await saveMrEpisode(env, episode);
+    await appendMrEpisodeSymbolIndex(env, binanceSymbol, episode.id);
     // SHADOW TRACKING (директива на собственика, 29.11) - "не дублираме
     // анализа, но не трябва да губим информацията за съвпадението, времето
     // на откриване от всяка система и последващото развитие" - виж
@@ -10300,6 +10341,7 @@ async function processMrCandidateEvent(env, event, now) {
   }
   await env.ALERT_STATE.put(`mrevent:${event.id}`, JSON.stringify({ ...event, receivedAt: now, status: 'accepted' }));
   await saveMrEpisode(env, buildMrEpisodeFromEvent(event, binanceSymbol, now));
+  await appendMrEpisodeSymbolIndex(env, binanceSymbol, event.id);
   return {
     status: 'accepted', binanceSymbol,
     candidate: {
@@ -11517,6 +11559,7 @@ async function runMrPoolAnalysis(env, now = Date.now()) {
           const rewatchId = `${m.id}_rewatch`;
           episode.rewatchChildId = rewatchId;
           await saveMrEpisode(env, buildRewatchEpisode(episode, rewatchId, now));
+          await appendMrEpisodeSymbolIndex(env, episode.symbol, rewatchId);
           const list = await loadMrRewatchList(env);
           await saveMrRewatchList(env, addRewatchEntry(list, buildRewatchListEntry(rewatchId, m.id, m, now)));
         }
@@ -11906,26 +11949,36 @@ export default {
       const since = url.searchParams.get("since") ? Number(url.searchParams.get("since")) : null;
       const until = url.searchParams.get("until") ? Number(url.searchParams.get("until")) : null;
       const limit = Math.min(parseInt(url.searchParams.get("limit") || "100", 10) || 100, 500);
-      // MAX_KEYS_SCANNED=500 (не 2000) - виж worker-diagnostics-pagination.test.js
-      // (SUBREQUEST LIMIT HOTFIX, 2026-11-25): всеки .get() по-долу е отделна
-      // Worker subrequest, Cloudflare капва ~1000/invocation - 500 е доказаният
-      // безопасен марж, реюзвайки СЪЩИЯ listKvKeysWithTruncation helper.
-      const MAX_KEYS_SCANNED = 500;
-      const { keys: allKeys, truncated } = await listKvKeysWithTruncation(env.ALERT_STATE, "mrepisode:", MAX_KEYS_SCANNED);
 
-      const records = [];
-      for (const k of allKeys) {
-        const raw = await env.ALERT_STATE.get(k.name);
-        if (!raw) continue;
-        let rec;
-        try { rec = JSON.parse(raw); } catch (e) { continue; }
-        if (symbolFilter && rec.symbol !== symbolFilter) continue;
-        if (statusFilter && rec.status !== statusFilter) continue;
-        const receivedAt = rec.ss ? rec.ss.received : null;
-        if (since != null && (receivedAt == null || receivedAt < since)) continue;
-        if (until != null && (receivedAt == null || receivedAt > until)) continue;
-        records.push(rec);
+      let rawRecords, truncated;
+      if (symbolFilter) {
+        // SYMBOL INDEX (2026-12-03, реална находка - виж коментара над
+        // appendMrEpisodeSymbolIndex) - точен O(1) lookup по символ, НЕ
+        // truncated scan - никога не пропуска реален запис заради обем.
+        rawRecords = await loadMrEpisodesBySymbol(env, symbolFilter);
+        truncated = false;
+      } else {
+        // Без symbol - неизбежен truncated scan (виж worker-diagnostics-
+        // pagination.test.js, SUBREQUEST LIMIT HOTFIX) - Cloudflare капва
+        // ~1000 subrequests/invocation, 500 е доказаният безопасен марж.
+        const MAX_KEYS_SCANNED = 500;
+        const { keys: allKeys, truncated: scanTruncated } = await listKvKeysWithTruncation(env.ALERT_STATE, "mrepisode:", MAX_KEYS_SCANNED);
+        truncated = scanTruncated;
+        rawRecords = [];
+        for (const k of allKeys) {
+          const raw = await env.ALERT_STATE.get(k.name);
+          if (!raw) continue;
+          try { rawRecords.push(JSON.parse(raw)); } catch (e) { continue; }
+        }
       }
+
+      const records = rawRecords.filter((rec) => {
+        if (statusFilter && rec.status !== statusFilter) return false;
+        const receivedAt = rec.ss ? rec.ss.received : null;
+        if (since != null && (receivedAt == null || receivedAt < since)) return false;
+        if (until != null && (receivedAt == null || receivedAt > until)) return false;
+        return true;
+      });
       records.sort((a, b) => (b.ss ? b.ss.received : 0) - (a.ss ? a.ss.received : 0));
 
       return new Response(JSON.stringify({

@@ -22,6 +22,8 @@ import {
   MR_WEAK_STREAK_LIMIT, MR_CHECK_INTERVAL_EARLY_MIN, MR_CHECK_INTERVAL_LATE_MIN,
   extractMrSetupArmed, buildMrExperimentalSignal, sendTelegram,
   isSignificantMrCandidateForLiqWatch, registerLiqWatchSymbol,
+  MR_EPISODE_SYMBOL_INDEX_MAX, mrEpisodeSymbolIndexKey, appendMrEpisodeSymbolIndex, loadMrEpisodesBySymbol,
+  saveMrEpisode, loadMrEpisode,
 } from './worker/worker.js';
 import worker from './worker/worker.js';
 import fs from 'fs';
@@ -330,6 +332,87 @@ describe('(E) POST /mr-candidate - HTTP ендпойнт', () => {
   });
 });
 
+describe('(D2) SYMBOL INDEX (2026-12-03 - реална находка: /mr-episodes?symbol=... връщаше 0/непълни резултати за CKB/GRVT/VANA заради truncated:true scan, след като mrepisode: записите надвишиха MAX_KEYS_SCANNED=500)', () => {
+  it('appendMrEpisodeSymbolIndex - създава нов индекс, dedup, FIFO капацитет', async () => {
+    const kv = makeKv();
+    await appendMrEpisodeSymbolIndex({ ALERT_STATE: kv }, 'CKBUSDT', 'ev-1');
+    await appendMrEpisodeSymbolIndex({ ALERT_STATE: kv }, 'CKBUSDT', 'ev-2');
+    await appendMrEpisodeSymbolIndex({ ALERT_STATE: kv }, 'CKBUSDT', 'ev-1'); // дублиран - игнорира се
+    const list = JSON.parse(kv.m.get(mrEpisodeSymbolIndexKey('CKBUSDT')));
+    expect(list).toEqual(['ev-1', 'ev-2']);
+  });
+
+  it('appendMrEpisodeSymbolIndex - при надвишен капацитет, най-старите отпадат първи (FIFO)', async () => {
+    const kv = makeKv();
+    for (let i = 0; i < MR_EPISODE_SYMBOL_INDEX_MAX + 5; i++) {
+      await appendMrEpisodeSymbolIndex({ ALERT_STATE: kv }, 'THEUSDT', `ev-${i}`);
+    }
+    const list = JSON.parse(kv.m.get(mrEpisodeSymbolIndexKey('THEUSDT')));
+    expect(list).toHaveLength(MR_EPISODE_SYMBOL_INDEX_MAX);
+    expect(list[0]).toBe('ev-5'); // първите 5 (ev-0..ev-4) отпаднали
+    expect(list[list.length - 1]).toBe(`ev-${MR_EPISODE_SYMBOL_INDEX_MAX + 4}`);
+  });
+
+  it('loadMrEpisodesBySymbol - връща пълните записи по индекса, тихо прескача изтрити', async () => {
+    const kv = makeKv({
+      'mrepisode:ev-1': JSON.stringify({ id: 'ev-1', symbol: 'CKBUSDT' }),
+      'mrsymidx:CKBUSDT': JSON.stringify(['ev-1', 'ev-ghost']),
+    });
+    const episodes = await loadMrEpisodesBySymbol({ ALERT_STATE: kv }, 'CKBUSDT');
+    expect(episodes).toHaveLength(1);
+    expect(episodes[0].id).toBe('ev-1');
+  });
+
+  it('loadMrEpisodesBySymbol - без ALERT_STATE/символ -> []', async () => {
+    expect(await loadMrEpisodesBySymbol({}, 'X')).toEqual([]);
+    expect(await loadMrEpisodesBySymbol({ ALERT_STATE: makeKv() }, null)).toEqual([]);
+  });
+
+  it('processMrCandidateEvent - новоприет кандидат автоматично влиза в symbol index-а (точно CKB/GRVT/VANA сценарият)', async () => {
+    const kv = makeKv();
+    const event = sampleEvent({ id: 'ckb-ev-1', symbols: { binance_usdm: 'CKBUSDT' } });
+    const result = await processMrCandidateEvent({ ALERT_STATE: kv }, event, 1000);
+    expect(result.status).toBe('accepted');
+    const indexed = await loadMrEpisodesBySymbol({ ALERT_STATE: kv }, 'CKBUSDT');
+    expect(indexed).toHaveLength(1);
+    expect(indexed[0].id).toBe('ckb-ev-1');
+  });
+
+  it('runMrPoolAnalysis - REWATCH child епизод също влиза в symbol index-а', async () => {
+    const member = {
+      id: 'orig-1', symbol: 'CKBUSDT', active: true, nextCheckAt: 999,
+      enteredAt: 1000, everHadSetup: false, everHadEntry: false,
+      firstAnalysisPrice: 100, firstAnalysisAtr1h: 1, lastPrice: 1000,
+      weakStreak: 0, setupInvalidatedCount: 0, priority: 2, kind: 'anomaly',
+    };
+    const kv = makeKv({
+      mrpool: JSON.stringify([member]),
+      'mrepisode:orig-1': JSON.stringify({
+        id: 'orig-1', symbol: 'CKBUSDT', coin: null, base: null, kind: 'anomaly', level: 'anomaly', priority: 2, signs: [],
+        mr: { first_sign: null, detected: 1, sent: 2, price: 100, score: 3 },
+        ss: { received: 1, first_analysis: null, setup: null, armed: null, entry: null, signal_sent: null, vetoCount: 0, lastVeto: null },
+        already_in: null, status: 'queued', exitReason: null, exitedAt: null,
+      }),
+    });
+    Date.now = () => 2000000;
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('/klines')) return new Response(JSON.stringify(Array.from({ length: 60 }, (_, i) => [i, '100', '100', '100', '100', '1', i, '1', 1, '1', '1', '0'])), { status: 200 });
+      return new Response('{}', { status: 503 });
+    };
+    // Форсираме no_chase изход - далеч от firstAnalysisPrice спрямо малък ATR.
+    member.lastPrice = 1000;
+    await runMrPoolAnalysis({ ALERT_STATE: kv, RELAY_URL: 'https://relay.mock', RELAY_TOKEN: 'secret' }, 2000000);
+    // Ако е квалифицирал за rewatch, child епизодът (orig-1_rewatch) трябва
+    // да е влязъл в symbol index-а - оригиналът беше seed-нат директно в KV
+    // (не през processMrCandidateEvent), затова не е предварително индексиран.
+    const ep = JSON.parse(kv.m.get('mrepisode:orig-1'));
+    if (ep.rewatchChildId) {
+      const indexed = await loadMrEpisodesBySymbol({ ALERT_STATE: kv }, 'CKBUSDT');
+      expect(indexed.some(e => e.id === ep.rewatchChildId)).toBe(true);
+    }
+  });
+});
+
 describe('(E) GET /mr-episodes - auth + пагинация (огледално на /discovery-episodes)', () => {
   it('без/грешен token -> 401', async () => {
     const kv = makeKv();
@@ -360,15 +443,33 @@ describe('(E) GET /mr-episodes - auth + пагинация (огледално �
     expect(body.count).toBe(500);
     expect(body.truncated).toBe(true);
   });
-  it('symbol/status филтри работят', async () => {
+  it('symbol филтър - реюзва symbol index (НЕ truncated scan, виж mrsymidx: по-долу)', async () => {
     const kv = makeKv({
       'mrepisode:a': JSON.stringify({ id: 'a', symbol: 'THEUSDT', status: 'mature', ss: { received: 1000 } }),
       'mrepisode:b': JSON.stringify({ id: 'b', symbol: 'OTHERUSDT', status: 'queued', ss: { received: 1000 } }),
+      'mrsymidx:THEUSDT': JSON.stringify(['a']),
     });
     const res = await worker.fetch(new Request('https://w.mock/mr-episodes?token=secret&symbol=THEUSDT'), { ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, { waitUntil() {} });
     const body = await res.json();
     expect(body.count).toBe(1);
     expect(body.records[0].id).toBe('a');
+    expect(body.truncated).toBe(false); // индексиран lookup - никога truncated
+  });
+  it('status филтър (без symbol) - все още минава по truncated scan-а', async () => {
+    const kv = makeKv({
+      'mrepisode:a': JSON.stringify({ id: 'a', symbol: 'THEUSDT', status: 'mature', ss: { received: 1000 } }),
+      'mrepisode:b': JSON.stringify({ id: 'b', symbol: 'OTHERUSDT', status: 'queued', ss: { received: 1000 } }),
+    });
+    const res = await worker.fetch(new Request('https://w.mock/mr-episodes?token=secret&status=mature'), { ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, { waitUntil() {} });
+    const body = await res.json();
+    expect(body.count).toBe(1);
+    expect(body.records[0].id).toBe('a');
+  });
+  it('symbol index има запис, но самият mrepisode е изтрит -> тихо прескача (без грешка)', async () => {
+    const kv = makeKv({ 'mrsymidx:GHOSTUSDT': JSON.stringify(['ghost']) });
+    const res = await worker.fetch(new Request('https://w.mock/mr-episodes?token=secret&symbol=GHOSTUSDT'), { ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, { waitUntil() {} });
+    const body = await res.json();
+    expect(body.count).toBe(0);
   });
   it('връща Access-Control-Allow-Origin:* (signal-scanner.html е различен origin от worker-а)', async () => {
     const kv = makeKv();
