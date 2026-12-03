@@ -3945,21 +3945,38 @@ async function appendTelemetryDayIndex(env, telemetryKey, atMs) {
 // честен truncated (TELEMETRY_DAY_RANGE_READ_MAX), без да разчита на
 // лексикографски ред. Reconciliation (processed срещу индексирани) - виж
 // /telemetry-day-index-backfill по-долу.
+// CONCURRENCY FIX (2026-12-04, открито при живо изпълнение - 1h прозорец
+// вече направи 502 след 300с/5мин wall clock) - СЕКВЕНЦИАЛНИ await get() в
+// for-цикъл означава n*~150ms латентност (всеки .get() чака предишния) -
+// при 3000 ключа това е 450+ секунди, далеко над практическия timeout.
+// Worker-ите поддържат МНОЖЕСТВО паралелни subrequests - батчваме през
+// Promise.all на TELEMETRY_DAY_RANGE_BATCH_SIZE наведнъж вместо едно по едно,
+// пази wall clock пропорционален на n/batchSize, не на n.
+const TELEMETRY_DAY_RANGE_BATCH_SIZE = 50;
+async function fetchKeysBatched(env, keys, batchSize = TELEMETRY_DAY_RANGE_BATCH_SIZE) {
+  const out = [];
+  for (let i = 0; i < keys.length; i += batchSize) {
+    const batch = keys.slice(i, i + batchSize);
+    const raws = await Promise.all(batch.map(k => env.ALERT_STATE.get(k)));
+    for (let j = 0; j < raws.length; j++) out.push(raws[j]);
+  }
+  return out;
+}
 async function loadTelemetryRecordsByDayRange(env, sinceMs, untilMs, maxRecords = TELEMETRY_DAY_RANGE_READ_MAX) {
   if (!env?.ALERT_STATE || sinceMs == null || untilMs == null) return { records: [], truncated: false, totalIndexed: 0 };
   const bucketKeys = telemetryDayBucketKeysInRange(sinceMs, untilMs);
+  const bucketRaws = await fetchKeysBatched(env, bucketKeys);
   let allKeys = [];
-  for (const bk of bucketKeys) {
-    const raw = await env.ALERT_STATE.get(bk);
+  for (const raw of bucketRaws) {
     if (!raw) continue;
     try { allKeys = allKeys.concat(JSON.parse(raw)); } catch (e) { /* damaged bucket - skip */ }
   }
   const totalIndexed = allKeys.length;
   const truncated = totalIndexed > maxRecords;
   const keys = truncated ? allKeys.slice(allKeys.length - maxRecords) : allKeys;
+  const recordRaws = await fetchKeysBatched(env, keys);
   const records = [];
-  for (const k of keys) {
-    const raw2 = await env.ALERT_STATE.get(k);
+  for (const raw2 of recordRaws) {
     if (!raw2) continue;
     try {
       const rec = JSON.parse(raw2);
@@ -9939,6 +9956,7 @@ export {
   TELEMETRY_RECENT_INDEX_KEY, TELEMETRY_RECENT_INDEX_MAX,
   TELEMETRY_DAY_INDEX_PREFIX, TELEMETRY_DAY_INDEX_MAX_PER_DAY, TELEMETRY_DAY_RANGE_READ_MAX,
   telemetryDayBucketKey, telemetryDayBucketKeysInRange, appendTelemetryDayIndex, loadTelemetryRecordsByDayRange,
+  TELEMETRY_DAY_RANGE_BATCH_SIZE, fetchKeysBatched,
   buildRecentTelemetryIndexEntry, appendRecentTelemetryIndex,
   // BINANCE LIQUIDATION LIVE - изложени само за unit тестове.
   isLiqLiveEnabled, fetchLiquidationOrdersLive, liqConfirmStatus, LIQ_CONFIRM_LABELS,

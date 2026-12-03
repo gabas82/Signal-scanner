@@ -17,7 +17,7 @@ import { describe, it, expect } from 'vitest';
 import {
   telemetryDayBucketKey, telemetryDayBucketKeysInRange,
   appendTelemetryDayIndex, loadTelemetryRecordsByDayRange,
-  TELEMETRY_DAY_INDEX_MAX_PER_DAY, TELEMETRY_DAY_RANGE_READ_MAX,
+  TELEMETRY_DAY_INDEX_MAX_PER_DAY, TELEMETRY_DAY_RANGE_READ_MAX, TELEMETRY_DAY_RANGE_BATCH_SIZE,
   buildTelemetrySummary, buildRecentTelemetryIndexEntry,
 } from './worker/worker.js';
 import worker from './worker/worker.js';
@@ -117,6 +117,25 @@ describe('(A) appendTelemetryDayIndex / loadTelemetryRecordsByDayRange', () => {
   });
   it('липсващ env.ALERT_STATE/since/until -> празен резултат, не хвърля', async () => {
     expect(await loadTelemetryRecordsByDayRange({}, 1, 2)).toEqual({ records: [], truncated: false, totalIndexed: 0 });
+  });
+  it('КОНКУРЕНТНОСТ (2026-12-04, открито при живо 502 след 300с) - get() се извикват НАВЕДНЪЖ по батч, не последователно едно по едно', async () => {
+    const at = Date.UTC(2026, 11, 3);
+    const n = TELEMETRY_DAY_RANGE_BATCH_SIZE * 3 + 7; // няколко пълни батча + остатък
+    const seed = { [telemetryDayBucketKey(at)]: JSON.stringify(Array.from({ length: n }, (_, i) => `telemetry:S${i}:${at}:mean_reversion`)) };
+    for (let i = 0; i < n; i++) seed[`telemetry:S${i}:${at}:mean_reversion`] = JSON.stringify({ symbol: `S${i}`, at, decision: 'confirmed', setupMode: 'mean_reversion' });
+    let maxConcurrent = 0, current = 0;
+    const kv = {
+      get: async (k) => {
+        current++; maxConcurrent = Math.max(maxConcurrent, current);
+        await new Promise(r => setTimeout(r, 5));
+        current--;
+        return seed[k] ?? null;
+      },
+    };
+    const { records } = await loadTelemetryRecordsByDayRange({ ALERT_STATE: kv }, at, at + 1);
+    expect(records).toHaveLength(n);
+    expect(maxConcurrent).toBeGreaterThan(1); // реално паралелно, не 1 по 1
+    expect(maxConcurrent).toBeLessThanOrEqual(TELEMETRY_DAY_RANGE_BATCH_SIZE);
   });
 });
 
