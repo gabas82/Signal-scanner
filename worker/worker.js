@@ -2834,6 +2834,14 @@ function buildTagOutcomeRecord({ symbol, type, direction, at, price, concurrentT
 // "tagoutcome:") решава това за filtered заявките; no-filter клона остава
 // непипнат (същия "list everything" tradeoff, приет вече за /mr-episodes).
 const TAG_OUTCOME_TYPE_INDEX_MAX = 20000; // достатъчно щедро за години растеж - само низове-ключове, не цели записи
+// READ-CAP (2026-12-03, открито при живо изпълнение - mmX25/impulseAtr имат
+// хиляди записи, timeout при опит да се .get() всеки един в едно извикване).
+// Съхранeният индекс остава щедър (TAG_OUTCOME_TYPE_INDEX_MAX), но ЧЕТЕНЕТО
+// за диагностика взима само последните TAG_OUTCOME_TYPE_READ_MAX (най-
+// пресни - индексът расте chronologically, append на края) - честен,
+// детерминиран срез по време, НЕ произволна лексикографска извадка като
+// старият бъг.
+const TAG_OUTCOME_TYPE_READ_MAX = 2000;
 function tagOutcomeTypeIndexKey(type) {
   return `tagoutcometypeidx:${type}`;
 }
@@ -2847,17 +2855,19 @@ async function appendTagOutcomeTypeIndex(env, type, tagOutcomeKey) {
   if (keys.length > TAG_OUTCOME_TYPE_INDEX_MAX) keys = keys.slice(keys.length - TAG_OUTCOME_TYPE_INDEX_MAX);
   await env.ALERT_STATE.put(key, JSON.stringify(keys));
 }
-async function loadTagOutcomeRecordsByType(env, type) {
-  if (!env.ALERT_STATE || !type) return [];
+async function loadTagOutcomeRecordsByType(env, type, maxRecords = TAG_OUTCOME_TYPE_READ_MAX) {
+  if (!env.ALERT_STATE || !type) return { records: [], truncated: false, totalIndexed: 0 };
   const raw = await env.ALERT_STATE.get(tagOutcomeTypeIndexKey(type));
-  const keys = raw ? JSON.parse(raw) : [];
+  const allKeys = raw ? JSON.parse(raw) : [];
+  const truncated = allKeys.length > maxRecords;
+  const keys = truncated ? allKeys.slice(allKeys.length - maxRecords) : allKeys;
   const records = [];
   for (const k of keys) {
     const raw2 = await env.ALERT_STATE.get(k);
     if (!raw2) continue;
     try { records.push(JSON.parse(raw2)); } catch (e) { /* damaged record - skip */ }
   }
-  return records;
+  return { records, truncated, totalIndexed: allKeys.length };
 }
 
 // ═══ PR #105 - TC LIFECYCLE TELEMETRY (diagnostic-only) ═══════════════════════
@@ -9813,7 +9823,7 @@ export {
   TAG_OUTCOME_TRACKED_TYPES, buildTagOutcomeRecord, tagTypeKey, tagSoloKey,
   calcImpulseAtrSignal, calcMMx25Entry,
   buildTagOutcomeTypeSoloBreakdown, buildTagCoFireCounts, buildTagOutcomeSummary,
-  TAG_OUTCOME_TYPE_INDEX_MAX, tagOutcomeTypeIndexKey, appendTagOutcomeTypeIndex, loadTagOutcomeRecordsByType,
+  TAG_OUTCOME_TYPE_INDEX_MAX, TAG_OUTCOME_TYPE_READ_MAX, tagOutcomeTypeIndexKey, appendTagOutcomeTypeIndex, loadTagOutcomeRecordsByType,
   // TREND BALANCE OBSERVATION TRACKER (Etап 2, observational) - изложени
   // само за unit тестове.
   buildTrendObservationRecord, resolveTargetHits, isValidTrendObservationPayload,
@@ -12705,14 +12715,17 @@ export default {
       // loadTagOutcomeRecordsByType по-горе (същия клас поправка като
       // mrsymidx/appendMrEpisodeSymbolIndex за /mr-episodes). С ?type= вече
       // ползваме директния индекс - винаги ПЪЛНИЯТ набор за този type,
-      // truncated винаги false, без значение колко общо tagoutcome: записа
-      // има. БЕЗ ?type= поведението остава непипнато (същия "list everything"
+      // truncated честно отразява READ-CAP-а (TAG_OUTCOME_TYPE_READ_MAX,
+      // виж коментара там) - при под 2000 записа за дадения type (на
+      // практика всички освен mmX25/impulseAtr в момента) е false. БЕЗ
+      // ?type= поведението остава непипнато (същия "list everything"
       // tradeoff, приет вече за /mr-episodes no-filter клона) - виж старите
       // коментари по-долу за историята на MAX_KEYS_SCANNED=500.
       let records, listTruncated;
       if (typeParam) {
-        records = await loadTagOutcomeRecordsByType(env, typeParam);
-        listTruncated = false;
+        const byType = await loadTagOutcomeRecordsByType(env, typeParam);
+        records = byType.records;
+        listTruncated = byType.truncated;
       } else {
         // PAGINATION FIX (2026-11-25) - виж listKvKeysWithTruncation по-горе -
         // единична list({prefix}) заявка спира мълчаливо при 1000 ключа (KV

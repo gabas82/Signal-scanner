@@ -9,7 +9,7 @@ import {
   TAG_OUTCOME_TRACKED_TYPES, buildTagOutcomeRecord, tagTypeKey, tagSoloKey,
   buildTagOutcomeTypeSoloBreakdown, buildTagCoFireCounts, buildTagOutcomeSummary,
   calcImpulseAtrSignal, calcMMx25Entry,
-  TAG_OUTCOME_TYPE_INDEX_MAX, tagOutcomeTypeIndexKey, appendTagOutcomeTypeIndex, loadTagOutcomeRecordsByType,
+  TAG_OUTCOME_TYPE_INDEX_MAX, TAG_OUTCOME_TYPE_READ_MAX, tagOutcomeTypeIndexKey, appendTagOutcomeTypeIndex, loadTagOutcomeRecordsByType,
 } from './worker/worker.js';
 import worker from './worker/worker.js';
 
@@ -267,13 +267,30 @@ describe('TYPE INDEX - appendTagOutcomeTypeIndex / loadTagOutcomeRecordsByType',
       [tagOutcomeTypeIndexKey('flush')]: JSON.stringify(['tagoutcome:BTC:1000:flush', 'tagoutcome:BTC:GONE:flush']),
       'tagoutcome:BTC:1000:flush': JSON.stringify({ symbol: 'BTC', type: 'flush', at: 1000 }),
     });
-    const records = await loadTagOutcomeRecordsByType({ ALERT_STATE: kv }, 'flush');
+    const { records, truncated } = await loadTagOutcomeRecordsByType({ ALERT_STATE: kv }, 'flush');
     expect(records).toHaveLength(1);
     expect(records[0].at).toBe(1000);
+    expect(truncated).toBe(false);
   });
-  it('липсващ env.ALERT_STATE/type -> []', async () => {
-    expect(await loadTagOutcomeRecordsByType({}, 'flush')).toEqual([]);
-    expect(await loadTagOutcomeRecordsByType({ ALERT_STATE: makeKv() }, '')).toEqual([]);
+  it('липсващ env.ALERT_STATE/type -> празен резултат', async () => {
+    expect(await loadTagOutcomeRecordsByType({}, 'flush')).toEqual({ records: [], truncated: false, totalIndexed: 0 });
+    expect(await loadTagOutcomeRecordsByType({ ALERT_STATE: makeKv() }, '')).toEqual({ records: [], truncated: false, totalIndexed: 0 });
+  });
+  it('READ-CAP (TAG_OUTCOME_TYPE_READ_MAX) - над прага взима само последните N (най-пресни), truncated:true', async () => {
+    const seed = {};
+    const allKeys = [];
+    for (let i = 0; i < TAG_OUTCOME_TYPE_READ_MAX + 50; i++) {
+      const k = `tagoutcome:BTC:${i}:flush`;
+      seed[k] = JSON.stringify({ symbol: 'BTC', type: 'flush', at: i });
+      allKeys.push(k);
+    }
+    seed[tagOutcomeTypeIndexKey('flush')] = JSON.stringify(allKeys);
+    const kv = makeKv(seed);
+    const { records, truncated, totalIndexed } = await loadTagOutcomeRecordsByType({ ALERT_STATE: kv }, 'flush');
+    expect(truncated).toBe(true);
+    expect(totalIndexed).toBe(TAG_OUTCOME_TYPE_READ_MAX + 50);
+    expect(records).toHaveLength(TAG_OUTCOME_TYPE_READ_MAX);
+    expect(records[records.length - 1].at).toBe(TAG_OUTCOME_TYPE_READ_MAX + 49); // най-новия, не най-стария
   });
 });
 
@@ -315,7 +332,7 @@ describe('POST /tag-outcome-type-index-backfill - еднократна подд�
     expect(body.indexed).toBe(2);
     expect(body.done).toBe(true);
     expect(body.nextCursor).toBeNull();
-    const flushRecords = await loadTagOutcomeRecordsByType({ ALERT_STATE: kv }, 'flush');
+    const { records: flushRecords } = await loadTagOutcomeRecordsByType({ ALERT_STATE: kv }, 'flush');
     expect(flushRecords).toHaveLength(1);
     expect(flushRecords[0].symbol).toBe('BTC');
   });
@@ -323,7 +340,7 @@ describe('POST /tag-outcome-type-index-backfill - еднократна подд�
     const kv = makeKv({ 'tagoutcome:BTC:1000:flush': JSON.stringify({ symbol: 'BTC', type: 'flush', at: 1000 }) });
     await call('?token=tok', { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
     await call('?token=tok', { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
-    const flushRecords = await loadTagOutcomeRecordsByType({ ALERT_STATE: kv }, 'flush');
+    const { records: flushRecords } = await loadTagOutcomeRecordsByType({ ALERT_STATE: kv }, 'flush');
     expect(flushRecords).toHaveLength(1);
   });
   it('пагинира с cursor, когато страницата не е пълна', async () => {
