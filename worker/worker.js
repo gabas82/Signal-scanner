@@ -9796,8 +9796,10 @@ export {
   MR_SIGNAL_VALID_HOURS, MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE,
   // MR REWATCH/RE-ARM - изложени само за unit тестове.
   MR_REWATCH_CAPACITY, MR_REWATCH_CHECK_INTERVAL_MIN, MR_REWATCH_MAX_AGE_MS,
+  MR_REWATCH_WEAK_STREAK_COOLDOWN_MS, MR_REWATCH_WEAK_STREAK_MAX_RETRIES,
   shouldEnterRewatch, buildRewatchListEntry, buildRewatchEpisode,
   loadMrRewatchList, saveMrRewatchList, addRewatchEntry, runMrRewatchAnalysis,
+  wakeWeakStreakRewatchEntries,
   // DCA RESEARCH EXTENSION - изложени само за unit тестове (НЕ закачени към
   // live Ф3 известието - виж discussion-а за избор на notional).
   buildDcaResearchVariants, annotateDcaLadderSafety,
@@ -10027,6 +10029,14 @@ async function saveMrPool(env, pool) {
 const MR_REWATCH_CAPACITY = 20;
 const MR_REWATCH_CHECK_INTERVAL_MIN = MR_CHECK_INTERVAL_LATE_MIN; // реюз на съществуващата по-бавна cadence (15мин), без нова magic константа
 const MR_REWATCH_MAX_AGE_MS = 24 * 3600000; // половината от MR_POOL_MAX_AGE_MS(48ч) - по-кратък, изрично ограничен прозорец
+// WEAK_STREAK REWATCH (2026-11-30, директива на собственика - "разграничи
+// слаб В МОМЕНТА кандидат от окончателно изгубил потенциал, но с контролирана
+// експериментална логика" - виж wakeWeakStreakRewatchEntries по-долу).
+// MR_REWATCH_WEAK_STREAK_COOLDOWN_MS=1ч - реюз на MR cron cadence (вижте
+// handoff.py/issue #64 discussion-а: MR праща batch-ове на hourly tick), не
+// изфабрикуван праг - по-кратък cooldown не би хванал нищо ново от MR.
+const MR_REWATCH_WEAK_STREAK_COOLDOWN_MS = 3600000;
+const MR_REWATCH_WEAK_STREAK_MAX_RETRIES = 2; // "ограничен брой повторни опити"
 
 // Чиста функция - кога изход от основния пул квалифицира за rewatch.
 // Разширено 30.11 (отворен въпрос на собственика) - вече и 'invalidated'
@@ -10036,24 +10046,45 @@ const MR_REWATCH_MAX_AGE_MS = 24 * 3600000; // половината от MR_POOL
 // same принцип както при no_chase: не гейтваме с изфабрикуван праг, просто
 // даваме на Entry Engine нов, ограничен прозорец да прецени САМ (виж
 // runMrRewatchAnalysis - същата scanSymbolSignals/processMrPoolMember пътека).
+// Разширено 30.11 (втора директива - "одобрявам разширяването на REWATCH и
+// за weak_streak, но с контролирана експериментална логика") - за разлика от
+// no_chase/invalidated, weak_streak rewatch ВЛИЗА dormant (виж
+// buildRewatchListEntry) - НЕ тръгва да тиктака веднага, чака РЕАЛЕН нов MR
+// сигнал за същия символ (wakeWeakStreakRewatchEntries), вместо да
+// прахосва ресурс в блайнд повторен анализ на вече показал се като слаб
+// кандидат.
 function shouldEnterRewatch(exitedMember) {
   if (exitedMember.everHadEntry) return false; // никога, ако вече е стигнало до реален ENTRY
   if (exitedMember.exitReason === 'no_chase') return !exitedMember.everHadSetup;
   if (exitedMember.exitReason === 'invalidated') return !!exitedMember.everHadSetup;
+  if (exitedMember.exitReason === 'weak_streak') return true;
   return false;
 }
 
 // Чист "member"-shaped обект, съвместим директно с processMrPoolMember -
 // нулева нова обработваща логика, само ново място за влизане в нея.
+// `origin` (по подразбиране exitedMember.exitReason) определя dormant-а -
+// weak_streak влиза "заспал" (viz. runMrRewatchAnalysis/
+// wakeWeakStreakRewatchEntries), no_chase/invalidated продължават да
+// тиктакат веднага, точно както досега.
 function buildRewatchListEntry(rewatchEpisodeId, originalEpisodeId, exitedMember, now) {
+  const origin = exitedMember.exitReason ?? null;
+  const dormant = origin === 'weak_streak';
+  // weak_streak произход - ПАЗИ weakStreak-а (вече >= MR_WEAK_STREAK_LIMIT,
+  // точно защо е излязъл) - събуждане с ОЩЕ един слаб тик трябва веднага пак
+  // да препотвърди weak_streak (не тръгва от 0, което би изглеждало като
+  // "подновяване" след само ЕДИН слаб поглед). no_chase/invalidated нулират
+  // (непроменено поведение) - тези произходи не са ЗА score history.
+  const weakStreak = origin === 'weak_streak' ? (exitedMember.weakStreak || 0) : 0;
   return {
     id: rewatchEpisodeId, originalEpisodeId, symbol: exitedMember.symbol,
     priority: exitedMember.priority, kind: exitedMember.kind,
     enteredAt: now, firstActiveAt: now, active: true,
-    lastScore: null, lastPrice: null, lastCheckedAt: null, weakStreak: 0,
+    lastScore: null, lastPrice: null, lastCheckedAt: null, weakStreak,
     everHadSetup: false, everHadEntry: false, setupInvalidatedCount: 0,
     firstAnalysisPrice: null, firstAnalysisAtr1h: null,
     nextCheckAt: now, expiresAt: now + MR_REWATCH_MAX_AGE_MS,
+    origin, dormant, retryCount: 0, lastRetryAt: null,
     // baseline - само observability (виж runMrRewatchAnalysis) - НЕ гейтва
     // дали се прави re-check, само пази "откъде тръгнахме" за бъдещ анализ.
     baseline: { price: exitedMember.lastPrice ?? null, atr1h: exitedMember.firstAnalysisAtr1h ?? null, exitedAt: now },
@@ -10113,6 +10144,11 @@ async function runMrRewatchAnalysis(env, now = Date.now()) {
         if (ep && ep.status !== 'mature' && !ep.exitReason) { ep.status = 'exited'; ep.exitReason = 'rewatch_expired'; ep.exitedAt = now; await saveMrEpisode(env, ep); }
         continue; // изтекъл жизнен цикъл - премахва се от списъка, НЕ влиза пак (виж принцип 5).
       }
+      // Dormant (weak_streak произход) - НЕ тиктака на таймер, чака РЕАЛЕН
+      // нов MR сигнал (wakeWeakStreakRewatchEntries, викан от
+      // admitMrCandidatesAndAnalyze) - "контрол на ресурсите", без блайнд
+      // повторен анализ на вече показал се като слаб кандидат.
+      if (entry.dormant) { survivors.push(entry); continue; }
       if (now < (entry.nextCheckAt ?? 0)) { survivors.push(entry); continue; }
       const alreadyIn = mrPoolSymbols.has(entry.symbol) ? 'mrpool' : await findMrAlreadyActive(env, entry.symbol);
       if (alreadyIn) {
@@ -10135,6 +10171,73 @@ async function runMrRewatchAnalysis(env, now = Date.now()) {
     }
     await saveMrRewatchList(env, survivors);
   } catch (e) { console.error(`MR REWATCH analysis error: ${e.message}`); }
+}
+
+// "Събуждане" на dormant weak_streak rewatch записи при РЕАЛЕН нов MR сигнал
+// за същия символ (директива на собственика - "допускай условно повторно
+// наблюдение при продължаващи значими MR аномалии... повторно засилване на
+// OI/funding/оборот/ценови импулс... нова структура" - самият факт, че MR
+// праща НОВО събитие за символа, Е потвърждението на всичко това: MR вече
+// е приложил своя detection логика и е решил да го маркира отново - ние не
+// преизмисляме отделна OI/funding проверка тук). Викана от
+// admitMrCandidatesAndAnalyze за ВСЕКИ прясно приет batch - API разход =
+// ТОЧНО 1 допълнително scanSymbolSignals извикване НА СЪБУДЕН запис (не на
+// всеки dormant запис всеки тик, точно обратното на блайнд polling-а).
+// Bounded: cooldown (MR_REWATCH_WEAK_STREAK_COOLDOWN_MS) + ограничен брой
+// опити (MR_REWATCH_WEAK_STREAK_MAX_RETRIES) - "без безкрайни цикли".
+async function wakeWeakStreakRewatchEntries(env, candidates, now = Date.now()) {
+  if (!env.ALERT_STATE || !candidates?.length) return;
+  try {
+    const list = await loadMrRewatchList(env);
+    const dormantBySymbol = new Map(list.filter(e => e.dormant).map(e => [e.symbol, e]));
+    if (!dormantBySymbol.size) return;
+    let changed = false;
+    const next = [];
+    for (const entry of list) {
+      if (!entry.dormant || !dormantBySymbol.has(entry.symbol) || dormantBySymbol.get(entry.symbol) !== entry) { next.push(entry); continue; }
+      const candidate = candidates.find(c => c.symbol === entry.symbol);
+      if (!candidate) { next.push(entry); continue; }
+      changed = true;
+      const cooldownOk = now - (entry.lastRetryAt ?? entry.enteredAt) >= MR_REWATCH_WEAK_STREAK_COOLDOWN_MS;
+      if (!cooldownOk) { next.push(entry); continue; } // прясен сигнал, но cooldown-ът още не е изтекъл - остава dormant, без харчене на API извикване.
+      if (entry.retryCount >= MR_REWATCH_WEAK_STREAK_MAX_RETRIES) {
+        const ep = await loadMrEpisode(env, entry.id);
+        if (ep && ep.status !== 'mature' && !ep.exitReason) { ep.status = 'exited'; ep.exitReason = 'rewatch_weak_streak_retries_exhausted'; ep.exitedAt = now; await saveMrEpisode(env, ep); }
+        continue; // "ограничен брой повторни опити" - изчерпан, изпада от rewatch (окончателно изгубил потенциал).
+      }
+      const woken = { ...entry, dormant: false, retryCount: entry.retryCount + 1, lastRetryAt: now };
+      const updated = await processMrPoolMember(env, woken, now);
+      if (updated.everHadEntry) continue; // узрял - вече 'mature', излиза от rewatch обвивката.
+      // СЪЩАТА locked проверка като основния rewatch тик (runMrRewatchAnalysis)
+      // - ако току-що събуденият поглед веднага доведе до SETUP/ARMED, не
+      // позволяваме weak_streak/no_chase/invalidated да го изхвърлят на
+      // същия дъх.
+      const sigstate = await loadSymbolState(env, entry.symbol, 'mrsigstate');
+      const locked = !!(sigstate.setup || sigstate.armed || sigstate.trendSetup || sigstate.trendArmed);
+      const exitReason = shouldMrMemberExit(updated, now, locked);
+      if (exitReason === 'weak_streak') {
+        // Веднага пак weak_streak на СЪЩИЯ поглед - все още слаб В МОМЕНТА,
+        // връща се dormant, чака следващ реален сигнал (bounded от
+        // retryCount по-горе).
+        next.push({ ...updated, dormant: true, retryCount: woken.retryCount, lastRetryAt: woken.lastRetryAt });
+        continue;
+      }
+      if (exitReason) {
+        // Друг изход (no_chase/invalidated/max_age) - следва СЪЩИТЕ принципи
+        // като обикновен rewatch изход (виж runMrPoolAnalysis) - структурно
+        // "най-много един допълнителен цикъл".
+        const ep = await loadMrEpisode(env, entry.id);
+        if (ep && ep.status !== 'mature' && !ep.exitReason) { ep.status = 'exited'; ep.exitReason = exitReason; ep.exitedAt = now; await saveMrEpisode(env, ep); }
+        continue;
+      }
+      // Няма изход - РЕАЛЕН знак на живот (score>=1, weakStreak нулиран, или
+      // поне не е стигнал пак лимита) - преминава в НОРМАЛЕН, активно
+      // тиктакащ rewatch запис (точно като no_chase/invalidated), вместо пак
+      // да заспи - заслужил е истински продължен поглед, не само еднократен.
+      next.push({ ...updated, dormant: false, retryCount: woken.retryCount, lastRetryAt: woken.lastRetryAt, nextCheckAt: now + MR_REWATCH_CHECK_INTERVAL_MIN * 60000 });
+    }
+    if (changed) await saveMrRewatchList(env, next);
+  } catch (e) { console.error(`MR REWATCH weak_streak wake error: ${e.message}`); }
 }
 
 // ---- MR INTEGRATION - mrepisode telemetry (огледално на discoveryepisode) --
@@ -11455,6 +11558,12 @@ async function admitMrCandidatesAndAnalyze(env, candidates, now = Date.now()) {
   try {
     const toWatch = candidates.filter(isSignificantMrCandidateForLiqWatch);
     if (toWatch.length) await Promise.all(toWatch.map(c => registerLiqWatchSymbol(env, c.symbol)));
+    // WEAK_STREAK REWATCH wake (виж секцията по-горе) - прясно пристигнал MR
+    // сигнал за символ с dormant weak_streak rewatch запис го "събужда"
+    // (bounded cooldown/retries) - НЕЗАВИСИМО от обикновената нова-episode
+    // администрация по-долу (двете съществуват паралелно - "сравни
+    // експерименталния вариант с оригиналната логика").
+    await wakeWeakStreakRewatchEntries(env, candidates, now);
     const pool = await loadMrPool(env);
     const lockedSymbols = new Set();
     for (const member of pool) {
