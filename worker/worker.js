@@ -3065,10 +3065,15 @@ function updateExcursion(pending, candles, now = Date.now()) {
 // логика в buildTelemetrySummary, само parametrized по bucket key, за да не се
 // дублира изчислението на win rate/avgOutcomePct на 3 места.
 function makeOutcomeBucket() {
-  return { confirmed: 0, missed: 0, veto: 0, outcome: { count: 0, avgOutcomePct: null, winRatePct: null }, _sum: 0, _count: 0, _wins: 0 };
+  // softened (2026-12-04) - ВИНАГИ подмножество на confirmed (виж
+  // calcLiqVetoDetail - SOFTENED никога не е собствена decision стойност),
+  // пазен отделно само за да се вижда "колко от confirmed са благодарение
+  // на смекчено veto", без да пипа confirmed самото броене.
+  return { confirmed: 0, missed: 0, veto: 0, softened: 0, outcome: { count: 0, avgOutcomePct: null, winRatePct: null }, _sum: 0, _count: 0, _wins: 0 };
 }
 function addToOutcomeBucket(bucket, r) {
   if (r.decision === 'confirmed' || r.decision === 'missed' || r.decision === 'veto') bucket[r.decision]++;
+  if (r.decision === 'confirmed' && r.liqSoftVetoed === true) bucket.softened++;
   if (r.outcome15m != null) {
     bucket._sum += r.outcome15m; bucket._count++;
     if (r.outcome15m > 0) bucket._wins++;
@@ -3890,7 +3895,78 @@ function buildRecentTelemetryIndexEntry(record) {
     setupMode: record.setupMode, at: record.at,
     liqConfirm: record.liqConfirm ?? null, liqContextUnavailable: record.liqContextUnavailable === true,
     vetoSource: record.vetoSource ?? null,
+    // SOFTENED (2026-12-04, собственик одобри разграничаване на VETO/CONFIRM/
+    // SOFTENED в /tc-lifecycle) - SOFTENED никога не е собствена decision
+    // стойност (виж calcLiqVetoDetail) - винаги е CONFIRMED с liqSoftVetoed
+    // true. Пазим го тук отделно, за да не се налага да се извежда отново
+    // от decision всеки път.
+    softened: record.liqSoftVetoed === true,
   };
+}
+
+// TELEMETRY DAY INDEX (2026-12-04, собственик одобри хронологично индексиране
+// на VETO/CONFIRM/SOFTENED след cluster/rotation прецедента). `telemetry:
+// {symbol}:{at}:{setupMode}` сортира по символ, не по време - "/tc-lifecycle"
+// без ?symbol= скенира плоския `telemetry:` префикс (MAX_KEYS_SCANNED=2000,
+// живо потвърдено truncated:true). За разлика от mrsymidx/tagoutcometypeidx
+// (единичен ключ по entity), тук бъкетираме по UTC ДЕН - "статистика за
+// различни исторически периоди" изисква да може да се изброят само дните в
+// поискания диапазон (евтино, пропорционално на поискания период), вместо да
+// се скенира всичко. Записва се ЕДНОКРАТНО при създаване (decision/setupMode/
+// liqSoftVetoed никога не се мутират след записа - само outcome/mfe/mae
+// полетата се update-ват по-късно, върху СЪЩИЯ ключ - виж find в
+// resolvePendingOutcomeHorizons wiring-а).
+const TELEMETRY_DAY_INDEX_PREFIX = 'telemetrydayidx:';
+const TELEMETRY_DAY_INDEX_MAX_PER_DAY = 5000; // щедро - realna дневна обем е далеко под това
+const TELEMETRY_DAY_RANGE_READ_MAX = 3000; // капак на ОБЩО записи, върнати за поискан диапазон
+function telemetryDayBucketKey(atMs) {
+  return `${TELEMETRY_DAY_INDEX_PREFIX}${new Date(atMs).toISOString().slice(0, 10)}`;
+}
+function telemetryDayBucketKeysInRange(sinceMs, untilMs) {
+  const keys = [];
+  const start = new Date(new Date(sinceMs).toISOString().slice(0, 10) + 'T00:00:00.000Z');
+  const end = new Date(new Date(untilMs).toISOString().slice(0, 10) + 'T00:00:00.000Z');
+  for (let d = start; d <= end; d = new Date(d.getTime() + 86400000)) {
+    keys.push(`${TELEMETRY_DAY_INDEX_PREFIX}${d.toISOString().slice(0, 10)}`);
+  }
+  return keys;
+}
+async function appendTelemetryDayIndex(env, telemetryKey, atMs) {
+  if (!env?.ALERT_STATE || !telemetryKey || atMs == null) return;
+  const bucketKey = telemetryDayBucketKey(atMs);
+  const raw = await env.ALERT_STATE.get(bucketKey);
+  let keys = raw ? JSON.parse(raw) : [];
+  if (keys.includes(telemetryKey)) return;
+  keys.push(telemetryKey);
+  if (keys.length > TELEMETRY_DAY_INDEX_MAX_PER_DAY) keys = keys.slice(keys.length - TELEMETRY_DAY_INDEX_MAX_PER_DAY);
+  await env.ALERT_STATE.put(bucketKey, JSON.stringify(keys));
+}
+// Зарежда telemetry: записите за [sinceMs, untilMs] през дневните бъкети -
+// честен truncated (TELEMETRY_DAY_RANGE_READ_MAX), без да разчита на
+// лексикографски ред. Reconciliation (processed срещу индексирани) - виж
+// /telemetry-day-index-backfill по-долу.
+async function loadTelemetryRecordsByDayRange(env, sinceMs, untilMs, maxRecords = TELEMETRY_DAY_RANGE_READ_MAX) {
+  if (!env?.ALERT_STATE || sinceMs == null || untilMs == null) return { records: [], truncated: false, totalIndexed: 0 };
+  const bucketKeys = telemetryDayBucketKeysInRange(sinceMs, untilMs);
+  let allKeys = [];
+  for (const bk of bucketKeys) {
+    const raw = await env.ALERT_STATE.get(bk);
+    if (!raw) continue;
+    try { allKeys = allKeys.concat(JSON.parse(raw)); } catch (e) { /* damaged bucket - skip */ }
+  }
+  const totalIndexed = allKeys.length;
+  const truncated = totalIndexed > maxRecords;
+  const keys = truncated ? allKeys.slice(allKeys.length - maxRecords) : allKeys;
+  const records = [];
+  for (const k of keys) {
+    const raw2 = await env.ALERT_STATE.get(k);
+    if (!raw2) continue;
+    try {
+      const rec = JSON.parse(raw2);
+      if (rec.at >= sinceMs && rec.at <= untilMs) records.push(rec);
+    } catch (e) { /* damaged record - skip */ }
+  }
+  return { records, truncated, totalIndexed };
 }
 
 // СЕРИАЛИЗАЦИЯ (30.11, проверка по директива на собственика - "загубени
@@ -3921,11 +3997,18 @@ async function appendRecentTelemetryIndexSerialized(env, record) {
   } catch (e) {
     // observability-only - никога не хвърля навън (огледално на другите diagnostics helper-и).
   }
+  try {
+    if (!env?.ALERT_STATE || !record.symbol || record.at == null || !record.setupMode) return;
+    const telemetryKey = `telemetry:${record.symbol}:${record.at}:${record.setupMode}`;
+    await appendTelemetryDayIndex(env, telemetryKey, record.at);
+  } catch (e) {
+    // observability-only - никога не хвърля навън.
+  }
 }
 
 function buildTelemetrySummary(records) {
   const summary = {
-    totalConfirmed: 0, totalMissed: 0, totalVeto: 0,
+    totalConfirmed: 0, totalMissed: 0, totalVeto: 0, totalSoftened: 0,
     bySymbol: {},
     byDirection: { long: { confirmed: 0, missed: 0, veto: 0 }, short: { confirmed: 0, missed: 0, veto: 0 } },
     avgEntryScore: null, avgChaseDistanceAtrRatio: null,
@@ -3939,6 +4022,7 @@ function buildTelemetrySummary(records) {
   for (const r of records) {
     const bucket = r.decision === 'confirmed' ? 'totalConfirmed' : r.decision === 'missed' ? 'totalMissed' : r.decision === 'veto' ? 'totalVeto' : null;
     if (bucket) summary[bucket]++;
+    if (r.decision === 'confirmed' && r.liqSoftVetoed === true) summary.totalSoftened++;
     if (!summary.bySymbol[r.symbol]) summary.bySymbol[r.symbol] = { confirmed: 0, missed: 0, veto: 0 };
     if (r.decision === 'confirmed' || r.decision === 'missed' || r.decision === 'veto') summary.bySymbol[r.symbol][r.decision]++;
     if ((r.direction === 'long' || r.direction === 'short') && (r.decision === 'confirmed' || r.decision === 'missed' || r.decision === 'veto')) {
@@ -9853,6 +9937,8 @@ export {
   isSignificantMrCandidateForLiqWatch, registerLiqWatchSymbol,
   // TELEMETRY RECENT INDEX - изложени само за unit тестове.
   TELEMETRY_RECENT_INDEX_KEY, TELEMETRY_RECENT_INDEX_MAX,
+  TELEMETRY_DAY_INDEX_PREFIX, TELEMETRY_DAY_INDEX_MAX_PER_DAY, TELEMETRY_DAY_RANGE_READ_MAX,
+  telemetryDayBucketKey, telemetryDayBucketKeysInRange, appendTelemetryDayIndex, loadTelemetryRecordsByDayRange,
   buildRecentTelemetryIndexEntry, appendRecentTelemetryIndex,
   // BINANCE LIQUIDATION LIVE - изложени само за unit тестове.
   isLiqLiveEnabled, fetchLiquidationOrdersLive, liqConfirmStatus, LIQ_CONFIRM_LABELS,
@@ -13120,6 +13206,44 @@ export default {
       }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
     }
 
+    // TELEMETRY DAY INDEX BACKFILL (2026-12-04, еднократна поддръжка) -
+    // аналогично на другите 4 backfill-а: appendTelemetryDayIndex пише само
+    // за НОВИ telemetry: записи напред във времето - историческите остават
+    // извън дневните бъкети, докато не се backfill-нат веднъж. Reconciliation
+    // (т.6 от директивата) - `processed` срещу сумата на дневните бъкет
+    // дължини открива разминавания.
+    if (path === "/telemetry-day-index-backfill" && request.method === "POST") {
+      const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      if (!expectedToken || suppliedToken !== expectedToken) return json({ error: "Unauthorized" }, 401);
+      if (!env.ALERT_STATE) return json({ error: "ALERT_STATE not configured" }, 500);
+      const cursor = url.searchParams.get("cursor") || undefined;
+      const pageSize = Math.min(parseInt(url.searchParams.get("pageSize") || "1000", 10) || 1000, 1000);
+      const listResult = await env.ALERT_STATE.list({ prefix: "telemetry:", cursor, limit: pageSize });
+      let processed = 0, indexed = 0;
+      const keysByDayBucket = new Map();
+      for (const k of listResult.keys) {
+        processed++;
+        const parts = k.name.split(":");
+        const at = Number(parts[2]); // telemetry:{symbol}:{at}:{setupMode}
+        if (!Number.isFinite(at)) continue;
+        const bucketKey = telemetryDayBucketKey(at);
+        if (!keysByDayBucket.has(bucketKey)) keysByDayBucket.set(bucketKey, []);
+        keysByDayBucket.get(bucketKey).push(k.name);
+        indexed++;
+      }
+      for (const [bucketKey, newKeys] of keysByDayBucket) {
+        const raw = await env.ALERT_STATE.get(bucketKey);
+        let existing = raw ? JSON.parse(raw) : [];
+        const existingSet = new Set(existing);
+        for (const k of newKeys) if (!existingSet.has(k)) { existing.push(k); existingSet.add(k); }
+        if (existing.length > TELEMETRY_DAY_INDEX_MAX_PER_DAY) existing = existing.slice(existing.length - TELEMETRY_DAY_INDEX_MAX_PER_DAY);
+        await env.ALERT_STATE.put(bucketKey, JSON.stringify(existing));
+      }
+      const done = !!listResult.list_complete;
+      return json({ processed, indexed, done, nextCursor: done ? null : listResult.cursor });
+    }
     // PR #105 - TC LIFECYCLE TELEMETRY: read-only debug ендпойнт (виж
     // buildTcLifecycleSummary по-горе). Огледален на /telemetry по-горе -
     // същия TELEMETRY_TOKEN, същия MAX_KEYS_SCANNED таван, същия fail-closed
@@ -13144,6 +13268,19 @@ export default {
       const symbolFilter = url.searchParams.get("symbol");
       const limit = Math.min(parseInt(url.searchParams.get("limit") || "100", 10) || 100, 500);
       const MAX_KEYS_SCANNED = 2000;
+      // DAY-RANGE FIX (2026-12-04, собственик одобри "статистика за различни
+      // исторически периоди" + "разграничаване MR/TC") - виж
+      // loadTelemetryRecordsByDayRange по-горе. Без ?since=/?until= старото
+      // поведение остава БАЙТ-ЗА-БАЙТ непипнато (default last-2000 flat scan,
+      // само trend_continuation) - нищо не се чупи за вече съществуващи
+      // извиквачи. С since/until - честен хронологичен диапазон през дневния
+      // индекс, БЕЗ хардкоднат trend_continuation филтър (MR вече пише
+      // telemetry: записи успоредно - виж setupMode полето), плюс
+      // допълнителен `telemetrySummary` (bySetupMode/totalSoftened) отгоре
+      // на вече съществуващия TC-специфичен `summary`.
+      const sinceParam = url.searchParams.get("since") ? Number(url.searchParams.get("since")) : null;
+      const untilParam = url.searchParams.get("until") ? Number(url.searchParams.get("until")) : null;
+      const useDayRange = sinceParam != null && untilParam != null && !symbolFilter;
 
       const lifecyclePrefix = symbolFilter ? `tclifecycle:${symbolFilter}:` : "tclifecycle:";
       // PR #141 review fix (TRUNCATION DETECTION) - виж listKvKeysWithTruncation
@@ -13160,22 +13297,31 @@ export default {
       }
       lifecycleRecords.sort((a, b) => b.at - a.at);
 
-      // Реюзва вече съществуващите telemetry: записи (ENTRY EVALUATION), само
-      // trend_continuation - без duplicate storage на CONFIRMED/MISSED/VETO
-      // данните, които вече живеят в /telemetry.
-      const telemetryPrefix = symbolFilter ? `telemetry:${symbolFilter}:` : "telemetry:";
-      // PR #141 review fix (TRUNCATION DETECTION) - виж listKvKeysWithTruncation
-      // по-горе.
-      const { keys: telemetryKeys, truncated: telemetryTruncated } =
-        await listKvKeysWithTruncation(env.ALERT_STATE, telemetryPrefix, MAX_KEYS_SCANNED);
-      const tcEntryRecords = [];
-      for (const k of telemetryKeys) {
-        if (!k.name.endsWith(':trend_continuation')) continue;
-        const raw = await env.ALERT_STATE.get(k.name);
-        if (!raw) continue;
-        let rec;
-        try { rec = JSON.parse(raw); } catch (e) { continue; }
-        tcEntryRecords.push(rec);
+      let tcEntryRecords, telemetryTruncated, allSetupModeRecords = null;
+      if (useDayRange) {
+        const { records: dayRecords, truncated: dayTruncated } = await loadTelemetryRecordsByDayRange(env, sinceParam, untilParam);
+        allSetupModeRecords = dayRecords;
+        tcEntryRecords = dayRecords.filter(r => r.setupMode === 'trend_continuation');
+        telemetryTruncated = dayTruncated;
+      } else {
+        // Реюзва вече съществуващите telemetry: записи (ENTRY EVALUATION), само
+        // trend_continuation - без duplicate storage на CONFIRMED/MISSED/VETO
+        // данните, които вече живеят в /telemetry.
+        const telemetryPrefix = symbolFilter ? `telemetry:${symbolFilter}:` : "telemetry:";
+        // PR #141 review fix (TRUNCATION DETECTION) - виж listKvKeysWithTruncation
+        // по-горе.
+        const { keys: telemetryKeys, truncated: scanTruncated } =
+          await listKvKeysWithTruncation(env.ALERT_STATE, telemetryPrefix, MAX_KEYS_SCANNED);
+        tcEntryRecords = [];
+        for (const k of telemetryKeys) {
+          if (!k.name.endsWith(':trend_continuation')) continue;
+          const raw = await env.ALERT_STATE.get(k.name);
+          if (!raw) continue;
+          let rec;
+          try { rec = JSON.parse(raw); } catch (e) { continue; }
+          tcEntryRecords.push(rec);
+        }
+        telemetryTruncated = scanTruncated;
       }
 
       return new Response(JSON.stringify({
@@ -13183,6 +13329,9 @@ export default {
         entryEvaluationCount: tcEntryRecords.length, telemetryTruncated,
         records: lifecycleRecords.slice(0, limit),
         summary: buildTcLifecycleSummary(lifecycleRecords, tcEntryRecords),
+        // MR/TC РАЗГРАНИЧЕНИЕ + SOFTENED (само на since/until пътя, виж по-горе) -
+        // ДОПЪЛНИТЕЛЕН изглед, не заменя TC-специфичния `summary`.
+        telemetrySummary: allSetupModeRecords ? buildTelemetrySummary(allSetupModeRecords) : null,
         // ЕТАП 1 - ENTRY TELEMETRY INTEGRITY AUDIT (diagnostic-only, виж
         // buildTcIntegrityDiagnostics по-горе) - ДОПЪЛНИТЕЛЕН изглед, не
         // заменя/променя summary по-горе.

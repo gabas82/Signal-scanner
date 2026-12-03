@@ -284,7 +284,7 @@ describe('buildRecentTelemetryIndexEntry', () => {
     };
     expect(buildRecentTelemetryIndexEntry(record)).toEqual({
       symbol: 'BTCUSDT', direction: 'long', decision: 'confirmed', setupMode: 'mean_reversion',
-      at: 123456, liqConfirm: 'confirm', liqContextUnavailable: true, vetoSource: null,
+      at: 123456, liqConfirm: 'confirm', liqContextUnavailable: true, vetoSource: null, softened: false,
     });
   });
   it('null-safe defaults (липсващи liqConfirm/vetoSource/liqContextUnavailable)', () => {
@@ -292,6 +292,12 @@ describe('buildRecentTelemetryIndexEntry', () => {
     expect(entry.liqConfirm).toBe(null);
     expect(entry.liqContextUnavailable).toBe(false);
     expect(entry.vetoSource).toBe(null);
+  });
+  it('softened:true само когато decision=confirmed И liqSoftVetoed===true (2026-12-04)', () => {
+    const entry = buildRecentTelemetryIndexEntry({ symbol: 'ETHUSDT', direction: 'short', decision: 'confirmed', setupMode: 'trend_continuation', at: 1, liqSoftVetoed: true });
+    expect(entry.softened).toBe(true);
+    const nonSoftened = buildRecentTelemetryIndexEntry({ symbol: 'ETHUSDT', direction: 'short', decision: 'confirmed', setupMode: 'trend_continuation', at: 1 });
+    expect(nonSoftened.softened).toBe(false);
   });
 });
 
@@ -324,18 +330,22 @@ describe('appendRecentTelemetryIndex', () => {
   it('30.11 проверка по директива на собственика - КОНКУРЕНТНИ извиквания (Promise.all стил, без await между тях) НЕ губят записи', async () => {
     // Бавен KV mock - get()/put() с изкуствено забавяне, за да отвори реален
     // race прозорец между read-modify-write на различни символи (имитира
-    // реалния сценарий: много символи пишат телеметрия в СЪЩИЯ тик).
-    let store = null;
+    // реалния сценарий: много символи пишат телеметрия в СЪЩИЯ тик). Key-
+    // aware (отделен "store" на ключ) - appendRecentTelemetryIndex ОТ 2026-
+    // 12-04 нататък пише и в отделен telemetrydayidx:{ден} ключ (виж
+    // appendTelemetryDayIndex) - реално различен KV ключ, затова мока трябва
+    // да го третира отделно, не като споделена единична променлива.
+    const stores = new Map();
     const slowKv = {
-      get: async (k) => { await new Promise(r => setTimeout(r, 5)); return store; },
-      put: async (k, v) => { await new Promise(r => setTimeout(r, 5)); store = v; },
+      get: async (k) => { await new Promise(r => setTimeout(r, 5)); return stores.get(k) ?? null; },
+      put: async (k, v) => { await new Promise(r => setTimeout(r, 5)); stores.set(k, v); },
     };
     const env = { ALERT_STATE: slowKv };
     const N = 10;
     const calls = Array.from({ length: N }, (_, i) =>
       appendRecentTelemetryIndex(env, { symbol: `SYM${i}`, direction: 'long', decision: 'confirmed', setupMode: 'mean_reversion', at: i }));
     await Promise.all(calls); // НЕ await-ваме едно по едно - точно сценарият, който чупи read-modify-write без сериализация
-    const list = JSON.parse(store);
+    const list = JSON.parse(stores.get(TELEMETRY_RECENT_INDEX_KEY));
     expect(list).toHaveLength(N); // нито един изгубен запис
     const symbols = new Set(list.map(e => e.symbol));
     expect(symbols.size).toBe(N); // всичките N са различни и присъстват
