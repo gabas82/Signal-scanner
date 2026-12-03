@@ -413,6 +413,56 @@ describe('(D2) SYMBOL INDEX (2026-12-03 - реална находка: /mr-episo
   });
 });
 
+describe('(D3) POST /mr-episode-index-backfill - еднократна поддръжка за ИСТОРИЧЕСКИ епизоди отпреди symbol index-а', () => {
+  const call = (qs, env) => worker.fetch(new Request(`https://w.mock/mr-episode-index-backfill${qs}`, { method: 'POST' }), env, { waitUntil() {} });
+
+  it('без/грешен token -> 401', async () => {
+    expect((await call('', { TELEMETRY_TOKEN: 'tok' })).status).toBe(401);
+  });
+
+  it('индексира ВСИЧКИ съществуващи mrepisode: записи на една страница, done:true', async () => {
+    const kv = makeKv({
+      'mrepisode:ckb-1': JSON.stringify({ id: 'ckb-1', symbol: 'CKBUSDT' }),
+      'mrepisode:grvt-1': JSON.stringify({ id: 'grvt-1', symbol: 'GRVTUSDT' }),
+      'mrsymidx:UNRELATED': JSON.stringify(['x']), // различен префикс - НЕ трябва да се докосва/брои
+    });
+    const res = await call('?token=tok', { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.processed).toBe(2);
+    expect(body.indexed).toBe(2);
+    expect(body.done).toBe(true);
+    expect(body.nextCursor).toBeNull();
+    const ckbIndex = await loadMrEpisodesBySymbol({ ALERT_STATE: kv }, 'CKBUSDT');
+    expect(ckbIndex).toHaveLength(1);
+    expect(ckbIndex[0].id).toBe('ckb-1');
+  });
+
+  it('повтаря се безопасно (dedup в appendMrEpisodeSymbolIndex) - НЕ дублира при втори проход', async () => {
+    const kv = makeKv({ 'mrepisode:ckb-1': JSON.stringify({ id: 'ckb-1', symbol: 'CKBUSDT' }) });
+    await call('?token=tok', { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+    await call('?token=tok', { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+    const ckbIndex = await loadMrEpisodesBySymbol({ ALERT_STATE: kv }, 'CKBUSDT');
+    expect(ckbIndex).toHaveLength(1);
+  });
+
+  it('пагинира с cursor, когато страницата не е пълна (симулирано с limit в mock-а)', async () => {
+    const kv = makeKv({
+      'mrepisode:a': JSON.stringify({ id: 'a', symbol: 'AUSDT' }),
+      'mrepisode:b': JSON.stringify({ id: 'b', symbol: 'BUSDT' }),
+    });
+    const realList = kv.list.bind(kv);
+    kv.list = (opts) => realList({ ...opts, limit: 1 }); // форсира множество страници
+    const res1 = await call('?token=tok', { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+    const body1 = await res1.json();
+    expect(body1.done).toBe(false);
+    expect(body1.nextCursor).toBeTruthy();
+    const res2 = await call(`?token=tok&cursor=${body1.nextCursor}`, { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+    const body2 = await res2.json();
+    expect(body2.done).toBe(true);
+  });
+});
+
 describe('(E) GET /mr-episodes - auth + пагинация (огледално на /discovery-episodes)', () => {
   it('без/грешен token -> 401', async () => {
     const kv = makeKv();

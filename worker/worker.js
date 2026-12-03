@@ -11988,6 +11988,48 @@ export default {
       }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
     }
 
+    // SYMBOL INDEX BACKFILL (2026-12-03, еднократна поддръжка) - символният
+    // индекс (виж appendMrEpisodeSymbolIndex по-горе) се пише само при НОВИ
+    // епизоди напред във времето - реалните CKB/GRVT/VANA епизоди, които
+    // собственикът донесе (реални Telegram съобщения), са ОТПРЕДИ деплоя на
+    // индекса, затова остават извън него, докато не се backfill-нат веднъж.
+    // ЕДНА страница (до 1000 ключа) на извикване - бюджетирано спрямо
+    // Cloudflare subrequest лимита (виж MAX_KEYS_SCANNED коментара по-горе) -
+    // викан ПОВТОРНО с връщания cursor, докато done:true. Еднократна
+    // поддръжка, НЕ периодична задача - не е закачена към scheduled().
+    if (path === "/mr-episode-index-backfill" && request.method === "POST") {
+      const corsHeaders = { "Access-Control-Allow-Origin": "*" };
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      if (!expectedToken || suppliedToken !== expectedToken) {
+        return new Response(JSON.stringify({ error: "Unauthorized" }), {
+          status: 401, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      if (!env.ALERT_STATE) {
+        return new Response(JSON.stringify({ error: "ALERT_STATE not configured" }), {
+          status: 500, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      const cursor = url.searchParams.get("cursor") || undefined;
+      const listResult = await env.ALERT_STATE.list({ prefix: "mrepisode:", cursor, limit: 1000 });
+      let processed = 0, indexed = 0;
+      for (const k of listResult.keys) {
+        processed++;
+        const raw = await env.ALERT_STATE.get(k.name);
+        if (!raw) continue;
+        let rec;
+        try { rec = JSON.parse(raw); } catch (e) { continue; }
+        if (!rec.symbol || !rec.id) continue;
+        await appendMrEpisodeSymbolIndex(env, rec.symbol, rec.id);
+        indexed++;
+      }
+      const done = !!listResult.list_complete;
+      return new Response(JSON.stringify({
+        processed, indexed, done, nextCursor: done ? null : listResult.cursor,
+      }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
+    }
+
     // MR INTEGRATION - GET /mr-pool?token=TELEMETRY_TOKEN - Ф4 нуждата от
     // "активно наблюдавани/чакащи в опашката" (виж signal-scanner.html новия MR
     // таб) - mrpool е ЕДИН KV ключ (единичен JSON масив, НЕ 500-ключово

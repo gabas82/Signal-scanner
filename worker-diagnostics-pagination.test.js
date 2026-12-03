@@ -81,9 +81,16 @@ describe('Структурна проверка - и 4-те endpoint-а вече
   it('нито един от 4-те вече НЕ прави директен list({prefix: ...}) без cursor (старият бъг)', () => {
     // ПАГИНАЦИОНЕН ПРОБЛЕМ в maybeSendDailyRotationDigest (2026-11-26) и в
     // findFirstEntryTelemetryRecord (2026-11-27, виж worker-discovery-telemetry-pagination.test.js)
-    // са вече фиксирани - остава само helper-ът самия (listKvKeysWithTruncation).
+    // са вече фиксирани. Останалите 2 съвпадения са ДРУГИ, легитимни,
+    // собствено-пагиниращи се места (всяко чете .cursor от своя listResult и
+    // го подава обратно), не инстанции на старата труба: (1) discoverywakeuparchive:
+    // диагностика (отпреди listKvKeysWithTruncation хелпъра), (2)
+    // /mr-episode-index-backfill (2026-12-03) - еднократен backfill на
+    // символния индекс, умишлено ЕДНА страница на HTTP извикване с cursor,
+    // подаден от повикващия - хелперът прави 1 invocation = пълен while-цикъл,
+    // което тук не пасва (backfill-ът трябва да е резюмируем между извиквания).
     const bareListMatches = [...workerSrc.matchAll(/\.list\(\{\s*prefix:(?!\s*,\s*cursor)/g)];
-    expect(bareListMatches.length).toBe(1); // само helper-ът
+    expect(bareListMatches.length).toBe(2);
   });
   it('MAX_KEYS_SCANNED за всичките 4 е безопасно под Cloudflare subrequest лимита (500, не 10000/5000/2000 както при първия, счупен опит)', () => {
     const matches = [...workerSrc.matchAll(/const MAX_KEYS_SCANNED = (\d+);/g)].map(m => Number(m[1]));
