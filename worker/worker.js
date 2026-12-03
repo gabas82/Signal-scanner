@@ -2822,6 +2822,44 @@ function buildTagOutcomeRecord({ symbol, type, direction, at, price, concurrentT
   };
 }
 
+// TYPE INDEX (2026-12-03, собственик одобри след находката с /mr-episodes
+// truncation бъга - виж mrsymidx/appendMrEpisodeSymbolIndex по-горе за
+// идентичния прецедент). `/tag-outcome-diagnostics?type=X` скенираше
+// "tagoutcome:" (всички символи заедно) през listKvKeysWithTruncation
+// (MAX_KEYS_SCANNED=500), после филтрираше по type В ПАМЕТТА - при реално
+// 2118+ записа (над 500) конкретен type може изцяло да падне извън
+// лексикографски-първите 500 сканирани ключа -> грешно нисък/нулев брой,
+// точно същия бъг клас като CKB/GRVT/VANA случая. Отделен `tagoutcometypeidx:
+// {type}` индекс (различен префикс - НЕ се засича от самото сканиране на
+// "tagoutcome:") решава това за filtered заявките; no-filter клона остава
+// непипнат (същия "list everything" tradeoff, приет вече за /mr-episodes).
+const TAG_OUTCOME_TYPE_INDEX_MAX = 20000; // достатъчно щедро за години растеж - само низове-ключове, не цели записи
+function tagOutcomeTypeIndexKey(type) {
+  return `tagoutcometypeidx:${type}`;
+}
+async function appendTagOutcomeTypeIndex(env, type, tagOutcomeKey) {
+  if (!env.ALERT_STATE || !type || !tagOutcomeKey) return;
+  const key = tagOutcomeTypeIndexKey(type);
+  const raw = await env.ALERT_STATE.get(key);
+  let keys = raw ? JSON.parse(raw) : [];
+  if (keys.includes(tagOutcomeKey)) return;
+  keys.push(tagOutcomeKey);
+  if (keys.length > TAG_OUTCOME_TYPE_INDEX_MAX) keys = keys.slice(keys.length - TAG_OUTCOME_TYPE_INDEX_MAX);
+  await env.ALERT_STATE.put(key, JSON.stringify(keys));
+}
+async function loadTagOutcomeRecordsByType(env, type) {
+  if (!env.ALERT_STATE || !type) return [];
+  const raw = await env.ALERT_STATE.get(tagOutcomeTypeIndexKey(type));
+  const keys = raw ? JSON.parse(raw) : [];
+  const records = [];
+  for (const k of keys) {
+    const raw2 = await env.ALERT_STATE.get(k);
+    if (!raw2) continue;
+    try { records.push(JSON.parse(raw2)); } catch (e) { /* damaged record - skip */ }
+  }
+  return records;
+}
+
 // ═══ PR #105 - TC LIFECYCLE TELEMETRY (diagnostic-only) ═══════════════════════
 // Отговаря на въпроса "КЪДЕ се губят TC сигналите между SETUP -> ARMED ->
 // ENTRY?" (виж discussion-а за BTC 05:40/05:45 повторно ARMED). Само
@@ -6669,6 +6707,7 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
         const record = buildTagOutcomeRecord({ symbol, type: sig.type, direction: sig.direction, at: now, price, concurrentTypes, magnitude: sig.magnitude });
         const tagOutcomeKey = `tagoutcome:${symbol}:${record.at}:${sig.type}`;
         await env.ALERT_STATE.put(tagOutcomeKey, JSON.stringify(record));
+        await appendTagOutcomeTypeIndex(env, sig.type, tagOutcomeKey);
         state.pendingTagOutcomes.push({ key: tagOutcomeKey, horizons: buildPendingOutcomeHorizons(record.at), entryPrice: price, direction: sig.direction, entryAt: record.at });
       }
     }
@@ -9774,6 +9813,7 @@ export {
   TAG_OUTCOME_TRACKED_TYPES, buildTagOutcomeRecord, tagTypeKey, tagSoloKey,
   calcImpulseAtrSignal, calcMMx25Entry,
   buildTagOutcomeTypeSoloBreakdown, buildTagCoFireCounts, buildTagOutcomeSummary,
+  TAG_OUTCOME_TYPE_INDEX_MAX, tagOutcomeTypeIndexKey, appendTagOutcomeTypeIndex, loadTagOutcomeRecordsByType,
   // TREND BALANCE OBSERVATION TRACKER (Etап 2, observational) - изложени
   // само за unit тестове.
   buildTrendObservationRecord, resolveTargetHits, isValidTrendObservationPayload,
@@ -12661,20 +12701,34 @@ export default {
       if (!env.ALERT_STATE) return json({ error: "ALERT_STATE not configured" }, 500);
       const typeParam = (url.searchParams.get("type") || "").trim();
       const limit = Math.min(parseInt(url.searchParams.get("limit") || "2000", 10) || 2000, 5000);
-      // PAGINATION FIX (2026-11-25) - виж listKvKeysWithTruncation по-горе -
-      // единична list({prefix}) заявка спира мълчаливо при 1000 ключа (KV
-      // лимит на страница), в лексикографски, НЕ хронологичен ред. Потвърдено
-      // с реални данни: 2118 действителни tagoutcome: записа срещу само 1000
-      // видими преди тази поправка (виж седмичния преглед, 22.11.2026) -
-      // buildTagOutcomeSummary по-долу вече реално смята от ПЪЛНИЯ набор, не
-      // от произволна лексикографска част от него.
-      // SUBREQUEST LIMIT HOTFIX (2026-11-25) - 500 вместо 10000, виж
-      // коментара в /cluster-diagnostics по-горе - 2118 едновременни .get()
-      // извиквания също биха надхвърлили Cloudflare subrequest лимита.
-      const MAX_KEYS_SCANNED = 500;
-      const { keys, truncated: listTruncated } = await listKvKeysWithTruncation(env.ALERT_STATE, "tagoutcome:", MAX_KEYS_SCANNED);
-      let records = (await Promise.all(keys.map(k => env.ALERT_STATE.get(k.name)))).filter(Boolean).map(r => JSON.parse(r));
-      if (typeParam) records = records.filter(r => r.type === typeParam);
+      // TYPE INDEX FIX (2026-12-03) - виж appendTagOutcomeTypeIndex/
+      // loadTagOutcomeRecordsByType по-горе (същия клас поправка като
+      // mrsymidx/appendMrEpisodeSymbolIndex за /mr-episodes). С ?type= вече
+      // ползваме директния индекс - винаги ПЪЛНИЯТ набор за този type,
+      // truncated винаги false, без значение колко общо tagoutcome: записа
+      // има. БЕЗ ?type= поведението остава непипнато (същия "list everything"
+      // tradeoff, приет вече за /mr-episodes no-filter клона) - виж старите
+      // коментари по-долу за историята на MAX_KEYS_SCANNED=500.
+      let records, listTruncated;
+      if (typeParam) {
+        records = await loadTagOutcomeRecordsByType(env, typeParam);
+        listTruncated = false;
+      } else {
+        // PAGINATION FIX (2026-11-25) - виж listKvKeysWithTruncation по-горе -
+        // единична list({prefix}) заявка спира мълчаливо при 1000 ключа (KV
+        // лимит на страница), в лексикографски, НЕ хронологичен ред. Потвърдено
+        // с реални данни: 2118 действителни tagoutcome: записа срещу само 1000
+        // видими преди тази поправка (виж седмичния преглед, 22.11.2026) -
+        // buildTagOutcomeSummary по-долу вече реално смята от ПЪЛНИЯ набор, не
+        // от произволна лексикографска част от него.
+        // SUBREQUEST LIMIT HOTFIX (2026-11-25) - 500 вместо 10000, виж
+        // коментара в /cluster-diagnostics по-горе - 2118 едновременни .get()
+        // извиквания също биха надхвърлили Cloudflare subrequest лимита.
+        const MAX_KEYS_SCANNED = 500;
+        const { keys, truncated } = await listKvKeysWithTruncation(env.ALERT_STATE, "tagoutcome:", MAX_KEYS_SCANNED);
+        records = (await Promise.all(keys.map(k => env.ALERT_STATE.get(k.name)))).filter(Boolean).map(r => JSON.parse(r));
+        listTruncated = truncated;
+      }
       records.sort((a, b) => (b.at || 0) - (a.at || 0));
       return json({
         count: records.length,
@@ -12682,6 +12736,35 @@ export default {
         summary: buildTagOutcomeSummary(records),
         records: records.slice(0, limit),
       });
+    }
+    // TYPE INDEX BACKFILL (2026-12-03, еднократна поддръжка) - аналогично на
+    // /mr-episode-index-backfill по-долу: `appendTagOutcomeTypeIndex` пише
+    // само за НОВИ tagoutcome: записи напред във времето - съществуващите
+    // 2118+ записи отпреди фикса остават извън индекса, докато не се
+    // backfill-нат веднъж. ЕДНА страница (до 1000 ключа) на извикване,
+    // викан ПОВТОРНО с връщания cursor, докато done:true. Еднократна
+    // поддръжка, НЕ е закачена към scheduled().
+    if (path === "/tag-outcome-type-index-backfill" && request.method === "POST") {
+      const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      if (!expectedToken || suppliedToken !== expectedToken) return json({ error: "Unauthorized" }, 401);
+      if (!env.ALERT_STATE) return json({ error: "ALERT_STATE not configured" }, 500);
+      const cursor = url.searchParams.get("cursor") || undefined;
+      const listResult = await env.ALERT_STATE.list({ prefix: "tagoutcome:", cursor, limit: 1000 });
+      let processed = 0, indexed = 0;
+      for (const k of listResult.keys) {
+        processed++;
+        const raw = await env.ALERT_STATE.get(k.name);
+        if (!raw) continue;
+        let rec;
+        try { rec = JSON.parse(raw); } catch (e) { continue; }
+        if (!rec.type) continue;
+        await appendTagOutcomeTypeIndex(env, rec.type, k.name);
+        indexed++;
+      }
+      const done = !!listResult.list_complete;
+      return json({ processed, indexed, done, nextCursor: done ? null : listResult.cursor });
     }
     // TREND BALANCE OBSERVATION TRACKER - записващ endpoint (виж
     // buildTrendObservationRecord по-горе, discussion-а "EVAA"). Нарочно БЕЗ
