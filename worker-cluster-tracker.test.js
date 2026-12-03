@@ -11,6 +11,7 @@ import {
   expireLevelLifecycle, finalizeClusterLifecycleRecord, advanceClusterTracking,
   priceToLiqBucket, liqBucketToPrice,
   CLUSTER_TRACK_KV_PREFIX, CLUSTER_EVENT_KV_PREFIX, clusterTrackKey, clusterEventKey,
+  CLUSTER_EVENT_INDEX_KEY,
   trackSymbolClusterOutcome,
   CLUSTER_OUTCOME_MIN_SAMPLE, CLUSTER_OUTCOME_REASONS, buildOutcomeRateStats,
   groupClusterOutcomeRecords, buildClusterOutcomeSummary, compareOutcomeGroups,
@@ -417,6 +418,7 @@ describe('/cluster-diagnostics endpoint', () => {
     const kv = makeKv({
       [clusterTrackKey('BTCUSDT')]: JSON.stringify(trackedState),
       [clusterEventKey(closedRecord)]: JSON.stringify(closedRecord),
+      [CLUSTER_EVENT_INDEX_KEY]: JSON.stringify([clusterEventKey(closedRecord)]),
     });
     const res = await call({ ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, '?token=secret&symbol=BTCUSDT');
     expect(res.status).toBe(200);

@@ -8,6 +8,7 @@ import {
   diffRotationMembership, resolvePendingRotationOutcomes, ROTATION_OUTCOME_HORIZONS_MIN,
   selectHighMoveSymbols, selectHighVolumeSymbols, buildRotationCandidates,
   BASE_ROTATION_SYMBOLS, trackCoinRotation, ROTATION_STATE_KEY, ROTATION_PENDING_KEY,
+  ROTATION_EVENT_INDEX_KEY,
   filterRecentRotationExits, buildRotationDigestMessage, shouldSendDailyRotationDigest,
   maybeSendDailyRotationDigest, ROTATION_DIGEST_LAST_SENT_KEY, ROTATION_DIGEST_INTERVAL_MS,
   ROTATION_DIGEST_MAX_KEYS_SCANNED, ROTATION_RECORD_RETENTION_DAYS, rotationRecordExpiration,
@@ -581,6 +582,7 @@ describe('/rotation-diagnostics endpoint', () => {
     const kv = makeKv({
       [ROTATION_STATE_KEY]: JSON.stringify({ BTCUSDT: { entryPrice: 65000 } }),
       'rotation:ETHUSDT:1000': JSON.stringify({ symbol: 'ETHUSDT', exitedAt: 5000 }),
+      [ROTATION_EVENT_INDEX_KEY]: JSON.stringify(['rotation:ETHUSDT:1000']),
     });
     const res = await call({ ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, '?token=secret');
     expect(res.status).toBe(200);
