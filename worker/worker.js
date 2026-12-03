@@ -12750,9 +12750,18 @@ export default {
       const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
       if (!expectedToken || suppliedToken !== expectedToken) return json({ error: "Unauthorized" }, 401);
       if (!env.ALERT_STATE) return json({ error: "ALERT_STATE not configured" }, 500);
+      // SUBREQUEST FAN-OUT FIX (2026-12-03, открито при живо изпълнение -
+      // error code 1101) - извикване на appendTagOutcomeTypeIndex ПО ЗАПИС
+      // прави собствен get+put на СПОДЕЛЕН индекс (напр. 'flush') за ВСЕКИ
+      // от стотиците записи от същия тип в страницата - пренаписва целия
+      // растящ масив всеки път, вместо веднъж накрая. Събираме ключовете по
+      // тип в паметта, после ЕДНО get+put на тип общо за цялата страница
+      // (най-много 12 типа - TAG_OUTCOME_TRACKED_TYPES).
       const cursor = url.searchParams.get("cursor") || undefined;
-      const listResult = await env.ALERT_STATE.list({ prefix: "tagoutcome:", cursor, limit: 1000 });
+      const pageSize = Math.min(parseInt(url.searchParams.get("pageSize") || "1000", 10) || 1000, 1000);
+      const listResult = await env.ALERT_STATE.list({ prefix: "tagoutcome:", cursor, limit: pageSize });
       let processed = 0, indexed = 0;
+      const keysByType = new Map();
       for (const k of listResult.keys) {
         processed++;
         const raw = await env.ALERT_STATE.get(k.name);
@@ -12760,8 +12769,18 @@ export default {
         let rec;
         try { rec = JSON.parse(raw); } catch (e) { continue; }
         if (!rec.type) continue;
-        await appendTagOutcomeTypeIndex(env, rec.type, k.name);
+        if (!keysByType.has(rec.type)) keysByType.set(rec.type, []);
+        keysByType.get(rec.type).push(k.name);
         indexed++;
+      }
+      for (const [type, newKeys] of keysByType) {
+        const idxKey = tagOutcomeTypeIndexKey(type);
+        const raw = await env.ALERT_STATE.get(idxKey);
+        let existing = raw ? JSON.parse(raw) : [];
+        const existingSet = new Set(existing);
+        for (const k of newKeys) if (!existingSet.has(k)) { existing.push(k); existingSet.add(k); }
+        if (existing.length > TAG_OUTCOME_TYPE_INDEX_MAX) existing = existing.slice(existing.length - TAG_OUTCOME_TYPE_INDEX_MAX);
+        await env.ALERT_STATE.put(idxKey, JSON.stringify(existing));
       }
       const done = !!listResult.list_complete;
       return json({ processed, indexed, done, nextCursor: done ? null : listResult.cursor });
