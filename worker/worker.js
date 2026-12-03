@@ -1189,6 +1189,39 @@ function rotationRecordExpiration(enteredAt) {
   return Math.floor(enteredAt / 1000) + ROTATION_RECORD_RETENTION_DAYS * 86400;
 }
 
+// CHRONOLOGICAL INDEX (2026-12-03) - виж CLUSTER_EVENT_INDEX_KEY за
+// идентичния прецедент/обяснение. `rotation:{symbol}:{enteredAt}` сортира
+// лексикографски по символ, не по време. Записан ЕДНОКРАТНО при изход (виж
+// wiring-а в trackCoinRotation по-долу) - последващите хоризонт-резолюции
+// презаписват СЪЩИЯ ключ, не нов, затова append-ът в индекса остава
+// idempotent (dedup чрез includes проверка).
+const ROTATION_EVENT_INDEX_KEY = 'rotationeventindex';
+const ROTATION_EVENT_INDEX_MAX = 10000;
+const ROTATION_EVENT_READ_MAX = 2000;
+async function appendRotationEventIndex(env, key) {
+  if (!env.ALERT_STATE || !key) return;
+  const raw = await env.ALERT_STATE.get(ROTATION_EVENT_INDEX_KEY);
+  let keys = raw ? JSON.parse(raw) : [];
+  if (keys.includes(key)) return;
+  keys.push(key);
+  if (keys.length > ROTATION_EVENT_INDEX_MAX) keys = keys.slice(keys.length - ROTATION_EVENT_INDEX_MAX);
+  await env.ALERT_STATE.put(ROTATION_EVENT_INDEX_KEY, JSON.stringify(keys));
+}
+async function loadRotationEventsFromIndex(env, maxRecords = ROTATION_EVENT_READ_MAX) {
+  if (!env.ALERT_STATE) return { records: [], truncated: false, totalIndexed: 0 };
+  const raw = await env.ALERT_STATE.get(ROTATION_EVENT_INDEX_KEY);
+  const allKeys = raw ? JSON.parse(raw) : [];
+  const truncated = allKeys.length > maxRecords;
+  const keys = truncated ? allKeys.slice(allKeys.length - maxRecords) : allKeys;
+  const records = [];
+  for (const k of keys) {
+    const raw2 = await env.ALERT_STATE.get(k);
+    if (!raw2) continue;
+    try { records.push(JSON.parse(raw2)); } catch (e) { /* damaged record - skip */ }
+  }
+  return { records, truncated, totalIndexed: allKeys.length };
+}
+
 // Главен cron tick за rotation tracker-а - чисто observational, успоредно на
 // (не вътре в) checkMarketSignals/Discovery Radar. Пази state в СЪЩИЯ вече
 // бинднат ALERT_STATE KV namespace, нови rotation:* ключове - без нова
@@ -1212,7 +1245,9 @@ async function trackCoinRotation(env) {
     let pending = rawPending ? JSON.parse(rawPending) : [];
 
     for (const record of exitedRecords) {
-      await env.ALERT_STATE.put(`rotation:${record.symbol}:${record.enteredAt}`, JSON.stringify(record), { expiration: rotationRecordExpiration(record.enteredAt) });
+      const key = `rotation:${record.symbol}:${record.enteredAt}`;
+      await env.ALERT_STATE.put(key, JSON.stringify(record), { expiration: rotationRecordExpiration(record.enteredAt) });
+      await appendRotationEventIndex(env, key);
       pending.push({ symbol: record.symbol, enteredAt: record.enteredAt, exitPrice: record.exitPrice, horizons: record.horizons });
     }
 
@@ -5197,6 +5232,42 @@ const CLUSTER_EVENT_KV_PREFIX = 'clusterevent:';
 function clusterTrackKey(symbol) { return `${CLUSTER_TRACK_KV_PREFIX}${symbol}`; }
 function clusterEventKey(record) { return `${CLUSTER_EVENT_KV_PREFIX}${record.symbol}:${record.openedAt}:${record.side}_${record.kind}`; }
 
+// CHRONOLOGICAL INDEX (2026-12-03, собственик одобри след tagoutcome/
+// mr-episodes прецедентите). `clusterevent:{symbol}:{openedAt}:...` сортира
+// лексикографски по SYMBOL първо, НЕ по време - "последните 500" от un-
+// индексиран scan са произволна 500-ка от символи, започващи рано по
+// азбучен ред, не действително последните по closedAt. Отделен append-only
+// глобален индекс (пише се ЕДНОКРАТНО при създаване на записа, ключът не се
+// презаписва по-късно) дава истинска хронология без да разчита на
+// лексикографски ред. FIFO капнат на CLUSTER_EVENT_INDEX_MAX (съхранение),
+// четенето през CLUSTER_EVENT_READ_MAX (по-малко, за да остане бързо).
+const CLUSTER_EVENT_INDEX_KEY = 'clustereventindex';
+const CLUSTER_EVENT_INDEX_MAX = 10000;
+const CLUSTER_EVENT_READ_MAX = 2000;
+async function appendClusterEventIndex(env, key) {
+  if (!env.ALERT_STATE || !key) return;
+  const raw = await env.ALERT_STATE.get(CLUSTER_EVENT_INDEX_KEY);
+  let keys = raw ? JSON.parse(raw) : [];
+  if (keys.includes(key)) return;
+  keys.push(key);
+  if (keys.length > CLUSTER_EVENT_INDEX_MAX) keys = keys.slice(keys.length - CLUSTER_EVENT_INDEX_MAX);
+  await env.ALERT_STATE.put(CLUSTER_EVENT_INDEX_KEY, JSON.stringify(keys));
+}
+async function loadClusterEventsFromIndex(env, maxRecords = CLUSTER_EVENT_READ_MAX) {
+  if (!env.ALERT_STATE) return { records: [], truncated: false, totalIndexed: 0 };
+  const raw = await env.ALERT_STATE.get(CLUSTER_EVENT_INDEX_KEY);
+  const allKeys = raw ? JSON.parse(raw) : [];
+  const truncated = allKeys.length > maxRecords;
+  const keys = truncated ? allKeys.slice(allKeys.length - maxRecords) : allKeys;
+  const records = [];
+  for (const k of keys) {
+    const raw2 = await env.ALERT_STATE.get(k);
+    if (!raw2) continue;
+    try { records.push(JSON.parse(raw2)); } catch (e) { /* damaged record - skip */ }
+  }
+  return { records, truncated, totalIndexed: allKeys.length };
+}
+
 // Извиква се от scanSymbolSignals (виж wiring-а там, редом до
 // runLiqShadowDiagnostics) - САМО READ-peek на liqGravity.buckets, подадени
 // отвън като обикновен обект (НЕ самия `state`). Никога не хвърля - грешка
@@ -5214,7 +5285,9 @@ async function trackSymbolClusterOutcome(env, symbol, buckets, price, now = Date
       if (nextRaw !== raw) await env.ALERT_STATE.put(key, nextRaw);
     }
     for (const record of closedRecords) {
-      await env.ALERT_STATE.put(clusterEventKey(record), JSON.stringify(record));
+      const key = clusterEventKey(record);
+      await env.ALERT_STATE.put(key, JSON.stringify(record));
+      await appendClusterEventIndex(env, key);
     }
     return { nextState, closedRecords };
   } catch (e) {
@@ -9798,6 +9871,8 @@ export {
   calcRotationOutcomePct, diffRotationMembership, resolvePendingRotationOutcomes,
   BASE_ROTATION_SYMBOLS, selectHighMoveSymbols, selectHighVolumeSymbols,
   buildRotationCandidates, trackCoinRotation, ROTATION_STATE_KEY, ROTATION_PENDING_KEY,
+  ROTATION_EVENT_INDEX_KEY, ROTATION_EVENT_INDEX_MAX, ROTATION_EVENT_READ_MAX,
+  appendRotationEventIndex, loadRotationEventsFromIndex,
   filterRecentRotationExits, buildRotationDigestMessage, shouldSendDailyRotationDigest,
   maybeSendDailyRotationDigest, ROTATION_DIGEST_LAST_SENT_KEY, ROTATION_DIGEST_INTERVAL_MS,
   ROTATION_DIGEST_MAX_KEYS_SCANNED, ROTATION_DIGEST_NEAR_LIMIT_RATIO,
@@ -9808,6 +9883,8 @@ export {
   expireLevelLifecycle, finalizeClusterLifecycleRecord, advanceClusterTracking,
   priceToLiqBucket, liqBucketToPrice,
   CLUSTER_TRACK_KV_PREFIX, CLUSTER_EVENT_KV_PREFIX, clusterTrackKey, clusterEventKey,
+  CLUSTER_EVENT_INDEX_KEY, CLUSTER_EVENT_INDEX_MAX, CLUSTER_EVENT_READ_MAX,
+  appendClusterEventIndex, loadClusterEventsFromIndex,
   trackSymbolClusterOutcome, findFirstEntryTelemetryRecord,
   // Stage 3 - АНАЛИЗ - изложени само за unit тестове.
   CLUSTER_OUTCOME_MIN_SAMPLE, CLUSTER_OUTCOME_REASONS, buildOutcomeRateStats,
@@ -12587,6 +12664,61 @@ export default {
       if (!expectedToken || suppliedToken !== expectedToken) return json({ error: "Unauthorized" }, 401);
       return json(await runMexcDiagProbe());
     }
+    // CHRONOLOGICAL INDEX BACKFILL-И (2026-12-03, еднократна поддръжка) -
+    // аналогично на /mr-episode-index-backfill и /tag-outcome-type-index-
+    // backfill: append-ът на новия хронологичен индекс важи само за НОВИ
+    // rotation:/clusterevent: записи напред във времето - съществуващите
+    // остават извън него, докато не се backfill-нат веднъж. ЕДНА страница
+    // (до 1000 ключа) на извикване, викан ПОВТОРНО с връщания cursor, докато
+    // done:true. Еднократна поддръжка, НЕ е закачена към scheduled(). За
+    // разлика от tag-outcome backfill-а, тук индексът е ЕДИН глобален (не по
+    // тип) - събираме ключовете в паметта и правим ЕДНО get+put общо на
+    // страница (не per-record), избягва subrequest fan-out бъга от PR #213.
+    if (path === "/rotation-event-index-backfill" && request.method === "POST") {
+      const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      if (!expectedToken || suppliedToken !== expectedToken) return json({ error: "Unauthorized" }, 401);
+      if (!env.ALERT_STATE) return json({ error: "ALERT_STATE not configured" }, 500);
+      const cursor = url.searchParams.get("cursor") || undefined;
+      const pageSize = Math.min(parseInt(url.searchParams.get("pageSize") || "1000", 10) || 1000, 1000);
+      const listResult = await env.ALERT_STATE.list({ prefix: "rotation:", cursor, limit: pageSize });
+      const recordKeys = listResult.keys.map(k => k.name).filter(name => name.split(":").length >= 3);
+      const processed = listResult.keys.length;
+      const raw = await env.ALERT_STATE.get(ROTATION_EVENT_INDEX_KEY);
+      let existing = raw ? JSON.parse(raw) : [];
+      const existingSet = new Set(existing);
+      let indexed = 0;
+      for (const k of recordKeys) {
+        if (!existingSet.has(k)) { existing.push(k); existingSet.add(k); indexed++; }
+      }
+      if (existing.length > ROTATION_EVENT_INDEX_MAX) existing = existing.slice(existing.length - ROTATION_EVENT_INDEX_MAX);
+      await env.ALERT_STATE.put(ROTATION_EVENT_INDEX_KEY, JSON.stringify(existing));
+      const done = !!listResult.list_complete;
+      return json({ processed, indexed, done, nextCursor: done ? null : listResult.cursor });
+    }
+    if (path === "/cluster-event-index-backfill" && request.method === "POST") {
+      const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      if (!expectedToken || suppliedToken !== expectedToken) return json({ error: "Unauthorized" }, 401);
+      if (!env.ALERT_STATE) return json({ error: "ALERT_STATE not configured" }, 500);
+      const cursor = url.searchParams.get("cursor") || undefined;
+      const pageSize = Math.min(parseInt(url.searchParams.get("pageSize") || "1000", 10) || 1000, 1000);
+      const listResult = await env.ALERT_STATE.list({ prefix: CLUSTER_EVENT_KV_PREFIX, cursor, limit: pageSize });
+      const processed = listResult.keys.length;
+      const raw = await env.ALERT_STATE.get(CLUSTER_EVENT_INDEX_KEY);
+      let existing = raw ? JSON.parse(raw) : [];
+      const existingSet = new Set(existing);
+      let indexed = 0;
+      for (const k of listResult.keys) {
+        if (!existingSet.has(k.name)) { existing.push(k.name); existingSet.add(k.name); indexed++; }
+      }
+      if (existing.length > CLUSTER_EVENT_INDEX_MAX) existing = existing.slice(existing.length - CLUSTER_EVENT_INDEX_MAX);
+      await env.ALERT_STATE.put(CLUSTER_EVENT_INDEX_KEY, JSON.stringify(existing));
+      const done = !!listResult.list_complete;
+      return json({ processed, indexed, done, nextCursor: done ? null : listResult.cursor });
+    }
     // ROTATION TRACKER diagnostics - read-only, token-gated като /liq-diagnostics.
     // Показва текущо активните монети в динамичната dashboard листа + вече
     // финализирани ротационни записи (влязла/излязла/резултат).
@@ -12599,22 +12731,13 @@ export default {
       const rawActive = await env.ALERT_STATE.get(ROTATION_STATE_KEY);
       const active = rawActive ? JSON.parse(rawActive) : {};
       const limit = Math.min(parseInt(url.searchParams.get("limit") || "200", 10) || 200, 1000);
-      // PAGINATION FIX (2026-11-25) - виж listKvKeysWithTruncation по-горе и
-      // discussion-а "/cluster-diagnostics пагинация" - единична list({prefix})
-      // заявка спира мълчаливо при 1000 ключа (KV лимит на страница), в
-      // лексикографски, НЕ хронологичен ред.
-      // SUBREQUEST LIMIT HOTFIX (2026-11-25, СЪЩИЯ ден) - първият опит тук
-      // ползваше MAX_KEYS_SCANNED=5000, но всеки .get() по-долу Е отделна
-      // Worker subrequest - Cloudflare капва на ~1000 subrequests/invocation.
-      // /cluster-diagnostics (10000) наистина продуцира 500 на живо секунди
-      // след deploy. 500 оставя сигурен marж под лимита за всичките 4
-      // поправени endpoint-а в тази промяна (разходи по-долу).
-      const MAX_KEYS_SCANNED = 500;
-      const { keys, truncated: listTruncated } = await listKvKeysWithTruncation(env.ALERT_STATE, "rotation:", MAX_KEYS_SCANNED);
-      const recordKeys = keys
-        .map(k => k.name)
-        .filter(name => name.split(":").length >= 3); // изключва rotation:active/rotation:pending control ключовете
-      const records = (await Promise.all(recordKeys.map(k => env.ALERT_STATE.get(k)))).filter(Boolean).map(r => JSON.parse(r));
+      // CHRONOLOGICAL INDEX FIX (2026-12-03) - виж ROTATION_EVENT_INDEX_KEY
+      // по-горе. Старият `listKvKeysWithTruncation(..., "rotation:", 500)`
+      // сортираше лексикографски по символ, не по време - "последните 500"
+      // не бяха действително последните. Индексът е append-ordered по
+      // истинско време на изход, truncated вече честно отразява READ-CAP-а
+      // (ROTATION_EVENT_READ_MAX), не произволен лексикографски срез.
+      const { records, truncated: listTruncated } = await loadRotationEventsFromIndex(env);
       records.sort((a, b) => b.exitedAt - a.exitedAt);
       return json({
         activeCount: Object.keys(active).length,
@@ -12643,20 +12766,12 @@ export default {
       }));
       const openCount = trackedEntries.reduce((n, e) => n + Object.values(e.state?.slots || {}).filter(Boolean).length, 0);
       const limit = Math.min(parseInt(url.searchParams.get("limit") || "200", 10) || 200, 1000);
-      // PAGINATION FIX (2026-11-25) - виж listKvKeysWithTruncation по-горе -
-      // единична list({prefix}) заявка спира мълчаливо при 1000 ключа (KV
-      // лимит на страница), в лексикографски, НЕ хронологичен ред. Потвърдено
-      // с реални данни: 6467 действителни clusterevent: записа срещу само
-      // 1000 видими преди тази поправка (виж седмичния анализ на Liquidation
-      // Cluster Outcome Tracker, 24.11.2026).
-      // SUBREQUEST LIMIT HOTFIX (2026-11-25, СЪЩИЯ ден) - MAX_KEYS_SCANNED=10000
-      // доведе до ~6467 едновременни .get() извиквания по-долу - всеки е
-      // отделна Worker subrequest, Cloudflare капва на ~1000/invocation -
-      // endpoint-ът реално хвърли 500 на живо секунди след deploy с тази
-      // стойност. 500 оставя сигурен марж (+35 за trackedEntries по-горе).
-      const MAX_KEYS_SCANNED = 500;
-      const { keys, truncated: listTruncated } = await listKvKeysWithTruncation(env.ALERT_STATE, CLUSTER_EVENT_KV_PREFIX, MAX_KEYS_SCANNED);
-      const records = (await Promise.all(keys.map(k => env.ALERT_STATE.get(k.name)))).filter(Boolean).map(r => JSON.parse(r));
+      // CHRONOLOGICAL INDEX FIX (2026-12-03) - виж CLUSTER_EVENT_INDEX_KEY
+      // по-горе. Старото `clusterevent:{symbol}:...` сортира по символ, не
+      // по closedAt - "последните 500" лексикографски не бяха действително
+      // последните (потвърдено: 6467+ реални записа, виж по-ранния коментар
+      // от 24.11.2026). Индексът пази истинска хронология на запис.
+      const { records, truncated: listTruncated } = await loadClusterEventsFromIndex(env);
       records.sort((a, b) => (b.closedAt || 0) - (a.closedAt || 0));
       return json({
         openCount,

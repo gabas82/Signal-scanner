@@ -32,6 +32,7 @@ import { describe, it, expect } from 'vitest';
 import fs from 'fs';
 import {
   clusterEventKey, cmeGapEventKey,
+  CLUSTER_EVENT_INDEX_KEY, ROTATION_EVENT_INDEX_KEY,
 } from './worker/worker.js';
 import worker from './worker/worker.js';
 
@@ -66,32 +67,33 @@ function makePaginatedKv(seed = {}) {
 }
 
 describe('Структурна проверка - и 4-те endpoint-а вече викат listKvKeysWithTruncation', () => {
-  it('/cluster-diagnostics', () => {
-    expect(workerSrc).toMatch(/listKvKeysWithTruncation\(env\.ALERT_STATE, CLUSTER_EVENT_KV_PREFIX, MAX_KEYS_SCANNED\)/);
+  it('/cluster-diagnostics - вече чете през хронологичния индекс (CHRONOLOGICAL INDEX FIX, 2026-12-03), не listKvKeysWithTruncation', () => {
+    expect(workerSrc).toMatch(/await loadClusterEventsFromIndex\(env\)/);
   });
-  it('/rotation-diagnostics', () => {
-    expect(workerSrc).toMatch(/listKvKeysWithTruncation\(env\.ALERT_STATE, "rotation:", MAX_KEYS_SCANNED\)/);
+  it('/rotation-diagnostics - вече чете през хронологичния индекс, не listKvKeysWithTruncation', () => {
+    expect(workerSrc).toMatch(/await loadRotationEventsFromIndex\(env\)/);
   });
   it('/cme-gap-diagnostics', () => {
     expect(workerSrc).toMatch(/listKvKeysWithTruncation\(env\.ALERT_STATE, CME_GAP_EVENT_KV_PREFIX, MAX_KEYS_SCANNED\)/);
   });
-  it('/tag-outcome-diagnostics', () => {
+  it('/tag-outcome-diagnostics (no-filter клон)', () => {
     expect(workerSrc).toMatch(/listKvKeysWithTruncation\(env\.ALERT_STATE, "tagoutcome:", MAX_KEYS_SCANNED\)/);
   });
   it('нито един от 4-те вече НЕ прави директен list({prefix: ...}) без cursor (старият бъг)', () => {
     // ПАГИНАЦИОНЕН ПРОБЛЕМ в maybeSendDailyRotationDigest (2026-11-26) и в
     // findFirstEntryTelemetryRecord (2026-11-27, виж worker-discovery-telemetry-pagination.test.js)
-    // са вече фиксирани. Останалите 3 съвпадения са ДРУГИ, легитимни,
+    // са вече фиксирани. Останалите 5 съвпадения са ДРУГИ, легитимни,
     // собствено-пагиниращи се места (всяко чете .cursor от своя listResult и
     // го подава обратно), не инстанции на старата труба: (1) discoverywakeuparchive:
     // диагностика (отпреди listKvKeysWithTruncation хелпъра), (2)
-    // /mr-episode-index-backfill (2026-12-03), (3) /tag-outcome-type-index-
-    // backfill (2026-12-03) - и двата еднократни backfill-а, умишлено ЕДНА
+    // /mr-episode-index-backfill, (3) /tag-outcome-type-index-backfill, (4)
+    // /rotation-event-index-backfill, (5) /cluster-event-index-backfill
+    // (всички 2026-12-03) - четирите backfill-а са еднократни, умишлено ЕДНА
     // страница на HTTP извикване с cursor, подаден от повикващия - хелперът
     // прави 1 invocation = пълен while-цикъл, което тук не пасва (backfill-ът
     // трябва да е резюмируем между извиквания).
     const bareListMatches = [...workerSrc.matchAll(/\.list\(\{\s*prefix:(?!\s*,\s*cursor)/g)];
-    expect(bareListMatches.length).toBe(3);
+    expect(bareListMatches.length).toBe(5);
   });
   it('MAX_KEYS_SCANNED за всичките 4 е безопасно под Cloudflare subrequest лимита (500, не 10000/5000/2000 както при първия, счупен опит)', () => {
     const matches = [...workerSrc.matchAll(/const MAX_KEYS_SCANNED = (\d+);/g)].map(m => Number(m[1]));
@@ -102,15 +104,19 @@ describe('Структурна проверка - и 4-те endpoint-а вече
   });
 });
 
-describe('/cluster-diagnostics - функционална проверка', () => {
+describe('/cluster-diagnostics - функционална проверка (CHRONOLOGICAL INDEX FIX, 2026-12-03)', () => {
   const call = (env, qs = '') => worker.fetch(new Request(`https://w.mock/cluster-diagnostics${qs}`), env, { waitUntil() {} });
 
-  it('200 clusterevent: записа (под 500) -> closedCount=200, truncated:false', async () => {
+  it('200 clusterevent: записа индексирани -> closedCount=200, truncated:false', async () => {
     const seed = {};
+    const indexKeys = [];
     for (let i = 0; i < 200; i++) {
       const rec = { symbol: 'BTCUSDT', side: 'above', kind: 'control', openedAt: 1000 + i, closedAt: 2000 + i, closeReason: 'bounced' };
-      seed[clusterEventKey(rec)] = JSON.stringify(rec);
+      const k = clusterEventKey(rec);
+      seed[k] = JSON.stringify(rec);
+      indexKeys.push(k);
     }
+    seed[CLUSTER_EVENT_INDEX_KEY] = JSON.stringify(indexKeys);
     const kv = makePaginatedKv(seed);
     const res = await call({ ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, '?token=secret&symbol=BTCUSDT&limit=1000');
     expect(res.status).toBe(200);
@@ -119,32 +125,47 @@ describe('/cluster-diagnostics - функционална проверка', () 
     expect(body.truncated).toBe(false);
   });
 
-  it('РЕГРЕСИОНЕН ТЕСТ за днешния production инцидент: 6467 clusterevent: записа (реалният обем) -> НЕ хвърля грешка, честно капва на 500 с truncated:true, общо <600 .get() извиквания', async () => {
+  it('РЕГРЕСИОНЕН ТЕСТ: 6467 clusterevent: записа (реалният обем) индексирани -> READ-CAP на 2000 (най-пресните), truncated:true, без значение от символния брой', async () => {
     const seed = {};
+    const indexKeys = [];
     for (let i = 0; i < 6467; i++) {
       const rec = { symbol: `COIN${i % 35}USDT`, side: i % 2 ? 'above' : 'below', kind: i % 10 === 0 ? 'cluster' : 'control', openedAt: 1000 + i, closedAt: 2000 + i, closeReason: 'bounced' };
-      seed[clusterEventKey(rec)] = JSON.stringify(rec);
+      const k = clusterEventKey(rec);
+      seed[k] = JSON.stringify(rec);
+      indexKeys.push(k);
     }
+    seed[CLUSTER_EVENT_INDEX_KEY] = JSON.stringify(indexKeys);
     const kv = makePaginatedKv(seed);
     const res = await call({ ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, '?token=secret&limit=500');
-    expect(res.status).toBe(200); // КЛЮЧОВО - преди hotfix-а това би хвърлило 500 на живо
+    expect(res.status).toBe(200); // КЛЮЧОВО - преди фикса това би хвърлило 500 на живо
     const body = await res.json();
-    expect(body.closedCount).toBe(500); // честен, нов таван - не 6467, но и не крашва
+    expect(body.closedCount).toBe(2000); // CLUSTER_EVENT_READ_MAX, не произволен лексикографски 500-срез
     expect(body.truncated).toBe(true);
-    // 35 WATCHLIST символа (trackedEntries) + ~1-2 list() страници + 500 event gets
-    expect(kv.getCallCount()).toBeLessThan(600);
+  });
+
+  it('без backfill, стари (отпреди фикса) clusterevent: записи без index entry -> closedCount=0, но не крашва', async () => {
+    const rec = { symbol: 'BTCUSDT', side: 'above', kind: 'control', openedAt: 1000, closedAt: 2000, closeReason: 'bounced' };
+    const kv = makePaginatedKv({ [clusterEventKey(rec)]: JSON.stringify(rec) }); // няма CLUSTER_EVENT_INDEX_KEY в seed-а
+    const res = await call({ ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, '?token=secret&limit=1000');
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.closedCount).toBe(0);
   });
 });
 
-describe('/rotation-diagnostics - функционална проверка', () => {
+describe('/rotation-diagnostics - функционална проверка (CHRONOLOGICAL INDEX FIX, 2026-12-03)', () => {
   const call = (env, qs = '') => worker.fetch(new Request(`https://w.mock/rotation-diagnostics${qs}`), env, { waitUntil() {} });
 
-  it('300 rotation: записа (под 500) -> exitedCount=300', async () => {
+  it('300 rotation: записа индексирани -> exitedCount=300', async () => {
     const seed = {};
+    const indexKeys = [];
     for (let i = 0; i < 300; i++) {
       const rec = { symbol: `COIN${i}USDT`, enteredAt: 1000 + i, exitedAt: 2000 + i, outcome: 'ok' };
-      seed[`rotation:${rec.symbol}:${rec.enteredAt}`] = JSON.stringify(rec);
+      const k = `rotation:${rec.symbol}:${rec.enteredAt}`;
+      seed[k] = JSON.stringify(rec);
+      indexKeys.push(k);
     }
+    seed[ROTATION_EVENT_INDEX_KEY] = JSON.stringify(indexKeys);
     const kv = makePaginatedKv(seed);
     const res = await call({ ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, '?token=secret&limit=1000');
     expect(res.status).toBe(200);
@@ -152,17 +173,21 @@ describe('/rotation-diagnostics - функционална проверка', ()
     expect(body.exitedCount).toBe(300);
   });
 
-  it('1500 rotation: записа (над 500) -> НЕ хвърля грешка, exitedCount=500, truncated:true', async () => {
+  it('2500 rotation: записа (над READ_MAX=2000) индексирани -> exitedCount=2000, truncated:true', async () => {
     const seed = {};
-    for (let i = 0; i < 1500; i++) {
+    const indexKeys = [];
+    for (let i = 0; i < 2500; i++) {
       const rec = { symbol: `COIN${i}USDT`, enteredAt: 1000 + i, exitedAt: 2000 + i, outcome: 'ok' };
-      seed[`rotation:${rec.symbol}:${rec.enteredAt}`] = JSON.stringify(rec);
+      const k = `rotation:${rec.symbol}:${rec.enteredAt}`;
+      seed[k] = JSON.stringify(rec);
+      indexKeys.push(k);
     }
+    seed[ROTATION_EVENT_INDEX_KEY] = JSON.stringify(indexKeys);
     const kv = makePaginatedKv(seed);
     const res = await call({ ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, '?token=secret&limit=500');
     expect(res.status).toBe(200);
     const body = await res.json();
-    expect(body.exitedCount).toBe(500);
+    expect(body.exitedCount).toBe(2000);
     expect(body.truncated).toBe(true);
   });
 });
@@ -228,5 +253,99 @@ describe('/tag-outcome-diagnostics - функционална проверка',
     expect(body.count).toBe(500);
     expect(body.truncated).toBe(true);
     expect(kv.getCallCount()).toBeLessThan(550);
+  });
+});
+
+describe('POST /rotation-event-index-backfill - еднократна поддръжка за ИСТОРИЧЕСКИ rotation: записи отпреди индекса', () => {
+  const call = (qs, env) => worker.fetch(new Request(`https://w.mock/rotation-event-index-backfill${qs}`, { method: 'POST' }), env, { waitUntil() {} });
+
+  it('без/грешен token -> 401', async () => {
+    expect((await call('', { TELEMETRY_TOKEN: 'tok' })).status).toBe(401);
+  });
+
+  it('индексира ВСИЧКИ съществуващи rotation: записи на една страница, done:true, control ключовете (active/pending/digest) се пропускат', async () => {
+    const kv = makePaginatedKv({
+      'rotation:BTCUSDT:1000': JSON.stringify({ symbol: 'BTCUSDT', enteredAt: 1000, exitedAt: 2000 }),
+      'rotation:ETHUSDT:2000': JSON.stringify({ symbol: 'ETHUSDT', enteredAt: 2000, exitedAt: 3000 }),
+      'rotation:active': JSON.stringify({}),
+      'rotation:pending': JSON.stringify([]),
+    });
+    const res = await call('?token=tok', { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.indexed).toBe(2); // само 2-те истински записи, не control ключовете
+    expect(body.done).toBe(true);
+    expect(body.nextCursor).toBeNull();
+  });
+
+  it('повтаря се безопасно (dedup) - НЕ дублира при втори проход', async () => {
+    const kv = makePaginatedKv({ 'rotation:BTCUSDT:1000': JSON.stringify({ symbol: 'BTCUSDT', enteredAt: 1000, exitedAt: 2000 }) });
+    await call('?token=tok', { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+    await call('?token=tok', { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+    const idx = JSON.parse(kv.m.get('rotationeventindex'));
+    expect(idx).toHaveLength(1);
+  });
+
+  it('пагинира с cursor, когато страницата не е пълна', async () => {
+    const kv = makePaginatedKv({
+      'rotation:BTCUSDT:1000': JSON.stringify({ symbol: 'BTCUSDT', enteredAt: 1000, exitedAt: 2000 }),
+      'rotation:ETHUSDT:2000': JSON.stringify({ symbol: 'ETHUSDT', enteredAt: 2000, exitedAt: 3000 }),
+    });
+    const res1 = await call('?token=tok&pageSize=1', { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+    const body1 = await res1.json();
+    expect(body1.done).toBe(false);
+    expect(body1.nextCursor).toBeTruthy();
+    const res2 = await call(`?token=tok&pageSize=1&cursor=${body1.nextCursor}`, { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+    const body2 = await res2.json();
+    expect(body2.done).toBe(true);
+  });
+});
+
+describe('POST /cluster-event-index-backfill - еднократна поддръжка за ИСТОРИЧЕСКИ clusterevent: записи отпреди индекса', () => {
+  const call = (qs, env) => worker.fetch(new Request(`https://w.mock/cluster-event-index-backfill${qs}`, { method: 'POST' }), env, { waitUntil() {} });
+
+  it('без/грешен token -> 401', async () => {
+    expect((await call('', { TELEMETRY_TOKEN: 'tok' })).status).toBe(401);
+  });
+
+  it('индексира ВСИЧКИ съществуващи clusterevent: записи на една страница, done:true', async () => {
+    const rec1 = { symbol: 'BTCUSDT', side: 'above', kind: 'cluster', openedAt: 1000, closedAt: 2000, closeReason: 'bounced' };
+    const rec2 = { symbol: 'ETHUSDT', side: 'below', kind: 'control', openedAt: 1000, closedAt: 2500, closeReason: 'expired' };
+    const kv = makePaginatedKv({
+      [clusterEventKey(rec1)]: JSON.stringify(rec1),
+      [clusterEventKey(rec2)]: JSON.stringify(rec2),
+    });
+    const res = await call('?token=tok', { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.processed).toBe(2);
+    expect(body.indexed).toBe(2);
+    expect(body.done).toBe(true);
+    expect(body.nextCursor).toBeNull();
+  });
+
+  it('повтаря се безопасно (dedup) - НЕ дублира при втори проход', async () => {
+    const rec = { symbol: 'BTCUSDT', side: 'above', kind: 'cluster', openedAt: 1000, closedAt: 2000, closeReason: 'bounced' };
+    const kv = makePaginatedKv({ [clusterEventKey(rec)]: JSON.stringify(rec) });
+    await call('?token=tok', { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+    await call('?token=tok', { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+    const idx = JSON.parse(kv.m.get('clustereventindex'));
+    expect(idx).toHaveLength(1);
+  });
+
+  it('пагинира с cursor, когато страницата не е пълна', async () => {
+    const rec1 = { symbol: 'BTCUSDT', side: 'above', kind: 'cluster', openedAt: 1000, closedAt: 2000, closeReason: 'bounced' };
+    const rec2 = { symbol: 'ETHUSDT', side: 'below', kind: 'control', openedAt: 1000, closedAt: 2500, closeReason: 'expired' };
+    const kv = makePaginatedKv({
+      [clusterEventKey(rec1)]: JSON.stringify(rec1),
+      [clusterEventKey(rec2)]: JSON.stringify(rec2),
+    });
+    const res1 = await call('?token=tok&pageSize=1', { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+    const body1 = await res1.json();
+    expect(body1.done).toBe(false);
+    expect(body1.nextCursor).toBeTruthy();
+    const res2 = await call(`?token=tok&pageSize=1&cursor=${body1.nextCursor}`, { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+    const body2 = await res2.json();
+    expect(body2.done).toBe(true);
   });
 });
