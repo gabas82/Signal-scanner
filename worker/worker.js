@@ -10037,7 +10037,7 @@ export {
   MR_POOL_DEDUP_PRICE_TOLERANCE_PCT, planMrPoolDedupCleanup,
   TAG_OUTCOME_FLUSH_SHADOW_LOOKBACK_MS, buildRecentFlushBySymbol, buildRecentFlushShadowSummary,
   verifyMrSignature, isValidMrEvent, mrBinanceUsdmSymbol, findMrAlreadyActive,
-  computeMrRank, MR_MATURE_RANK_PENALTY, computeMrCheckIntervalMin, shouldMrMemberExit, computeMrPoolUpdate,
+  computeMrRank, MR_MATURE_RANK_PENALTY, MR_FLUSH_RANK_BONUS, computeMrCheckIntervalMin, shouldMrMemberExit, computeMrPoolUpdate,
   loadMrPool, saveMrPool, buildMrEpisodeFromEvent, saveMrEpisode, loadMrEpisode,
   MR_EPISODE_SYMBOL_INDEX_MAX, mrEpisodeSymbolIndexKey, appendMrEpisodeSymbolIndex, loadMrEpisodesBySymbol,
   MR_EPISODE_DAY_INDEX_PREFIX, MR_EPISODE_DAY_INDEX_MAX_PER_DAY, MR_EPISODE_DAY_RANGE_READ_MAX,
@@ -10304,11 +10304,24 @@ async function findMrAlreadyActive(env, symbol) {
 // преразпределение на капацитета, не загуба на видимост - /mr-dynamic-rr
 // може да презареди свежа цена за всеки епизод по заявка, без слот).
 const MR_MATURE_RANK_PENALTY = 100000;
+// FLUSH RANK BONUS (2026-12-04, т.2а от директивата - "използвай наличната
+// историческа извадка за ОПТИМИЗИРАНЕ на MR приоритизацията", отвъд само
+// shadow наблюдението от PR #235) - 'flush' е единственият validated силен
+// предиктор измежду tag-outcome типовете (69.6%/77.8% win @ 4-6ч, n=120,
+// виж recentFlushShadow по-горе). member.recentFlushShadow вече е merge-нат
+// на пула ПРЕДИ computeMrPoolUpdate (виж runMrPoolAnalysis) - реюзваме
+// СЪЩОТО поле, никакви нови заявки/изчисления тук. Магнитудът (200) е
+// умишлено МНОГО под priority*1000 диапазона - флъш дава предимство само
+// в рамките на същия priority tier (tie-break преди score/age), НЕ го
+// позволява да изпревари по-силен (по-нисък priority номер) кандидат без
+// флъш - priority си остава доминиращият сигнал.
+const MR_FLUSH_RANK_BONUS = 200;
 function computeMrRank(member, now) {
   const ageMin = Math.min((now - member.enteredAt) / 60000, 720);
   const scoreBonus = (member.lastScore ?? 0) * 5;
   const maturePenalty = member.everHadEntry ? MR_MATURE_RANK_PENALTY : 0;
-  return member.priority * 1000 + ageMin - scoreBonus + maturePenalty;
+  const flushBonus = member.recentFlushShadow ? MR_FLUSH_RANK_BONUS : 0;
+  return member.priority * 1000 + ageMin - scoreBonus + maturePenalty - flushBonus;
 }
 
 // kind==='early' (най-слабия MR tier, под прага) - ВИНАГИ лек режим (15 мин),
