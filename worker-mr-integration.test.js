@@ -1772,14 +1772,14 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
 
   it('processMrPoolMember вика sendTelegram (НЕ sendWhatsApp) за Ф3 известието (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 11000);
+    const block = workerSrc.slice(idx, idx + 12500);
     expect(block).toContain('await sendTelegram(env, text);');
     expect(block).not.toContain('await sendWhatsApp(env, text);');
   });
 
   it('MEXC формулировка (2026-12-04, BILL SHORT казус) - при executablePriceReliable:false текстът казва "Оценена MEXC цена... изпълнимостта непотвърдена", НЕ "изпълнима цена... остаряла" (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 11000);
+    const block = workerSrc.slice(idx, idx + 12500);
     expect(block).toContain('Оценена MEXC цена (остаряла премия, изпълнимостта непотвърдена): ~$');
     expect(block).not.toContain('⚠️ ОСТАРЯЛА, не е текуща');
   });
@@ -1849,6 +1849,46 @@ describe('calcPracticalEntryZone (2026-12-04, т.4 от директивата -
   it('без TP/invalidation (само ATR зоната) - цялата теоретична зона остава практическа', () => {
     const r = calcPracticalEntryZone({ direction: 'short', entryZone: { low: 10, high: 20 }, primaryTp: null, invalidation: null });
     expect(r).toEqual({ low: 10, high: 20, admissible: true, reason: null });
+  });
+
+  // т.3 от директивата (2026-12-04) - STRK SHORT/1000BONK LONG казусите, "референтната и
+  // реалната входна цена изглеждат вече отвъд структурното обезсилване за съответната
+  // посока". Реалните числа от собственика потвърждават: calcPracticalEntryZone ВЕЧЕ
+  // хваща и двата случая правилно - проблемът не е в самото изчисление, а в това, че
+  // съобщението показваше само теоретичната ATR зона (entryZone), не практическата.
+  it('STRK SHORT (реалните числа) - реалният вход (0.034520) е НАД обезсилването (0.034170) -> practicalEntryZone изключва входа', () => {
+    // entryZone (ATR band) под обезсилването, TP още по-ниско (SHORT иска надолу).
+    const r = calcPracticalEntryZone({
+      direction: 'short', entryZone: { low: 0.03380, high: 0.03460 }, primaryTp: null, invalidation: 0.034170,
+    });
+    expect(r.admissible).toBe(true);
+    expect(r.high).toBeCloseTo(0.034170, 8); // капнато от invalidation
+    expect(0.034520).toBeGreaterThan(r.high); // РЕАЛНИЯТ вход е ИЗВЪН практическата зона - точно оплакването
+  });
+  it('1000BONK LONG (реалните числа) - реалният вход (0.001979) е ПОД обезсилването (0.001988) -> practicalEntryZone изключва входа', () => {
+    const r = calcPracticalEntryZone({
+      direction: 'long', entryZone: { low: 0.001971, high: 0.001993 }, primaryTp: 0.002010, invalidation: 0.001988,
+    });
+    expect(r.admissible).toBe(true);
+    expect(r.low).toBeCloseTo(0.001988, 8); // капнато от invalidation
+    expect(0.001979).toBeLessThan(r.low); // РЕАЛНИЯТ вход е ИЗВЪН практическата зона
+  });
+});
+
+describe('ПРАКТИЧЕСКА ВХОДНА ЗОНА В СЪОБЩЕНИЕТО (2026-12-04, т.3 от директивата - "как вече изградената practicalEntryZone може да предотврати представянето на противоречиви входни диапазони?") - показваме я явно, вкл. ⚠️ при admissible:false', () => {
+  it('structural - редът с практическата зона стои ВЕДНАГА след "Входна зона", ПРЕДИ MAX CHASE, с явно ⚠️ при admissible:false', () => {
+    const idx = workerSrc.indexOf('`Входна зона: ${formatPrice(experimental.entryZone.low)}');
+    expect(idx).toBeGreaterThan(-1);
+    const block = workerSrc.slice(idx, idx + 1600);
+    expect(block).toContain('experimental.practicalEntryZone?.admissible');
+    expect(block).toContain('Практическа зона (съгласувана с TP/обезсилване)');
+    expect(block).toContain('⚠️ Няма съгласуван диапазон между входната зона и TP/обезсилването');
+    // ⚠️ редът идва ПРЕДИ MAX CHASE (следващия ред в масива) - собственикът вижда
+    // предупреждението преди да стигне до chase/SL/TP детайлите.
+    const maxChaseIdx = block.indexOf('MAX CHASE');
+    const practicalIdx = block.indexOf('practicalEntryZone?.admissible');
+    expect(practicalIdx).toBeGreaterThan(-1);
+    expect(practicalIdx).toBeLessThan(maxChaseIdx);
   });
 });
 

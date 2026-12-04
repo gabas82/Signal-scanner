@@ -12101,6 +12101,19 @@ async function processMrPoolMember(env, member, now) {
       ...(experimental ? [
         '',
         `Входна зона: ${formatPrice(experimental.entryZone.low)} - ${formatPrice(experimental.entryZone.high)}`,
+        // ПРАКТИЧЕСКА ВХОДНА ЗОНА (2026-12-04, т.3 от директивата - STRK/
+        // 1000BONK казус, "как вече изградената practicalEntryZone може да
+        // предотврати представянето на противоречиви входни диапазони?") -
+        // calcPracticalEntryZone (виж по-горе) вече смяташе пресечната точка
+        // между ATR входната зона и TP/обезсилването при КАЖДО узряло
+        // съобщение - само никога не беше показана. Входната зона по-горе е
+        // ЧИСТО ATR band, без връзка с TP/обезсилването - затова можеше да
+        // съдържа цени, вече отвъд структурното обезсилване за посоката
+        // (точно STRK/1000BONK). Показваме я явно, вкл. явно предупреждение
+        // при admissible:false - НЕ пресмятаме нищо ново, само излагаме.
+        experimental.practicalEntryZone?.admissible
+          ? `Практическа зона (съгласувана с TP/обезсилване): ${formatPrice(experimental.practicalEntryZone.low)} - ${formatPrice(experimental.practicalEntryZone.high)}`
+          : `⚠️ Няма съгласуван диапазон между входната зона и TP/обезсилването (${experimental.practicalEntryZone?.reason ?? 'unknown'}) - възможно е цената вече да е отвъд обезсилването за тази посока`,
         experimental.maxChase != null ? `⚠️ MAX CHASE: ${formatPrice(experimental.maxChase)}` : null,
         experimental.primarySl != null ? `🛑 SL: ${formatPrice(experimental.primarySl)} (${experimental.primarySlSource})` : null,
         experimental.primaryTp != null ? `🎯 TP: ${formatPrice(experimental.primaryTp)} (${experimental.primaryTpSource})` : null,
