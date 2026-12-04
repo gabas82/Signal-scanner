@@ -10037,7 +10037,7 @@ export {
   MR_POOL_DEDUP_PRICE_TOLERANCE_PCT, planMrPoolDedupCleanup,
   TAG_OUTCOME_FLUSH_SHADOW_LOOKBACK_MS, buildRecentFlushBySymbol, buildRecentFlushShadowSummary,
   verifyMrSignature, isValidMrEvent, mrBinanceUsdmSymbol, findMrAlreadyActive,
-  computeMrRank, computeMrCheckIntervalMin, shouldMrMemberExit, computeMrPoolUpdate,
+  computeMrRank, MR_MATURE_RANK_PENALTY, computeMrCheckIntervalMin, shouldMrMemberExit, computeMrPoolUpdate,
   loadMrPool, saveMrPool, buildMrEpisodeFromEvent, saveMrEpisode, loadMrEpisode,
   MR_EPISODE_SYMBOL_INDEX_MAX, mrEpisodeSymbolIndexKey, appendMrEpisodeSymbolIndex, loadMrEpisodesBySymbol,
   MR_EPISODE_DAY_INDEX_PREFIX, MR_EPISODE_DAY_INDEX_MAX_PER_DAY, MR_EPISODE_DAY_RANGE_READ_MAX,
@@ -10287,10 +10287,28 @@ async function findMrAlreadyActive(env, symbol) {
 // фиксирана завинаги): priority доминира, score-ът на SS (веднъж изчислен)
 // леко измества нагоре по-силните кандидати в рамките на същия priority tier,
 // свежестта (ageMin, капнато на 12ч) е финалният tie-break.
+//
+// ANALYTICAL RUNNER (2026-12-04, т.1 от директивата - "освобождаването на
+// капацитет решава достъпа до анализ") - buildMatureRunnerShadowSummary
+// (виж по-долу) потвърди на живи данни: 7/8 активни слота държани от ВЕЧЕ
+// узрели (everHadEntry) членове, 65 в опашка, най-старото чакане 46.3ч.
+// Корен: computeMrRank пре-сортира unlockedMembers ВСЕКИ тик, но нищо не
+// пенализира член, който вече е дал ENTRY - узрял член продължава да
+// печели ранга си (priority/score/age) срещу чисто нови кандидати
+// неограничено. MR_MATURE_RANK_PENALTY измества САМО вече узрелите
+// unlocked членове (locked, т.е. с живо setup/armed В МОМЕНТА, са и преди,
+// и сега извън тая конкуренция - виж computeMrPoolUpdate) зад всеки
+// неузрял кандидат независимо от priority/score - достатъчно голямо да
+// доминира priority*1000 диапазона, но член НЕ се изхвърля от пула и пак
+// получава слот, щом опашката от неузрели кандидати се изчерпи (чисто
+// преразпределение на капацитета, не загуба на видимост - /mr-dynamic-rr
+// може да презареди свежа цена за всеки епизод по заявка, без слот).
+const MR_MATURE_RANK_PENALTY = 100000;
 function computeMrRank(member, now) {
   const ageMin = Math.min((now - member.enteredAt) / 60000, 720);
   const scoreBonus = (member.lastScore ?? 0) * 5;
-  return member.priority * 1000 + ageMin - scoreBonus;
+  const maturePenalty = member.everHadEntry ? MR_MATURE_RANK_PENALTY : 0;
+  return member.priority * 1000 + ageMin - scoreBonus + maturePenalty;
 }
 
 // kind==='early' (най-слабия MR tier, под прага) - ВИНАГИ лек режим (15 мин),

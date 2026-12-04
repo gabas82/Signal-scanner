@@ -14,7 +14,7 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import {
   verifyMrSignature, isValidMrEvent, mrBinanceUsdmSymbol, findMrAlreadyActive,
-  computeMrRank, computeMrCheckIntervalMin, shouldMrMemberExit, computeMrPoolUpdate,
+  computeMrRank, MR_MATURE_RANK_PENALTY, computeMrCheckIntervalMin, shouldMrMemberExit, computeMrPoolUpdate,
   loadMrPool, saveMrPool, buildMrEpisodeFromEvent, processMrCandidateEvent,
   processMrPoolMember, runMrPoolAnalysis, admitMrCandidatesAndAnalyze,
   addMrShadowEntry, runMrShadowTracking, buildMrEpisodeSummary, MR_MISSED_OPPORTUNITY_PCT_THRESHOLD,
@@ -178,6 +178,54 @@ describe('(C) computeMrRank - приоритет доминира, score+све�
     const a = { priority: 2, enteredAt: now, lastScore: 5 };
     const b = { priority: 2, enteredAt: now, lastScore: 0 };
     expect(computeMrRank(a, now)).toBeLessThan(computeMrRank(b, now));
+  });
+
+  describe('ANALYTICAL RUNNER - MR_MATURE_RANK_PENALTY (2026-12-04, т.1 от директивата - "освобождаването на капацитет решава достъпа до анализ") - живи данни потвърдиха 7/8 активни слота държани от узрели членове, 65 в опашка, 46.3ч най-старо чакане', () => {
+    it('узрял (everHadEntry) unlocked член винаги получава по-лош (по-висок) rank от НЕузрял, независимо от priority/score предимство', () => {
+      const now = 1795900000000;
+      const matureButStrong = { priority: 1, enteredAt: now - 36 * 3600000, lastScore: 10, everHadEntry: true }; // силен priority+score+свежест предимство
+      const freshCandidate = { priority: 4, enteredAt: now, lastScore: 0 }; // най-слабия priority, никакъв score
+      expect(computeMrRank(matureButStrong, now)).toBeGreaterThan(computeMrRank(freshCandidate, now));
+    });
+    it('MR_MATURE_RANK_PENALTY е достатъчно голям да доминира priority*1000 диапазона (защита срещу бъдещо tuning, което случайно го намалява под значимост)', () => {
+      expect(MR_MATURE_RANK_PENALTY).toBeGreaterThan(10 * 1000); // priority реалистично 1-4, 10x margin
+    });
+    it('comparative - computeMrPoolUpdate: ТОЧНО живият механизъм (ADAUSDT/HYPERUSDT-стил) - узрял член със слаб, но НЕнулев lastScore от стар анализ побеждава ЗАСТИНАЛ (>12ч, score 0, никога анализиран) queued кандидат СЪС СЪЩИЯ priority - penalty-то обръща изхода', () => {
+      // РЕАЛНИ стойности от /mr-pool на 2026-12-04: ADAUSDT priority 4, lastScore 2,
+      // 9.2ч стар (некапнат ageMin=552) -> rank=4542; GUAUSDT (queued) priority 4,
+      // lastScore null/0, 18-42ч стар (капнат ageMin=720, НИКОГА анализиран, защото е
+      // queued -> processMrPoolMember никога не тръгва за него) -> rank=4720. И двата
+      // отдавна отвъд 12ч капа - "застинали" спрямо чист ageMin tie-break, разликата
+      // идва ИЗЦЯЛО от scoreBonus-а, който queued кандидатът структурно НЕ МОЖЕ да
+      // натрупа (само active членове се анализират). Без penalty: 4542 < 4720 -
+      // узрелият печели ЗАВИНАГИ. С penalty: 104542 > 4720 - queued-ът влиза.
+      const now = 1795900000000;
+      const mature = {
+        id: 'ADAUSDT', symbol: 'ADAUSDT', priority: 4, kind: 'anomaly', enteredAt: now - 20 * 3600000,
+        active: true, lastScore: 2, weakStreak: 0, everHadEntry: true, everHadSetup: true,
+        setupInvalidatedCount: 0, firstAnalysisPrice: 1, firstAnalysisAtr1h: 0.01,
+      };
+      const stuckQueued = {
+        id: 'GUAUSDT', symbol: 'GUAUSDT', priority: 4, kind: 'early', enteredAt: now - 42 * 3600000,
+        active: false, lastScore: null, weakStreak: 0, everHadEntry: false, everHadSetup: false,
+        setupInvalidatedCount: 0, firstAnalysisPrice: null, firstAnalysisAtr1h: null,
+      };
+      // капацитет 1, запълнен от mature -> stuckQueued се конкурира точно за този 1 слот
+      const { newPool } = computeMrPoolUpdate({ currentPool: [mature, stuckQueued], newCandidates: [], lockedSymbols: new Set(), now, capacity: 1 });
+      expect(newPool.find(m => m.symbol === 'ADAUSDT').active).toBe(false); // penalty-то го измества
+      expect(newPool.find(m => m.symbol === 'GUAUSDT').active).toBe(true); // 65-член-застиналата опашка вече получава шанс
+    });
+    it('comparative - когато НЯМА неузрели кандидати в конкуренция, узрелите unlocked членове пак получават слот (без изкуствено изхвърляне, само преразпределение)', () => {
+      const now = 1795900000000;
+      const mkMature = (symbol) => ({
+        id: symbol, symbol, priority: 3, kind: 'anomaly', enteredAt: now - 36 * 3600000,
+        active: true, lastScore: 2, weakStreak: 0, everHadEntry: true, everHadSetup: true,
+        setupInvalidatedCount: 0, firstAnalysisPrice: 1, firstAnalysisAtr1h: 0.01,
+      });
+      const currentPool = ['AUSDT', 'BUSDT'].map(mkMature);
+      const { newPool } = computeMrPoolUpdate({ currentPool, newCandidates: [], lockedSymbols: new Set(), now, capacity: 8 });
+      expect(newPool.filter(m => m.active).map(m => m.symbol).sort()).toEqual(['AUSDT', 'BUSDT']);
+    });
   });
 });
 
