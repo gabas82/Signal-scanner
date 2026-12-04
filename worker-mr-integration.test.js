@@ -2319,6 +2319,119 @@ describe('(G) buildMrExperimentalSignal - Ф3 (SL/TP/invalidation/R:R/validity/c
   });
 });
 
+describe('MAX CHASE / INVALIDATION / STOP LOSS разделяне (2026-12-06, собственикът одобри - STRK SHORT/1000BONK LONG/BILL SHORT казусите) - три различни понятия, вече НЕ една и съща стойност', () => {
+  const NOW = 1801000000000;
+
+  it('SHORT - invalidation = extremeRef (resistance, НАД входа), НЕ maxChase (structRef, ПОД входа) - вече две различни числа', () => {
+    const matureEntry = { direction: 'short', mode: 'trend_continuation', triggerClose: 100, structRef: 85 }; // maxChase ПОД входа (стар "target" reference)
+    const result = { price: 100, atr1h: 2, support: 90, resistance: 112, vpVal: null, vpVah: 115, targetDirection: null, targetPrice: null, liqGravityDirection: null, liqGravityClusterPrice: null, targetMagnets: [] };
+    const sig = buildMrExperimentalSignal({ matureEntry, result, mrEvent: null, now: NOW });
+    expect(sig.maxChase).toBe(85); // непроменено - structRef
+    expect(sig.invalidation).toBe(112); // extremeRef (resistance), НЕ 85
+    expect(sig.invalidation).not.toBe(sig.maxChase);
+    expect(sig.invalidationSource).toBe('extreme_ref');
+    expect(sig.invalidation).toBeGreaterThan(sig.entryPriceBinance); // над входа, коректна страна за SHORT
+  });
+
+  it('LONG - invalidation = extremeRef (support, ПОД входа), симетрично на SHORT', () => {
+    const matureEntry = { direction: 'long', mode: 'trend_continuation', triggerClose: 100, structRef: 118 }; // maxChase НАД входа
+    const result = { price: 100, atr1h: 2, support: 88, resistance: 105, vpVal: 85, vpVah: null, targetDirection: null, targetPrice: null, liqGravityDirection: null, liqGravityClusterPrice: null, targetMagnets: [] };
+    const sig = buildMrExperimentalSignal({ matureEntry, result, mrEvent: null, now: NOW });
+    expect(sig.maxChase).toBe(118);
+    expect(sig.invalidation).toBe(88); // extremeRef (support)
+    expect(sig.invalidationSource).toBe('extreme_ref');
+    expect(sig.invalidation).toBeLessThan(sig.entryPriceBinance); // под входа, коректна страна за LONG
+  });
+
+  it('СТРАНА-ПРОВЕРКА - extremeRef от ГРЕШНАТА страна (resistance случайно ПОД входа за SHORT) -> discard, dataQuality флаг, fallback към primarySl с обозначен източник', () => {
+    const matureEntry = { direction: 'short', mode: 'trend_continuation', triggerClose: 100, structRef: 85 };
+    // resistance(90) < entry(100) - нетипичен edge case (вече "пробит" resistance) - НЕ валидна strana за SHORT invalidation.
+    const result = { price: 100, atr1h: 2, support: 70, resistance: 90, vpVal: null, vpVah: 95, targetDirection: null, targetPrice: null, liqGravityDirection: null, liqGravityClusterPrice: null, targetMagnets: [] };
+    const sig = buildMrExperimentalSignal({ matureEntry, result, mrEvent: null, now: NOW });
+    expect(sig.dataQuality).toContain('invalidation_extreme_ref_wrong_side_discarded');
+    expect(sig.invalidationSource).toBe('primary_sl_fallback');
+    expect(sig.invalidation).toBe(sig.primarySl); // fallback, явно обозначен
+    expect(sig.invalidation).not.toBe(90); // discard-натият resistance НЕ се използва
+  });
+
+  it('extremeRef липсва (result.resistance=null за SHORT) -> fallback към primarySl, dataQuality "no_recent_extreme_extension_unknown", НЕ "wrong_side"', () => {
+    const matureEntry = { direction: 'short', mode: 'trend_continuation', triggerClose: 100, structRef: 85 };
+    const result = { price: 100, atr1h: 2, support: 90, resistance: null, vpVal: null, vpVah: 110, targetDirection: null, targetPrice: null, liqGravityDirection: null, liqGravityClusterPrice: null, targetMagnets: [] };
+    const sig = buildMrExperimentalSignal({ matureEntry, result, mrEvent: null, now: NOW });
+    expect(sig.invalidationSource).toBe('primary_sl_fallback');
+    expect(sig.invalidation).toBe(sig.primarySl);
+    expect(sig.dataQuality).toContain('no_recent_extreme_extension_unknown');
+    expect(sig.dataQuality).not.toContain('invalidation_extreme_ref_wrong_side_discarded');
+  });
+
+  it('и extremeRef, и primarySl липсват -> invalidation=null, dataQuality "no_invalidation_level"', () => {
+    const matureEntry = { direction: 'short', mode: 'trend_continuation', triggerClose: 100, structRef: 85 };
+    const result = { price: 100, atr1h: 0, support: null, resistance: null, vpVal: null, vpVah: null, targetDirection: null, targetPrice: null, liqGravityDirection: null, liqGravityClusterPrice: null, targetMagnets: [] };
+    const sig = buildMrExperimentalSignal({ matureEntry, result, mrEvent: null, now: NOW });
+    expect(sig.primarySl).toBeNull(); // без structural candidates и без ATR (atr=0) -> наистина null
+    expect(sig.invalidation).toBeNull();
+    expect(sig.invalidationSource).toBeNull();
+    expect(sig.dataQuality).toContain('no_invalidation_level');
+  });
+
+  it('STRK SHORT (реалните числа от собственика) - новото invalidation е НАД входа (resistance), НЕ ПОД него (старият maxChase=0.034170)', () => {
+    const matureEntry = { direction: 'short', mode: 'trend_continuation', triggerClose: 0.034520, structRef: 0.034170 }; // maxChase - старата, грешно ползвана стойност
+    const result = {
+      price: 0.034520, atr1h: 0.0003,
+      support: 0.034000, resistance: 0.035200, // resistance НАД входа - истинската invalidation референция
+      vpVal: null, vpVah: null, targetDirection: null, targetPrice: null, liqGravityDirection: null, liqGravityClusterPrice: null, targetMagnets: [],
+    };
+    const sig = buildMrExperimentalSignal({ matureEntry, result, mrEvent: null, now: NOW });
+    expect(sig.maxChase).toBe(0.034170); // "MAX CHASE" остава видимо, непроменено
+    expect(sig.invalidation).toBe(0.035200); // вече НЕ 0.034170
+    expect(sig.invalidation).toBeGreaterThan(0.034520); // над реалния вход - разрешава "входът вече отвъд обезсилването" объркването
+    expect(sig.invalidationSource).toBe('extreme_ref');
+  });
+
+  it('1000BONK LONG (реалните числа от собственика) - новото invalidation е ПОД входа (support), НЕ НАД него (старият maxChase=0.001988)', () => {
+    const matureEntry = { direction: 'long', mode: 'mean_reversion', triggerClose: 0.001979, structRef: 0.001988 }; // maxChase - старата, грешно ползвана стойност
+    const result = {
+      price: 0.001979, atr1h: 0.00001,
+      support: 0.001950, resistance: 0.002020, // support ПОД входа - истинската invalidation референция
+      vpVal: null, vpVah: null, targetDirection: null, targetPrice: null, liqGravityDirection: null, liqGravityClusterPrice: null, targetMagnets: [],
+    };
+    const sig = buildMrExperimentalSignal({ matureEntry, result, mrEvent: null, now: NOW });
+    expect(sig.maxChase).toBe(0.001988);
+    expect(sig.invalidation).toBe(0.001950); // вече НЕ 0.001988
+    expect(sig.invalidation).toBeLessThan(0.001979); // под реалния вход
+    expect(sig.invalidationSource).toBe('extreme_ref');
+  });
+
+  it('BILL SHORT-стил (приблизителни числа от PR #230, същия порядък/посока) - практическата зона вече клампва срещу ГЕНУИННО структурния resistance, не срещу случайно съвпадаща стойност', () => {
+    const matureEntry = { direction: 'short', mode: 'trend_continuation', triggerClose: 0.004380, structRef: 0.004290 };
+    const result = {
+      price: 0.004380, atr1h: 0.00005,
+      support: 0.004250, resistance: 0.004450,
+      vpVal: null, vpVah: null, targetDirection: null, targetPrice: null, liqGravityDirection: null, liqGravityClusterPrice: null, targetMagnets: [],
+    };
+    const sig = buildMrExperimentalSignal({ matureEntry, result, mrEvent: null, now: NOW });
+    expect(sig.invalidation).toBe(0.004450); // resistance, над входа
+    expect(sig.invalidationSource).toBe('extreme_ref');
+    // practicalEntryZone (т.4) автоматично реюзва коригираното invalidation - никаква отделна промяна там.
+    expect(sig.practicalEntryZone).toEqual(calcPracticalEntryZone({ direction: 'short', entryZone: sig.entryZone, primaryTp: sig.primaryTp, invalidation: sig.invalidation }));
+  });
+
+  it('calcDynamicMrRiskReward продължава да ползва primarySl/primaryTp, НЕ invalidation - непроменено от разделянето', () => {
+    const idx = workerSrc.indexOf('function calcDynamicMrRiskReward(');
+    const block = workerSrc.slice(idx, idx + 600);
+    expect(block).toContain('const { direction, primarySl, primaryTp } = exp;');
+    expect(block).not.toContain('invalidation');
+  });
+
+  it('съобщението показва явен fallback етикет, когато invalidationSource="primary_sl_fallback"', () => {
+    const idx = workerSrc.indexOf("experimental.invalidation != null");
+    expect(idx).toBeGreaterThan(-1);
+    const block = workerSrc.slice(idx, idx + 400);
+    expect(block).toContain("invalidationSource === 'primary_sl_fallback'");
+    expect(block).toContain('fallback към SL');
+  });
+});
+
 describe('(E) buildMrEpisodeSummary - агрегирана статистика за /mr-episodes', () => {
   it('брои already_in по категория + средни метрики + missed opportunity count', () => {
     const records = [

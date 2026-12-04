@@ -11896,11 +11896,6 @@ function buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelay
   const primaryTp = structuralTp[0] || tpCandidates.find(c => c.source === 'atr_fallback') || null;
   if (!structuralTp.length) dataQuality.push('tp_atr_fallback_only');
 
-  // Нивото на ОБЕЗСИЛВАНЕ е по-широкото структурно ниво (вече ползвано от
-  // самия Entry Engine за преценка на setup-а, виж structRef/MAX CHASE по-горе)
-  // - умишлено РАЗЛИЧНО от SL (по-тесен, оперативен stop за рязане на загуба).
-  const invalidation = maxChase ?? (primarySl ? primarySl.price : null);
-
   // ЗАКЪСНЯЛ ВХОД / ИЗЧЕРПАН ИМПУЛС (добавено по конкретна бележка на
   // собственика, 29.11, GRVT референтен случай - виж 5-те MEXC графики в
   // discussion-а: SHORT сигналът дойде след ВЕЧЕ реализиран голям спад,
@@ -11916,6 +11911,35 @@ function buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelay
   const alreadyMovedAtr = (extremeRef != null && atr > 0) ? Math.abs(entryPrice - extremeRef) / atr : null;
   const extensionTier = alreadyMovedAtr != null ? (alreadyMovedAtr >= MR_NO_CHASE_ATR_MULT ? 'extended' : 'fresh') : null;
   if (extremeRef == null) dataQuality.push('no_recent_extreme_extension_unknown');
+
+  // ОБЕЗСИЛВАНЕ = extremeRef, НЕ maxChase (2026-12-06, собственикът одобри
+  // разделянето на трите понятия - STRK SHORT/1000BONK LONG/BILL казусите).
+  // Коренът на объркването: maxChase (structRef) за SHORT е lastSwingLow -
+  // референтна точка ПОД входа (целта на reversion-а, ползвана pre-entry от
+  // isTooExtended за "не гоним вече приключило движение"), докато
+  // ОБЕЗСИЛВАНЕТО на тезата логично трябва да е на ПРОТИВОПОЛОЖНАТА страна
+  // (над входа за SHORT - ако цената затвори обратно над структурата,
+  // тезата "reversion от връх" е грешна). extremeRef (resistance за SHORT,
+  // support за LONG) вече е ТОЧНО тая противоположна референция - само
+  // преизползваме, никакъв нов индикатор.
+  //
+  // СТРАНА-ПРОВЕРКА (изрично поискана) - extremeRef трябва действително да е
+  // над входа за SHORT / под входа за LONG. Ако НЕ е (нетипичен edge case -
+  // напр. support/resistance прозорецът вече е "изпреварен" от самата
+  // ценова динамика), НЕ представяме числото като валидно структурно
+  // обезсилване - пада към primarySl, с явно обозначен източник
+  // (invalidationSource), вместо тихо да показваме грешно-странично ниво.
+  const extremeRefValidSide = extremeRef != null && sign * (entryPrice - extremeRef) > 0;
+  if (extremeRef != null && !extremeRefValidSide) dataQuality.push('invalidation_extreme_ref_wrong_side_discarded');
+  let invalidation = null, invalidationSource = null;
+  if (extremeRefValidSide) {
+    invalidation = extremeRef;
+    invalidationSource = 'extreme_ref';
+  } else if (primarySl) {
+    invalidation = primarySl.price;
+    invalidationSource = 'primary_sl_fallback';
+  }
+  if (invalidation == null) dataQuality.push('no_invalidation_level');
 
   const riskPct = primarySl ? Math.abs(entryPrice - primarySl.price) / entryPrice * 100 : null;
   const rewardPct = primaryTp ? Math.abs(primaryTp.price - entryPrice) / entryPrice * 100 : null;
@@ -12023,7 +12047,7 @@ function buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelay
 
   return {
     direction, mode: matureEntry.mode,
-    entryPriceBinance: entryPrice, entryZone, practicalEntryZone, maxChase, invalidation,
+    entryPriceBinance: entryPrice, entryZone, practicalEntryZone, maxChase, invalidation, invalidationSource,
     slVariants: slCandidates, tpVariants: tpCandidates,
     primarySl: primarySl ? primarySl.price : null, primarySlSource: primarySl ? primarySl.source : null,
     primaryTp: primaryTp ? primaryTp.price : null, primaryTpSource: primaryTp ? primaryTp.source : null,
@@ -12258,7 +12282,14 @@ async function processMrPoolMember(env, member, now) {
         experimental.maxChase != null ? `⚠️ MAX CHASE: ${formatPrice(experimental.maxChase)}` : null,
         experimental.primarySl != null ? `🛑 SL: ${formatPrice(experimental.primarySl)} (${experimental.primarySlSource})` : null,
         experimental.primaryTp != null ? `🎯 TP: ${formatPrice(experimental.primaryTp)} (${experimental.primaryTpSource})` : null,
-        experimental.invalidation != null ? `❌ Обезсилване: ${formatPrice(experimental.invalidation)}` : null,
+        // ИЗРИЧЕН ИЗТОЧНИК (2026-12-06) - "fallback към primarySl, но с ясно
+        // обозначаване на източника" - extreme_ref (нормален случай) срещу
+        // primary_sl_fallback (extremeRef липсва/грешна страна - виж
+        // extremeRefValidSide по-горе), за да не изглежда идентично с SL-а
+        // без обяснение защо.
+        experimental.invalidation != null
+          ? `❌ Обезсилване: ${formatPrice(experimental.invalidation)}${experimental.invalidationSource === 'primary_sl_fallback' ? ' (fallback към SL - структурно ниво липсва/грешна страна)' : ''}`
+          : null,
         experimental.riskRewardRatio != null ? `R:R: ${experimental.riskRewardRatio.toFixed(2)} (нето след такси: ${experimental.costs.netRiskRewardRatio != null ? experimental.costs.netRiskRewardRatio.toFixed(2) : '—'})` : null,
         `Валидност: ${experimental.validityHours}ч`,
         experimental.extension.tier ? `Разширение: ${experimental.extension.tier === 'extended' ? '⚠️ ВЕЧЕ ИЗТЕГЛЕН (' + experimental.extension.alreadyMovedAtr.toFixed(1) + 'x ATR)' : 'свеж (' + experimental.extension.alreadyMovedAtr.toFixed(1) + 'x ATR)'}` : null,
