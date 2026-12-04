@@ -315,6 +315,64 @@ describe('/tag-outcome-diagnostics?type= - намира записи ОТВЪД 
   });
 });
 
+describe('/tag-outcome-diagnostics?type=&pageSize= - пагиниран исторически export (2026-12-04, т.5 от директивата)', () => {
+  const call = (env, qs = '') => worker.fetch(new Request(`https://w.mock/tag-outcome-diagnostics${qs}`), env, { waitUntil() {} });
+  function seedType(n, type = 'mmX25') {
+    const seed = {};
+    const indexKeys = [];
+    for (let i = 0; i < n; i++) {
+      const k = `tagoutcome:ETHUSDT:${1000 + i}:${type}`;
+      seed[k] = JSON.stringify({ symbol: 'ETHUSDT', type, direction: 'long', at: 1000 + i, concurrentTypes: [] });
+      indexKeys.push(k);
+    }
+    seed[tagOutcomeTypeIndexKey(type)] = JSON.stringify(indexKeys);
+    return { seed, indexKeys };
+  }
+  it('без ?pageSize= поведението остава непипнато (стария клон, limit/summary)', async () => {
+    const { seed } = seedType(10, 'flush');
+    const res = await call({ ALERT_STATE: makeKv(seed), TELEMETRY_TOKEN: 'secret' }, '?token=secret&type=flush');
+    const body = await res.json();
+    expect(body.summary).toBeTruthy();
+    expect(body.done).toBeUndefined();
+  });
+  it('страницира ПРЕЗ целия индекс (над TAG_OUTCOME_TYPE_READ_MAX=2000) без да препрочита всичко всеки път - най-новите първи', async () => {
+    const { seed } = seedType(2500, 'mmX25');
+    const kv = makeKv(seed);
+    const res1 = await call({ ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, '?token=secret&type=mmX25&pageSize=1000');
+    const body1 = await res1.json();
+    expect(body1.totalIndexed).toBe(2500);
+    expect(body1.count).toBe(1000);
+    expect(body1.done).toBe(false);
+    expect(body1.records[0].at).toBe(1000 + 2499); // най-новия пръв
+    expect(body1.nextCursor).toBe('1000');
+
+    const res2 = await call({ ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, `?token=secret&type=mmX25&pageSize=1000&cursor=${body1.nextCursor}`);
+    const body2 = await res2.json();
+    expect(body2.count).toBe(1000);
+    expect(body2.done).toBe(false);
+
+    const res3 = await call({ ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, `?token=secret&type=mmX25&pageSize=1000&cursor=${body2.nextCursor}`);
+    const body3 = await res3.json();
+    expect(body3.count).toBe(500); // остатък 2500-1000-1000
+    expect(body3.done).toBe(true);
+    expect(body3.nextCursor).toBeNull();
+
+    const allAts = new Set([...body1.records, ...body2.records, ...body3.records].map(r => r.at));
+    expect(allAts.size).toBe(2500); // без дублиране, без пропуски през страниците
+  });
+  it('без индекс за type-а -> totalIndexed:0, done:true, без грешка', async () => {
+    const res = await call({ ALERT_STATE: makeKv({}), TELEMETRY_TOKEN: 'secret' }, '?token=secret&type=mmX25&pageSize=500');
+    const body = await res.json();
+    expect(body.totalIndexed).toBe(0);
+    expect(body.count).toBe(0);
+    expect(body.done).toBe(true);
+  });
+  it('без token -> 401 дори с pageSize', async () => {
+    const res = await call({ ALERT_STATE: makeKv({}), TELEMETRY_TOKEN: 'secret' }, '?type=mmX25&pageSize=500');
+    expect(res.status).toBe(401);
+  });
+});
+
 describe('POST /tag-outcome-type-index-backfill - еднократна поддръжка за данни отпреди фикса', () => {
   const call = (qs, env) => worker.fetch(new Request(`https://w.mock/tag-outcome-type-index-backfill${qs}`, { method: 'POST' }), env, { waitUntil() {} });
   it('без/грешен token -> 401', async () => {
