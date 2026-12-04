@@ -10025,6 +10025,7 @@ export {
   MR_POOL_CAPACITY, MR_POOL_MAX_AGE_MS, MR_REPLAY_WINDOW_SEC,
   MR_CHECK_INTERVAL_EARLY_MIN, MR_CHECK_INTERVAL_LATE_MIN, MR_EARLY_PHASE_MS,
   MR_NO_CHASE_ATR_MULT, MR_WEAK_STREAK_LIMIT, MR_WEAK_SCORE_THRESHOLD,
+  MR_LOCKED_WEAK_STREAK_SHADOW_LIMITS, applyLockedWeakStreakShadow, buildLockedWeakStreakShadowSummary,
   verifyMrSignature, isValidMrEvent, mrBinanceUsdmSymbol, findMrAlreadyActive,
   computeMrRank, computeMrCheckIntervalMin, shouldMrMemberExit, computeMrPoolUpdate,
   loadMrPool, saveMrPool, buildMrEpisodeFromEvent, saveMrEpisode, loadMrEpisode,
@@ -10099,6 +10100,54 @@ const MR_EARLY_PHASE_MS = 2 * 3600000;
 const MR_NO_CHASE_ATR_MULT = 2; // "не гоним" - цената отишла >2xATR(1ч) без НИКОГА да е имало SETUP
 const MR_WEAK_STREAK_LIMIT = 6; // поредни тикове с score под прага -> ранен край (огледално на DISCOVERY_WEAK_TICK_LIMIT, но по-щедро - MR кандидатите тръгват от външен сигнал, не от собствен SS score)
 const MR_WEAK_SCORE_THRESHOLD = 1;
+
+// LOCKED WEAK_STREAK SHADOW (2026-12-04, т.1 от декемврийската директива -
+// "олекотено предварително наблюдение" на капацитета, находка на LOCKED
+// shadow-дизайн fork-а) - shouldMrMemberExit връща `null` за locked членове
+// (ss.setup/armed активни в mrsigstate) ПРЕДИ дори да провери weakStreak
+// срещу MR_WEAK_STREAK_LIMIT - locked членове са напълно имунизирани от
+// weak_streak exit, независимо колко висок е weakStreak. Живо потвърдено
+// (04.12): 2/8 активни слота (LYNUSDT x2) с weakStreak 7-8, над
+// MR_WEAK_STREAK_LIMIT=6, остават active заради isLocked guard-а - държат
+// слот от 169+ опашка. ЧИСТО НАБЛЮДАТЕЛНО - НЕ променя shouldMrMemberExit,
+// НЕ изхвърля никого. Три ПАРАЛЕЛНИ хипотетични прага (не един избран
+// предварително) - sample-ът е твърде малък (в момента 2 случая) за
+// статистическа увереност по кой точно праг би бил правилен, ако изобщо
+// някога се реши да стане реален (отделна, бъдеща, доказателствена стъпка -
+// "без промяна на аналитичните прагове преди доказателства").
+const MR_LOCKED_WEAK_STREAK_SHADOW_LIMITS = [10, 15, 20];
+// Пише се ЕДНОКРАТНО в member.lockedWeakStreakShadow (персистиран със
+// съществуващия saveMrPool - НЕ нов KV namespace/endpoint, нулев нов
+// read/write) - timestamp-ът на тика, в който weakStreak ПЪРВИ ПЪТ премина
+// съответния хипотетичен праг, докато членът остава locked+score:0.
+// Нулира се (полето изцяло се маха) при реално възстановяване (unlock или
+// score>0) - "ако имаше праг X, членът щеше да е излязъл на тик Y" остава
+// валидно само за ТЕКУЩАТА непрекъсната locked+score:0 серия, не натрупва
+// грешни сигнали от минали, вече приключени серии.
+function applyLockedWeakStreakShadow(member, locked, now) {
+  if (locked && (member.lastScore || 0) === 0) {
+    const existing = member.lockedWeakStreakShadow;
+    const shadow = { ...existing };
+    let changed = false;
+    for (const limit of MR_LOCKED_WEAK_STREAK_SHADOW_LIMITS) {
+      const key = `wouldExitAt${limit}`;
+      if (shadow[key] == null && (member.weakStreak || 0) >= limit) { shadow[key] = now; changed = true; }
+    }
+    return changed ? { ...member, lockedWeakStreakShadow: shadow } : member;
+  }
+  if (member.lockedWeakStreakShadow) {
+    const { lockedWeakStreakShadow, ...rest } = member;
+    return rest;
+  }
+  return member;
+}
+function buildLockedWeakStreakShadowSummary(pool) {
+  const summary = {};
+  for (const limit of MR_LOCKED_WEAK_STREAK_SHADOW_LIMITS) {
+    summary[`pastLimit${limit}`] = pool.filter(m => m.locked && m.lockedWeakStreakShadow && m.lockedWeakStreakShadow[`wouldExitAt${limit}`] != null).length;
+  }
+  return summary;
+}
 
 // HMAC-SHA256 подпис проверка (X-MR-Timestamp + "." + сурово тяло) - виж
 // спецификацията т.1. Fail-closed: липсващ MIGRATION_RADAR_SS_SECRET или
@@ -10207,9 +10256,12 @@ function computeMrPoolUpdate({ currentPool, newCandidates, lockedSymbols, now, c
     const locked = isLocked(member.symbol);
     const exitReason = shouldMrMemberExit(member, now, locked);
     if (exitReason) { exited.push({ ...member, locked, exitReason }); continue; }
-    survivors.push({ ...member, locked });
+    survivors.push(applyLockedWeakStreakShadow({ ...member, locked }, locked, now));
   }
-  const pool = [...survivors, ...newCandidates.map(c => ({ ...c, locked: isLocked(c.symbol) }))];
+  const pool = [...survivors, ...newCandidates.map((c) => {
+    const locked = isLocked(c.symbol);
+    return applyLockedWeakStreakShadow({ ...c, locked }, locked, now);
+  })];
   const lockedMembers = pool.filter(m => m.locked);
   const unlockedMembers = pool.filter(m => !m.locked)
     .sort((a, b) => computeMrRank(a, now) - computeMrRank(b, now));
@@ -12418,6 +12470,10 @@ export default {
         capacity: MR_POOL_CAPACITY,
         activeCount: active.length, queuedCount: queued.length,
         active, queued,
+        // LOCKED WEAK_STREAK SHADOW (2026-12-04, т.1) - виж коментара над
+        // applyLockedWeakStreakShadow по-горе - чисто observability, НЕ
+        // влияе на active/queued разпределението по-горе.
+        lockedWeakStreakShadow: buildLockedWeakStreakShadowSummary(pool),
       }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
     }
 
