@@ -12742,7 +12742,19 @@ export default {
         });
       }
       const result = await scanSymbolSignals(env, symbol, 'mrsigstate');
-      return new Response(JSON.stringify({ symbol, at: Date.now(), result }), {
+      // ПО-ШИРОК ПРОЗОРЕЦ ЗА OI/TAKER ИСТОРИЯ (2026-12-04) - scanSymbolSignals
+      // вътрешно вика fetchOpenInterestHistWorker/fetchTakerLongShortWorker с
+      // limit=13 (5m×13=65мин) - недостатъчно за поискания 120-мин прозорец.
+      // ОТДЕЛНИ, допълнителни извиквания на СЪЩИТЕ вече съществуващи функции
+      // с по-голям limit, САМО тук (scanSymbolSignals остава байт-идентичен,
+      // нулев риск за производствената Entry Engine логика) - за "5/15/30/
+      // 60/120 мин преди" реконструкция, нужно е индексиране по timestamp,
+      // не само "сега минус N" (виж коментара над ендпойнта).
+      const [oiHistWide, takerHistWide] = await Promise.all([
+        fetchOpenInterestHistWorker(env, symbol, '5m', 25),
+        fetchTakerLongShortWorker(env, symbol, '5m', 25),
+      ]);
+      return new Response(JSON.stringify({ symbol, at: Date.now(), result, oiHistWide, takerHistWide }), {
         headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders }
       });
     }
