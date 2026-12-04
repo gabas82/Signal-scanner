@@ -1759,6 +1759,8 @@ describe('GET /market-forensics (2026-12-04, "повтарящи се модел
     const body = await res.json();
     expect(body.symbol).toBe('EVAAUSDT');
     expect(body.at).toBeTypeOf('number');
+    expect(body).toHaveProperty('oiHistWide'); // по-широк прозорец (5m×25≈125мин) за 5/15/30/60/120-мин реконструкция, независим от scanSymbolSignals вътрешния limit=13
+    expect(body).toHaveProperty('takerHistWide');
     const r = body.result;
     for (const field of [
       'price', 'sparkTier', 'sparkDirection', 'sparkOiDelta5m', 'sparkOiDelta15m', 'sparkOiDelta1h', 'sparkVolRatio',
