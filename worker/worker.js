@@ -12953,6 +12953,40 @@ export default {
       // ?type= поведението остава непипнато (същия "list everything"
       // tradeoff, приет вече за /mr-episodes no-filter клона) - виж старите
       // коментари по-долу за историята на MAX_KEYS_SCANNED=500.
+      // PAGINATED HISTORICAL EXPORT (2026-12-04) - т.5 от декемврийската
+      // директива: "довърши пагинирания исторически експорт". TAG_OUTCOME_TYPE_
+      // READ_MAX=2000 по-горе капва нормалната диагностична четене на последните
+      // 2000 - за пълен исторически износ (mmX25/impulseAtr имат хиляди записи)
+      // клиентът подава ?pageSize= -> отделен клон, преизползва ВЕЧЕ заредения
+      // allKeys масив (един .get() на самия индекс) за O(1) слайсване на
+      // страници вместо да препрочита целия набор при всяка страница. cursor е
+      // прост числов offset от най-новия край (индексът расте хронологично,
+      // append на края) - детерминиран, без KV list() cursor усложнения.
+      if (typeParam && url.searchParams.has("pageSize")) {
+        const pageSize = Math.min(Math.max(parseInt(url.searchParams.get("pageSize"), 10) || 500, 1), 2000);
+        const offset = Math.max(parseInt(url.searchParams.get("cursor") || "0", 10) || 0, 0);
+        const idxRaw = await env.ALERT_STATE.get(tagOutcomeTypeIndexKey(typeParam));
+        const allKeys = idxRaw ? JSON.parse(idxRaw) : [];
+        const totalIndexed = allKeys.length;
+        const endFromEnd = Math.min(offset + pageSize, totalIndexed);
+        const sliceStart = Math.max(totalIndexed - endFromEnd, 0);
+        const sliceEnd = Math.max(totalIndexed - offset, 0);
+        const pageKeys = allKeys.slice(sliceStart, sliceEnd).reverse(); // най-новите първи в страницата
+        const raws = await fetchKeysBatched(env, pageKeys);
+        const pageRecords = [];
+        for (const r of raws) {
+          if (!r) continue;
+          try { pageRecords.push(JSON.parse(r)); } catch (e) { /* damaged record - skip */ }
+        }
+        const done = endFromEnd >= totalIndexed;
+        return json({
+          count: pageRecords.length,
+          totalIndexed,
+          done,
+          nextCursor: done ? null : String(endFromEnd),
+          records: pageRecords,
+        });
+      }
       let records, listTruncated;
       if (typeParam) {
         const byType = await loadTagOutcomeRecordsByType(env, typeParam);
