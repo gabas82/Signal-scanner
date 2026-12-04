@@ -325,6 +325,14 @@ describe('(C) shouldMrMemberExit - трите exit причини + 48ч абс�
 
 describe('(C) computeMrPoolUpdate - капацитет/active флаг/locked защита (огледално на DISCOVERY_POOL, различна механика)', () => {
   const now = 1795900000000;
+
+  // КАПАЦИТЕТ 8->15 (2026-12-06, собственикът - "53 от 68 никога неанализирани
+  // кандидата") - потвърдено технически преди увеличението (реални Cloudflare
+  // Analytics: 255/1000 subrequests, cpuTimeP50<1с, 0 грешки за 2.5ч/28 тика).
+  it('MR_POOL_CAPACITY е вече 15 (не 8)', () => {
+    expect(MR_POOL_CAPACITY).toBe(15);
+  });
+
   it(`над капацитет (${MR_POOL_CAPACITY}) - само първите ${MR_POOL_CAPACITY} по rank стават active:true, останалите active:false (queued), НИКОЙ не се изхвърля`, () => {
     const currentPool = Array.from({ length: MR_POOL_CAPACITY + 3 }, (_, i) => ({
       id: `m${i}`, symbol: `COIN${i}USDT`, priority: 2, enteredAt: now, lastScore: MR_POOL_CAPACITY + 3 - i, // по-ранните = по-силен score
