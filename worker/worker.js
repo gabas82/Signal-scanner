@@ -12715,6 +12715,38 @@ export default {
       }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
     }
 
+    // MARKET FORENSICS (2026-12-04, т. "повтарящи се модели от реализирани
+    // движения" - EVAA/BULLA казусите) - собственикът изрично поиска НЕ нов
+    // модул, само извличане на вече налични данни. scanSymbolSignals вече
+    // смята ВСИЧКО нужно (OI/обем/цена делти на 5m/15m/1h, taker buy/sell
+    // delta 5m/15m/1h, FlowWarming/Trap/SPARK, liquidity gravity/cascade,
+    // setup/armed/entry за MR и TC) - просто никога не го връща навън по
+    // HTTP. Тоя ендпойнт НЕ добавя нова логика/изчисление - чист read-only
+    // dump на СЪЩИЯ `result`, който вече тече през нормалния анализ цикъл.
+    // kvPrefix='mrsigstate' (виж /mr-dynamic-rr по-горе) - НИКОГА не пипа
+    // истинското CORE/DISCOVERY sigstate:, независимо дали символът вече е
+    // в CORE WATCHLIST.
+    if (path === "/market-forensics" && request.method === "GET") {
+      const corsHeaders = { "Access-Control-Allow-Origin": "*" };
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      if (!expectedToken || suppliedToken !== expectedToken) {
+        return new Response(JSON.stringify({ error: "Unauthorized" }), {
+          status: 401, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      const symbol = (url.searchParams.get("symbol") || "").trim();
+      if (!symbol) {
+        return new Response(JSON.stringify({ error: "missing symbol" }), {
+          status: 400, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      const result = await scanSymbolSignals(env, symbol, 'mrsigstate');
+      return new Response(JSON.stringify({ symbol, at: Date.now(), result }), {
+        headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders }
+      });
+    }
+
     // SYMBOL INDEX BACKFILL (2026-12-03, еднократна поддръжка) - символният
     // индекс (виж appendMrEpisodeSymbolIndex по-горе) се пише само при НОВИ
     // епизоди напред във времето - реалните CKB/GRVT/VANA епизоди, които

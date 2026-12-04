@@ -1736,6 +1736,49 @@ describe('GET /mr-dynamic-rr (2026-12-04, т.5) - read-only ендпойнт, н
   });
 });
 
+describe('GET /market-forensics (2026-12-04, "повтарящи се модели" - EVAA/BULLA) - чисто read-only dump на вече смятаните от scanSymbolSignals стойности, НЕ нова логика', () => {
+  afterEach(() => { globalThis.fetch = undefined; });
+  const flatRouter = () => async (url) => {
+    const s = String(url);
+    if (s.includes('/klines')) return new Response(JSON.stringify(Array.from({ length: 60 }, (_, i) => [i, '100', '100', '100', '100', '1', i, '1', 1, '1', '1', '0'])), { status: 200 });
+    return new Response(JSON.stringify({ code: -1 }), { status: 503 });
+  };
+  it('без/грешен token -> 401', async () => {
+    const res = await worker.fetch(new Request('https://w.mock/market-forensics?symbol=EVAAUSDT'), { ALERT_STATE: makeKv(), TELEMETRY_TOKEN: 'secret' }, { waitUntil() {} });
+    expect(res.status).toBe(401);
+  });
+  it('без ?symbol= -> 400', async () => {
+    const res = await worker.fetch(new Request('https://w.mock/market-forensics?token=secret'), { ALERT_STATE: makeKv(), TELEMETRY_TOKEN: 'secret' }, { waitUntil() {} });
+    expect(res.status).toBe(400);
+  });
+  it('валиден символ -> 200, result съдържа ВЕЧЕ смятаните SPARK/FlowWarming/Trap/OI/taker/liqGravity полета (структурна+shape проверка, не нова логика)', async () => {
+    globalThis.fetch = flatRouter();
+    const kv = makeKv();
+    const res = await worker.fetch(new Request('https://w.mock/market-forensics?token=secret&symbol=EVAAUSDT'), { ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, { waitUntil() {} });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.symbol).toBe('EVAAUSDT');
+    expect(body.at).toBeTypeOf('number');
+    const r = body.result;
+    for (const field of [
+      'price', 'sparkTier', 'sparkDirection', 'sparkOiDelta5m', 'sparkOiDelta15m', 'sparkOiDelta1h', 'sparkVolRatio',
+      'takerBuyPressure', 'takerDelta5m', 'takerDelta15m', 'takerDelta1h',
+      'flowWarmingTier', 'flowWarmingDirection', 'trapTier', 'trapDirection',
+      'liqGravityTier', 'liqGravityDirection', 'liqGravityDistancePct',
+      'entryResult', 'trendEntryResult',
+    ]) {
+      expect(r).toHaveProperty(field);
+    }
+  });
+  it('пише в mrsigstate:SYMBOL, НИКОГА в sigstate:SYMBOL (изолация, огледално на останалата MR интеграция)', async () => {
+    globalThis.fetch = flatRouter();
+    const kv = makeKv();
+    await worker.fetch(new Request('https://w.mock/market-forensics?token=secret&symbol=EVAAUSDT'), { ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, { waitUntil() {} });
+    expect(kv.m.has('mrsigstate:EVAAUSDT')).toBe(true);
+    expect(kv.m.has('sigstate:EVAAUSDT')).toBe(false);
+  });
+});
+
 describe('(G) buildMrExperimentalSignal - Ф3 (SL/TP/invalidation/R:R/validity/costs/MEXC price)', () => {
   const NOW = 1801000000000;
 
