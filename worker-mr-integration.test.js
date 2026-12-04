@@ -20,6 +20,7 @@ import {
   addMrShadowEntry, runMrShadowTracking, buildMrEpisodeSummary, MR_MISSED_OPPORTUNITY_PCT_THRESHOLD,
   MR_POOL_CAPACITY, MR_POOL_MAX_AGE_MS, MR_EARLY_PHASE_MS, MR_NO_CHASE_ATR_MULT,
   MR_WEAK_STREAK_LIMIT, MR_CHECK_INTERVAL_EARLY_MIN, MR_CHECK_INTERVAL_LATE_MIN,
+  MR_LOCKED_WEAK_STREAK_SHADOW_LIMITS, applyLockedWeakStreakShadow, buildLockedWeakStreakShadowSummary,
   extractMrSetupArmed, buildMrExperimentalSignal, sendTelegram,
   isSignificantMrCandidateForLiqWatch, registerLiqWatchSymbol,
   MR_EPISODE_SYMBOL_INDEX_MAX, mrEpisodeSymbolIndexKey, appendMrEpisodeSymbolIndex, loadMrEpisodesBySymbol,
@@ -253,6 +254,66 @@ describe('(C) computeMrPoolUpdate - капацитет/active флаг/locked з
     expect(newPool.length).toBe(0);
     expect(exited).toHaveLength(1);
     expect(exited[0].exitReason).toBe('max_age');
+  });
+});
+
+describe('(C2) LOCKED WEAK_STREAK SHADOW (2026-12-04, т.1 от директивата - "олекотено предварително наблюдение") - чисто observability, НЕ променя shouldMrMemberExit', () => {
+  const now = 1795900000000;
+  it('applyLockedWeakStreakShadow - locked+score:0+weakStreak под всички прагове -> без промяна', () => {
+    const member = { id: 'a', weakStreak: 5, lastScore: 0 };
+    const result = applyLockedWeakStreakShadow(member, true, now);
+    expect(result.lockedWeakStreakShadow).toBeUndefined();
+  });
+  it('locked+score:0+weakStreak премина 10 (но не 15/20) -> wouldExitAt10 записан еднократно, другите не', () => {
+    const member = { id: 'a', weakStreak: 12, lastScore: 0 };
+    const result = applyLockedWeakStreakShadow(member, true, now);
+    expect(result.lockedWeakStreakShadow).toEqual({ wouldExitAt10: now });
+  });
+  it('веднъж записан wouldExitAt10 НЕ се презаписва на следващ тик (еднократен timestamp)', () => {
+    const member = { id: 'a', weakStreak: 12, lastScore: 0, lockedWeakStreakShadow: { wouldExitAt10: 1000 } };
+    const result = applyLockedWeakStreakShadow(member, true, now + 60000);
+    expect(result.lockedWeakStreakShadow.wouldExitAt10).toBe(1000); // непроменен
+  });
+  it('weakStreak продължава да расте - 15 и 20 се добавят на съответните тикове, без да губят wouldExitAt10', () => {
+    let member = { id: 'a', weakStreak: 12, lastScore: 0 };
+    member = applyLockedWeakStreakShadow(member, true, 1000);
+    member = { ...member, weakStreak: 16 };
+    member = applyLockedWeakStreakShadow(member, true, 2000);
+    member = { ...member, weakStreak: 21 };
+    member = applyLockedWeakStreakShadow(member, true, 3000);
+    expect(member.lockedWeakStreakShadow).toEqual({ wouldExitAt10: 1000, wouldExitAt15: 2000, wouldExitAt20: 3000 });
+  });
+  it('score>0 (реално възстановяване) -> полето изцяло се маха', () => {
+    const member = { id: 'a', weakStreak: 12, lastScore: 3, lockedWeakStreakShadow: { wouldExitAt10: 1000 } };
+    const result = applyLockedWeakStreakShadow(member, true, now);
+    expect(result.lockedWeakStreakShadow).toBeUndefined();
+  });
+  it('unlock (locked:false) -> полето изцяло се маха, дори с score:0', () => {
+    const member = { id: 'a', weakStreak: 12, lastScore: 0, lockedWeakStreakShadow: { wouldExitAt10: 1000 } };
+    const result = applyLockedWeakStreakShadow(member, false, now);
+    expect(result.lockedWeakStreakShadow).toBeUndefined();
+  });
+  it('НЕ locked, никога не е имал shadow поле -> без промяна (не добавя ненужно поле)', () => {
+    const member = { id: 'a', weakStreak: 2, lastScore: 0 };
+    const result = applyLockedWeakStreakShadow(member, false, now);
+    expect(result).toBe(member); // same reference - zero allocation when nothing changes
+  });
+  it('computeMrPoolUpdate - wiring: locked член с weakStreak над прага натрупва shadow полето, БЕЗ да бъде изхвърлен (shouldMrMemberExit продължава да връща null за locked)', () => {
+    const currentPool = [{ id: 'locked1', symbol: 'LOCKEDUSDT', priority: 2, enteredAt: now, lastScore: 0, weakStreak: 20 }];
+    const { newPool, exited } = computeMrPoolUpdate({ currentPool, newCandidates: [], lockedSymbols: new Set(['LOCKEDUSDT']), now });
+    expect(exited).toHaveLength(0); // ВСЕ ОЩЕ не излиза - само наблюдение
+    const m = newPool.find(x => x.id === 'locked1');
+    expect(m.active).toBe(true);
+    expect(m.lockedWeakStreakShadow).toEqual({ wouldExitAt10: now, wouldExitAt15: now, wouldExitAt20: now });
+  });
+  it('buildLockedWeakStreakShadowSummary - агрегира броя locked членове над всеки хипотетичен праг', () => {
+    const pool = [
+      { locked: true, lockedWeakStreakShadow: { wouldExitAt10: 1, wouldExitAt15: 2 } },
+      { locked: true, lockedWeakStreakShadow: { wouldExitAt10: 1 } },
+      { locked: true }, // locked, но под всички прагове - без shadow поле
+      { locked: false, lockedWeakStreakShadow: { wouldExitAt10: 1 } }, // не locked - не се брои
+    ];
+    expect(buildLockedWeakStreakShadowSummary(pool)).toEqual({ pastLimit10: 2, pastLimit15: 1, pastLimit20: 0 });
   });
 });
 
@@ -705,6 +766,17 @@ describe('(E) GET /mr-pool - auth + active/queued разбивка (Ф4 нужд
     const body = await res.json();
     expect(body.activeCount).toBe(0);
     expect(body.queuedCount).toBe(0);
+  });
+  it('lockedWeakStreakShadow summary (2026-12-04, т.1) - агрегира locked членове над хипотетичните прагове, без да влияе на active/queued', async () => {
+    const pool = [
+      { id: 'a', symbol: 'AUSDT', active: true, locked: true, lockedWeakStreakShadow: { wouldExitAt10: 1000, wouldExitAt15: 2000 } },
+      { id: 'b', symbol: 'BUSDT', active: true, locked: false },
+    ];
+    const kv = makeKv({ mrpool: JSON.stringify(pool) });
+    const res = await worker.fetch(new Request('https://w.mock/mr-pool?token=secret'), { ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, { waitUntil() {} });
+    const body = await res.json();
+    expect(body.lockedWeakStreakShadow).toEqual({ pastLimit10: 1, pastLimit15: 1, pastLimit20: 0 });
+    expect(body.activeCount).toBe(2); // непипнато от shadow полето
   });
   it('връща Access-Control-Allow-Origin:* (собственикът хвана "Failed to fetch" от signal-scanner.html, различен origin от worker-а - 29.11)', async () => {
     const kv = makeKv();
