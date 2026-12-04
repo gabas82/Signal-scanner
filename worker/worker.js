@@ -13687,6 +13687,40 @@ export default {
       if (!expectedToken || suppliedToken !== expectedToken) return json({ error: "Unauthorized" }, 401);
       return json(await runMexcDiagProbe());
     }
+
+    // MEXC SYMBOL CHECK (2026-12-06, 1000SATS SHORT казус - "всички основни
+    // нива изписани като 0.000007, контрактът не беше открит в MEXC") -
+    // /mexc-diag по-горе е HARDCODED на BTCUSDT, нямаше начин да проверим
+    // ПРОИЗВОЛЕН символ живо. Reuse-ва ТОЧНО същите, вече потвърдени работещи
+    // функции (fetchMexcFuturesKlinesRaw/fetchMexcSpotKlinesRaw), но връща
+    // ДЕТАЙЛИ и за двете (не само първия успешен като fetchMexcLivePrice) -
+    // за да видим ИМЕННО дали futures контракта за символа съществува, с
+    // каква действителна цена/мащаб, или грешката (напр. "символ не
+    // съществува" vs "грешен формат"). Без token - fail-closed, огледално на
+    // /mexc-diag. Нулев recurring разход - само при явна GET заявка.
+    if (path === "/mexc-symbol-check" && request.method === "GET") {
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { "Content-Type": "application/json" } });
+      if (!expectedToken || suppliedToken !== expectedToken) return json({ error: "Unauthorized" }, 401);
+      const symbol = (url.searchParams.get("symbol") || "").trim().toUpperCase();
+      if (!symbol) return json({ error: "missing symbol" }, 400);
+      const probe = async (label, fn) => {
+        try {
+          const klines = await fn(symbol, '5m', 2);
+          const last = Array.isArray(klines) && klines.length ? klines[klines.length - 1] : null;
+          return { label, ok: true, candleCount: Array.isArray(klines) ? klines.length : 0, lastCandle: last };
+        } catch (e) {
+          return { label, ok: false, error: String((e && e.message) || e) };
+        }
+      };
+      const [futures, spot] = await Promise.all([
+        probe('mexc_futures', fetchMexcFuturesKlinesRaw),
+        probe('mexc_spot', fetchMexcSpotKlinesRaw),
+      ]);
+      const livePrice = await fetchMexcLivePrice(symbol);
+      return json({ symbol, mexcFuturesSymbol: toMexcFuturesSymbol(symbol), futures, spot, fetchMexcLivePriceResult: livePrice, formatPriceSample: formatPrice(livePrice?.price ?? null) });
+    }
     // CHRONOLOGICAL INDEX BACKFILL-И (2026-12-03, еднократна поддръжка) -
     // аналогично на /mr-episode-index-backfill и /tag-outcome-type-index-
     // backfill: append-ът на новия хронологичен индекс важи само за НОВИ
