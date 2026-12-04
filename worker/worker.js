@@ -10074,7 +10074,7 @@ export {
   mrEpisodeDayBucketKey, mrEpisodeDayBucketKeysInRange, appendMrEpisodeDayIndex, loadMrEpisodesByDayRange,
   processMrCandidateEvent, processMrPoolMember, runMrPoolAnalysis, admitMrCandidatesAndAnalyze,
   addMrShadowEntry, runMrShadowTracking, buildMrEpisodeSummary, MR_MISSED_OPPORTUNITY_PCT_THRESHOLD,
-  extractMrSetupArmed, buildMrExperimentalSignal, calcPracticalEntryZone, calcDynamicMrRiskReward,
+  extractMrSetupArmed, buildMrExperimentalSignal, fetchMexcLivePrice, calcPracticalEntryZone, calcDynamicMrRiskReward,
   MR_SIGNAL_SL_ATR_MULT, MR_SIGNAL_TP_ATR_MULT, MR_SIGNAL_ENTRY_ZONE_ATR_MULT,
   MR_SIGNAL_VALID_HOURS, MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE,
   // MR REWATCH/RE-ARM - изложени само за unit тестове.
@@ -11806,7 +11806,39 @@ function calcPracticalEntryZone({ direction, entryZone, primaryTp, invalidation 
   return { low, high, admissible: true, reason: null };
 }
 
-function buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelayLiveState = null }) {
+// MEXC LIVE PRICE AT ENTRY (2026-12-04, т.4 от директивата - "подобри
+// актуалността на MEXC данните чрез наличните ресурси, без допълнителни
+// разходи") - mrEvent.venues.mexc е ЕДНОКРАТЕН snapshot от МОМЕНТА НА MR
+// ДЕТЕКЦИЯ (виж mexcVenueAgeMs/mexcVenueStale по-долу в
+// buildMrExperimentalSignal), не от реалния ENTRY момент, който може да
+// дойде часове по-късно (AKE случая: ~3.8ч). Вече имаме ПОТВЪРДЕНА работеща
+// MEXC REST достъпност от Worker edge-а (виж fetchMexcFuturesKlinesRaw/
+// fetchMexcSpotKlinesRaw, task "MEXC fallback price source") - реюзваме
+// СЪЩИТЕ функции тук (limit=1, futures първо, после spot - огледално на
+// fetchAllKlinesForSymbol-ия ред), само ЕДНОКРАТНО при реален ENTRY (не на
+// всеки тик) - нулев допълнителен recurring мрежов разход. Никога не
+// хвърля - ENTRY известието не бива да зависи от достъпността на тая
+// добавка (виж вика в processMrPoolMember по-долу, graceful fallback към
+// стария mrEvent snapshot при null).
+async function fetchMexcLivePrice(symbol, fetchImpl = fetch) {
+  try {
+    const futuresKlines = await fetchMexcFuturesKlinesRaw(symbol, '5m', 1, fetchImpl);
+    if (Array.isArray(futuresKlines) && futuresKlines.length) {
+      const close = parseFloat(futuresKlines[futuresKlines.length - 1][4]);
+      if (Number.isFinite(close) && close > 0) return close;
+    }
+  } catch (e) { /* пада към spot по-долу */ }
+  try {
+    const spotKlines = await fetchMexcSpotKlinesRaw(symbol, '5m', 1, fetchImpl);
+    if (Array.isArray(spotKlines) && spotKlines.length) {
+      const close = parseFloat(spotKlines[spotKlines.length - 1][4]);
+      if (Number.isFinite(close) && close > 0) return close;
+    }
+  } catch (e) { /* няма MEXC данни - fallback към stale snapshot в buildMrExperimentalSignal */ }
+  return null;
+}
+
+function buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelayLiveState = null, mexcLivePrice = null }) {
   const direction = matureEntry.direction;
   if (direction !== 'long' && direction !== 'short') return null;
   const entryPrice = matureEntry.triggerClose ?? result.price;
@@ -11878,12 +11910,24 @@ function buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelay
   // mrevent.venues.mexc (spread/premium/funding - виж MR спецификацията), НЕ
   // оценка/предположение.
   const mexcVenue = mrEvent?.venues?.mexc ?? null;
-  let mexcExecutablePrice = null, mexcPremiumPct = null, mexcSpreadPct = null, mexcFundingPct = null;
-  if (mexcVenue && mexcVenue.contract) {
+  let mexcExecutablePrice = null, mexcPremiumPct = null, mexcSpreadPct = null, mexcFundingPct = null, mexcDataSource = 'none';
+  // ЖИВА MEXC ЦЕНА (2026-12-04, т.4) - предпочитана пред стария snapshot,
+  // виж fetchMexcLivePrice по-горе - директно измерена ПРИ самия ENTRY
+  // момент, не реконструирана от стара премия. spread/funding (ако ги има)
+  // остават от mrEvent - живият kline fetch ги не носи.
+  const mexcLiveAvailable = mexcLivePrice != null && mexcLivePrice > 0;
+  if (mexcLiveAvailable) {
+    mexcExecutablePrice = mexcLivePrice;
+    mexcPremiumPct = ((mexcLivePrice - entryPrice) / entryPrice) * 100;
+    mexcSpreadPct = (mexcVenue && mexcVenue.spread != null) ? mexcVenue.spread * 100 : null;
+    mexcFundingPct = (mexcVenue && mexcVenue.funding != null) ? mexcVenue.funding : null;
+    mexcDataSource = 'live_fetch';
+  } else if (mexcVenue && mexcVenue.contract) {
     mexcPremiumPct = mexcVenue.premium ?? null;
     mexcSpreadPct = mexcVenue.spread != null ? mexcVenue.spread * 100 : null;
     mexcFundingPct = mexcVenue.funding ?? null;
     mexcExecutablePrice = mexcPremiumPct != null ? entryPrice * (1 + mexcPremiumPct / 100) : null;
+    mexcDataSource = 'mr_snapshot';
   } else {
     dataQuality.push('no_mexc_venue_data');
   }
@@ -11902,7 +11946,7 @@ function buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelay
   // числото (пазим го за прозрачност), но явно маркира, че не бива да се
   // трети като текущо изпълнима цена. true само когато ИМАМЕ venue данни И
   // те не са остарели.
-  const mexcExecutablePriceReliable = mexcVenue != null && mexcVenue.contract === true && !mexcVenueStale;
+  const mexcExecutablePriceReliable = mexcLiveAvailable || (mexcVenue != null && mexcVenue.contract === true && !mexcVenueStale);
 
   const slippagePctEstimate = mexcSpreadPct != null ? mexcSpreadPct / 2 : null;
   if (slippagePctEstimate == null) dataQuality.push('slippage_estimate_unavailable');
@@ -11948,7 +11992,7 @@ function buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelay
       feePctPerLeg: MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE, fundingPct: mexcFundingPct, spreadPct: mexcSpreadPct,
       slippagePctEstimate, totalCostPct, netRiskRewardRatio, netRewardPct, netRiskPct,
     },
-    mexc: { executablePrice: mexcExecutablePrice, premiumPct: mexcPremiumPct, spreadPct: mexcSpreadPct, dataAgeMs: mexcVenueAgeMs, executablePriceReliable: mexcExecutablePriceReliable },
+    mexc: { executablePrice: mexcExecutablePrice, premiumPct: mexcPremiumPct, spreadPct: mexcSpreadPct, dataAgeMs: mexcVenueAgeMs, executablePriceReliable: mexcExecutablePriceReliable, dataSource: mexcDataSource },
     liqContextUnavailable,
     dataQuality,
   };
@@ -12133,7 +12177,12 @@ async function processMrPoolMember(env, member, now) {
       if (rawEvent) { try { mrEvent = JSON.parse(rawEvent); } catch (e) { mrEvent = null; } }
     }
     const liqRelayLiveState = await loadLiqRelayLiveState(env);
-    const experimental = buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelayLiveState });
+    // MEXC LIVE PRICE (2026-12-04, т.4 от директивата) - виж fetchMexcLivePrice
+    // по-горе - еднократен опит ПРИ самия ENTRY, никога не хвърля (null при
+    // провал -> buildMrExperimentalSignal пада обратно към стария mrEvent
+    // snapshot, напълно непроменено поведение).
+    const mexcLivePrice = await fetchMexcLivePrice(member.symbol);
+    const experimental = buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelayLiveState, mexcLivePrice });
     episode.experimental = experimental;
     const text = [
       '🧪 MR → SS ЕКСПЕРИМЕНТАЛЕН',

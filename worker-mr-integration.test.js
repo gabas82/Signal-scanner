@@ -2183,6 +2183,59 @@ describe('(G) buildMrExperimentalSignal - Ф3 (SL/TP/invalidation/R:R/validity/c
     expect(sig.mexc.executablePriceReliable).toBe(false);
   });
 
+  // MEXC LIVE PRICE (2026-12-04, т.4 от директивата - "подобри актуалността на
+  // MEXC данните чрез наличните ресурси, без допълнителни разходи") - виж
+  // fetchMexcLivePrice по-горе. mexcLivePrice, когато е наличен, ЗАМЕСТВА
+  // стария mrEvent snapshot изцяло (dataSource/reliable), без да го чисти.
+  it('mexcLivePrice наличен -> executablePrice/premiumPct идват от ЖИВАТА цена, НЕ от mrEvent.premium, dataSource="live_fetch"', () => {
+    const matureEntry = { direction: 'long', mode: 'trend_continuation', triggerClose: 100, structRef: 95 };
+    const result = { price: 100, atr1h: 2, support: 95, resistance: null, vpVal: 90, vpVah: null, targetDirection: 'long', targetPrice: 110, liqGravityDirection: null, liqGravityClusterPrice: null, targetMagnets: [] };
+    const sentAtSec = Math.floor((NOW - 10 * 60000) / 1000);
+    const mrEvent = { times: { sent: sentAtSec }, venues: { mexc: { contract: true, premium: 0.1, spread: 0.002, funding: 0.01 } } };
+    const sig = buildMrExperimentalSignal({ matureEntry, result, mrEvent, now: NOW, mexcLivePrice: 101.5 });
+    expect(sig.mexc.executablePrice).toBe(101.5);
+    expect(sig.mexc.premiumPct).toBeCloseTo(1.5, 6); // (101.5-100)/100*100
+    expect(sig.mexc.dataSource).toBe('live_fetch');
+    expect(sig.mexc.spreadPct).toBeCloseTo(0.2, 6); // spread/funding пазени от mrEvent
+    expect(sig.mexc.executablePriceReliable).toBe(true);
+  });
+  it('mexcLivePrice наличен ВЪПРЕКИ остарял/липсващ mrEvent -> executablePriceReliable=true (живата цена не зависи от snapshot свежестта)', () => {
+    const matureEntry = { direction: 'short', mode: 'trend_continuation', triggerClose: 0.0998, structRef: 0.1055 };
+    const result = { price: 0.0998, atr1h: 0.003, support: 0.098, resistance: 0.153, vpVal: null, vpVah: null, targetDirection: null, targetPrice: null, liqGravityDirection: null, liqGravityClusterPrice: null, targetMagnets: [] };
+    const sig = buildMrExperimentalSignal({ matureEntry, result, mrEvent: null, now: NOW, mexcLivePrice: 0.0995 });
+    expect(sig.mexc.executablePriceReliable).toBe(true);
+    expect(sig.mexc.dataSource).toBe('live_fetch');
+    expect(sig.dataQuality).not.toContain('no_mexc_venue_data'); // имаме venue данни - просто от друг източник
+  });
+  it('без mexcLivePrice (null/default) -> непроменено поведение, dataSource="mr_snapshot" при наличен venue', () => {
+    const matureEntry = { direction: 'short', mode: 'trend_continuation', triggerClose: 0.0998, structRef: 0.1055 };
+    const result = { price: 0.0998, atr1h: 0.003, support: 0.098, resistance: 0.153, vpVal: null, vpVah: null, targetDirection: null, targetPrice: null, liqGravityDirection: null, liqGravityClusterPrice: null, targetMagnets: [] };
+    const mrEvent = { venues: { mexc: { contract: true, premium: 0.9, spread: 0.003, funding: -0.05 } } };
+    const sig = buildMrExperimentalSignal({ matureEntry, result, mrEvent, now: NOW });
+    expect(sig.mexc.dataSource).toBe('mr_snapshot');
+    expect(sig.mexc.executablePrice).toBeCloseTo(0.0998 * 1.009, 6); // byte-identical спрямо преди т.4 фикса
+  });
+  it('без mexcLivePrice и без venue -> dataSource="none"', () => {
+    const matureEntry = { direction: 'long', mode: 'mean_reversion', triggerClose: 100, structRef: 90 };
+    const result = { price: 100, atr1h: 2, support: 95, resistance: null, vpVal: null, vpVah: null, targetDirection: null, targetPrice: null, liqGravityDirection: null, liqGravityClusterPrice: null, targetMagnets: [] };
+    const sig = buildMrExperimentalSignal({ matureEntry, result, mrEvent: null, now: NOW });
+    expect(sig.mexc.dataSource).toBe('none');
+  });
+
+  // WIRING в processMrPoolMember (2026-12-04, т.4) - structural, виж функционалните
+  // тестове на fetchMexcLivePrice самостоятелно в worker-mexc-fallback.test.js.
+  it('processMrPoolMember извиква fetchMexcLivePrice(member.symbol) ПРЕДИ buildMrExperimentalSignal, подава резултата като mexcLivePrice (ENTRY branch)', () => {
+    const idx = workerSrc.indexOf("const liqRelayLiveState = await loadLiqRelayLiveState(env);\n    // MEXC LIVE PRICE");
+    expect(idx).toBeGreaterThan(-1);
+    const block = workerSrc.slice(idx, idx + 700);
+    expect(block).toContain('const mexcLivePrice = await fetchMexcLivePrice(member.symbol);');
+    expect(block).toContain('const experimental = buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelayLiveState, mexcLivePrice });');
+  });
+  it('BACKFILL branch (историчеки episode-и ОТПРЕДИ Ф3) НЕ вика fetchMexcLivePrice - "жива" цена ЗА МИНАЛ момент би било подвеждащо, не просто остаряло', () => {
+    const idx = workerSrc.indexOf('episode.experimental = buildMrExperimentalSignal({ matureEntry: backfillEntry, result, mrEvent, now, liqRelayLiveState });');
+    expect(idx).toBeGreaterThan(-1); // без mexcLivePrice подадено - defaults to null, старото поведение
+  });
+
   it('свеж вход (малко изминато разстояние спрямо ATR) -> extension.tier="fresh"', () => {
     const matureEntry = { direction: 'long', mode: 'mean_reversion', triggerClose: 100, structRef: null };
     const result = { price: 100, atr1h: 5, support: 98, resistance: null, vpVal: null, vpVah: null, targetDirection: null, targetPrice: null, liqGravityDirection: null, liqGravityClusterPrice: null, targetMagnets: [] };
