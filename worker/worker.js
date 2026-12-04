@@ -10028,6 +10028,7 @@ export {
   MR_LOCKED_WEAK_STREAK_SHADOW_LIMITS, applyLockedWeakStreakShadow, buildLockedWeakStreakShadowSummary,
   buildMatureRunnerShadowSummary,
   MR_POOL_DEDUP_PRICE_TOLERANCE_PCT, planMrPoolDedupCleanup,
+  TAG_OUTCOME_FLUSH_SHADOW_LOOKBACK_MS, buildRecentFlushBySymbol, buildRecentFlushShadowSummary,
   verifyMrSignature, isValidMrEvent, mrBinanceUsdmSymbol, findMrAlreadyActive,
   computeMrRank, computeMrCheckIntervalMin, shouldMrMemberExit, computeMrPoolUpdate,
   loadMrPool, saveMrPool, buildMrEpisodeFromEvent, saveMrEpisode, loadMrEpisode,
@@ -10169,6 +10170,32 @@ function buildMatureRunnerShadowSummary(pool, now) {
     oldestMatureAgeHours: Math.round((oldestMatureAgeMs / 3600000) * 10) / 10,
     queuedCount: queued.length,
     oldestQueuedWaitHours: Math.round((oldestQueuedWaitMs / 3600000) * 10) / 10,
+  };
+}
+
+// RECENT FLUSH SHADOW (2026-12-04, виж коментара над извикването в
+// runMrPoolAnalysis) - 'flush' е единственият validated силен предиктор
+// (69.6%/77.8% win @ 4-6ч, n=120, вече тагнат В РЕАЛНО ВРЕМЕ исторически -
+// нулев lookahead риск) измежду наличните tag-outcome типове. Прозорецът е
+// избран да съвпада с този validated хоризонт - по-стар flush вече няма
+// доказана предиктивна сила тук.
+const TAG_OUTCOME_FLUSH_SHADOW_LOOKBACK_MS = 6 * 3600000;
+async function buildRecentFlushBySymbol(env, now) {
+  const { records } = await loadTagOutcomeRecordsByType(env, 'flush');
+  const bySymbol = new Map();
+  for (const r of records) {
+    if (!r.symbol || r.at == null) continue;
+    if (now - r.at > TAG_OUTCOME_FLUSH_SHADOW_LOOKBACK_MS) continue;
+    const existing = bySymbol.get(r.symbol);
+    if (existing == null || r.at > existing) bySymbol.set(r.symbol, r.at);
+  }
+  return bySymbol;
+}
+function buildRecentFlushShadowSummary(pool) {
+  const withFlush = pool.filter(m => m.recentFlushShadow);
+  return {
+    activeCount: withFlush.filter(m => m.active).length,
+    queuedCount: withFlush.filter(m => !m.active).length,
   };
 }
 
@@ -12112,7 +12139,24 @@ async function runMrPoolAnalysis(env, now = Date.now()) {
     }
     const mergedPool = pool.map(m => processed.get(m.id) || m);
 
-    const { newPool, exited } = computeMrPoolUpdate({ currentPool: mergedPool, newCandidates: [], lockedSymbols, now });
+    // RECENT FLUSH SHADOW (2026-12-04, т. "повтарящи се модели" - находка на
+    // pattern-mining fork-а: tag 'flush' е ЕДИНСТВЕНИЯТ validated силен
+    // предиктор в наличната tag-outcome история - 69.6%/77.8% win rate @
+    // 4-6ч хоризонт, n=120, устойчив независимо от co-fire партньори).
+    // ЧИСТО shadow наблюдение - НЕ пипа computeMrRank/приоритизацията.
+    // Преизползва СЪЩЕСТВУВАЩИЯ loadTagOutcomeRecordsByType индекс (вече
+    // построен тая сесия) - нулев нов мрежов разход, само няколко KV reads.
+    const recentFlushBySymbol = await buildRecentFlushBySymbol(env, now);
+    const mergedPoolWithFlushShadow = mergedPool.map(m => {
+      const flushAt = recentFlushBySymbol.get(m.symbol);
+      if (flushAt == null) {
+        if (m.recentFlushShadow) { const { recentFlushShadow, ...rest } = m; return rest; }
+        return m;
+      }
+      return { ...m, recentFlushShadow: { at: flushAt } };
+    });
+
+    const { newPool, exited } = computeMrPoolUpdate({ currentPool: mergedPoolWithFlushShadow, newCandidates: [], lockedSymbols, now });
     await saveMrPool(env, newPool);
     for (const m of exited) {
       const episode = await loadMrEpisode(env, m.id);
@@ -12882,6 +12926,10 @@ export default {
         // ANALYTICAL RUNNER SHADOW (2026-12-04, т.3-5) - виж коментара над
         // buildMatureRunnerShadowSummary по-горе - чисто observability.
         matureRunnerShadow: buildMatureRunnerShadowSummary(pool, Date.now()),
+        // RECENT FLUSH SHADOW (2026-12-04, pattern-mining находка) - виж
+        // коментара над buildRecentFlushBySymbol по-горе - чисто
+        // observability, НЕ влияе на ранкинга/приоритизацията.
+        recentFlushShadow: buildRecentFlushShadowSummary(pool),
       }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
     }
 

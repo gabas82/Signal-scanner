@@ -23,6 +23,7 @@ import {
   MR_LOCKED_WEAK_STREAK_SHADOW_LIMITS, applyLockedWeakStreakShadow, buildLockedWeakStreakShadowSummary,
   buildMatureRunnerShadowSummary,
   MR_POOL_DEDUP_PRICE_TOLERANCE_PCT, planMrPoolDedupCleanup,
+  TAG_OUTCOME_FLUSH_SHADOW_LOOKBACK_MS, buildRecentFlushBySymbol, buildRecentFlushShadowSummary, tagOutcomeTypeIndexKey,
   extractMrSetupArmed, buildMrExperimentalSignal, calcPracticalEntryZone, calcDynamicMrRiskReward, sendTelegram,
   isSignificantMrCandidateForLiqWatch, registerLiqWatchSymbol,
   MR_EPISODE_SYMBOL_INDEX_MAX, mrEpisodeSymbolIndexKey, appendMrEpisodeSymbolIndex, loadMrEpisodesBySymbol,
@@ -934,6 +935,69 @@ describe('planMrPoolDedupCleanup + POST /mr-pool-dedup-cleanup (2026-12-04, т.1
     expect(epB.status).toBe('exited');
     expect(epB.exitReason).toBe('dedup_cleanup');
     expect(kv.m.has('mrrewatch')).toBe(false); // нищо не е влязло в REWATCH
+  });
+});
+
+describe('RECENT FLUSH SHADOW (2026-12-04, pattern-mining находка - flush таг е единствения validated силен предиктор, 69.6%/77.8% win @ 4-6ч, n=120) - чисто observability, НЕ пипа ранкинга', () => {
+  it('buildRecentFlushBySymbol - намира най-скорошния flush в рамките на 6ч прозореца, игнорира по-стари', async () => {
+    const now = 1796400000000;
+    const indexKeys = ['tagoutcome:AUSDT:old:flush', 'tagoutcome:AUSDT:new:flush', 'tagoutcome:BUSDT:x:flush'];
+    const kv = makeKv({
+      [tagOutcomeTypeIndexKey('flush')]: JSON.stringify(indexKeys),
+      'tagoutcome:AUSDT:old:flush': JSON.stringify({ symbol: 'AUSDT', type: 'flush', at: now - 7 * 3600000 }), // извън прозореца
+      'tagoutcome:AUSDT:new:flush': JSON.stringify({ symbol: 'AUSDT', type: 'flush', at: now - 2 * 3600000 }), // в прозореца, по-скорошен
+      'tagoutcome:BUSDT:x:flush': JSON.stringify({ symbol: 'BUSDT', type: 'flush', at: now - 5 * 3600000 }),
+    });
+    const bySymbol = await buildRecentFlushBySymbol({ ALERT_STATE: kv }, now);
+    expect(bySymbol.get('AUSDT')).toBe(now - 2 * 3600000); // по-скорошният, не по-старият
+    expect(bySymbol.get('BUSDT')).toBe(now - 5 * 3600000);
+    expect(bySymbol.has('CUSDT')).toBe(false);
+  });
+  it('buildRecentFlushShadowSummary - разделя active/queued броячи', () => {
+    const pool = [
+      { active: true, recentFlushShadow: { at: 1 } },
+      { active: false, recentFlushShadow: { at: 2 } },
+      { active: true }, // без shadow - не се брои
+    ];
+    expect(buildRecentFlushShadowSummary(pool)).toEqual({ activeCount: 1, queuedCount: 1 });
+  });
+  it('runMrPoolAnalysis - wiring: член със скорошен flush на символа си получава recentFlushShadow, друг без флъш - не', async () => {
+    const now = 1796400000000;
+    const kv = makeKv({
+      mrpool: JSON.stringify([
+        { id: 'a', symbol: 'FLUSHEDUSDT', active: false, enteredAt: now, nextCheckAt: now + 1 }, // не active, няма due обработка
+        { id: 'b', symbol: 'QUIETUSDT', active: false, enteredAt: now, nextCheckAt: now + 1 },
+      ]),
+      [tagOutcomeTypeIndexKey('flush')]: JSON.stringify(['tagoutcome:FLUSHEDUSDT:1:flush']),
+      'tagoutcome:FLUSHEDUSDT:1:flush': JSON.stringify({ symbol: 'FLUSHEDUSDT', type: 'flush', at: now - 1 * 3600000 }),
+    });
+    await runMrPoolAnalysis({ ALERT_STATE: kv }, now);
+    const pool = JSON.parse(kv.m.get('mrpool'));
+    expect(pool.find(m => m.id === 'a').recentFlushShadow).toEqual({ at: now - 1 * 3600000 });
+    expect(pool.find(m => m.id === 'b').recentFlushShadow).toBeUndefined();
+  });
+  it('runMrPoolAnalysis - flush-ът остарява извън прозореца на следващ тик -> полето се маха (чист recompute, не accumulate)', async () => {
+    const now = 1796400000000;
+    const kv = makeKv({
+      mrpool: JSON.stringify([
+        { id: 'a', symbol: 'AGEDUSDT', active: false, enteredAt: now, nextCheckAt: now + 1, recentFlushShadow: { at: now - 7 * 3600000 } },
+      ]),
+      [tagOutcomeTypeIndexKey('flush')]: JSON.stringify(['tagoutcome:AGEDUSDT:1:flush']),
+      'tagoutcome:AGEDUSDT:1:flush': JSON.stringify({ symbol: 'AGEDUSDT', type: 'flush', at: now - 7 * 3600000 }), // вече извън 6ч прозореца
+    });
+    await runMrPoolAnalysis({ ALERT_STATE: kv }, now);
+    const pool = JSON.parse(kv.m.get('mrpool'));
+    expect(pool.find(m => m.id === 'a').recentFlushShadow).toBeUndefined();
+  });
+  it('/mr-pool - отразява recentFlushShadow агрегата в response-а, без да пипа active/queued', async () => {
+    const now = 1796400000000;
+    Date.now = () => now;
+    const pool = [{ id: 'a', symbol: 'AUSDT', active: true, recentFlushShadow: { at: now - 1000 } }];
+    const kv = makeKv({ mrpool: JSON.stringify(pool) });
+    const res = await worker.fetch(new Request('https://w.mock/mr-pool?token=secret'), { ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, { waitUntil() {} });
+    const body = await res.json();
+    expect(body.recentFlushShadow).toEqual({ activeCount: 1, queuedCount: 0 });
+    expect(body.activeCount).toBe(1);
   });
 });
 
