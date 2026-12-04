@@ -11813,13 +11813,24 @@ async function processMrPoolMember(env, member, now) {
     // затова първият тик СЛЕД деплоя на extractMrSetupArmed хвана "нов"
     // setup/armed и презаписа status обратно на 'armed' - чисто регресия на
     // показания статус, entry/experimental данните си стояха непипнати.
-    if (!episode.ss.setup && ssSetup) {
+    // ARMED/SETUP СЛЕД ENTRY (2026-12-04, собственикът донесе BILL SHORT
+    // случая - ss.armed.at бе ЗАПИСАН СЛЕД ss.entry.at) - горният коментар
+    // ("МОНОТОННОСТ НА СТАТУСА") пази само episode.status от връщане назад,
+    // НЕ самите ss.setup/ss.armed ПОЛЕТА - ако истинският armed момент не е
+    // бил хванат ПРЕДИ entry (entry engine-ът може да изчисти sigstate.armed
+    // в същия цикъл, в който влиза), а СПОДЕЛЕНИЯТ mrsigstate по-късно пак
+    // покаже setup/armed (ново, НЕСВЪРЗАНО обстоятелство на същия символ),
+    // guard-ът "!episode.ss.setup"/"!episode.ss.armed" е все още истина и
+    // кодът пише ЧУЖД, по-късен timestamp в СТАРИЯ, вече узрял епизод.
+    // Добавено "&& episode.status !== 'mature'" - същия принцип като статуса
+    // по-горе, приложен и върху самите данни, не само показания статус.
+    if (!episode.ss.setup && ssSetup && episode.status !== 'mature') {
       episode.ss.setup = { ...ssSetup, mode: ssMode };
-      if (episode.status !== 'mature') episode.status = 'setup';
+      episode.status = 'setup';
     }
-    if (!episode.ss.armed && ssArmed) {
+    if (!episode.ss.armed && ssArmed && episode.status !== 'mature') {
       episode.ss.armed = { ...ssArmed, mode: ssMode };
-      if (episode.status !== 'mature') episode.status = 'armed';
+      episode.status = 'armed';
     }
     // VETO (Ф4 нужда - собственикът изрично поиска "SETUP, ARMED, ENTRY, VETO
     // и приключени епизоди" видими в новия MR таб) - entryResult/trendEntryResult
@@ -11881,7 +11892,12 @@ async function processMrPoolMember(env, member, now) {
         `Валидност: ${experimental.validityHours}ч`,
         experimental.extension.tier ? `Разширение: ${experimental.extension.tier === 'extended' ? '⚠️ ВЕЧЕ ИЗТЕГЛЕН (' + experimental.extension.alreadyMovedAtr.toFixed(1) + 'x ATR)' : 'свеж (' + experimental.extension.alreadyMovedAtr.toFixed(1) + 'x ATR)'}` : null,
         experimental.reversalRisk.fundingAgainstPosition ? '⚠️ Финансирането подсказва пренаселена позиция (риск от squeeze)' : null,
-        experimental.mexc.executablePrice != null ? `MEXC изпълнима цена: ~$${formatPrice(experimental.mexc.executablePrice)} (премия ${experimental.mexc.premiumPct?.toFixed(2)}%)${experimental.mexc.executablePriceReliable === false ? ' ⚠️ ОСТАРЯЛА, не е текуща' : ''}` : 'MEXC цена: няма данни',
+        // MEXC ФОРМУЛИРОВКА (2026-12-04, BILL SHORT - "изпълнима... остаряла" подвежда, числото е Binance×стара премия, не директна MEXC цена).
+        experimental.mexc.executablePrice != null
+          ? (experimental.mexc.executablePriceReliable === false
+            ? `Оценена MEXC цена (остаряла премия, изпълнимостта непотвърдена): ~$${formatPrice(experimental.mexc.executablePrice)} (премия ${experimental.mexc.premiumPct?.toFixed(2)}%)`
+            : `MEXC изпълнима цена: ~$${formatPrice(experimental.mexc.executablePrice)} (премия ${experimental.mexc.premiumPct?.toFixed(2)}%)`)
+          : 'MEXC цена: няма данни',
         experimental.dataQuality.length ? `🔎 ${experimental.dataQuality.join(', ')}` : null,
       ].filter(Boolean) : []),
     ].join('\n');
@@ -12084,8 +12100,12 @@ async function runMrShadowTracking(env, now = Date.now()) {
       const episode = await loadMrEpisode(env, entry.id);
       if (episode) {
         const { setup: ssSetup, armed: ssArmed, mode: ssMode } = extractMrSetupArmed(sigstate);
-        if (!episode.ss.setup && ssSetup) episode.ss.setup = { ...ssSetup, mode: ssMode };
-        if (!episode.ss.armed && ssArmed) episode.ss.armed = { ...ssArmed, mode: ssMode };
+        // ARMED/SETUP СЛЕД ENTRY (2026-12-04) - виж идентичния коментар и
+        // фикс в processMrPoolMember по-горе (BILL SHORT случая) - същия
+        // пропуск съществуваше и тук: данните се пишеха независимо от
+        // episode.status, само показаният статус беше пазен.
+        if (!episode.ss.setup && ssSetup && episode.status !== 'mature') episode.ss.setup = { ...ssSetup, mode: ssMode };
+        if (!episode.ss.armed && ssArmed && episode.status !== 'mature') episode.ss.armed = { ...ssArmed, mode: ssMode };
         // Монотонност на статуса - виж идентичния коментар в processMrPoolMember.
         if (episode.status !== 'mature') {
           if (ssArmed) episode.status = 'armed';

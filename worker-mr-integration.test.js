@@ -968,19 +968,24 @@ describe('(F) processMrPoolMember - sigstate изолация (mrsigstate:, НИ
 
   it('улавя VETO (ss.vetoCount/lastVeto) от entryResult/trendEntryResult, НЕ презаписва episode.status (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 5000);
+    const block = workerSrc.slice(idx, idx + 6000);
     expect(block).toContain("episode.ss.vetoCount = (episode.ss.vetoCount || 0) + 1;");
     expect(block).toContain("episode.ss.lastVeto = {");
   });
 
   it('episode.status никога не регресира от "mature" (GRVT регресия, поправка 29.11 - структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 4500);
-    expect(block).toContain("if (episode.status !== 'mature') episode.status = 'setup';");
-    expect(block).toContain("if (episode.status !== 'mature') episode.status = 'armed';");
+    const block = workerSrc.slice(idx, idx + 5500);
+    expect(block).toContain("if (!episode.ss.setup && ssSetup && episode.status !== 'mature') {");
+    expect(block).toContain("if (!episode.ss.armed && ssArmed && episode.status !== 'mature') {");
     const idxShadow = workerSrc.indexOf('async function runMrShadowTracking(');
     const blockShadow = workerSrc.slice(idxShadow, idxShadow + 2000);
     expect(blockShadow).toContain("if (episode.status !== 'mature') {");
+    // ARMED/SETUP СЛЕД ENTRY (2026-12-04, BILL SHORT случай) - виж
+    // функционалния тест по-долу в "(F) SHADOW TRACKING" - данните сами, не
+    // само показания статус, вече пазят същата монотонност и тук.
+    expect(blockShadow).toContain("if (!episode.ss.setup && ssSetup && episode.status !== 'mature') episode.ss.setup = { ...ssSetup, mode: ssMode };");
+    expect(blockShadow).toContain("if (!episode.ss.armed && ssArmed && episode.status !== 'mature') episode.ss.armed = { ...ssArmed, mode: ssMode };");
   });
 
   it('BACKFILL - episode с entry от ПРЕДИ Ф3 деплоя (без experimental) получава experimental при следващ тик, без да презаписва ss.entry/signal_sent/status', async () => {
@@ -1149,6 +1154,30 @@ describe('(F) SHADOW TRACKING - "не дублираме анализа, но н
     expect(block).not.toContain('scanSymbolSignals(');
   });
 
+  it('ARMED/SETUP СЛЕД ENTRY (2026-12-04, BILL SHORT случай - ss.armed.at бе записан СЛЕД ss.entry.at) - вече mature episode НЕ получава ss.setup/ss.armed от по-късен, несвързан цикъл на РЕАЛНОТО sigstate:SYMBOL', async () => {
+    const now = 1795900000000;
+    const kv = makeKv({
+      mrshadow: JSON.stringify([{ id: 'evt-bill', symbol: 'BILLUSDT', enteredAt: now - 1000, nextCheckAt: now - 1 }]),
+      // НОВ, НЕСВЪРЗАН setup/armed цикъл - симулира точно BILL случая
+      // (истинският armed момент не е бил хванат преди entry, затова
+      // ss.setup/ss.armed са останали null, докато episode вече е mature).
+      'sigstate:BILLUSDT': JSON.stringify({
+        setup: { at: now - 500, price: 99, direction: 'short' },
+        armed: { at: now - 100, priceAtArm: 98, direction: 'short' },
+      }),
+    });
+    const episode = buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-bill' }), 'BILLUSDT', now - 1000);
+    episode.ss.entry = { at: now - 2000, price: 97, direction: 'short', mode: 'trend_continuation' };
+    episode.status = 'mature';
+    await kv.put('mrepisode:evt-bill', JSON.stringify(episode));
+    await runMrShadowTracking({ ALERT_STATE: kv }, now);
+    const saved = JSON.parse(kv.m.get('mrepisode:evt-bill'));
+    expect(saved.ss.setup).toBeNull(); // НЕ се попълва от по-късен, несвързан цикъл
+    expect(saved.ss.armed).toBeNull(); // НЕ се попълва от по-късен, несвързан цикъл
+    expect(saved.status).toBe('mature'); // непроменен
+    expect(saved.ss.entry).toEqual({ at: now - 2000, price: 97, direction: 'short', mode: 'trend_continuation' }); // непроменен
+  });
+
   it('48ч таван - shadow запис се архивира (маха се от mrshadow), episode-ът остава с каквото е уловено', async () => {
     const now = 1795900000000;
     const kv = makeKv({
@@ -1234,9 +1263,16 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
 
   it('processMrPoolMember вика sendTelegram (НЕ sendWhatsApp) за Ф3 известието (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 9000);
+    const block = workerSrc.slice(idx, idx + 11000);
     expect(block).toContain('await sendTelegram(env, text);');
     expect(block).not.toContain('await sendWhatsApp(env, text);');
+  });
+
+  it('MEXC формулировка (2026-12-04, BILL SHORT казус) - при executablePriceReliable:false текстът казва "Оценена MEXC цена... изпълнимостта непотвърдена", НЕ "изпълнима цена... остаряла" (структурна проверка)', () => {
+    const idx = workerSrc.indexOf('async function processMrPoolMember(');
+    const block = workerSrc.slice(idx, idx + 11000);
+    expect(block).toContain('Оценена MEXC цена (остаряла премия, изпълнимостта непотвърдена): ~$');
+    expect(block).not.toContain('⚠️ ОСТАРЯЛА, не е текуща');
   });
 });
 
