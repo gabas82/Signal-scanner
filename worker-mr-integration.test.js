@@ -634,6 +634,92 @@ describe('(D3) POST /mr-episode-index-backfill - еднократна поддр
   });
 });
 
+describe('POST /mr-episode-armed-setup-fix-backfill - еднократна поправка на ИСТОРИЧЕСКИ записи (2026-12-04, BILL SHORT казус) - без да измисля липсващи timestamps, само нулира доказано грешното поле', () => {
+  const call = (qs, env) => worker.fetch(new Request(`https://w.mock/mr-episode-armed-setup-fix-backfill${qs}`, { method: 'POST' }), env, { waitUntil() {} });
+  it('без/грешен token -> 401', async () => {
+    expect((await call('', { TELEMETRY_TOKEN: 'tok' })).status).toBe(401);
+  });
+  it('armed.at > entry.at -> нулира armed, увеличава armedCorrected', async () => {
+    const kv = makeKv({
+      'mrepisode:bill-1': JSON.stringify({
+        id: 'bill-1', symbol: 'BILLUSDT',
+        ss: {
+          setup: { at: 100, price: 1, direction: 'short' },
+          armed: { at: 900, price: 1, direction: 'short' }, // СЛЕД entry
+          entry: { at: 500, price: 1, direction: 'short' },
+        },
+      }),
+    });
+    const res = await call('?token=tok', { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.processed).toBe(1);
+    expect(body.armedCorrected).toBe(1);
+    expect(body.setupCorrected).toBe(0);
+    expect(body.affectedIds).toEqual(['bill-1']);
+    const saved = JSON.parse(kv.m.get('mrepisode:bill-1'));
+    expect(saved.ss.armed).toBeNull(); // нулиран, НЕ фабрикуван нов timestamp
+    expect(saved.ss.setup).toEqual({ at: 100, price: 1, direction: 'short' }); // непипнат - бил е ПРЕДИ entry
+    expect(saved.ss.entry).toEqual({ at: 500, price: 1, direction: 'short' }); // непипнат
+  });
+  it('setup.at > entry.at -> нулира setup, увеличава setupCorrected', async () => {
+    const kv = makeKv({
+      'mrepisode:x-1': JSON.stringify({ id: 'x-1', symbol: 'XUSDT', ss: { setup: { at: 900 }, armed: null, entry: { at: 500 } } }),
+    });
+    const res = await call('?token=tok', { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+    const body = await res.json();
+    expect(body.setupCorrected).toBe(1);
+    expect(JSON.parse(kv.m.get('mrepisode:x-1')).ss.setup).toBeNull();
+  });
+  it('armed.at <= entry.at (нормален, незасегнат случай) -> непипнато', async () => {
+    const kv = makeKv({
+      'mrepisode:ok-1': JSON.stringify({ id: 'ok-1', symbol: 'OKUSDT', ss: { setup: { at: 100 }, armed: { at: 300 }, entry: { at: 500 } } }),
+    });
+    const res = await call('?token=tok', { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+    const body = await res.json();
+    expect(body.armedCorrected).toBe(0);
+    expect(body.setupCorrected).toBe(0);
+    expect(body.affectedIds).toEqual([]);
+    const saved = JSON.parse(kv.m.get('mrepisode:ok-1'));
+    expect(saved.ss.armed).toEqual({ at: 300 });
+  });
+  it('без ss.entry (не узрял) -> изцяло прескача се, дори с привидно "обратен" armed/setup ред', async () => {
+    const kv = makeKv({
+      'mrepisode:q-1': JSON.stringify({ id: 'q-1', symbol: 'QUSDT', ss: { setup: { at: 900 }, armed: { at: 100 }, entry: null } }),
+    });
+    const res = await call('?token=tok', { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+    const body = await res.json();
+    expect(body.affectedIds).toEqual([]);
+  });
+  it('?dryRun=true - докладва засегнатите, но НЕ пише в KV', async () => {
+    const kv = makeKv({
+      'mrepisode:bill-1': JSON.stringify({ id: 'bill-1', symbol: 'BILLUSDT', ss: { setup: null, armed: { at: 900 }, entry: { at: 500 } } }),
+    });
+    const res = await call('?token=tok&dryRun=true', { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+    const body = await res.json();
+    expect(body.dryRun).toBe(true);
+    expect(body.armedCorrected).toBe(1);
+    expect(body.affectedIds).toEqual(['bill-1']);
+    const saved = JSON.parse(kv.m.get('mrepisode:bill-1'));
+    expect(saved.ss.armed).toEqual({ at: 900 }); // НЕПРОМЕНЕН - dry run
+  });
+  it('пагинира с cursor, когато страницата не е пълна', async () => {
+    const kv = makeKv({
+      'mrepisode:a': JSON.stringify({ id: 'a', symbol: 'AUSDT', ss: { entry: null } }),
+      'mrepisode:b': JSON.stringify({ id: 'b', symbol: 'BUSDT', ss: { entry: null } }),
+    });
+    const realList = kv.list.bind(kv);
+    kv.list = (opts) => realList({ ...opts, limit: 1 });
+    const res1 = await call('?token=tok', { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+    const body1 = await res1.json();
+    expect(body1.done).toBe(false);
+    expect(body1.nextCursor).toBeTruthy();
+    const res2 = await call(`?token=tok&cursor=${body1.nextCursor}`, { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+    const body2 = await res2.json();
+    expect(body2.done).toBe(true);
+  });
+});
+
 describe('(D4) MR EPISODE DAY INDEX (2026-12-04, находка на MR→SS ретроспективния fork) - /mr-episodes?since=&until= без symbol никога не получи хронологичен индекс', () => {
   it('mrEpisodeDayBucketKey/mrEpisodeDayBucketKeysInRange - UTC ден бъкетиране, идентично на telemetrydayidx:', () => {
     expect(mrEpisodeDayBucketKey(Date.parse('2026-12-04T10:00:00Z'))).toBe('mrepdayidx:2026-12-04');
