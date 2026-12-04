@@ -23,7 +23,7 @@ import {
   MR_LOCKED_WEAK_STREAK_SHADOW_LIMITS, applyLockedWeakStreakShadow, buildLockedWeakStreakShadowSummary,
   buildMatureRunnerShadowSummary,
   MR_POOL_DEDUP_PRICE_TOLERANCE_PCT, planMrPoolDedupCleanup,
-  extractMrSetupArmed, buildMrExperimentalSignal, sendTelegram,
+  extractMrSetupArmed, buildMrExperimentalSignal, calcPracticalEntryZone, sendTelegram,
   isSignificantMrCandidateForLiqWatch, registerLiqWatchSymbol,
   MR_EPISODE_SYMBOL_INDEX_MAX, mrEpisodeSymbolIndexKey, appendMrEpisodeSymbolIndex, loadMrEpisodesBySymbol,
   MR_EPISODE_DAY_INDEX_MAX_PER_DAY, MR_EPISODE_DAY_RANGE_READ_MAX,
@@ -1518,6 +1518,45 @@ describe('(H) POST /test-telegram - диагностичен ендпойнт (�
   });
 });
 
+describe('calcPracticalEntryZone (2026-12-04, т.4 от директивата - BILL SHORT казус, TP/invalidation падаха ВЪТРЕ в теоретичната ATR entryZone) - чисто shadow/diagnostic, симетрично LONG/SHORT', () => {
+  it('SHORT - практическата зона е пресечната точка над TP и под invalidation (точно BILL SHORT числата)', () => {
+    const r = calcPracticalEntryZone({
+      direction: 'short', entryZone: { low: 0.004331, high: 0.004429 }, primaryTp: 0.004357, invalidation: 0.004396,
+    });
+    expect(r.admissible).toBe(true);
+    expect(r.low).toBeCloseTo(0.004357, 8); // max(zone.low, TP)
+    expect(r.high).toBeCloseTo(0.004396, 8); // min(zone.high, invalidation)
+    expect(r.reason).toBeNull();
+  });
+  it('LONG - симетрично огледално: над invalidation и под TP', () => {
+    const r = calcPracticalEntryZone({
+      direction: 'long', entryZone: { low: 95, high: 105 }, primaryTp: 103, invalidation: 97,
+    });
+    expect(r.admissible).toBe(true);
+    expect(r.low).toBe(97); // max(zone.low, invalidation)
+    expect(r.high).toBe(103); // min(zone.high, TP)
+  });
+  it('няма допустима зона (TP и invalidation се пресичат обратно) - изрично reason, не просто null', () => {
+    const r = calcPracticalEntryZone({
+      direction: 'short', entryZone: { low: 100, high: 110 }, primaryTp: 108, invalidation: 102, // low(108) > high(102)
+    });
+    expect(r.admissible).toBe(false);
+    expect(r.reason).toBe('no_admissible_range');
+    expect(r.low).toBeNull();
+    expect(r.high).toBeNull();
+  });
+  it('без entryZone -> admissible:false, reason:no_entry_zone', () => {
+    expect(calcPracticalEntryZone({ direction: 'long', entryZone: null, primaryTp: 1, invalidation: 1 })).toEqual({ low: null, high: null, admissible: false, reason: 'no_entry_zone' });
+  });
+  it('без валидна посока -> admissible:false, reason:no_direction', () => {
+    expect(calcPracticalEntryZone({ direction: null, entryZone: { low: 1, high: 2 }, primaryTp: 1, invalidation: 1 })).toEqual({ low: null, high: null, admissible: false, reason: 'no_direction' });
+  });
+  it('без TP/invalidation (само ATR зоната) - цялата теоретична зона остава практическа', () => {
+    const r = calcPracticalEntryZone({ direction: 'short', entryZone: { low: 10, high: 20 }, primaryTp: null, invalidation: null });
+    expect(r).toEqual({ low: 10, high: 20, admissible: true, reason: null });
+  });
+});
+
 describe('(G) buildMrExperimentalSignal - Ф3 (SL/TP/invalidation/R:R/validity/costs/MEXC price)', () => {
   const NOW = 1801000000000;
 
@@ -1546,6 +1585,8 @@ describe('(G) buildMrExperimentalSignal - Ф3 (SL/TP/invalidation/R:R/validity/c
     expect(sig.maxChase).toBe(90);
     expect(sig.validityHours).toBe(4); // mean_reversion
     expect(sig.dataQuality).toContain('no_mexc_venue_data');
+    // practicalEntryZone (2026-12-04, т.4) - wiring: ползва СЪЩИЯ primaryTp/invalidation, който сигналът вече е избрал.
+    expect(sig.practicalEntryZone).toEqual(calcPracticalEntryZone({ direction: 'long', entryZone: sig.entryZone, primaryTp: sig.primaryTp, invalidation: sig.invalidation }));
   });
 
   it('SHORT без никакви структурни нива - пада на ATR fallback за SL/TP, флагира dataQuality', () => {
