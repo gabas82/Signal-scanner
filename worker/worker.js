@@ -12357,6 +12357,47 @@ export default {
       return json({ received, accepted, queued });
     }
 
+    // ARMED/SETUP СЛЕД ENTRY - ЕДНОКРАТНА ПОПРАВКА НА ИСТОРИЧЕСКИ ЗАПИСИ
+    // (2026-12-04, BILL SHORT казус - виж коментара над фикса в
+    // processMrPoolMember/runMrShadowTracking по-горе) - записи ОТПРЕДИ тоя
+    // фикс могат вече да носят ss.armed/ss.setup с timestamp СЛЕД ss.entry.at
+    // (чужд, несвързан по-късен цикъл на споделения sigstate). Собственикът
+    // изрично поиска "без да измисляш липсващи timestamps" - затова НЕ се
+    // опитваме да възстановим истинския оригинален armed/setup момент (той е
+    // безвъзвратно изгубен), само НУЛИРАМЕ доказано грешното поле. ЕДНА
+    // страница на извикване (виж MAX_KEYS_SCANNED прецедента), ?dryRun=true
+    // показва какво БИ се променило, без реално да пише.
+    if (path === "/mr-episode-armed-setup-fix-backfill" && request.method === "POST") {
+      const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      if (!expectedToken || suppliedToken !== expectedToken) return json({ error: "Unauthorized" }, 401);
+      if (!env.ALERT_STATE) return json({ error: "ALERT_STATE not configured" }, 500);
+      const cursor = url.searchParams.get("cursor") || undefined;
+      const pageSize = Math.min(parseInt(url.searchParams.get("pageSize") || "1000", 10) || 1000, 1000);
+      const dryRun = url.searchParams.get("dryRun") === "true";
+      const listResult = await env.ALERT_STATE.list({ prefix: "mrepisode:", cursor, limit: pageSize });
+      let processed = 0, armedCorrected = 0, setupCorrected = 0;
+      const affected = [];
+      for (const k of listResult.keys) {
+        processed++;
+        const raw = await env.ALERT_STATE.get(k.name);
+        if (!raw) continue;
+        let rec;
+        try { rec = JSON.parse(raw); } catch (e) { continue; }
+        if (!rec.ss || !rec.ss.entry) continue;
+        let changed = false;
+        if (rec.ss.armed && rec.ss.armed.at > rec.ss.entry.at) { rec.ss.armed = null; armedCorrected++; changed = true; }
+        if (rec.ss.setup && rec.ss.setup.at > rec.ss.entry.at) { rec.ss.setup = null; setupCorrected++; changed = true; }
+        if (changed) {
+          affected.push(rec.id);
+          if (!dryRun) await env.ALERT_STATE.put(k.name, JSON.stringify(rec));
+        }
+      }
+      const done = !!listResult.list_complete;
+      return json({ dryRun, processed, armedCorrected, setupCorrected, affectedIds: affected, done, nextCursor: done ? null : listResult.cursor });
+    }
+
     // MR INTEGRATION - GET /mr-episodes?token=TELEMETRY_TOKEN, огледално на
     // /discovery-episodes по-горе - само за четене, MR страната го ползва за
     // собственото си изследване (спецификация т.2.9).
