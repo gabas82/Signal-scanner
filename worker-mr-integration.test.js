@@ -23,6 +23,8 @@ import {
   extractMrSetupArmed, buildMrExperimentalSignal, sendTelegram,
   isSignificantMrCandidateForLiqWatch, registerLiqWatchSymbol,
   MR_EPISODE_SYMBOL_INDEX_MAX, mrEpisodeSymbolIndexKey, appendMrEpisodeSymbolIndex, loadMrEpisodesBySymbol,
+  MR_EPISODE_DAY_INDEX_MAX_PER_DAY, MR_EPISODE_DAY_RANGE_READ_MAX,
+  mrEpisodeDayBucketKey, mrEpisodeDayBucketKeysInRange, appendMrEpisodeDayIndex, loadMrEpisodesByDayRange,
   saveMrEpisode, loadMrEpisode,
 } from './worker/worker.js';
 import worker from './worker/worker.js';
@@ -463,6 +465,99 @@ describe('(D3) POST /mr-episode-index-backfill - еднократна поддр
   });
 });
 
+describe('(D4) MR EPISODE DAY INDEX (2026-12-04, находка на MR→SS ретроспективния fork) - /mr-episodes?since=&until= без symbol никога не получи хронологичен индекс', () => {
+  it('mrEpisodeDayBucketKey/mrEpisodeDayBucketKeysInRange - UTC ден бъкетиране, идентично на telemetrydayidx:', () => {
+    expect(mrEpisodeDayBucketKey(Date.parse('2026-12-04T10:00:00Z'))).toBe('mrepdayidx:2026-12-04');
+    const keys = mrEpisodeDayBucketKeysInRange(Date.parse('2026-12-03T22:00:00Z'), Date.parse('2026-12-04T02:00:00Z'));
+    expect(keys).toEqual(['mrepdayidx:2026-12-03', 'mrepdayidx:2026-12-04']);
+  });
+  it('appendMrEpisodeDayIndex - append-only, dedup, FIFO-cap при MR_EPISODE_DAY_INDEX_MAX_PER_DAY', async () => {
+    const kv = makeKv({ [mrEpisodeDayBucketKey(1000)]: JSON.stringify(Array.from({ length: MR_EPISODE_DAY_INDEX_MAX_PER_DAY }, (_, i) => `old-${i}`)) });
+    await appendMrEpisodeDayIndex({ ALERT_STATE: kv }, 'new-1', 1000);
+    const ids = JSON.parse(await kv.get(mrEpisodeDayBucketKey(1000)));
+    expect(ids).toHaveLength(MR_EPISODE_DAY_INDEX_MAX_PER_DAY);
+    expect(ids[ids.length - 1]).toBe('new-1');
+    expect(ids).not.toContain('old-0'); // най-старият изпадна
+    await appendMrEpisodeDayIndex({ ALERT_STATE: kv }, 'new-1', 1000); // повторен append - без дублиране
+    const idsAfter = JSON.parse(await kv.get(mrEpisodeDayBucketKey(1000)));
+    expect(idsAfter.filter(id => id === 'new-1')).toHaveLength(1);
+  });
+  it('loadMrEpisodesByDayRange - намира записи ОТВЪД MAX_KEYS_SCANNED=500 (регресионен тест за truncation фикса, огледално на tag-outcome/cluster/rotation/telemetry прецедента)', async () => {
+    const seed = {};
+    const day = Date.parse('2026-12-04T00:00:00Z');
+    for (let i = 0; i < 600; i++) {
+      seed[`mrepisode:evt-${i}`] = JSON.stringify({ id: `evt-${i}`, symbol: 'ZZZUSDT', status: 'queued', ss: { received: day + i * 1000 } });
+    }
+    seed[mrEpisodeDayBucketKey(day)] = JSON.stringify(Array.from({ length: 600 }, (_, i) => `evt-${i}`));
+    const kv = makeKv(seed);
+    const { records, truncated, totalIndexed } = await loadMrEpisodesByDayRange({ ALERT_STATE: kv }, day, day + 86400000);
+    expect(records).toHaveLength(600); // > старият MAX_KEYS_SCANNED=500
+    expect(truncated).toBe(false);
+    expect(totalIndexed).toBe(600);
+  });
+  it('без бъкет за деня -> празен резултат, без грешка', async () => {
+    const kv = makeKv({});
+    const { records, truncated, totalIndexed } = await loadMrEpisodesByDayRange({ ALERT_STATE: kv }, 1000, 2000);
+    expect(records).toEqual([]);
+    expect(truncated).toBe(false);
+    expect(totalIndexed).toBe(0);
+  });
+});
+
+describe('(D4) POST /mr-episode-day-index-backfill - еднократна поддръжка за ИСТОРИЧЕСКИ епизоди отпреди дневния индекс', () => {
+  const call = (qs, env) => worker.fetch(new Request(`https://w.mock/mr-episode-day-index-backfill${qs}`, { method: 'POST' }), env, { waitUntil() {} });
+  it('без/грешен token -> 401', async () => {
+    expect((await call('', { TELEMETRY_TOKEN: 'tok' })).status).toBe(401);
+  });
+  it('индексира ВСИЧКИ съществуващи mrepisode: записи по ss.received ден, done:true', async () => {
+    const day = Date.parse('2026-12-04T00:00:00Z');
+    const kv = makeKv({
+      'mrepisode:ckb-1': JSON.stringify({ id: 'ckb-1', symbol: 'CKBUSDT', ss: { received: day + 1000 } }),
+      'mrepisode:grvt-1': JSON.stringify({ id: 'grvt-1', symbol: 'GRVTUSDT', ss: { received: day + 2000 } }),
+    });
+    const res = await call('?token=tok', { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.processed).toBe(2);
+    expect(body.indexed).toBe(2);
+    expect(body.done).toBe(true);
+    expect(body.nextCursor).toBeNull();
+    const { records } = await loadMrEpisodesByDayRange({ ALERT_STATE: kv }, day, day + 86400000);
+    expect(records.map(r => r.id).sort()).toEqual(['ckb-1', 'grvt-1']);
+  });
+  it('повтаря се безопасно (dedup) - НЕ дублира при втори проход', async () => {
+    const day = Date.parse('2026-12-04T00:00:00Z');
+    const kv = makeKv({ 'mrepisode:ckb-1': JSON.stringify({ id: 'ckb-1', symbol: 'CKBUSDT', ss: { received: day + 1000 } }) });
+    await call('?token=tok', { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+    await call('?token=tok', { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+    const { records } = await loadMrEpisodesByDayRange({ ALERT_STATE: kv }, day, day + 86400000);
+    expect(records).toHaveLength(1);
+  });
+  it('запис без ss.received -> прескача се тихо (без грешка, НЕ се индексира)', async () => {
+    const kv = makeKv({ 'mrepisode:broken-1': JSON.stringify({ id: 'broken-1', symbol: 'XUSDT', ss: { received: null } }) });
+    const res = await call('?token=tok', { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+    const body = await res.json();
+    expect(body.processed).toBe(1);
+    expect(body.indexed).toBe(0);
+  });
+  it('пагинира с cursor, когато страницата не е пълна', async () => {
+    const day = Date.parse('2026-12-04T00:00:00Z');
+    const kv = makeKv({
+      'mrepisode:a': JSON.stringify({ id: 'a', symbol: 'AUSDT', ss: { received: day + 1000 } }),
+      'mrepisode:b': JSON.stringify({ id: 'b', symbol: 'BUSDT', ss: { received: day + 2000 } }),
+    });
+    const realList = kv.list.bind(kv);
+    kv.list = (opts) => realList({ ...opts, limit: 1 });
+    const res1 = await call('?token=tok', { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+    const body1 = await res1.json();
+    expect(body1.done).toBe(false);
+    expect(body1.nextCursor).toBeTruthy();
+    const res2 = await call(`?token=tok&cursor=${body1.nextCursor}`, { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+    const body2 = await res2.json();
+    expect(body2.done).toBe(true);
+  });
+});
+
 describe('(E) GET /mr-episodes - auth + пагинация (огледално на /discovery-episodes)', () => {
   it('без/грешен token -> 401', async () => {
     const kv = makeKv();
@@ -547,6 +642,39 @@ describe('(E) GET /mr-episodes - auth + пагинация (огледално �
     expect(resOk.headers.get('Access-Control-Allow-Origin')).toBe('*');
     const res401 = await worker.fetch(new Request('https://w.mock/mr-episodes'), { ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, { waitUntil() {} });
     expect(res401.headers.get('Access-Control-Allow-Origin')).toBe('*');
+  });
+  it('since+until (без symbol) - ползва дневния индекс, намира ОТВЪД 500 записа (регресионен тест за т.3 от декемврийската директива находка)', async () => {
+    const seed = {};
+    const day = Date.parse('2026-12-04T00:00:00Z');
+    for (let i = 0; i < 600; i++) {
+      seed[`mrepisode:evt-${i}`] = JSON.stringify({ id: `evt-${i}`, symbol: 'ZZZUSDT', status: 'queued', ss: { received: day + i * 1000 } });
+    }
+    seed[mrEpisodeDayBucketKey(day)] = JSON.stringify(Array.from({ length: 600 }, (_, i) => `evt-${i}`));
+    const kv = makeKv(seed);
+    const res = await worker.fetch(new Request(`https://w.mock/mr-episodes?token=secret&since=${day}&until=${day + 86400000}&limit=600`), { ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, { waitUntil() {} });
+    const body = await res.json();
+    expect(body.count).toBe(600); // > старият MAX_KEYS_SCANNED=500
+    expect(body.truncated).toBe(false);
+  });
+  it('since+until без индекс за прозореца (данни отпреди day-index деплоя) -> count:0, без грешка (не fallback към стария truncated scan)', async () => {
+    const seed = {};
+    for (let i = 0; i < 10; i++) {
+      seed[`mrepisode:old-${i}`] = JSON.stringify({ id: `old-${i}`, symbol: 'OLDUSDT', status: 'exited', ss: { received: 1000 + i } });
+    }
+    const kv = makeKv(seed);
+    const res = await worker.fetch(new Request('https://w.mock/mr-episodes?token=secret&since=500&until=5000'), { ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, { waitUntil() {} });
+    const body = await res.json();
+    expect(body.count).toBe(0);
+  });
+  it('само since (без until) - НЕ минава по day-range клона, стария truncated scan остава непипнат', async () => {
+    const seed = {};
+    for (let i = 0; i < 3; i++) {
+      seed[`mrepisode:evt-${i}`] = JSON.stringify({ id: `evt-${i}`, symbol: 'THEUSDT', status: 'queued', ss: { received: 1000 + i } });
+    }
+    const kv = makeKv(seed);
+    const res = await worker.fetch(new Request('https://w.mock/mr-episodes?token=secret&since=1000'), { ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, { waitUntil() {} });
+    const body = await res.json();
+    expect(body.count).toBe(3);
   });
 });
 

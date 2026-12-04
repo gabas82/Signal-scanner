@@ -10029,6 +10029,8 @@ export {
   computeMrRank, computeMrCheckIntervalMin, shouldMrMemberExit, computeMrPoolUpdate,
   loadMrPool, saveMrPool, buildMrEpisodeFromEvent, saveMrEpisode, loadMrEpisode,
   MR_EPISODE_SYMBOL_INDEX_MAX, mrEpisodeSymbolIndexKey, appendMrEpisodeSymbolIndex, loadMrEpisodesBySymbol,
+  MR_EPISODE_DAY_INDEX_PREFIX, MR_EPISODE_DAY_INDEX_MAX_PER_DAY, MR_EPISODE_DAY_RANGE_READ_MAX,
+  mrEpisodeDayBucketKey, mrEpisodeDayBucketKeysInRange, appendMrEpisodeDayIndex, loadMrEpisodesByDayRange,
   processMrCandidateEvent, processMrPoolMember, runMrPoolAnalysis, admitMrCandidatesAndAnalyze,
   addMrShadowEntry, runMrShadowTracking, buildMrEpisodeSummary, MR_MISSED_OPPORTUNITY_PCT_THRESHOLD,
   extractMrSetupArmed, buildMrExperimentalSignal,
@@ -10545,6 +10547,63 @@ async function loadMrEpisodesBySymbol(env, symbol) {
   return episodes;
 }
 
+// DAY INDEX (2026-12-04, находка на MR→SS 24/48/72ч ретроспективния fork,
+// т.3 от декемврийската директива) - /mr-episodes?since=&until= (БЕЗ
+// ?symbol=) никога не получи хронологичен индекс като telemetry/cluster/
+// rotation/tag-outcome по-горе - продължава да скенира "mrepisode:" плоско
+// (MAX_KEYS_SCANNED=500, лексикографски по id, НЕ по време) и филтрира
+// since/until СЛЕД сканирането, в паметта. Емпирично потвърдено: since=7
+// дни назад връща точно 500 (същия таван като без филтър изобщо) - без
+// гаранция, че точно тия 500 са пълната популация в прозореца. Същия клас
+// поправка, същия модел като telemetrydayidx: бъкетираме по UTC ден на
+// `ss.received` (МОМЕНТЪТ на създаване - никога не се мутира после, само
+// ss.setup/armed/entry/... се обновяват върху СЪЩИЯ mrepisode: ключ).
+const MR_EPISODE_DAY_INDEX_PREFIX = 'mrepdayidx:';
+const MR_EPISODE_DAY_INDEX_MAX_PER_DAY = 2000; // щедро - реален дневен обем е далеко под това
+const MR_EPISODE_DAY_RANGE_READ_MAX = 3000;
+function mrEpisodeDayBucketKey(atMs) {
+  return `${MR_EPISODE_DAY_INDEX_PREFIX}${new Date(atMs).toISOString().slice(0, 10)}`;
+}
+function mrEpisodeDayBucketKeysInRange(sinceMs, untilMs) {
+  const keys = [];
+  const start = new Date(new Date(sinceMs).toISOString().slice(0, 10) + 'T00:00:00.000Z');
+  const end = new Date(new Date(untilMs).toISOString().slice(0, 10) + 'T00:00:00.000Z');
+  for (let d = start; d <= end; d = new Date(d.getTime() + 86400000)) {
+    keys.push(`${MR_EPISODE_DAY_INDEX_PREFIX}${d.toISOString().slice(0, 10)}`);
+  }
+  return keys;
+}
+async function appendMrEpisodeDayIndex(env, episodeId, atMs) {
+  if (!env?.ALERT_STATE || !episodeId || atMs == null) return;
+  const bucketKey = mrEpisodeDayBucketKey(atMs);
+  const raw = await env.ALERT_STATE.get(bucketKey);
+  let ids = raw ? JSON.parse(raw) : [];
+  if (ids.includes(episodeId)) return;
+  ids.push(episodeId);
+  if (ids.length > MR_EPISODE_DAY_INDEX_MAX_PER_DAY) ids = ids.slice(ids.length - MR_EPISODE_DAY_INDEX_MAX_PER_DAY);
+  await env.ALERT_STATE.put(bucketKey, JSON.stringify(ids));
+}
+async function loadMrEpisodesByDayRange(env, sinceMs, untilMs, maxRecords = MR_EPISODE_DAY_RANGE_READ_MAX) {
+  if (!env?.ALERT_STATE || sinceMs == null || untilMs == null) return { records: [], truncated: false, totalIndexed: 0 };
+  const bucketKeys = mrEpisodeDayBucketKeysInRange(sinceMs, untilMs);
+  const bucketRaws = await fetchKeysBatched(env, bucketKeys);
+  let allIds = [];
+  for (const raw of bucketRaws) {
+    if (!raw) continue;
+    try { allIds = allIds.concat(JSON.parse(raw)); } catch (e) { /* damaged bucket - skip */ }
+  }
+  const totalIndexed = allIds.length;
+  const truncated = totalIndexed > maxRecords;
+  const ids = truncated ? allIds.slice(allIds.length - maxRecords) : allIds;
+  const recordRaws = await fetchKeysBatched(env, ids.map(id => `mrepisode:${id}`));
+  const records = [];
+  for (const raw2 of recordRaws) {
+    if (!raw2) continue;
+    try { records.push(JSON.parse(raw2)); } catch (e) { /* damaged record - skip */ }
+  }
+  return { records, truncated, totalIndexed };
+}
+
 // ---- MR INTEGRATION - приемане на нови кандидати от /mr-candidate ----------
 // Дедуп по event.id (виж спецификацията т.2.1 "повтарящ се id не се обработва
 // втори път") - собствен mrevent:{id} архивен запис за ВСЕКИ получен event,
@@ -10569,6 +10628,7 @@ async function processMrCandidateEvent(env, event, now) {
     episode.status = 'skipped_already_active';
     await saveMrEpisode(env, episode);
     await appendMrEpisodeSymbolIndex(env, binanceSymbol, episode.id);
+    await appendMrEpisodeDayIndex(env, episode.id, episode.ss.received);
     // SHADOW TRACKING (директива на собственика, 29.11) - "не дублираме
     // анализа, но не трябва да губим информацията за съвпадението, времето
     // на откриване от всяка система и последващото развитие" - виж
@@ -10581,6 +10641,7 @@ async function processMrCandidateEvent(env, event, now) {
   await env.ALERT_STATE.put(`mrevent:${event.id}`, JSON.stringify({ ...event, receivedAt: now, status: 'accepted' }));
   await saveMrEpisode(env, buildMrEpisodeFromEvent(event, binanceSymbol, now));
   await appendMrEpisodeSymbolIndex(env, binanceSymbol, event.id);
+  await appendMrEpisodeDayIndex(env, event.id, now);
   return {
     status: 'accepted', binanceSymbol,
     candidate: {
@@ -11799,6 +11860,7 @@ async function runMrPoolAnalysis(env, now = Date.now()) {
           episode.rewatchChildId = rewatchId;
           await saveMrEpisode(env, buildRewatchEpisode(episode, rewatchId, now));
           await appendMrEpisodeSymbolIndex(env, episode.symbol, rewatchId);
+          await appendMrEpisodeDayIndex(env, rewatchId, now);
           const list = await loadMrRewatchList(env);
           await saveMrRewatchList(env, addRewatchEntry(list, buildRewatchListEntry(rewatchId, m.id, m, now)));
         }
@@ -12196,6 +12258,14 @@ export default {
         // truncated scan - никога не пропуска реален запис заради обем.
         rawRecords = await loadMrEpisodesBySymbol(env, symbolFilter);
         truncated = false;
+      } else if (since != null && until != null) {
+        // DAY INDEX (2026-12-04) - виж коментара над appendMrEpisodeDayIndex -
+        // since+until без symbol вече ползва хронологичния дневен индекс
+        // вместо лексикографски MAX_KEYS_SCANNED=500 скан - честен труncated
+        // спрямо реалния обем в поискания прозорец, не произволна извадка.
+        const byRange = await loadMrEpisodesByDayRange(env, since, until);
+        rawRecords = byRange.records;
+        truncated = byRange.truncated;
       } else {
         // Без symbol - неизбежен truncated scan (виж worker-diagnostics-
         // pagination.test.js, SUBREQUEST LIMIT HOTFIX) - Cloudflare капва
@@ -12267,6 +12337,58 @@ export default {
         if (!rec.symbol || !rec.id) continue;
         await appendMrEpisodeSymbolIndex(env, rec.symbol, rec.id);
         indexed++;
+      }
+      const done = !!listResult.list_complete;
+      return new Response(JSON.stringify({
+        processed, indexed, done, nextCursor: done ? null : listResult.cursor,
+      }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
+    }
+
+    // DAY INDEX BACKFILL (2026-12-04, еднократна поддръжка) - аналогично на
+    // /mr-episode-index-backfill по-горе и /telemetry-day-index-backfill -
+    // appendMrEpisodeDayIndex пише само за НОВИ епизоди напред във времето -
+    // всички съществуващи остават извън дневните бъкети, докато не се
+    // backfill-нат веднъж. ЕДНА страница (до 1000 ключа) на извикване, викан
+    // ПОВТОРНО с връщания cursor, докато done:true.
+    if (path === "/mr-episode-day-index-backfill" && request.method === "POST") {
+      const corsHeaders = { "Access-Control-Allow-Origin": "*" };
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      if (!expectedToken || suppliedToken !== expectedToken) {
+        return new Response(JSON.stringify({ error: "Unauthorized" }), {
+          status: 401, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      if (!env.ALERT_STATE) {
+        return new Response(JSON.stringify({ error: "ALERT_STATE not configured" }), {
+          status: 500, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      const cursor = url.searchParams.get("cursor") || undefined;
+      const pageSize = Math.min(parseInt(url.searchParams.get("pageSize") || "1000", 10) || 1000, 1000);
+      const listResult = await env.ALERT_STATE.list({ prefix: "mrepisode:", cursor, limit: pageSize });
+      let processed = 0, indexed = 0;
+      const keysByDayBucket = new Map();
+      for (const k of listResult.keys) {
+        processed++;
+        const raw = await env.ALERT_STATE.get(k.name);
+        if (!raw) continue;
+        let rec;
+        try { rec = JSON.parse(raw); } catch (e) { continue; }
+        const atMs = rec.ss ? rec.ss.received : null;
+        if (!rec.id || atMs == null) continue;
+        const bucketKey = mrEpisodeDayBucketKey(atMs);
+        if (!keysByDayBucket.has(bucketKey)) keysByDayBucket.set(bucketKey, []);
+        keysByDayBucket.get(bucketKey).push(rec.id);
+        indexed++;
+      }
+      for (const [bucketKey, newIds] of keysByDayBucket) {
+        const raw = await env.ALERT_STATE.get(bucketKey);
+        let existing = raw ? JSON.parse(raw) : [];
+        const existingSet = new Set(existing);
+        for (const id of newIds) if (!existingSet.has(id)) { existing.push(id); existingSet.add(id); }
+        if (existing.length > MR_EPISODE_DAY_INDEX_MAX_PER_DAY) existing = existing.slice(existing.length - MR_EPISODE_DAY_INDEX_MAX_PER_DAY);
+        await env.ALERT_STATE.put(bucketKey, JSON.stringify(existing));
       }
       const done = !!listResult.list_complete;
       return new Response(JSON.stringify({
