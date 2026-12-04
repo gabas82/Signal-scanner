@@ -7948,8 +7948,15 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
     trendEntryResult,
     // BINANCE LIQUIDATION LIVE - подадени само за информативния WhatsApp ред
     // и telemetry (виж liqConfirmStatus) - liqLiveEnabled=false -> caller-ът
-    // не ги ползва изобщо, съобщенията остават байт-идентични на старите.
+    // не ги ползва изобщо, съобщенията остават байт-идентично на старите.
     liquidationCascade, liquidationHasData, liqLiveEnabled,
+    // OI/PRICE CROSS (2026-12-04, т.2 от директивата - "interpretOiPriceCross
+    // като допълнителен аналитичен контекст, симетрично за LONG/SHORT") - вече
+    // смятан по-горе (виж interpretOiPriceCross/oiCross), но само за PHASE
+    // CYCLE ENGINE score-а - никога не бе изложен навън. Чисто добавъчно
+    // поле, симетрично по дизайн (самата функция не гледа посока на сигнала,
+    // само цена/OI) - не нова логика, само видимост.
+    oiCross,
   };
 }
 
@@ -11985,6 +11992,18 @@ async function processMrPoolMember(env, member, now) {
   }
 
   if (episode) {
+    // OI/PRICE CROSS SHADOW (2026-12-04, т.2 от директивата - "допълнителен
+    // аналитичен контекст, симетрично за LONG/SHORT") - result.oiCross (виж
+    // interpretOiPriceCross/export-а по-горе) вече се смята всеки тик, нулев
+    // нов мрежов разход. Пресмята се ПРИ ВСЕКИ тик (не само при ENTRY) - за
+    // разлика от experimental (еднократен snapshot), това е ЖИВ контекст,
+    // видим дори докато кандидатът е още queued/setup/armed - точно къде е
+    // полезен за EVAA/BULLA-стил случаи (капацитетно блокирани, никога
+    // стигнали до ENTRY). Чисто observability - НЕ пипа weakStreak/exit/
+    // ранкинг логиката.
+    if (result.oiCross != null) {
+      episode.oiPriceCrossShadow = { value: result.oiCross, at: now };
+    }
     const { mode: ssMode, setup: ssSetup, armed: ssArmed } = extractMrSetupArmed(sigstate);
     // МОНОТОННОСТ НА СТАТУСА (поправка 29.11, открита при GRVT - "проследяваме
     // цялото му развитие" по директива на собственика) - episode.status НЕ

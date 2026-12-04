@@ -1001,6 +1001,100 @@ describe('RECENT FLUSH SHADOW (2026-12-04, pattern-mining находка - flush
   });
 });
 
+describe('OI/PRICE CROSS SHADOW (2026-12-04, т.2 от директивата - "interpretOiPriceCross като допълнителен аналитичен контекст, симетрично за LONG/SHORT") - episode-ниво, пресмята се ВСЕКИ тик, чисто observability', () => {
+  const FIXED_NOW = 1800000000000;
+  const IV = { '5m': 300000, '15m': 900000, '1h': 3600000, '4h': 14400000, '1d': 86400000 };
+  function klines(interval, limit) {
+    const step = IV[interval] || 60000;
+    const out = [];
+    for (let i = limit - 1; i >= 0; i--) {
+      const t = FIXED_NOW - (i + 1) * step;
+      const base = 100 + Math.sin((limit - i) / 7) * 2 + (limit - i) * 0.003;
+      out.push([t, String(base), String(base * 1.004), String(base * 0.996), String(base * 1.001), '1234.5', t + step - 1, '123450000', 1000, '600', '60000000', '0']);
+    }
+    return out;
+  }
+  function router() {
+    return async (url) => {
+      const s = String(url);
+      if (s.includes('/klines')) {
+        const u = new URL(s);
+        return new Response(JSON.stringify(klines(u.searchParams.get('interval'), Number(u.searchParams.get('limit')))), { status: 200 });
+      }
+      return new Response(JSON.stringify({ code: -1, msg: 'mock unavailable' }), { status: 503 }); // OI/taker/funding/wall и т.н. - oiDeltaPct излиза null -> oiCross='unknown'
+    };
+  }
+
+  it('structural - полето се пише ВЪТРЕ в if (episode) блока, ПРЕДИ ARMED/SETUP guard-а, от result.oiCross', () => {
+    const idx = workerSrc.indexOf('async function processMrPoolMember(');
+    const block = workerSrc.slice(idx, idx + 6000);
+    expect(block).toContain("if (result.oiCross != null) {");
+    expect(block).toContain("episode.oiPriceCrossShadow = { value: result.oiCross, at: now };");
+  });
+
+  it('scanSymbolSignals.oiCross се пренася в scanSymbolSignals-ия return (structural - виж market-forensics предшественика)', () => {
+    const idx = workerSrc.indexOf('async function scanSymbolSignals(');
+    expect(idx).toBeGreaterThan(-1);
+    const retIdx = workerSrc.indexOf('oiCross,', idx);
+    expect(retIdx).toBeGreaterThan(idx);
+  });
+
+  it('processMrPoolMember - episode получава oiPriceCrossShadow={value,at} при анализ (OI данни недостъпни в теста -> value="unknown", но полето присъства симетрично, без значение за посока)', async () => {
+    Date.now = () => FIXED_NOW;
+    globalThis.fetch = router();
+    const kv = makeKv();
+    const env = { ALERT_STATE: kv, RELAY_URL: 'https://relay.mock', RELAY_TOKEN: 'secret' };
+    const member = {
+      id: 'evt-oicross', symbol: 'THEUSDT', priority: 2, kind: 'anomaly', enteredAt: FIXED_NOW,
+      active: true, lastScore: null, lastPrice: null, weakStreak: 0,
+      everHadSetup: false, everHadEntry: false, setupInvalidatedCount: 0,
+      firstAnalysisPrice: null, firstAnalysisAtr1h: null, lastCheckedAt: null, nextCheckAt: FIXED_NOW,
+    };
+    await kv.put('mrepisode:evt-oicross', JSON.stringify(buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-oicross' }), 'THEUSDT', FIXED_NOW)));
+    await processMrPoolMember(env, member, FIXED_NOW);
+    const episode = JSON.parse(kv.m.get('mrepisode:evt-oicross'));
+    expect(episode.oiPriceCrossShadow).toEqual({ value: 'unknown', at: FIXED_NOW });
+  });
+
+  it('processMrPoolMember - оставен queued (без setup/armed/entry) все пак получава oiPriceCrossShadow - видим още преди ENTRY (EVAA/BULLA-стил случаи)', async () => {
+    Date.now = () => FIXED_NOW;
+    globalThis.fetch = router();
+    const kv = makeKv();
+    const env = { ALERT_STATE: kv, RELAY_URL: 'https://relay.mock', RELAY_TOKEN: 'secret' };
+    const member = {
+      id: 'evt-queued', symbol: 'QUEUEDUSDT', priority: 3, kind: 'anomaly', enteredAt: FIXED_NOW - 500000,
+      active: true, lastScore: 0, lastPrice: 1, weakStreak: 0, everHadSetup: false, everHadEntry: false,
+      setupInvalidatedCount: 0, firstAnalysisPrice: 1, firstAnalysisAtr1h: 0.01,
+      lastCheckedAt: FIXED_NOW - 500000, nextCheckAt: FIXED_NOW,
+    };
+    const episode = buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-queued' }), 'QUEUEDUSDT', FIXED_NOW - 500000);
+    await kv.put('mrepisode:evt-queued', JSON.stringify(episode));
+    await processMrPoolMember(env, member, FIXED_NOW);
+    const saved = JSON.parse(kv.m.get('mrepisode:evt-queued'));
+    expect(saved.status).not.toBe('mature'); // никога не стигна до entry
+    expect(saved.oiPriceCrossShadow).toEqual({ value: 'unknown', at: FIXED_NOW }); // пак видим - ЖИВ контекст, не само при ENTRY
+  });
+
+  it('processMrPoolMember - обновява oiPriceCrossShadow на СЛЕДВАЩ тик (recompute, не еднократен snapshot)', async () => {
+    Date.now = () => FIXED_NOW;
+    globalThis.fetch = router();
+    const kv = makeKv();
+    const env = { ALERT_STATE: kv, RELAY_URL: 'https://relay.mock', RELAY_TOKEN: 'secret' };
+    const episode = buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-recompute' }), 'THEUSDT', FIXED_NOW - 600000);
+    episode.oiPriceCrossShadow = { value: 'long_continuation', at: FIXED_NOW - 600000 }; // предходен тик, друга стойност
+    await kv.put('mrepisode:evt-recompute', JSON.stringify(episode));
+    const member = {
+      id: 'evt-recompute', symbol: 'THEUSDT', priority: 2, kind: 'anomaly', enteredAt: FIXED_NOW - 600000,
+      active: true, lastScore: null, lastPrice: null, weakStreak: 0,
+      everHadSetup: false, everHadEntry: false, setupInvalidatedCount: 0,
+      firstAnalysisPrice: 100, firstAnalysisAtr1h: 1, lastCheckedAt: FIXED_NOW - 600000, nextCheckAt: FIXED_NOW,
+    };
+    await processMrPoolMember(env, member, FIXED_NOW);
+    const saved = JSON.parse(kv.m.get('mrepisode:evt-recompute'));
+    expect(saved.oiPriceCrossShadow).toEqual({ value: 'unknown', at: FIXED_NOW }); // презаписано на НОВИЯ тик, не остава старата стойност
+  });
+});
+
 describe('(D4) MR EPISODE DAY INDEX (2026-12-04, находка на MR→SS ретроспективния fork) - /mr-episodes?since=&until= без symbol никога не получи хронологичен индекс', () => {
   it('mrEpisodeDayBucketKey/mrEpisodeDayBucketKeysInRange - UTC ден бъкетиране, идентично на telemetrydayidx:', () => {
     expect(mrEpisodeDayBucketKey(Date.parse('2026-12-04T10:00:00Z'))).toBe('mrepdayidx:2026-12-04');
