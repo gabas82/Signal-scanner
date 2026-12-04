@@ -11820,19 +11820,28 @@ function calcPracticalEntryZone({ direction, entryZone, primaryTp, invalidation 
 // хвърля - ENTRY известието не бива да зависи от достъпността на тая
 // добавка (виж вика в processMrPoolMember по-долу, graceful fallback към
 // стария mrEvent snapshot при null).
+// ПОДОБРЕНО ПРЕДСТАВЯНЕ (2026-12-05, собственикът - "показваната информация
+// да отговаря точно на наличните данни", БЕЗ нова заявка/входна логика) -
+// връщаме и venue ('mexc_futures'/'mexc_spot') И candleAt (отворянето на
+// самата 5м свещ, от която идва close-ът) - СЪЩИТЕ две заявки по-долу вече ги
+// носят в отговора си, просто ги чели по-горе само частично (само close).
+// Позволява съобщението да покаже "референтна цена (фючърси/спот, свещ в
+// HH:MM)" вместо имплицитно да претендира фючърсна изпълнимост за спот цена.
 async function fetchMexcLivePrice(symbol, fetchImpl = fetch) {
   try {
     const futuresKlines = await fetchMexcFuturesKlinesRaw(symbol, '5m', 1, fetchImpl);
     if (Array.isArray(futuresKlines) && futuresKlines.length) {
-      const close = parseFloat(futuresKlines[futuresKlines.length - 1][4]);
-      if (Number.isFinite(close) && close > 0) return close;
+      const last = futuresKlines[futuresKlines.length - 1];
+      const close = parseFloat(last[4]);
+      if (Number.isFinite(close) && close > 0) return { price: close, venue: 'mexc_futures', candleAt: last[0] };
     }
   } catch (e) { /* пада към spot по-долу */ }
   try {
     const spotKlines = await fetchMexcSpotKlinesRaw(symbol, '5m', 1, fetchImpl);
     if (Array.isArray(spotKlines) && spotKlines.length) {
-      const close = parseFloat(spotKlines[spotKlines.length - 1][4]);
-      if (Number.isFinite(close) && close > 0) return close;
+      const last = spotKlines[spotKlines.length - 1];
+      const close = parseFloat(last[4]);
+      if (Number.isFinite(close) && close > 0) return { price: close, venue: 'mexc_spot', candleAt: last[0] };
     }
   } catch (e) { /* няма MEXC данни - fallback към stale snapshot в buildMrExperimentalSignal */ }
   return null;
@@ -11914,23 +11923,42 @@ function buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelay
   // ЖИВА MEXC ЦЕНА (2026-12-04, т.4) - предпочитана пред стария snapshot,
   // виж fetchMexcLivePrice по-горе - директно измерена ПРИ самия ENTRY
   // момент, не реконструирана от стара премия. spread/funding (ако ги има)
-  // остават от mrEvent - живият kline fetch ги не носи.
-  const mexcLiveAvailable = mexcLivePrice != null && mexcLivePrice > 0;
+  // остават от mrEvent - живият kline fetch ги не носи (виж mexcSpreadFunding
+  // Source по-долу - изрично отбелязваме това, не само мълчаливо го носим).
+  const mexcLiveAvailable = mexcLivePrice != null && mexcLivePrice.price != null && mexcLivePrice.price > 0;
+  // РЕФЕРЕНТНА ЦЕНА, НЕ "ИЗПЪЛНИМА" (2026-12-05, собственикът - "спот цената
+  // да не се представя като изпълнима за фючърсния контракт", "разграничаваме
+  // актуалността от потвърдената изпълнимост") - mexcReferenceVenue казва
+  // ТОЧНО от какво идва числото (futures/spot/стар snapshot estimate), а
+  // mexcContractExecutableConfirmed е ОТДЕЛЕН флаг от свежестта
+  // (executablePriceReliable по-долу) - вярно само когато имаме ЖИВА futures
+  // котировка (същия инструмент, който анализът всъщност следи); спот е
+  // различен инструмент (basis риск), а стария snapshot е реконструкция -
+  // никое от двете не е "потвърдена изпълнимост", дори ако е свежо/налично.
+  let mexcReferenceVenue = null, mexcReferenceCandleAt = null, mexcContractExecutableConfirmed = false;
   if (mexcLiveAvailable) {
-    mexcExecutablePrice = mexcLivePrice;
-    mexcPremiumPct = ((mexcLivePrice - entryPrice) / entryPrice) * 100;
+    mexcExecutablePrice = mexcLivePrice.price;
+    mexcPremiumPct = ((mexcLivePrice.price - entryPrice) / entryPrice) * 100;
     mexcSpreadPct = (mexcVenue && mexcVenue.spread != null) ? mexcVenue.spread * 100 : null;
     mexcFundingPct = (mexcVenue && mexcVenue.funding != null) ? mexcVenue.funding : null;
     mexcDataSource = 'live_fetch';
+    mexcReferenceVenue = mexcLivePrice.venue; // 'mexc_futures' | 'mexc_spot'
+    mexcReferenceCandleAt = mexcLivePrice.candleAt ?? null;
+    mexcContractExecutableConfirmed = mexcLivePrice.venue === 'mexc_futures';
   } else if (mexcVenue && mexcVenue.contract) {
     mexcPremiumPct = mexcVenue.premium ?? null;
     mexcSpreadPct = mexcVenue.spread != null ? mexcVenue.spread * 100 : null;
     mexcFundingPct = mexcVenue.funding ?? null;
     mexcExecutablePrice = mexcPremiumPct != null ? entryPrice * (1 + mexcPremiumPct / 100) : null;
     mexcDataSource = 'mr_snapshot';
+    mexcReferenceVenue = 'mr_snapshot_estimate'; // реконструкция от стара премия, НЕ пряка котировка
   } else {
     dataQuality.push('no_mexc_venue_data');
   }
+  // spread/funding НИКОГА не идват от живия kline fetch (той носи само close) -
+  // ВИНАГИ от mrEvent (ако го има), дори когато самата ЦЕНА е жива - честно
+  // обозначаваме тая разлика, вместо да изглежда all-or-nothing свежо.
+  const mexcSpreadFundingSource = (mexcSpreadPct != null || mexcFundingPct != null) ? 'mr_snapshot' : 'unavailable';
   // СВЕЖЕСТ на MEXC venue данните (находка от AKE случая, 30.11 - собственикът
   // отбеляза, че premium/spread идват от mrEvent.venues.mexc, снимка от МОМЕНТА
   // НА ДЕТЕКЦИЯ - mrEvent.times.sent, секунди), а не от момента на реалния
@@ -11946,6 +11974,13 @@ function buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelay
   // числото (пазим го за прозрачност), но явно маркира, че не бива да се
   // трети като текущо изпълнима цена. true само когато ИМАМЕ venue данни И
   // те не са остарели.
+  // (2026-12-05, собственикът - "разграничаваме актуалността на котировката
+  // от потвърдената изпълнимост") - ТОВА поле отговаря САМО на "колко свежо/
+  // надеждно е самото ЧИСЛО" (актуалност), НЕ на "е ли точно фючърсния
+  // контракт" (виж mexcContractExecutableConfirmed по-горе - отделен флаг).
+  // Жива СПОТ цена напр. е reliable=true (свежа, числото е вярно за спот),
+  // но contractExecutableConfirmed=false (друг инструмент от фючърсния,
+  // basis риск) - двете вече не са един и същ булев отговор.
   const mexcExecutablePriceReliable = mexcLiveAvailable || (mexcVenue != null && mexcVenue.contract === true && !mexcVenueStale);
 
   const slippagePctEstimate = mexcSpreadPct != null ? mexcSpreadPct / 2 : null;
@@ -11992,7 +12027,12 @@ function buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelay
       feePctPerLeg: MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE, fundingPct: mexcFundingPct, spreadPct: mexcSpreadPct,
       slippagePctEstimate, totalCostPct, netRiskRewardRatio, netRewardPct, netRiskPct,
     },
-    mexc: { executablePrice: mexcExecutablePrice, premiumPct: mexcPremiumPct, spreadPct: mexcSpreadPct, dataAgeMs: mexcVenueAgeMs, executablePriceReliable: mexcExecutablePriceReliable, dataSource: mexcDataSource },
+    mexc: {
+      executablePrice: mexcExecutablePrice, premiumPct: mexcPremiumPct, spreadPct: mexcSpreadPct,
+      dataAgeMs: mexcVenueAgeMs, executablePriceReliable: mexcExecutablePriceReliable, dataSource: mexcDataSource,
+      referenceVenue: mexcReferenceVenue, referenceCandleAt: mexcReferenceCandleAt,
+      contractExecutableConfirmed: mexcContractExecutableConfirmed, spreadFundingSource: mexcSpreadFundingSource,
+    },
     liqContextUnavailable,
     dataQuality,
   };
@@ -12214,11 +12254,23 @@ async function processMrPoolMember(env, member, now) {
         `Валидност: ${experimental.validityHours}ч`,
         experimental.extension.tier ? `Разширение: ${experimental.extension.tier === 'extended' ? '⚠️ ВЕЧЕ ИЗТЕГЛЕН (' + experimental.extension.alreadyMovedAtr.toFixed(1) + 'x ATR)' : 'свеж (' + experimental.extension.alreadyMovedAtr.toFixed(1) + 'x ATR)'}` : null,
         experimental.reversalRisk.fundingAgainstPosition ? '⚠️ Финансирането подсказва пренаселена позиция (риск от squeeze)' : null,
-        // MEXC ФОРМУЛИРОВКА (2026-12-04, BILL SHORT - "изпълнима... остаряла" подвежда, числото е Binance×стара премия, не директна MEXC цена).
+        // MEXC ФОРМУЛИРОВКА (2026-12-04 BILL SHORT, 2026-12-05 собственикът -
+        // "референтна цена с час на свещта и източник", "спот да не се
+        // представя като изпълнима за фючърсния контракт", "спред/funding от
+        // стар snapshot - ясно обозначено", "актуалност разделена от
+        // потвърдена изпълнимост"). "Изпълнима" вече НИКЪДЕ не се твърди
+        // безусловно - винаги "референтна", с явния venue/час/confirmed флаг.
         experimental.mexc.executablePrice != null
-          ? (experimental.mexc.executablePriceReliable === false
-            ? `Оценена MEXC цена (остаряла премия, изпълнимостта непотвърдена): ~$${formatPrice(experimental.mexc.executablePrice)} (премия ${experimental.mexc.premiumPct?.toFixed(2)}%)`
-            : `MEXC изпълнима цена: ~$${formatPrice(experimental.mexc.executablePrice)} (премия ${experimental.mexc.premiumPct?.toFixed(2)}%)`)
+          ? [
+              `MEXC референтна цена: ~$${formatPrice(experimental.mexc.executablePrice)} (премия ${experimental.mexc.premiumPct?.toFixed(2)}%)`,
+              experimental.mexc.referenceVenue === 'mexc_futures'
+                ? `Източник: MEXC ФЮЧЪРСИ, свещ ${new Date(experimental.mexc.referenceCandleAt).toISOString().slice(11, 16)} UTC - потвърдено за фючърсния контракт`
+                : experimental.mexc.referenceVenue === 'mexc_spot'
+                  ? `Източник: MEXC СПОТ, свещ ${new Date(experimental.mexc.referenceCandleAt).toISOString().slice(11, 16)} UTC - ⚠️ друг инструмент, НЕ пряко изпълнима за фючърсния контракт`
+                  : `Източник: по-стар MR snapshot (премия от момента на детекция, не жива котировка)`,
+              experimental.mexc.executablePriceReliable === false ? '⚠️ Остаряла снимка - актуалността непотвърдена' : null,
+              experimental.mexc.spreadFundingSource === 'mr_snapshot' ? 'Спред/финансиране: от по-стария MR snapshot (не обновени живо заедно с цената)' : null,
+            ].filter(Boolean).join('\n')
           : 'MEXC цена: няма данни',
         experimental.dataQuality.length ? `🔎 ${experimental.dataQuality.join(', ')}` : null,
       ].filter(Boolean) : []),
