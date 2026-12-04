@@ -875,6 +875,40 @@ describe('(E) GET /mr-pool - auth + active/queued разбивка (Ф4 нужд
     expect(body.activeCount).toBe(0);
     expect(body.queuedCount).toBe(0);
   });
+  it('POST /mr-pool-mature-shadow-backfill - еднократна поддръжка за ВЕЧЕ mature членове отпреди деплоя на matureRunnerShadow', async () => {
+    const call = (qs, env) => worker.fetch(new Request(`https://w.mock/mr-pool-mature-shadow-backfill${qs}`, { method: 'POST' }), env, { waitUntil() {} });
+    expect((await call('', { TELEMETRY_TOKEN: 'tok' })).status).toBe(401);
+
+    const pool = [
+      { id: 'a', symbol: 'AUSDT', active: true, everHadEntry: true }, // вече mature, без shadow поле
+      { id: 'b', symbol: 'BUSDT', active: true, everHadEntry: false }, // pre-entry - непипнат
+      { id: 'c', symbol: 'CUSDT', active: false, everHadEntry: true, matureRunnerShadow: { wouldHaveReleasedAt: 500 } }, // вече има поле - непипнат
+    ];
+    const kv = makeKv({
+      mrpool: JSON.stringify(pool),
+      'mrepisode:a': JSON.stringify({ id: 'a', symbol: 'AUSDT', ss: { entry: { at: 123456 } } }),
+    });
+    Date.now = () => 999999;
+    const res = await call('?token=tok', { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.processed).toBe(3);
+    expect(body.updated).toBe(1);
+    const newPool = JSON.parse(kv.m.get('mrpool'));
+    expect(newPool.find(m => m.id === 'a').matureRunnerShadow).toEqual({ wouldHaveReleasedAt: 123456 }); // РЕАЛНИЯТ ss.entry.at, не now
+    expect(newPool.find(m => m.id === 'b').matureRunnerShadow).toBeUndefined(); // pre-entry - непипнат
+    expect(newPool.find(m => m.id === 'c').matureRunnerShadow).toEqual({ wouldHaveReleasedAt: 500 }); // непроменен
+  });
+  it('POST /mr-pool-mature-shadow-backfill - липсва ss.entry.at (счупен/стар episode) -> fallback към now, без грешка', async () => {
+    const call = (qs, env) => worker.fetch(new Request(`https://w.mock/mr-pool-mature-shadow-backfill${qs}`, { method: 'POST' }), env, { waitUntil() {} });
+    const kv = makeKv({ mrpool: JSON.stringify([{ id: 'a', symbol: 'AUSDT', active: true, everHadEntry: true }]) });
+    Date.now = () => 999999;
+    const res = await call('?token=tok', { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+    const body = await res.json();
+    expect(body.updated).toBe(1);
+    const newPool = JSON.parse(kv.m.get('mrpool'));
+    expect(newPool[0].matureRunnerShadow).toEqual({ wouldHaveReleasedAt: 999999 });
+  });
   it('lockedWeakStreakShadow summary (2026-12-04, т.1) - агрегира locked членове над хипотетичните прагове, без да влияе на active/queued', async () => {
     const pool = [
       { id: 'a', symbol: 'AUSDT', active: true, locked: true, lockedWeakStreakShadow: { wouldExitAt10: 1000, wouldExitAt15: 2000 } },
