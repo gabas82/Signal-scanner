@@ -206,49 +206,49 @@ describe('scanSymbolSignals wiring - структурна проверка (fixt
   });
 });
 
-describe('fetchMexcLivePrice (2026-12-04, т.4 от директивата - "подобри актуалността на MEXC данните, без допълнителни разходи") - futures първо, после spot fallback, никога не хвърля', () => {
+describe('fetchMexcLivePrice (2026-12-04, т.4 от директивата; 2026-12-05 - venue/candleAt за "референтна цена с час и източник") - futures първо, после spot fallback, никога не хвърля', () => {
   function parallelResponse(realClose) {
     return { success: true, code: 0, data: { time: [1700000000], realOpen: [realClose], realHigh: [realClose], realLow: [realClose], realClose: [realClose], vol: [1] } };
   }
-  it('futures успешен -> връща realClose на последната свещ, НЕ пада към spot', async () => {
+  it('futures успешен -> {price, venue:"mexc_futures", candleAt}, НЕ пада към spot', async () => {
     let spotCalled = false;
     const fakeFetch = async (u) => {
       if (String(u).includes('/contract/kline/')) return new Response(JSON.stringify(parallelResponse(123.45)), { status: 200 });
       spotCalled = true;
       return new Response(JSON.stringify([]), { status: 200 });
     };
-    const price = await fetchMexcLivePrice('BTCUSDT', fakeFetch);
-    expect(price).toBe(123.45);
+    const result = await fetchMexcLivePrice('BTCUSDT', fakeFetch);
+    expect(result).toEqual({ price: 123.45, venue: 'mexc_futures', candleAt: 1700000000000 });
     expect(spotCalled).toBe(false);
   });
-  it('futures грешка -> пада към spot, връща close на последната свещ', async () => {
+  it('futures грешка -> пада към spot, връща {price, venue:"mexc_spot", candleAt}', async () => {
     const fakeFetch = async (u) => {
       if (String(u).includes('/contract/kline/')) return new Response('error', { status: 500 });
       return new Response(JSON.stringify([[1700000000000, '100', '101', '99', '100.75', '10']]), { status: 200 });
     };
-    const price = await fetchMexcLivePrice('BTCUSDT', fakeFetch);
-    expect(price).toBe(100.75);
+    const result = await fetchMexcLivePrice('BTCUSDT', fakeFetch);
+    expect(result).toEqual({ price: 100.75, venue: 'mexc_spot', candleAt: 1700000000000 });
   });
   it('и futures, и spot недостъпни -> null, НИКОГА не хвърля', async () => {
     const fakeFetch = async () => new Response('error', { status: 500 });
-    const price = await fetchMexcLivePrice('BTCUSDT', fakeFetch);
-    expect(price).toBeNull();
+    const result = await fetchMexcLivePrice('BTCUSDT', fakeFetch);
+    expect(result).toBeNull();
   });
   it('futures връща празен масив (валидна форма, но без свещи) -> пада към spot', async () => {
     const fakeFetch = async (u) => {
       if (String(u).includes('/contract/kline/')) return new Response(JSON.stringify({ success: true, code: 0, data: { time: [], realOpen: [], realHigh: [], realLow: [], realClose: [], vol: [] } }), { status: 200 });
       return new Response(JSON.stringify([[1700000000000, '1', '1', '1', '0.5', '1']]), { status: 200 });
     };
-    const price = await fetchMexcLivePrice('BTCUSDT', fakeFetch);
-    expect(price).toBe(0.5);
+    const result = await fetchMexcLivePrice('BTCUSDT', fakeFetch);
+    expect(result).toEqual({ price: 0.5, venue: 'mexc_spot', candleAt: 1700000000000 });
   });
   it('spot връща невалидна/нечислова close цена -> null (не хвърля, не връща NaN)', async () => {
     const fakeFetch = async (u) => {
       if (String(u).includes('/contract/kline/')) return new Response('error', { status: 500 });
       return new Response(JSON.stringify([[1700000000000, '1', '1', '1', 'not-a-number', '1']]), { status: 200 });
     };
-    const price = await fetchMexcLivePrice('BTCUSDT', fakeFetch);
-    expect(price).toBeNull();
+    const result = await fetchMexcLivePrice('BTCUSDT', fakeFetch);
+    expect(result).toBeNull();
   });
 });
 

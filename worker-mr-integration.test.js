@@ -1813,16 +1813,40 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
 
   it('processMrPoolMember вика sendTelegram (НЕ sendWhatsApp) за Ф3 известието (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 12500);
+    const block = workerSrc.slice(idx, idx + 14000);
     expect(block).toContain('await sendTelegram(env, text);');
     expect(block).not.toContain('await sendWhatsApp(env, text);');
   });
 
-  it('MEXC формулировка (2026-12-04, BILL SHORT казус) - при executablePriceReliable:false текстът казва "Оценена MEXC цена... изпълнимостта непотвърдена", НЕ "изпълнима цена... остаряла" (структурна проверка)', () => {
+  // MEXC ФОРМУЛИРОВКА (2026-12-05, собственикът - "референтна цена, с час на
+  // свещта и източник", "спот да не се представя като изпълнима за
+  // фючърсния контракт", "спред/funding от стар snapshot ясно обозначено",
+  // "актуалност разделена от потвърдена изпълнимост") - заменя 2026-12-04
+  // BILL SHORT формулировката ("изпълнима"/"оценена"), която вече твърдеше
+  // изпълнимост безусловно щом имаше ЧИСЛО, независимо от venue.
+  it('MEXC формулировка - винаги "референтна цена", НИКЪДЕ безусловно "изпълнима" (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 12500);
-    expect(block).toContain('Оценена MEXC цена (остаряла премия, изпълнимостта непотвърдена): ~$');
-    expect(block).not.toContain('⚠️ ОСТАРЯЛА, не е текуща');
+    const block = workerSrc.slice(idx, idx + 14000);
+    expect(block).toContain('MEXC референтна цена: ~$');
+    expect(block).not.toContain('MEXC изпълнима цена:');
+  });
+  it('MEXC формулировка - SPOT venue явно маркиран като НЕ пряко изпълним за фючърсния контракт', () => {
+    const idx = workerSrc.indexOf('async function processMrPoolMember(');
+    const block = workerSrc.slice(idx, idx + 14000);
+    expect(block).toContain("referenceVenue === 'mexc_spot'");
+    expect(block).toContain('друг инструмент, НЕ пряко изпълнима за фючърсния контракт');
+  });
+  it('MEXC формулировка - futures venue явно маркиран като потвърден за контракта', () => {
+    const idx = workerSrc.indexOf('async function processMrPoolMember(');
+    const block = workerSrc.slice(idx, idx + 14000);
+    expect(block).toContain("referenceVenue === 'mexc_futures'");
+    expect(block).toContain('потвърдено за фючърсния контракт');
+  });
+  it('MEXC формулировка - спред/финансиране от стар snapshot изрично обозначени отделно от самата цена', () => {
+    const idx = workerSrc.indexOf('async function processMrPoolMember(');
+    const block = workerSrc.slice(idx, idx + 14000);
+    expect(block).toContain("spreadFundingSource === 'mr_snapshot'");
+    expect(block).toContain('Спред/финансиране: от по-стария MR snapshot');
   });
 });
 
@@ -2192,20 +2216,50 @@ describe('(G) buildMrExperimentalSignal - Ф3 (SL/TP/invalidation/R:R/validity/c
     const result = { price: 100, atr1h: 2, support: 95, resistance: null, vpVal: 90, vpVah: null, targetDirection: 'long', targetPrice: 110, liqGravityDirection: null, liqGravityClusterPrice: null, targetMagnets: [] };
     const sentAtSec = Math.floor((NOW - 10 * 60000) / 1000);
     const mrEvent = { times: { sent: sentAtSec }, venues: { mexc: { contract: true, premium: 0.1, spread: 0.002, funding: 0.01 } } };
-    const sig = buildMrExperimentalSignal({ matureEntry, result, mrEvent, now: NOW, mexcLivePrice: 101.5 });
+    const sig = buildMrExperimentalSignal({ matureEntry, result, mrEvent, now: NOW, mexcLivePrice: { price: 101.5, venue: 'mexc_futures', candleAt: NOW - 120000 } });
     expect(sig.mexc.executablePrice).toBe(101.5);
     expect(sig.mexc.premiumPct).toBeCloseTo(1.5, 6); // (101.5-100)/100*100
     expect(sig.mexc.dataSource).toBe('live_fetch');
     expect(sig.mexc.spreadPct).toBeCloseTo(0.2, 6); // spread/funding пазени от mrEvent
     expect(sig.mexc.executablePriceReliable).toBe(true);
+    expect(sig.mexc.referenceVenue).toBe('mexc_futures');
+    expect(sig.mexc.referenceCandleAt).toBe(NOW - 120000);
+    expect(sig.mexc.contractExecutableConfirmed).toBe(true); // futures = верния инструмент
+    expect(sig.mexc.spreadFundingSource).toBe('mr_snapshot'); // spread/funding НЕ идват от живия fetch
+  });
+  it('mexcLivePrice от SPOT -> reliable=true (свежо число), НО contractExecutableConfirmed=false (друг инструмент, НЕ фючърсния контракт)', () => {
+    const matureEntry = { direction: 'long', mode: 'trend_continuation', triggerClose: 100, structRef: 95 };
+    const result = { price: 100, atr1h: 2, support: 95, resistance: null, vpVal: 90, vpVah: null, targetDirection: 'long', targetPrice: 110, liqGravityDirection: null, liqGravityClusterPrice: null, targetMagnets: [] };
+    const sig = buildMrExperimentalSignal({ matureEntry, result, mrEvent: null, now: NOW, mexcLivePrice: { price: 100.3, venue: 'mexc_spot', candleAt: NOW - 60000 } });
+    expect(sig.mexc.referenceVenue).toBe('mexc_spot');
+    expect(sig.mexc.executablePriceReliable).toBe(true); // числото е свежо
+    expect(sig.mexc.contractExecutableConfirmed).toBe(false); // но НЕ е фючърсния инструмент
   });
   it('mexcLivePrice наличен ВЪПРЕКИ остарял/липсващ mrEvent -> executablePriceReliable=true (живата цена не зависи от snapshot свежестта)', () => {
     const matureEntry = { direction: 'short', mode: 'trend_continuation', triggerClose: 0.0998, structRef: 0.1055 };
     const result = { price: 0.0998, atr1h: 0.003, support: 0.098, resistance: 0.153, vpVal: null, vpVah: null, targetDirection: null, targetPrice: null, liqGravityDirection: null, liqGravityClusterPrice: null, targetMagnets: [] };
-    const sig = buildMrExperimentalSignal({ matureEntry, result, mrEvent: null, now: NOW, mexcLivePrice: 0.0995 });
+    const sig = buildMrExperimentalSignal({ matureEntry, result, mrEvent: null, now: NOW, mexcLivePrice: { price: 0.0995, venue: 'mexc_futures', candleAt: NOW - 60000 } });
     expect(sig.mexc.executablePriceReliable).toBe(true);
     expect(sig.mexc.dataSource).toBe('live_fetch');
     expect(sig.dataQuality).not.toContain('no_mexc_venue_data'); // имаме venue данни - просто от друг източник
+    expect(sig.mexc.spreadFundingSource).toBe('unavailable'); // без mrEvent -> нямаме spread/funding изобщо
+  });
+  it('без venue/snapshot -> referenceVenue=null, spreadFundingSource="unavailable"', () => {
+    const matureEntry = { direction: 'long', mode: 'mean_reversion', triggerClose: 100, structRef: 90 };
+    const result = { price: 100, atr1h: 2, support: 95, resistance: null, vpVal: null, vpVah: null, targetDirection: null, targetPrice: null, liqGravityDirection: null, liqGravityClusterPrice: null, targetMagnets: [] };
+    const sig = buildMrExperimentalSignal({ matureEntry, result, mrEvent: null, now: NOW });
+    expect(sig.mexc.referenceVenue).toBeNull();
+    expect(sig.mexc.contractExecutableConfirmed).toBe(false);
+    expect(sig.mexc.spreadFundingSource).toBe('unavailable');
+  });
+  it('mr_snapshot path -> referenceVenue="mr_snapshot_estimate", contractExecutableConfirmed=false (реконструкция, не пряка котировка)', () => {
+    const matureEntry = { direction: 'short', mode: 'trend_continuation', triggerClose: 0.0998, structRef: 0.1055 };
+    const result = { price: 0.0998, atr1h: 0.003, support: 0.098, resistance: 0.153, vpVal: null, vpVah: null, targetDirection: null, targetPrice: null, liqGravityDirection: null, liqGravityClusterPrice: null, targetMagnets: [] };
+    const mrEvent = { venues: { mexc: { contract: true, premium: 0.9, spread: 0.003, funding: -0.05 } } };
+    const sig = buildMrExperimentalSignal({ matureEntry, result, mrEvent, now: NOW });
+    expect(sig.mexc.referenceVenue).toBe('mr_snapshot_estimate');
+    expect(sig.mexc.contractExecutableConfirmed).toBe(false);
+    expect(sig.mexc.spreadFundingSource).toBe('mr_snapshot');
   });
   it('без mexcLivePrice (null/default) -> непроменено поведение, dataSource="mr_snapshot" при наличен venue', () => {
     const matureEntry = { direction: 'short', mode: 'trend_continuation', triggerClose: 0.0998, structRef: 0.1055 };

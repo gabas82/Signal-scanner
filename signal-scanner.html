@@ -2155,7 +2155,8 @@ function renderMrEpisodeRow(r) {
       (нето ${exp.costs?.netRiskRewardRatio != null ? exp.costs.netRiskRewardRatio.toFixed(2) : '—'})<br>
       Разширение: ${extTier} ${exp.extension?.alreadyMovedAtr != null ? `(${exp.extension.alreadyMovedAtr.toFixed(1)}x ATR)` : ''}
       ${exp.reversalRisk?.fundingAgainstPosition ? ' · <span style="color:var(--orange)">⚠️ squeeze риск</span>' : ''}<br>
-      MEXC: ${mrFmtPrice(exp.mexc?.executablePrice)} (премия ${exp.mexc?.premiumPct != null ? exp.mexc.premiumPct.toFixed(2) + '%' : '—'})
+      MEXC референтна: ${mrFmtPrice(exp.mexc?.executablePrice)} (премия ${exp.mexc?.premiumPct != null ? exp.mexc.premiumPct.toFixed(2) + '%' : '—'})
+      ${exp.mexc?.referenceVenue === 'mexc_futures' ? '<span style="color:var(--green)">[futures]</span>' : exp.mexc?.referenceVenue === 'mexc_spot' ? '<span style="color:var(--orange)">[spot ⚠️ не е фючърсния контракт]</span>' : exp.mexc?.referenceVenue === 'mr_snapshot_estimate' ? '<span style="color:var(--text2)">[MR snapshot]</span>' : ''}
       · Валидност: ${exp.validityHours}ч
       ${exp.dataQuality?.length ? `<br>🔎 ${exp.dataQuality.join(', ')}` : ''}
     </div>`;
