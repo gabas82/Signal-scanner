@@ -2833,6 +2833,13 @@ function pctExcursionToAtrRatio(pct, entryPrice, atr) {
 // wiring-ът по-долу е напълно генеричен спрямо типа, затова това е чисто
 // адитивно разширение, нулев риск за ENTRY/VETO.
 const TAG_OUTCOME_TRACKED_TYPES = new Set(['flush', 'blowoff', 'squeeze', 'dumpSqueeze', 'mm', 'mmX25', 'impulseAtr', 'base', 'distribution', 'shift', 'shiftDown', 'impulse']);
+// 'reload' НЕ е в тоя Set - RELOAD (IDEA 06) не минава през generic fired/
+// newFired цикъла по-долу (own state machine, виж state.reloadWindow), затова
+// се регистрира РЪЧНО на собственото си място (виж "RELOAD OUTCOME TRACKING"
+// коментара при reloadFired по-долу), реюзвайки СЪЩИТЕ buildTagOutcomeRecord/
+// appendTagOutcomeTypeIndex/pendingTagOutcomes - добавянето му тук не би
+// направило нищо (Set-ът гейтва само generic цикъла), само би подвело бъдещ
+// читател.
 // concurrentTypes - ВСИЧКИ останали newFired типове (от произволен тип, не
 // само от TAG_OUTCOME_TRACKED_TYPES) в СЪЩИЯ тик за тази монета, независимо
 // от посока - именно тук се вижда дали FLUSH и DUMP SQUEEZE реално се
@@ -7124,6 +7131,29 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
         reloadFired = true;
         reloadDirection = reloadWindow.dir === 1 ? 'long' : 'short';
         state.reloadWindow = null; // веднъж отключен, забравяме - следващ RELOAD изисква нов IMPULSE
+        // RELOAD OUTCOME TRACKING (2026-12-04, т.2б от директивата - "провери
+        // участието на IMPULSE в RELOAD, дали при определени условия не
+        // показва изчерпване вместо продължение") - RELOAD се тригерва ОТ
+        // СЪЩИЯ impulse сигнал, който TAG_OUTCOME_TRACKED_TYPES вече показа
+        // като REVERSE индикатор (18.3% win @ m240, n=69) - RELOAD никога не
+        // е бил регистриран в tag-outcome механизма (RELOAD не минава през
+        // fired/newFired масива по-горе, собствен state machine). Без тая
+        // регистрация нямаме НИКАКВИ реални данни дали филтрите на RELOAD
+        // (controlled pullback + vol/CVD потвърждение) компенсират тая
+        // слабост на суровия impulse сигнал, или просто я пренасят напред.
+        // Reuse-ва ТОЧНО същия механизъм (buildTagOutcomeRecord/
+        // appendTagOutcomeTypeIndex/pendingTagOutcomes) като всеки друг
+        // tracked тип - НЕ нов модул, нулев допълнителен мрежов разход
+        // (price/now вече изчислени по-горе). Чисто observability - НЕ
+        // пипа самото RELOAD известие/поведение по-горе.
+        if (env.ALERT_STATE && price != null) {
+          if (!state.pendingTagOutcomes) state.pendingTagOutcomes = [];
+          const reloadRecord = buildTagOutcomeRecord({ symbol, type: 'reload', direction: reloadDirection, at: now, price, concurrentTypes: [] });
+          const reloadTagOutcomeKey = `tagoutcome:${symbol}:${reloadRecord.at}:reload`;
+          await env.ALERT_STATE.put(reloadTagOutcomeKey, JSON.stringify(reloadRecord));
+          await appendTagOutcomeTypeIndex(env, 'reload', reloadTagOutcomeKey);
+          state.pendingTagOutcomes.push({ key: reloadTagOutcomeKey, horizons: buildPendingOutcomeHorizons(reloadRecord.at), entryPrice: price, direction: reloadDirection, entryAt: reloadRecord.at });
+        }
       }
     }
   }
