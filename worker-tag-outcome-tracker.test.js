@@ -238,6 +238,36 @@ describe('scanSymbolSignals wiring (structural)', () => {
   });
 });
 
+describe('RELOAD OUTCOME TRACKING (2026-12-04, т.2б от директивата - "провери участието на IMPULSE в RELOAD, дали не показва изчерпване вместо продължение") - RELOAD се тригерва от СЪЩИЯ impulse сигнал, доказан REVERSE @ m240, но никога не е бил outcome-tracked самостоятелно', () => {
+  it('reloadFired вече РЪЧНО регистрира pending tag-outcome запис (type: "reload"), reuse на СЪЩИЯ механизъм', () => {
+    const idx = WORKER_SRC.indexOf('reloadFired = true;');
+    expect(idx).toBeGreaterThan(-1);
+    const block = WORKER_SRC.slice(idx, idx + 2200);
+    expect(block).toContain("buildTagOutcomeRecord({ symbol, type: 'reload', direction: reloadDirection, at: now, price, concurrentTypes: [] });");
+    expect(block).toContain("await appendTagOutcomeTypeIndex(env, 'reload', reloadTagOutcomeKey);");
+    expect(block).toContain('state.pendingTagOutcomes.push({ key: reloadTagOutcomeKey,');
+  });
+  it('регистрацията е ВЪТРЕ в if(triggered), след state.reloadWindow=null - не променя самото reloadFired/reloadDirection изчисление по-горе', () => {
+    const resetIdx = WORKER_SRC.indexOf('state.reloadWindow = null; // веднъж отключен');
+    const regIdx = WORKER_SRC.indexOf("buildTagOutcomeRecord({ symbol, type: 'reload',");
+    expect(resetIdx).toBeGreaterThan(-1);
+    expect(regIdx).toBeGreaterThan(resetIdx);
+  });
+  it("'reload' НЕ е добавен в TAG_OUTCOME_TRACKED_TYPES (документирано умишлено - Set-ът гейтва само generic fired/newFired цикъла, който RELOAD не минава през)", () => {
+    expect(TAG_OUTCOME_TRACKED_TYPES.has('reload')).toBe(false);
+  });
+  it('loadTagOutcomeRecordsByType("reload") работи независимо от TAG_OUTCOME_TRACKED_TYPES - чете по индекс ключа, не по Set-а', async () => {
+    const now = 1796400000000;
+    const kv = makeKv({
+      [tagOutcomeTypeIndexKey('reload')]: JSON.stringify(['tagoutcome:AUSDT:1:reload']),
+      'tagoutcome:AUSDT:1:reload': JSON.stringify({ symbol: 'AUSDT', type: 'reload', direction: 'long', at: now, entryPrice: 1 }),
+    });
+    const { records } = await loadTagOutcomeRecordsByType({ ALERT_STATE: kv }, 'reload');
+    expect(records.length).toBe(1);
+    expect(records[0].type).toBe('reload');
+  });
+});
+
 // TYPE INDEX (2026-12-03) - виж mrsymidx/appendMrEpisodeSymbolIndex в
 // worker-mr-integration.test.js за идентичния прецедент.
 describe('TYPE INDEX - appendTagOutcomeTypeIndex / loadTagOutcomeRecordsByType', () => {
