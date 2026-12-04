@@ -13,6 +13,10 @@
 // (D) GET /tc-lifecycle?since=&until= - нов path през дневния индекс, с
 //     MR+TC разграничение (telemetrySummary), honest truncated. Без
 //     since/until - старото поведение остава непипнато.
+// (E) GET /telemetry?since=&until= (2026-12-04) - същия фикс приложен и тук -
+//     открито живо, докато собственикът проверяваше marketRegime находките
+//     (2ч прозорец върна count:0/truncated:true). Без since/until или с
+//     ?symbol= - старото поведение остава непипнато.
 import { describe, it, expect } from 'vitest';
 import {
   telemetryDayBucketKey, telemetryDayBucketKeysInRange,
@@ -245,5 +249,66 @@ describe('(D) GET /tc-lifecycle?since=&until= - day-range path с MR/TC разг
     const res = await call('?token=tok&symbol=BTCUSDT&since=1&until=2', baseEnv(kv));
     const body = await res.json();
     expect(body.telemetrySummary).toBeNull();
+  });
+});
+
+describe('(E) GET /telemetry?since=&until= - day-range path (truncation фикс, 2026-12-04)', () => {
+  const call = (qs, env) => worker.fetch(new Request(`https://w.mock/telemetry${qs}`), env, { waitUntil() {} });
+  const baseEnv = (kv) => ({ ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+
+  it('без since/until - старото поведение остава непипнато', async () => {
+    const rec = { symbol: 'BTCUSDT', at: 1000, decision: 'confirmed', setupMode: 'trend_continuation' };
+    const kv = makeKv({ 'telemetry:BTCUSDT:1000:trend_continuation': JSON.stringify(rec) });
+    const res = await call('?token=tok', baseEnv(kv));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.count).toBe(1);
+    expect(body.truncated).toBe(false);
+  });
+
+  it('с ?symbol= - since/until игнорира day-range пътя (префиксът вече е безопасен)', async () => {
+    const rec = { symbol: 'BTCUSDT', at: 1000, decision: 'confirmed', setupMode: 'mean_reversion' };
+    const kv = makeKv({ 'telemetry:BTCUSDT:1000:mean_reversion': JSON.stringify(rec) });
+    const res = await call('?token=tok&symbol=BTCUSDT&since=1&until=2000', baseEnv(kv));
+    const body = await res.json();
+    expect(body.count).toBe(1);
+  });
+
+  it('с since/until (без symbol) - чете през дневния индекс, truncated:false за малка извадка, честен брой отвъд старите 500/2000 капове', async () => {
+    const d1 = Date.UTC(2026, 11, 1, 10);
+    const d2 = Date.UTC(2026, 11, 1, 11);
+    const mrRec = { symbol: 'BTCUSDT', at: d1, decision: 'confirmed', direction: 'long', setupMode: 'mean_reversion' };
+    const tcRec = { symbol: 'ETHUSDT', at: d2, decision: 'veto', direction: 'short', setupMode: 'trend_continuation' };
+    const kv = makeKv({
+      [telemetryDayBucketKey(d1)]: JSON.stringify([`telemetry:BTCUSDT:${d1}:mean_reversion`, `telemetry:ETHUSDT:${d2}:trend_continuation`]),
+      [`telemetry:BTCUSDT:${d1}:mean_reversion`]: JSON.stringify(mrRec),
+      [`telemetry:ETHUSDT:${d2}:trend_continuation`]: JSON.stringify(tcRec),
+    });
+    const since = Date.UTC(2026, 11, 1);
+    const until = Date.UTC(2026, 11, 1, 23, 59);
+    const res = await call(`?token=tok&since=${since}&until=${until}`, baseEnv(kv));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.count).toBe(2);
+    expect(body.truncated).toBe(false);
+    expect(body.summary.bySetupMode.mean_reversion.confirmed).toBe(1);
+    expect(body.summary.bySetupMode.trend_continuation.veto).toBe(1);
+  });
+
+  it('decision/direction филтрите продължават да работят И на day-range пътя', async () => {
+    const d1 = Date.UTC(2026, 11, 1, 10);
+    const confirmedRec = { symbol: 'BTCUSDT', at: d1, decision: 'confirmed', direction: 'long', setupMode: 'mean_reversion' };
+    const vetoRec = { symbol: 'ETHUSDT', at: d1, decision: 'veto', direction: 'short', setupMode: 'mean_reversion' };
+    const kv = makeKv({
+      [telemetryDayBucketKey(d1)]: JSON.stringify([`telemetry:BTCUSDT:${d1}:mean_reversion`, `telemetry:ETHUSDT:${d1}:mean_reversion`]),
+      [`telemetry:BTCUSDT:${d1}:mean_reversion`]: JSON.stringify(confirmedRec),
+      [`telemetry:ETHUSDT:${d1}:mean_reversion`]: JSON.stringify(vetoRec),
+    });
+    const since = Date.UTC(2026, 11, 1);
+    const until = Date.UTC(2026, 11, 1, 23, 59);
+    const res = await call(`?token=tok&since=${since}&until=${until}&decision=confirmed`, baseEnv(kv));
+    const body = await res.json();
+    expect(body.count).toBe(1);
+    expect(body.records[0].symbol).toBe('BTCUSDT');
   });
 });
