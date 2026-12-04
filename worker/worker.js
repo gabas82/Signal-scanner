@@ -12544,6 +12544,41 @@ export default {
       }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
     }
 
+    // MATURE RUNNER SHADOW BACKFILL (2026-12-04, еднократна поддръжка) -
+    // matureRunnerShadow (виж коментара над buildMatureRunnerShadowSummary и
+    // updated.everHadEntry = true по-горе) се пише само при ПЪРВОТО
+    // достигане на ENTRY напред във времето - членове, вече mature ОТПРЕДИ
+    // деплоя (4/8 активни слота в живата проверка, виж директивата т.3-5),
+    // никога повторно не минават през matureEntry блока (ss.entry вече
+    // съществува), затова polето им остава празно завинаги без този
+    // еднократен backfill. mrpool е ЕДИН KV ключ (нулева пагинация, виж
+    // /mr-pool по-горе) - читаме episode-а само за членове с everHadEntry,
+    // ползваме РЕАЛНИЯ ss.entry.at (не now) - честно отразява кога
+    // ДЕЙСТВИТЕЛНО е узрял, не момента на backfill-а.
+    if (path === "/mr-pool-mature-shadow-backfill" && request.method === "POST") {
+      const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      if (!expectedToken || suppliedToken !== expectedToken) return json({ error: "Unauthorized" }, 401);
+      if (!env.ALERT_STATE) return json({ error: "ALERT_STATE not configured" }, 500);
+      const now = Date.now();
+      const pool = await loadMrPool(env);
+      let updated = 0;
+      const newPool = [];
+      for (const m of pool) {
+        if (m.everHadEntry && !m.matureRunnerShadow) {
+          const episode = await loadMrEpisode(env, m.id);
+          const wouldHaveReleasedAt = episode?.ss?.entry?.at ?? now;
+          newPool.push({ ...m, matureRunnerShadow: { wouldHaveReleasedAt } });
+          updated++;
+        } else {
+          newPool.push(m);
+        }
+      }
+      if (updated > 0) await saveMrPool(env, newPool);
+      return json({ processed: pool.length, updated });
+    }
+
     // MR REWATCH/RE-ARM - read-only, огледален на /mr-pool по-горе.
     if (path === "/mr-rewatch" && request.method === "GET") {
       const corsHeaders = { "Access-Control-Allow-Origin": "*" };
