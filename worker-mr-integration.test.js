@@ -145,6 +145,22 @@ describe('(B) findMrAlreadyActive - дедуп спрямо CORE/DISCOVERY (сп
     const kv = makeKv({ discoverypool: JSON.stringify([{ symbol: 'OTHERUSDT' }]) });
     expect(await findMrAlreadyActive({ ALERT_STATE: kv }, 'THEUSDT')).toBe(null);
   });
+  it('MR POOL DEDUP GAP ФИКС (2026-12-04, реален случай - LYNUSDT зае 2 активни слота, HYPERUSDT натрупа 3 излишни queued дубликата) - символ вече в mrpool, ОЩЕ без ENTRY -> "mrpool"', async () => {
+    const kv = makeKv({ mrpool: JSON.stringify([{ id: 'x', symbol: 'LYNUSDT', everHadEntry: false }]) });
+    expect(await findMrAlreadyActive({ ALERT_STATE: kv }, 'LYNUSDT')).toBe('mrpool');
+  });
+  it('символ в mrpool, но КАТО queued (active:false) - все пак "mrpool" (дедупът не зависи от active флага, само от everHadEntry)', async () => {
+    const kv = makeKv({ mrpool: JSON.stringify([{ id: 'x', symbol: 'HYPERUSDT', active: false, everHadEntry: false }]) });
+    expect(await findMrAlreadyActive({ ALERT_STATE: kv }, 'HYPERUSDT')).toBe('mrpool');
+  });
+  it('символ в mrpool, но ВЕЧЕ everHadEntry:true (узрял) -> null - умишлено НЕ се блокира (отделен, нерешен архитектурен въпрос, т.3-5 от директивата)', async () => {
+    const kv = makeKv({ mrpool: JSON.stringify([{ id: 'x', symbol: 'HYPERUSDT', everHadEntry: true }]) });
+    expect(await findMrAlreadyActive({ ALERT_STATE: kv }, 'HYPERUSDT')).toBe(null);
+  });
+  it('CORE/DISCOVERY проверките продължават да имат приоритет пред mrpool проверката', async () => {
+    const kv = makeKv({ mrpool: JSON.stringify([{ id: 'x', symbol: 'THEUSDT', everHadEntry: false }]), discoverypool: JSON.stringify([{ symbol: 'THEUSDT' }]) });
+    expect(await findMrAlreadyActive({ ALERT_STATE: kv }, 'THEUSDT')).toBe('discovery');
+  });
 });
 
 describe('(C) computeMrRank - приоритет доминира, score+свежест като tie-break', () => {
@@ -347,6 +363,20 @@ describe('(D) processMrCandidateEvent - дедуп/no_binance_contract/already_i
     const episode = JSON.parse(kv.m.get('mrepisode:evt-1'));
     expect(episode.already_in).toBe('core');
     expect(episode.status).toBe('skipped_already_active');
+  });
+  it('MR POOL DEDUP GAP ФИКС (2026-12-04) - символ вече в mrpool, ОЩЕ без ENTRY -> "already_in_mrpool", НЕ създава втори дублиращ pool member', async () => {
+    const kv = makeKv({ mrpool: JSON.stringify([{ id: 'other-evt', symbol: 'THEUSDT', everHadEntry: false }]) });
+    const result = await processMrCandidateEvent({ ALERT_STATE: kv }, sampleEvent(), 1795900000000);
+    expect(result.status).toBe('already_in_mrpool');
+    expect(result.candidate).toBeUndefined();
+    const episode = JSON.parse(kv.m.get('mrepisode:evt-1'));
+    expect(episode.already_in).toBe('mrpool');
+    expect(episode.status).toBe('skipped_already_active');
+  });
+  it('символ вече в mrpool, но ВЕЧЕ everHadEntry:true (узрял) -> "accepted" - умишлено НЕ се блокира (т.3-5 от директивата, отделен архитектурен въпрос)', async () => {
+    const kv = makeKv({ mrpool: JSON.stringify([{ id: 'other-evt', symbol: 'THEUSDT', everHadEntry: true }]) });
+    const result = await processMrCandidateEvent({ ALERT_STATE: kv }, sampleEvent(), 1795900000000);
+    expect(result.status).toBe('accepted');
   });
 });
 

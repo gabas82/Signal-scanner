@@ -10198,6 +10198,27 @@ async function findMrAlreadyActive(env, symbol) {
       const pool = rawPool ? JSON.parse(rawPool) : [];
       if (pool.some(m => m.symbol === symbol)) return 'discovery';
     } catch (e) { /* не блокира mr-candidate обработката заради счупен discoverypool запис */ }
+    // MR POOL DEDUP GAP (2026-12-04, собственикът донесе реален случай -
+    // LYNUSDT зае ДВА отделни активни слота едновременно, HYPERUSDT натрупа 3
+    // излишни queued дубликата) - findMrAlreadyActive никога не проверяваше
+    // собствения ни mrpool, само core(WATCHLIST)/discovery. runMrRewatchAnalysis
+    // вече имаше ОТДЕЛНА локална поправка за REWATCH пътя (mrPoolSymbols там),
+    // но processMrCandidateEvent (ОСНОВНИЯТ вход за нови MR кандидати) никога
+    // не я получи - нов event за символ, вече анализиран от предишен mrpool
+    // член, минаваше напълно необезпокоявано.
+    // Проверяваме САМО ПРЕДИ-ENTRY членове (!everHadEntry) - втори независим
+    // опит за символ, чийто ПРЕДИШЕН mrpool член ВЕЧЕ е узрял (mature/
+    // everHadEntry) е отделен, все още нерешен архитектурен въпрос (виж
+    // декемврийската директива т.3-5, "Analytical Runner" - дали узрели
+    // епизоди трябва да продължават да заемат "already active" статус за
+    // символа си) - умишлено НЕ се блокира тук, само недвусмисленото
+    // разхищение (паралелен дублиращ анализ на символ, чийто ПРЕДИШЕН опит
+    // ВЕЧЕ активно тече, преди дори да стигне ENTRY) се предотвратява.
+    try {
+      const rawMrPool = await env.ALERT_STATE.get('mrpool');
+      const mrPool = rawMrPool ? JSON.parse(rawMrPool) : [];
+      if (mrPool.some(m => m.symbol === symbol && !m.everHadEntry)) return 'mrpool';
+    } catch (e) { /* не блокира mr-candidate обработката заради счупен mrpool запис */ }
   }
   return null;
 }
