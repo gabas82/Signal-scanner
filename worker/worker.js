@@ -13148,23 +13148,43 @@ export default {
       const limit = Math.min(parseInt(url.searchParams.get("limit") || "100", 10) || 100, 500);
       const MAX_KEYS_SCANNED = 2000; // безопасен таван - предпазва от прекалено скъпа заявка
 
-      const prefix = symbolFilter ? `telemetry:${symbolFilter}:` : "telemetry:";
-      // PR #141 review fix (TRUNCATION DETECTION) - виж listKvKeysWithTruncation
-      // по-горе за защо `keys.length > MAX_KEYS_SCANNED` самостоятелно не е
-      // достатъчно.
-      const { keys: allKeys, truncated } = await listKvKeysWithTruncation(env.ALERT_STATE, prefix, MAX_KEYS_SCANNED);
-
+      // DAY-RANGE FIX (2026-12-04, собственик одобри - същия truncation бъг
+      // клас като /tc-lifecycle, PR #216: лексикографски по символ скан, не
+      // хронологичен) - с ?since=&until= и БЕЗ ?symbol= минаваме през
+      // telemetrydayidx:{ден} индекса (loadTelemetryRecordsByDayRange, вече
+      // построен за /tc-lifecycle) вместо плоския truncated scan. Със
+      // ?symbol= старото поведение остава непипнато - префиксът вече
+      // ограничава до конкретния символ, безопасно по дизайн.
+      const useDayRange = since != null && until != null && !symbolFilter;
       const records = [];
-      for (const k of allKeys) {
-        const raw = await env.ALERT_STATE.get(k.name);
-        if (!raw) continue;
-        let rec;
-        try { rec = JSON.parse(raw); } catch (e) { continue; }
-        if (decisionFilter && rec.decision !== decisionFilter) continue;
-        if (directionFilter && rec.direction !== directionFilter) continue;
-        if (since != null && rec.at < since) continue;
-        if (until != null && rec.at > until) continue;
-        records.push(rec);
+      let truncated;
+      if (useDayRange) {
+        const { records: dayRecords, truncated: dayTruncated } = await loadTelemetryRecordsByDayRange(env, since, until);
+        truncated = dayTruncated;
+        for (const rec of dayRecords) {
+          if (decisionFilter && rec.decision !== decisionFilter) continue;
+          if (directionFilter && rec.direction !== directionFilter) continue;
+          records.push(rec);
+        }
+      } else {
+        const prefix = symbolFilter ? `telemetry:${symbolFilter}:` : "telemetry:";
+        // PR #141 review fix (TRUNCATION DETECTION) - виж listKvKeysWithTruncation
+        // по-горе за защо `keys.length > MAX_KEYS_SCANNED` самостоятелно не е
+        // достатъчно.
+        const scanResult = await listKvKeysWithTruncation(env.ALERT_STATE, prefix, MAX_KEYS_SCANNED);
+        truncated = scanResult.truncated;
+        // CONCURRENCY FIX (2026-12-04) - виж fetchKeysBatched по-горе.
+        const raws = await fetchKeysBatched(env, scanResult.keys.map(k => k.name));
+        for (const raw of raws) {
+          if (!raw) continue;
+          let rec;
+          try { rec = JSON.parse(raw); } catch (e) { continue; }
+          if (decisionFilter && rec.decision !== decisionFilter) continue;
+          if (directionFilter && rec.direction !== directionFilter) continue;
+          if (since != null && rec.at < since) continue;
+          if (until != null && rec.at > until) continue;
+          records.push(rec);
+        }
       }
       records.sort((a, b) => b.at - a.at); // най-новите първи
 
