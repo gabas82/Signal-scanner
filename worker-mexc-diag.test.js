@@ -111,3 +111,58 @@ describe('/mexc-diag endpoint - read-only, token-защитен (огледал�
     expect(res.status).toBe(200);
   });
 });
+
+// MEXC SYMBOL CHECK (2026-12-06, 1000SATS SHORT казус - "всички основни нива
+// изписани като 0.000007, контрактът не беше открит в MEXC") - /mexc-diag
+// по-горе е hardcoded на BTCUSDT, нямаше начин да проверим ПРОИЗВОЛЕН символ
+// живо (futures контракт съществува ли, с каква реална цена/формат).
+describe('/mexc-symbol-check endpoint - произволен символ, futures+spot+fetchMexcLivePrice наведнъж', () => {
+  const call = (path, env) => worker.fetch(new Request(`https://w.mock${path}`), env, { waitUntil() {} });
+
+  it('без/грешен token -> 401', async () => {
+    expect((await call('/mexc-symbol-check?symbol=BTCUSDT', { TELEMETRY_TOKEN: 'tok' })).status).toBe(401);
+    expect((await call('/mexc-symbol-check?symbol=BTCUSDT&token=bad', { TELEMETRY_TOKEN: 'tok' })).status).toBe(401);
+  });
+
+  it('без symbol параметър -> 400', async () => {
+    const res = await call('/mexc-symbol-check?token=tok', { TELEMETRY_TOKEN: 'tok' });
+    expect(res.status).toBe(400);
+  });
+
+  it('futures намерен -> ok:true, lastCandle, mexcFuturesSymbol конвертиран', async () => {
+    globalThis.fetch = async (u) => {
+      if (String(u).includes('/contract/kline/')) {
+        return new Response(JSON.stringify({ success: true, code: 0, data: { time: [1700000000], realOpen: [1], realHigh: [1], realLow: [1], realClose: [1.0000071], vol: [1] } }), { status: 200 });
+      }
+      return new Response(JSON.stringify([[1700000000000, '1', '1', '1', '1.0000072', '1']]), { status: 200 });
+    };
+    const res = await call('/mexc-symbol-check?token=tok&symbol=1000SATSUSDT', { TELEMETRY_TOKEN: 'tok' });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.symbol).toBe('1000SATSUSDT');
+    expect(body.mexcFuturesSymbol).toBe('1000SATS_USDT');
+    expect(body.futures.ok).toBe(true);
+    expect(body.futures.candleCount).toBe(1);
+    expect(body.fetchMexcLivePriceResult.venue).toBe('mexc_futures');
+  });
+
+  it('futures контракт не намерен (HTTP грешка) -> ok:false, error, пада към spot резултат отделно', async () => {
+    globalThis.fetch = async (u) => {
+      if (String(u).includes('/contract/kline/')) return new Response('not found', { status: 404 });
+      return new Response(JSON.stringify([[1700000000000, '1', '1', '1', '0.5', '1']]), { status: 200 });
+    };
+    const res = await call('/mexc-symbol-check?token=tok&symbol=UNKNOWNUSDT', { TELEMETRY_TOKEN: 'tok' });
+    const body = await res.json();
+    expect(body.futures.ok).toBe(false);
+    expect(body.futures.error).toBeTruthy();
+    expect(body.spot.ok).toBe(true);
+    expect(body.fetchMexcLivePriceResult.venue).toBe('mexc_spot'); // fetchMexcLivePrice пада към spot самостоятелно
+  });
+
+  it('endpoint-ът НЕ пише в KV', async () => {
+    globalThis.fetch = async () => new Response(JSON.stringify([]), { status: 200 });
+    const kv = { put: async () => { throw new Error('must not write to KV'); } };
+    const res = await call('/mexc-symbol-check?token=tok&symbol=BTCUSDT', { TELEMETRY_TOKEN: 'tok', ALERT_STATE: kv });
+    expect(res.status).toBe(200);
+  });
+});
