@@ -10026,6 +10026,7 @@ export {
   MR_CHECK_INTERVAL_EARLY_MIN, MR_CHECK_INTERVAL_LATE_MIN, MR_EARLY_PHASE_MS,
   MR_NO_CHASE_ATR_MULT, MR_WEAK_STREAK_LIMIT, MR_WEAK_SCORE_THRESHOLD,
   MR_LOCKED_WEAK_STREAK_SHADOW_LIMITS, applyLockedWeakStreakShadow, buildLockedWeakStreakShadowSummary,
+  buildMatureRunnerShadowSummary,
   verifyMrSignature, isValidMrEvent, mrBinanceUsdmSymbol, findMrAlreadyActive,
   computeMrRank, computeMrCheckIntervalMin, shouldMrMemberExit, computeMrPoolUpdate,
   loadMrPool, saveMrPool, buildMrEpisodeFromEvent, saveMrEpisode, loadMrEpisode,
@@ -10147,6 +10148,27 @@ function buildLockedWeakStreakShadowSummary(pool) {
     summary[`pastLimit${limit}`] = pool.filter(m => m.locked && m.lockedWeakStreakShadow && m.lockedWeakStreakShadow[`wouldExitAt${limit}`] != null).length;
   }
   return summary;
+}
+
+// ANALYTICAL RUNNER SHADOW SUMMARY (2026-12-04) - виж коментара над
+// updated.matureRunnerShadow в processMrPoolMember по-горе. Чисто
+// observability агрегат за /mr-pool - "колко бихме спестили, ако Runner-ът
+// съществуваше", computed при четене (не персистиран отделно).
+function buildMatureRunnerShadowSummary(pool, now) {
+  const activeMature = pool.filter(m => m.active && m.matureRunnerShadow);
+  const queued = pool.filter(m => !m.active);
+  const oldestMatureAgeMs = activeMature.length
+    ? Math.max(...activeMature.map(m => now - m.matureRunnerShadow.wouldHaveReleasedAt))
+    : 0;
+  const oldestQueuedWaitMs = queued.length
+    ? Math.max(...queued.map(m => now - m.enteredAt))
+    : 0;
+  return {
+    currentlyHeldByMature: activeMature.length,
+    oldestMatureAgeHours: Math.round((oldestMatureAgeMs / 3600000) * 10) / 10,
+    queuedCount: queued.length,
+    oldestQueuedWaitHours: Math.round((oldestQueuedWaitMs / 3600000) * 10) / 10,
+  };
 }
 
 // HMAC-SHA256 подпис проверка (X-MR-Timestamp + "." + сурово тяло) - виж
@@ -11824,6 +11846,8 @@ async function processMrPoolMember(env, member, now) {
     : null;
   if (matureEntry && episode && !episode.ss.entry) {
     updated.everHadEntry = true;
+    // ANALYTICAL RUNNER SHADOW (2026-12-04, т.3-5) - виж buildMatureRunnerShadowSummary по-горе. Чисто observability.
+    updated.matureRunnerShadow = { wouldHaveReleasedAt: now };
     // AKE находка (30.11) - entry.price = същата цена като experimental.entryPriceBinance (triggerClose), не отделен result.price snapshot.
     episode.ss.entry = { at: now, price: matureEntry.triggerClose ?? result.price, direction: matureEntry.direction ?? null, mode: matureEntry.mode };
     episode.status = 'mature';
@@ -11923,12 +11947,31 @@ async function runMrPoolAnalysis(env, now = Date.now()) {
     await saveMrPool(env, newPool);
     for (const m of exited) {
       const episode = await loadMrEpisode(env, m.id);
-      if (episode && episode.status !== 'exited') {
+      if (!episode) continue;
+      // STATUS МОНОТОННОСТ (2026-12-04, находка на MR RADAR одитиращия fork
+      // - FIGHT епизод с реален ENTRY/experimental бе презаписан на
+      // status='exited', exitReason='weak_streak' СЛЕД като вече бе mature,
+      // защото pool членът продължил да живее и по-късно weak_streak-нал,
+      // изкривявайки exitReason статистиките - същия принцип "status НЕ
+      // бива да се връща назад от mature" вече е приложен за setup/armed
+      // по-горе (виж коментара "МОНОТОННОСТ НА СТАТУСА"), но никога не бе
+      // приложен тук). ss.entry/status='mature'/experimental остават
+      // непипнати - само отделно поле (НЕ exitReason) бележи кога
+      // pool-следенето е приключило, без да губи факта, че е узрял.
+      if (episode.status === 'mature') {
+        if (episode.poolExitedAt == null) {
+          episode.poolExitedAt = now;
+          episode.poolExitReason = m.exitReason;
+          await saveMrEpisode(env, episode);
+        }
+        continue;
+      }
+      if (episode.status !== 'exited') {
         episode.status = 'exited'; episode.exitReason = m.exitReason; episode.exitedAt = now;
         // REWATCH/RE-ARM (виж секцията по-горе) - само no_chase изходи БЕЗ
         // нито един SETUP (shouldEnterRewatch), само от ТОЗИ изход от
         // основния пул - структурно гарантира "най-много веднъж".
-        if (episode && shouldEnterRewatch(m)) {
+        if (shouldEnterRewatch(m)) {
           const rewatchId = `${m.id}_rewatch`;
           episode.rewatchChildId = rewatchId;
           await saveMrEpisode(env, buildRewatchEpisode(episode, rewatchId, now));
@@ -12495,6 +12538,9 @@ export default {
         // applyLockedWeakStreakShadow по-горе - чисто observability, НЕ
         // влияе на active/queued разпределението по-горе.
         lockedWeakStreakShadow: buildLockedWeakStreakShadowSummary(pool),
+        // ANALYTICAL RUNNER SHADOW (2026-12-04, т.3-5) - виж коментара над
+        // buildMatureRunnerShadowSummary по-горе - чисто observability.
+        matureRunnerShadow: buildMatureRunnerShadowSummary(pool, Date.now()),
       }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
     }
 

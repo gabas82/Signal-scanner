@@ -21,6 +21,7 @@ import {
   MR_POOL_CAPACITY, MR_POOL_MAX_AGE_MS, MR_EARLY_PHASE_MS, MR_NO_CHASE_ATR_MULT,
   MR_WEAK_STREAK_LIMIT, MR_CHECK_INTERVAL_EARLY_MIN, MR_CHECK_INTERVAL_LATE_MIN,
   MR_LOCKED_WEAK_STREAK_SHADOW_LIMITS, applyLockedWeakStreakShadow, buildLockedWeakStreakShadowSummary,
+  buildMatureRunnerShadowSummary,
   extractMrSetupArmed, buildMrExperimentalSignal, sendTelegram,
   isSignificantMrCandidateForLiqWatch, registerLiqWatchSymbol,
   MR_EPISODE_SYMBOL_INDEX_MAX, mrEpisodeSymbolIndexKey, appendMrEpisodeSymbolIndex, loadMrEpisodesBySymbol,
@@ -333,6 +334,35 @@ describe('(C2) LOCKED WEAK_STREAK SHADOW (2026-12-04, т.1 от директив
   });
 });
 
+describe('(C3) ANALYTICAL RUNNER SHADOW (2026-12-04, т.3-5 от директивата - измерване ПРЕДИ решение дали matured/ENTRY епизоди трябва да освобождават слот) - чисто observability', () => {
+  it('processMrPoolMember - при ПЪРВО достигане на ENTRY записва matureRunnerShadow.wouldHaveReleasedAt = now (структурна проверка на wiring-а - виж коментара над updated.everHadEntry = true)', () => {
+    const fnIdx = workerSrc.indexOf('async function processMrPoolMember(');
+    expect(fnIdx).toBeGreaterThan(-1);
+    const everHadEntryIdx = workerSrc.indexOf('updated.everHadEntry = true;', fnIdx);
+    expect(everHadEntryIdx).toBeGreaterThan(-1);
+    const afterBlock = workerSrc.slice(everHadEntryIdx, everHadEntryIdx + 600);
+    expect(afterBlock).toContain('updated.matureRunnerShadow = { wouldHaveReleasedAt: now };');
+  });
+  it('buildMatureRunnerShadowSummary - брои активни mature членове + най-стария сред тях, отделно queued бройка + най-дългото чакане', () => {
+    const now = 1796400000000;
+    const pool = [
+      { active: true, matureRunnerShadow: { wouldHaveReleasedAt: now - 2 * 3600000 } }, // 2ч
+      { active: true, matureRunnerShadow: { wouldHaveReleasedAt: now - 20 * 3600000 } }, // 20ч - най-стар
+      { active: true }, // active, pre-entry - не се брои
+      { active: false, enteredAt: now - 5 * 3600000 },
+      { active: false, enteredAt: now - 30 * 3600000 }, // най-дълго чакащ queued
+    ];
+    expect(buildMatureRunnerShadowSummary(pool, now)).toEqual({
+      currentlyHeldByMature: 2, oldestMatureAgeHours: 20, queuedCount: 2, oldestQueuedWaitHours: 30,
+    });
+  });
+  it('buildMatureRunnerShadowSummary - празен пул -> нулеви стойности, без грешка', () => {
+    expect(buildMatureRunnerShadowSummary([], 1796400000000)).toEqual({
+      currentlyHeldByMature: 0, oldestMatureAgeHours: 0, queuedCount: 0, oldestQueuedWaitHours: 0,
+    });
+  });
+});
+
 describe('(D) processMrCandidateEvent - дедуп/no_binance_contract/already_in/accepted', () => {
   it('нов, валиден, никъде активен event -> "accepted" + пълен candidate обект + mrevent/mrepisode записани', async () => {
     const kv = makeKv();
@@ -503,6 +533,54 @@ describe('(D2) SYMBOL INDEX (2026-12-03 - реална находка: /mr-episo
       const indexed = await loadMrEpisodesBySymbol({ ALERT_STATE: kv }, 'CKBUSDT');
       expect(indexed.some(e => e.id === ep.rewatchChildId)).toBe(true);
     }
+  });
+
+  it('runMrPoolAnalysis - СТАТУС МОНОТОННОСТ (2026-12-04, находка на MR RADAR одитиращия fork - FIGHT епизод с реален ENTRY бе презаписан на status=exited/exitReason=weak_streak СЛЕД ENTRY) - вече mature член, който по-късно weak_streak-не, НЕ презаписва status/exitReason/experimental - само отделно poolExitedAt/poolExitReason', async () => {
+    const member = {
+      id: 'mature-1', symbol: 'FIGHTUSDT', active: true, nextCheckAt: 999,
+      enteredAt: 1000, everHadSetup: true, everHadEntry: true,
+      firstAnalysisPrice: 100, firstAnalysisAtr1h: 1, lastPrice: 100,
+      weakStreak: MR_WEAK_STREAK_LIMIT - 1, setupInvalidatedCount: 0, priority: 2, kind: 'anomaly',
+    };
+    const kv = makeKv({
+      mrpool: JSON.stringify([member]),
+      'mrepisode:mature-1': JSON.stringify({
+        id: 'mature-1', symbol: 'FIGHTUSDT', coin: null, base: null, kind: 'anomaly', level: 'anomaly', priority: 2, signs: [],
+        mr: { first_sign: null, detected: 1, sent: 2, price: 100, score: 3 },
+        ss: {
+          received: 1, first_analysis: 1,
+          setup: { at: 1, price: 100, direction: 'short', mode: 'trend_continuation' },
+          armed: { at: 1, price: 100, direction: 'short', mode: 'trend_continuation' },
+          entry: { at: 1, price: 100, direction: 'short', mode: 'trend_continuation' },
+          signal_sent: 1, vetoCount: 0, lastVeto: null,
+        },
+        already_in: null, status: 'mature', exitReason: null, exitedAt: null,
+        experimental: { marker: 'already-computed-R:R-0.13' },
+      }),
+    });
+    Date.now = () => 2000000;
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('/klines')) return new Response(JSON.stringify(Array.from({ length: 60 }, (_, i) => [i, '100', '100', '100', '100', '1', i, '1', 1, '1', '1', '0'])), { status: 200 });
+      return new Response('{}', { status: 503 });
+    };
+    await runMrPoolAnalysis({ ALERT_STATE: kv, RELAY_URL: 'https://relay.mock', RELAY_TOKEN: 'secret' }, 2000000);
+    const ep = JSON.parse(kv.m.get('mrepisode:mature-1'));
+    expect(ep.status).toBe('mature'); // НЕ се връща назад на 'exited'
+    expect(ep.exitReason).toBeNull(); // каноничният exitReason остава непипнат
+    expect(ep.exitedAt).toBeNull();
+    expect(ep.experimental).toEqual({ marker: 'already-computed-R:R-0.13' }); // непипнато
+    expect(ep.poolExitedAt).toBe(2000000); // нов, отделен observability маркер
+    expect(ep.poolExitReason).toBe('weak_streak');
+    // членът действително е напуснал mrpool (computeMrPoolUpdate поведението си остава непипнато)
+    const pool = JSON.parse(kv.m.get('mrpool'));
+    expect(pool.find(m => m.id === 'mature-1')).toBeUndefined();
+  });
+
+  it('runMrPoolAnalysis - структурна проверка: poolExitedAt guard-ът пази от презаписване при повторни тикове (идемпотентност)', () => {
+    const idx = workerSrc.indexOf("if (episode.status === 'mature')");
+    expect(idx).toBeGreaterThan(-1);
+    const block = workerSrc.slice(idx, idx + 300);
+    expect(block).toContain('if (episode.poolExitedAt == null) {');
   });
 });
 
@@ -807,6 +885,19 @@ describe('(E) GET /mr-pool - auth + active/queued разбивка (Ф4 нужд
     const body = await res.json();
     expect(body.lockedWeakStreakShadow).toEqual({ pastLimit10: 1, pastLimit15: 1, pastLimit20: 0 });
     expect(body.activeCount).toBe(2); // непипнато от shadow полето
+  });
+  it('matureRunnerShadow summary (2026-12-04, т.3-5) - връща агрегат за активни mature членове + queued чакащи, без да влияе на active/queued', async () => {
+    const now = 1796400000000;
+    Date.now = () => now;
+    const pool = [
+      { id: 'a', symbol: 'AUSDT', active: true, matureRunnerShadow: { wouldHaveReleasedAt: now - 10 * 3600000 } },
+      { id: 'b', symbol: 'BUSDT', active: false, enteredAt: now - 3 * 3600000 },
+    ];
+    const kv = makeKv({ mrpool: JSON.stringify(pool) });
+    const res = await worker.fetch(new Request('https://w.mock/mr-pool?token=secret'), { ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, { waitUntil() {} });
+    const body = await res.json();
+    expect(body.matureRunnerShadow).toEqual({ currentlyHeldByMature: 1, oldestMatureAgeHours: 10, queuedCount: 1, oldestQueuedWaitHours: 3 });
+    expect(body.activeCount).toBe(1);
   });
   it('връща Access-Control-Allow-Origin:* (собственикът хвана "Failed to fetch" от signal-scanner.html, различен origin от worker-а - 29.11)', async () => {
     const kv = makeKv();
