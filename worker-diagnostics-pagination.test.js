@@ -89,13 +89,14 @@ describe('Структурна проверка - и 4-те endpoint-а вече
     // /mr-episode-index-backfill, (3) /tag-outcome-type-index-backfill, (4)
     // /rotation-event-index-backfill, (5) /cluster-event-index-backfill
     // (всички 2026-12-03), (6) /telemetry-day-index-backfill, (7)
-    // /mr-episode-day-index-backfill, (8) /mr-episode-armed-setup-fix-backfill
-    // (всички 2026-12-04) - седемте backfill-а са еднократни, умишлено ЕДНА
-    // страница на HTTP извикване с cursor, подаден от повикващия - хелперът
-    // прави 1 invocation = пълен while-цикъл, което тук не пасва (backfill-ът
-    // трябва да е резюмируем между извиквания).
+    // /mr-episode-day-index-backfill, (8) /mr-episode-armed-setup-fix-backfill,
+    // (9) /mr-episode-status-regression-fix-backfill (всички 2026-12-04) -
+    // осемте backfill-а са еднократни, умишлено ЕДНА страница на HTTP
+    // извикване с cursor, подаден от повикващия - хелперът прави 1
+    // invocation = пълен while-цикъл, което тук не пасва (backfill-ът трябва
+    // да е резюмируем между извиквания).
     const bareListMatches = [...workerSrc.matchAll(/\.list\(\{\s*prefix:(?!\s*,\s*cursor)/g)];
-    expect(bareListMatches.length).toBe(8);
+    expect(bareListMatches.length).toBe(9);
   });
   it('MAX_KEYS_SCANNED за всичките 4 е безопасно под Cloudflare subrequest лимита (500, не 10000/5000/2000 както при първия, счупен опит)', () => {
     const matches = [...workerSrc.matchAll(/const MAX_KEYS_SCANNED = (\d+);/g)].map(m => Number(m[1]));

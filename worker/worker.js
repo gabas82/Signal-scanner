@@ -12551,6 +12551,56 @@ export default {
       return json({ dryRun, processed, armedCorrected, setupCorrected, affectedIds: affected, done, nextCursor: done ? null : listResult.cursor });
     }
 
+    // STATUS РЕГРЕСИЯ СЛЕД ENTRY - ЕДНОКРАТНА ПОПРАВКА НА ИСТОРИЧЕСКИ ЗАПИСИ
+    // (2026-12-04, находка на ретроспективния fork - PR #225 поправи
+    // runMrPoolAnalysis да НЕ презаписва status='exited'/exitReason=
+    // 'weak_streak' върху вече matured епизод (FIGHT/VANA случая), НО
+    // фиксът не е ретроактивен - записи ОТПРЕДИ деплоя му (v305) останаха
+    // с грешен status, изкривявайки exitReason статистиките (потвърдено:
+    // 9/54 "weak_streak" изхода в 72ч прозореца реално имат ss.entry).
+    // НЕ фабрикуваме нищо - ss.entry вече СЪЩЕСТВУВА в записа (реален факт),
+    // само възстановяваме status='mature' от него, по СЪЩИЯ модел като
+    // forward-фикса: старият exitReason/exitedAt се премества в
+    // poolExitedAt/poolExitReason (ако още няма), канонечните полета се
+    // изчистват. ЕДНА страница на извикване, ?dryRun=true по подразбиране
+    // (виж /mr-pool-dedup-cleanup прецедента) - изисква ?dryRun=false за
+    // реално прилагане.
+    if (path === "/mr-episode-status-regression-fix-backfill" && request.method === "POST") {
+      const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      if (!expectedToken || suppliedToken !== expectedToken) return json({ error: "Unauthorized" }, 401);
+      if (!env.ALERT_STATE) return json({ error: "ALERT_STATE not configured" }, 500);
+      const cursor = url.searchParams.get("cursor") || undefined;
+      const pageSize = Math.min(parseInt(url.searchParams.get("pageSize") || "1000", 10) || 1000, 1000);
+      const dryRun = url.searchParams.get("dryRun") !== "false";
+      const listResult = await env.ALERT_STATE.list({ prefix: "mrepisode:", cursor, limit: pageSize });
+      let processed = 0, corrected = 0;
+      const affected = [];
+      for (const k of listResult.keys) {
+        processed++;
+        const raw = await env.ALERT_STATE.get(k.name);
+        if (!raw) continue;
+        let rec;
+        try { rec = JSON.parse(raw); } catch (e) { continue; }
+        if (!rec.ss || !rec.ss.entry || rec.status === 'mature') continue;
+        affected.push(rec.id);
+        if (!dryRun) {
+          if (rec.poolExitedAt == null) {
+            rec.poolExitedAt = rec.exitedAt ?? null;
+            rec.poolExitReason = rec.exitReason ?? null;
+          }
+          rec.status = 'mature';
+          rec.exitReason = null;
+          rec.exitedAt = null;
+          await env.ALERT_STATE.put(k.name, JSON.stringify(rec));
+        }
+        corrected++;
+      }
+      const done = !!listResult.list_complete;
+      return json({ dryRun, processed, corrected, affectedIds: affected, done, nextCursor: done ? null : listResult.cursor });
+    }
+
     // MR INTEGRATION - GET /mr-episodes?token=TELEMETRY_TOKEN, огледално на
     // /discovery-episodes по-горе - само за четене, MR страната го ползва за
     // собственото си изследване (спецификация т.2.9).
