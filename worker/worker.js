@@ -10140,7 +10140,16 @@ let apisportsLiveAllInflightPromise = null;
 // параметъра на loadSymbolState/saveSymbolState/scanSymbolSignals по-горе),
 // за да НЕ размества cooldown/SETUP/ARMED състоянието, което DISCOVERY по-късно
 // би видяло за същия символ (контролна статистика "би ли я открил SS сам").
-const MR_POOL_CAPACITY = 8; // начален капацитет (виж спецификацията) - "без твърд таван": над това candidates чакат в опашка (active:false), не се изхвърлят
+// КАПАЦИТЕТ 8->15 (2026-12-06, собственикът - "53 от 68 никога неанализирани
+// кандидата") - преди увеличението проверих реални Cloudflare Analytics
+// данни за последните 2.5ч/28 тика: subrequests стабилно 255/тик (25.5% от
+// ~1000 лимита на Workers), cpuTimeP50 под 1с (далеч под paid-plan бюджета),
+// 0 грешки. Дори консервативна оценка за +7 активни слота (~12 заявки/
+// scanSymbolSignals всеки - viж fetchAllKlinesForSymbol+вътрешния Promise.all)
+// добавя ~84 subrequests - остава под 50% натоварване. wallTime варира силно
+// (70-532с) заради upstream латентност (Binance/MEXC/relay), НЕ заради брой
+// заявки - реален, но независим от тая промяна фактор, следи се паралелно.
+const MR_POOL_CAPACITY = 15; // "без твърд таван": над това candidates чакат в опашка (active:false), не се изхвърлят
 const MR_POOL_MAX_AGE_MS = 48 * 3600000; // абсолютен таван - важи дори за locked (активен SETUP/ARMED) членове, виж спецификацията т.2.6
 const MR_REPLAY_WINDOW_SEC = 600; // 10 мин - защита от повторно пращане на подписано тяло
 const MR_CHECK_INTERVAL_EARLY_MIN = 5; // първите 2ч
