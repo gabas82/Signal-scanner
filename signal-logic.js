@@ -768,10 +768,17 @@ function formatNum(n) {
 }
 
 // Единна функция за форматиране на цена (премахнато дублирането с предишната formatP).
+// АДАПТИВНА ТОЧНОСТ ЗА МНОГО МАЛКИ ЦЕНИ (2026-12-06, 1000SATS казус - виж
+// огледалния коментар над formatPrice в worker/worker.js) - съществуващото
+// поведение за p>=0.0001 остава непроменено, само добавени 2 нови прага
+// под него, за да не закръглят различни нива до еднаква показана стойност.
 function formatPrice(p) {
   if (!p) return '--';
   if (p>=10000) return p.toLocaleString('en',{maximumFractionDigits:0}); if (p>=1000) return p.toLocaleString('en',{maximumFractionDigits:1});
-  if (p>=1) return p.toFixed(4); return p.toFixed(6);
+  if (p>=1) return p.toFixed(4);
+  if (p>=0.0001) return p.toFixed(6);
+  if (p>=0.000001) return p.toFixed(8);
+  return p.toFixed(10);
 }
 
 function formatOIDelta(delta) {

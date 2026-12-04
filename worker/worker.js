@@ -6436,9 +6436,18 @@ function markTrapFired(state, key, direction) {
 // ".3520" в реални тествани известия). toLocaleString слага разделител по
 // хиляди, който чупи непрекъснатата поредица от цифри; "$" вече не е залепен
 // директно за числото в известията (виж checkMarketSignals/checkDcaLevels).
+// АДАПТИВНА ТОЧНОСТ ЗА МНОГО МАЛКИ ЦЕНИ (2026-12-06, 1000SATS SHORT казус -
+// "всички основни нива изписани като 0.000007") - фиксираните 6 десетични за
+// p<1 бяха достатъчни за обичайните монети (0.0001-1), но за токени от
+// порядъка 1e-6..1e-8 (1000SATS-стил) 6 decimals показват САМО 1-2 значещи
+// цифри - entry/SL/TP/invalidation/MAX CHASE (генуинно различни числа)
+// закръглят до ЕДНА И СЪЩА показана стойност. БЕЗ нова заявка/tick size
+// fetch (собственикът поиска "когато е наличен" - все още нямаме източник) -
+// чист алгоритмичен fix, добавя 2 нови прага САМО под 0.0001, съществуващото
+// поведение за >=0.0001 остава байт-идентично (виж тестовете).
 function formatPrice(p) {
   if (p == null) return null;
-  const decimals = p >= 100 ? 2 : p >= 1 ? 4 : 6;
+  const decimals = p >= 100 ? 2 : p >= 1 ? 4 : p >= 0.0001 ? 6 : p >= 0.000001 ? 8 : 10;
   return p.toLocaleString('en-US', { minimumFractionDigits: decimals, maximumFractionDigits: decimals });
 }
 
@@ -10074,7 +10083,7 @@ export {
   mrEpisodeDayBucketKey, mrEpisodeDayBucketKeysInRange, appendMrEpisodeDayIndex, loadMrEpisodesByDayRange,
   processMrCandidateEvent, processMrPoolMember, runMrPoolAnalysis, admitMrCandidatesAndAnalyze,
   addMrShadowEntry, runMrShadowTracking, buildMrEpisodeSummary, MR_MISSED_OPPORTUNITY_PCT_THRESHOLD,
-  extractMrSetupArmed, buildMrExperimentalSignal, fetchMexcLivePrice, calcPracticalEntryZone, calcDynamicMrRiskReward,
+  extractMrSetupArmed, buildMrExperimentalSignal, fetchMexcLivePrice, formatPrice, calcPracticalEntryZone, calcDynamicMrRiskReward,
   MR_SIGNAL_SL_ATR_MULT, MR_SIGNAL_TP_ATR_MULT, MR_SIGNAL_ENTRY_ZONE_ATR_MULT,
   MR_SIGNAL_VALID_HOURS, MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE,
   // MR REWATCH/RE-ARM - изложени само за unit тестове.

@@ -7,7 +7,7 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import worker, {
   fetchMexcDiagEndpoint, runMexcDiagProbe, MEXC_DIAG_SPOT_URL, MEXC_DIAG_FUTURES_CANDIDATES,
-  MEXC_DIAG_SPOT_KLINE_URL, MEXC_DIAG_FUTURES_KLINE_CANDIDATES,
+  MEXC_DIAG_SPOT_KLINE_URL, MEXC_DIAG_FUTURES_KLINE_CANDIDATES, formatPrice,
 } from './worker/worker.js';
 
 const realFetch = globalThis.fetch;
@@ -164,5 +164,25 @@ describe('/mexc-symbol-check endpoint - произволен символ, futur
     const kv = { put: async () => { throw new Error('must not write to KV'); } };
     const res = await call('/mexc-symbol-check?token=tok&symbol=BTCUSDT', { TELEMETRY_TOKEN: 'tok', ALERT_STATE: kv });
     expect(res.status).toBe(200);
+  });
+});
+
+// formatPrice (2026-12-06, 1000SATS SHORT казус - "всички основни нива
+// изписани като 0.000007") - огледално на signal-logic.test.js формат-тестовете.
+describe('formatPrice (worker.js) - адаптивна точност за много малки цени', () => {
+  it('непроменено поведение за >=0.0001 (byte-identical спрямо преди фикса)', () => {
+    expect(formatPrice(65000)).toBe('65,000.00');
+    expect(formatPrice(3.14159)).toBe('3.1416');
+    expect(formatPrice(0.0001234)).toBe('0.000123');
+  });
+  it('0.000001<=p<0.0001 -> 8 decimals, разграничава близки стойности (1000SATS-стил)', () => {
+    expect(formatPrice(0.0000064)).toBe('0.00000640');
+    expect(formatPrice(0.0000071)).toBe('0.00000710'); // на 6 decimals и двете биха станали "0.000007"
+  });
+  it('p<0.000001 -> 10 decimals', () => {
+    expect(formatPrice(0.00000000646)).toBe('0.0000000065');
+  });
+  it('null -> null (непроменено)', () => {
+    expect(formatPrice(null)).toBeNull();
   });
 });
