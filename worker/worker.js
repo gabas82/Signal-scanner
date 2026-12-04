@@ -10036,7 +10036,7 @@ export {
   mrEpisodeDayBucketKey, mrEpisodeDayBucketKeysInRange, appendMrEpisodeDayIndex, loadMrEpisodesByDayRange,
   processMrCandidateEvent, processMrPoolMember, runMrPoolAnalysis, admitMrCandidatesAndAnalyze,
   addMrShadowEntry, runMrShadowTracking, buildMrEpisodeSummary, MR_MISSED_OPPORTUNITY_PCT_THRESHOLD,
-  extractMrSetupArmed, buildMrExperimentalSignal,
+  extractMrSetupArmed, buildMrExperimentalSignal, calcPracticalEntryZone,
   MR_SIGNAL_SL_ATR_MULT, MR_SIGNAL_TP_ATR_MULT, MR_SIGNAL_ENTRY_ZONE_ATR_MULT,
   MR_SIGNAL_VALID_HOURS, MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE,
   // MR REWATCH/RE-ARM - изложени само за unit тестове.
@@ -11684,6 +11684,33 @@ function compareSlPoliciesAfterPartialClose({ candles, entryPrice, direction, sl
   return { entryPrice, direction, slPrice, protectionFloorPct, results };
 }
 
+// PRACTICAL ENTRY ZONE (2026-12-04, т.4 от директивата - BILL SHORT казус,
+// TP/invalidation падаха ВЪТРЕ в теоретичната ATR entryZone) - entryZone е
+// чисто ATR-базирана лента, НЕЗАВИСИМА от структурните TP/invalidation
+// нива (виж коментара над buildMrExperimentalSignal) - затова геометрично
+// може да препокрива цел/обезсилване. ЧИСТО shadow/diagnostic поле - НЕ
+// пипа самата entryZone или admission логиката (потвърдено от диагностиката,
+// реалната R:R сметка ползва само triggerClose, не entryZone). Симетрично
+// LONG/SHORT: "практически допустимо" = онази част от теоретичната зона,
+// която е СЛЕД TP (целта още не е постигната) И ПРЕДИ invalidation (все
+// още не е обезсилено) - за SHORT това е над TP и под invalidation, за
+// LONG - обратно. Ако пресечната точка е празна/обратна, няма допустима
+// зона - изрично флагирано (reason), не просто null без обяснение.
+function calcPracticalEntryZone({ direction, entryZone, primaryTp, invalidation }) {
+  if (!entryZone || entryZone.low == null || entryZone.high == null) return { low: null, high: null, admissible: false, reason: 'no_entry_zone' };
+  if (direction !== 'long' && direction !== 'short') return { low: null, high: null, admissible: false, reason: 'no_direction' };
+  let low = entryZone.low, high = entryZone.high;
+  if (direction === 'short') {
+    if (primaryTp != null) low = Math.max(low, primaryTp);
+    if (invalidation != null) high = Math.min(high, invalidation);
+  } else {
+    if (invalidation != null) low = Math.max(low, invalidation);
+    if (primaryTp != null) high = Math.min(high, primaryTp);
+  }
+  if (!(low < high)) return { low: null, high: null, admissible: false, reason: 'no_admissible_range' };
+  return { low, high, admissible: true, reason: null };
+}
+
 function buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelayLiveState = null }) {
   const direction = matureEntry.direction;
   if (direction !== 'long' && direction !== 'short') return null;
@@ -11809,10 +11836,11 @@ function buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelay
   // които остават единствената база за текущите veto/гейт решения.
   const tpLadder = buildTpLadder({ tpVariants: tpCandidates, entryPrice, direction, atr });
   const runnerPlan = tpLadder ? buildRunnerPlan({ tpLadder, atr }) : null;
+  const practicalEntryZone = calcPracticalEntryZone({ direction, entryZone, primaryTp: primaryTp ? primaryTp.price : null, invalidation });
 
   return {
     direction, mode: matureEntry.mode,
-    entryPriceBinance: entryPrice, entryZone, maxChase, invalidation,
+    entryPriceBinance: entryPrice, entryZone, practicalEntryZone, maxChase, invalidation,
     slVariants: slCandidates, tpVariants: tpCandidates,
     primarySl: primarySl ? primarySl.price : null, primarySlSource: primarySl ? primarySl.source : null,
     primaryTp: primaryTp ? primaryTp.price : null, primaryTpSource: primaryTp ? primaryTp.source : null,
