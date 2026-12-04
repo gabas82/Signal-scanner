@@ -12203,9 +12203,14 @@ export default {
         const MAX_KEYS_SCANNED = 500;
         const { keys: allKeys, truncated: scanTruncated } = await listKvKeysWithTruncation(env.ALERT_STATE, "mrepisode:", MAX_KEYS_SCANNED);
         truncated = scanTruncated;
+        // CONCURRENCY FIX (2026-12-04, открито живо - MR RADAR таб хвърляше
+        // "signal is aborted without reason", клиентският FETCH_TIMEOUT_MS=
+        // 15000 изтичаше, защото тази секвенциална сканираща верига вече
+        // отнемаше 57.9с за 500 ключа. Виж fetchKeysBatched по-горе - същия
+        // фикс, вече приложен другаде тази сесия.
+        const raws = await fetchKeysBatched(env, allKeys.map(k => k.name));
         rawRecords = [];
-        for (const k of allKeys) {
-          const raw = await env.ALERT_STATE.get(k.name);
+        for (const raw of raws) {
           if (!raw) continue;
           try { rawRecords.push(JSON.parse(raw)); } catch (e) { continue; }
         }

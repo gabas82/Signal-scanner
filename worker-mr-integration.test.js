@@ -493,6 +493,26 @@ describe('(E) GET /mr-episodes - auth + пагинация (огледално �
     expect(body.count).toBe(500);
     expect(body.truncated).toBe(true);
   });
+  it('КОНКУРЕНТНОСТ (2026-12-04, открито живо - MR RADAR таб "signal is aborted without reason", 500 ключа секвенциално отне 57.9с, над 15с клиентски timeout) - get() се извикват батчвано, не едно по едно', async () => {
+    const seed = {};
+    const n = 120;
+    for (let i = 0; i < n; i++) {
+      seed[`mrepisode:evt-${i}`] = JSON.stringify({ id: `evt-${i}`, symbol: 'THEUSDT', status: 'queued', ss: { received: 1000 + i } });
+    }
+    let maxConcurrent = 0, current = 0;
+    const kv = makeKv(seed);
+    const originalGet = kv.get.bind(kv);
+    kv.get = async (k) => {
+      current++; maxConcurrent = Math.max(maxConcurrent, current);
+      await new Promise(r => setTimeout(r, 2));
+      current--;
+      return originalGet(k);
+    };
+    const res = await worker.fetch(new Request('https://w.mock/mr-episodes?token=secret&limit=500'), { ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, { waitUntil() {} });
+    const body = await res.json();
+    expect(body.count).toBe(n);
+    expect(maxConcurrent).toBeGreaterThan(1); // реално паралелно, не 1 по 1
+  });
   it('symbol филтър - реюзва symbol index (НЕ truncated scan, виж mrsymidx: по-долу)', async () => {
     const kv = makeKv({
       'mrepisode:a': JSON.stringify({ id: 'a', symbol: 'THEUSDT', status: 'mature', ss: { received: 1000 } }),
