@@ -14,7 +14,7 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import {
   verifyMrSignature, isValidMrEvent, mrBinanceUsdmSymbol, findMrAlreadyActive,
-  computeMrRank, MR_MATURE_RANK_PENALTY, computeMrCheckIntervalMin, shouldMrMemberExit, computeMrPoolUpdate,
+  computeMrRank, MR_MATURE_RANK_PENALTY, MR_FLUSH_RANK_BONUS, computeMrCheckIntervalMin, shouldMrMemberExit, computeMrPoolUpdate,
   loadMrPool, saveMrPool, buildMrEpisodeFromEvent, processMrCandidateEvent,
   processMrPoolMember, runMrPoolAnalysis, admitMrCandidatesAndAnalyze,
   addMrShadowEntry, runMrShadowTracking, buildMrEpisodeSummary, MR_MISSED_OPPORTUNITY_PCT_THRESHOLD,
@@ -225,6 +225,47 @@ describe('(C) computeMrRank - приоритет доминира, score+све�
       const currentPool = ['AUSDT', 'BUSDT'].map(mkMature);
       const { newPool } = computeMrPoolUpdate({ currentPool, newCandidates: [], lockedSymbols: new Set(), now, capacity: 8 });
       expect(newPool.filter(m => m.active).map(m => m.symbol).sort()).toEqual(['AUSDT', 'BUSDT']);
+    });
+  });
+
+  describe('FLUSH RANK BONUS (2026-12-04, т.2а от директивата - "използвай наличната историческа извадка за ОПТИМИЗИРАНЕ на MR приоритизацията", отвъд само recentFlushShadow наблюдението от PR #235)', () => {
+    it('MR_FLUSH_RANK_BONUS е МНОГО под priority*1000 диапазона (флъш не може да изпревари по-силен priority)', () => {
+      expect(MR_FLUSH_RANK_BONUS).toBeLessThan(1000);
+    });
+    it('в рамките на СЪЩИЯ priority и еднаква възраст/score, member с recentFlushShadow получава по-добър (по-нисък) rank', () => {
+      const now = 1795900000000;
+      const withFlush = { priority: 4, enteredAt: now, lastScore: 0, recentFlushShadow: { at: now - 1000 } };
+      const withoutFlush = { priority: 4, enteredAt: now, lastScore: 0 };
+      expect(computeMrRank(withFlush, now)).toBeLessThan(computeMrRank(withoutFlush, now));
+    });
+    it('comparative - computeMrPoolUpdate: при капацитет 1 и равен priority/score/възраст, флъш кандидатът печели слота (БЕЗ bonus би било неопределено/произволно по тай-брейк)', () => {
+      const now = 1795900000000;
+      const flushCandidate = {
+        id: 'FLUSHUSDT', symbol: 'FLUSHUSDT', priority: 4, kind: 'early', enteredAt: now - 20 * 3600000,
+        active: false, lastScore: 0, weakStreak: 0, everHadEntry: false, everHadSetup: false,
+        setupInvalidatedCount: 0, firstAnalysisPrice: null, firstAnalysisAtr1h: null,
+        recentFlushShadow: { at: now - 3600000 },
+      };
+      const quietCandidate = {
+        id: 'QUIETUSDT', symbol: 'QUIETUSDT', priority: 4, kind: 'early', enteredAt: now - 20 * 3600000,
+        active: true, lastScore: 0, weakStreak: 0, everHadEntry: false, everHadSetup: false,
+        setupInvalidatedCount: 0, firstAnalysisPrice: null, firstAnalysisAtr1h: null,
+      };
+      const { newPool } = computeMrPoolUpdate({ currentPool: [quietCandidate, flushCandidate], newCandidates: [], lockedSymbols: new Set(), now, capacity: 1 });
+      expect(newPool.find(m => m.symbol === 'FLUSHUSDT').active).toBe(true);
+      expect(newPool.find(m => m.symbol === 'QUIETUSDT').active).toBe(false);
+    });
+    it('флъш bonus НЕ надвишава по-силен (по-нисък номер) priority - priority остава доминиращ', () => {
+      const now = 1795900000000;
+      const strongerPriorityNoFlush = { priority: 1, enteredAt: now, lastScore: 0 };
+      const weakerPriorityWithFlush = { priority: 2, enteredAt: now, lastScore: 0, recentFlushShadow: { at: now - 1000 } };
+      expect(computeMrRank(strongerPriorityNoFlush, now)).toBeLessThan(computeMrRank(weakerPriorityWithFlush, now));
+    });
+    it('узрял (everHadEntry) член с флъш си остава зад MR_MATURE_RANK_PENALTY - флъш bonus не компенсира maturePenalty', () => {
+      const now = 1795900000000;
+      const matureWithFlush = { priority: 4, enteredAt: now, lastScore: 0, everHadEntry: true, recentFlushShadow: { at: now - 1000 } };
+      const freshNoFlush = { priority: 4, enteredAt: now, lastScore: 0 };
+      expect(computeMrRank(matureWithFlush, now)).toBeGreaterThan(computeMrRank(freshNoFlush, now));
     });
   });
 });
