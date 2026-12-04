@@ -10027,6 +10027,7 @@ export {
   MR_NO_CHASE_ATR_MULT, MR_WEAK_STREAK_LIMIT, MR_WEAK_SCORE_THRESHOLD,
   MR_LOCKED_WEAK_STREAK_SHADOW_LIMITS, applyLockedWeakStreakShadow, buildLockedWeakStreakShadowSummary,
   buildMatureRunnerShadowSummary,
+  MR_POOL_DEDUP_PRICE_TOLERANCE_PCT, planMrPoolDedupCleanup,
   verifyMrSignature, isValidMrEvent, mrBinanceUsdmSymbol, findMrAlreadyActive,
   computeMrRank, computeMrCheckIntervalMin, shouldMrMemberExit, computeMrPoolUpdate,
   loadMrPool, saveMrPool, buildMrEpisodeFromEvent, saveMrEpisode, loadMrEpisode,
@@ -10332,6 +10333,85 @@ async function loadMrPool(env) {
 async function saveMrPool(env, pool) {
   if (!env.ALERT_STATE) return;
   await env.ALERT_STATE.put('mrpool', JSON.stringify(pool));
+}
+
+// MR POOL DEDUP CLEANUP (2026-12-04, т.1 от директивата - еднократно
+// почистване на старите дубликати ОТПРЕДИ PR #224) - собственикът изрично
+// поиска избора на "кой остава" да отчита АКТУАЛНОСТ, SETUP/ARMED/ENTRY
+// прогрес И НЕЗАВИСИМОСТТА на епизодите, не само най-новия enteredAt.
+// Независимост: двама mature (ss.entry) членове на СЪЩИЯ символ с различна
+// посока ИЛИ съществено различна входна цена (над MR_POOL_DEDUP_PRICE_
+// TOLERANCE_PCT) представляват ДВЕ отделни пазарни възможности, НЕ дубликат
+// - и двата се пазят, само се докладват. Иначе (еднаква посока+близка
+// цена, или всички pre-entry) - избираме ЕДИН да остане: mature > pre-entry
+// (пазим "полезното наблюдение след ENTRY"), после ARMED > SETUP > нищо
+// (прогрес), после най-скоро проверен/влязъл (актуалност). Губещите се
+// премахват от mrpool - mrepisode: записите, сигналите и резултатите
+// остават НЕПИПНАТИ (виж /mr-pool-dedup-cleanup по-долу за това как се
+// отразява излизането върху самия episode).
+const MR_POOL_DEDUP_PRICE_TOLERANCE_PCT = 1;
+async function planMrPoolDedupCleanup(env, pool) {
+  const bySymbol = new Map();
+  for (const m of pool) {
+    if (!bySymbol.has(m.symbol)) bySymbol.set(m.symbol, []);
+    bySymbol.get(m.symbol).push(m);
+  }
+  const toRemove = [];
+  const groups = [];
+  const stageRank = (episode) => episode?.ss?.armed ? 2 : episode?.ss?.setup ? 1 : 0;
+  const actuality = (member) => member.lastCheckedAt ?? member.enteredAt ?? 0;
+  for (const [symbol, members] of bySymbol) {
+    if (members.length < 2) continue;
+    const items = [];
+    for (const m of members) {
+      const episode = await loadMrEpisode(env, m.id);
+      items.push({ member: m, episode, entry: episode?.ss?.entry ?? null });
+    }
+    const matureItems = items.filter(x => x.entry);
+    const preEntryItems = items.filter(x => !x.entry);
+    // Клъстеризираме САМО mature членовете по независимост (посока + цена в
+    // рамките на толеранса) - различна посока/далечна цена = ДВЕ отделни
+    // пазарни възможности, не дубликат (виж коментара над функцията).
+    const matureClusters = [];
+    for (const item of matureItems) {
+      const match = matureClusters.find(c =>
+        c.representativeEntry.direction === item.entry.direction &&
+        c.representativeEntry.price > 0 &&
+        Math.abs(item.entry.price - c.representativeEntry.price) / c.representativeEntry.price * 100 <= MR_POOL_DEDUP_PRICE_TOLERANCE_PCT);
+      if (match) match.items.push(item);
+      else matureClusters.push({ items: [item], representativeEntry: item.entry });
+    }
+    const survivorsPerCluster = [];
+    for (const cluster of matureClusters) {
+      const sorted = [...cluster.items].sort((a, b) => actuality(b.member) - actuality(a.member));
+      const keep = sorted[0];
+      const losers = sorted.slice(1);
+      for (const loser of losers) toRemove.push({ id: loser.member.id, symbol, keptId: keep.member.id, reason: 'duplicate_mature_same_signal' });
+      if (losers.length > 0) groups.push({ symbol, kept: keep.member.id, removed: losers.map(x => x.member.id), independent: false });
+      survivorsPerCluster.push(keep);
+    }
+    if (matureClusters.length > 1) {
+      for (const survivor of survivorsPerCluster) groups.push({ symbol, kept: survivor.member.id, removed: [], independent: true });
+    }
+    if (matureClusters.length > 0) {
+      // Pre-entry членове на символ, който ВЕЧЕ има mature сигнал - излишни
+      // ("запазваме историята и полезното наблюдение след ENTRY" - mature-ия
+      // се пази, не-узрелите сиблинги вече не добавят стойност).
+      const primaryKeep = survivorsPerCluster[0];
+      for (const item of preEntryItems) toRemove.push({ id: item.member.id, symbol, keptId: primaryKeep.member.id, reason: 'superseded_by_mature' });
+      if (preEntryItems.length > 0) groups.push({ symbol, kept: primaryKeep.member.id, removed: preEntryItems.map(x => x.member.id), independent: false });
+    } else if (preEntryItems.length > 1) {
+      const sorted = [...preEntryItems].sort((a, b) => {
+        const rankDiff = stageRank(b.episode) - stageRank(a.episode);
+        return rankDiff !== 0 ? rankDiff : actuality(b.member) - actuality(a.member);
+      });
+      const keep = sorted[0];
+      const losers = sorted.slice(1);
+      for (const loser of losers) toRemove.push({ id: loser.member.id, symbol, keptId: keep.member.id, reason: 'duplicate_pre_entry' });
+      groups.push({ symbol, kept: keep.member.id, removed: losers.map(x => x.member.id), independent: false });
+    }
+  }
+  return { toRemove, groups };
 }
 
 // ═══ MR REWATCH/RE-ARM (2026-11-30, директива на собственика след EUL
@@ -12638,6 +12718,49 @@ export default {
       }
       if (updated > 0) await saveMrPool(env, newPool);
       return json({ processed: pool.length, updated });
+    }
+
+    // MR POOL DEDUP CLEANUP (2026-12-04, т.1 от директивата - еднократно
+    // почистване на старите дубликати ОТПРЕДИ PR #224) - виж коментара над
+    // planMrPoolDedupCleanup по-горе за избора "кой остава" (актуалност +
+    // SETUP/ARMED/ENTRY прогрес + независимост на епизодите). mrpool е ЕДИН
+    // KV ключ (нулева пагинация, виж /mr-pool по-горе). ?dryRun=true (по
+    // подразбиране true - "преди това направи dry-run" - изрично искане
+    // ?dryRun=false за реално прилагане) показва плана без да пипа пула.
+    // mrepisode: записите (сигнали/резултати) НИКОГА не се трият - само
+    // излизат от mrpool; mature епизоди пазят status/experimental непипнати
+    // (виж poolExitedAt прецедента), pre-entry излизат с обичайния
+    // status='exited'/exitReason='dedup_cleanup' (НЕ отключва REWATCH -
+    // shouldEnterRewatch не разпознава тая причина).
+    if (path === "/mr-pool-dedup-cleanup" && request.method === "POST") {
+      const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      if (!expectedToken || suppliedToken !== expectedToken) return json({ error: "Unauthorized" }, 401);
+      if (!env.ALERT_STATE) return json({ error: "ALERT_STATE not configured" }, 500);
+      const dryRun = url.searchParams.get("dryRun") !== "false";
+      const now = Date.now();
+      const pool = await loadMrPool(env);
+      const { toRemove, groups } = await planMrPoolDedupCleanup(env, pool);
+      if (!dryRun && toRemove.length > 0) {
+        const removeIds = new Set(toRemove.map(r => r.id));
+        const newPool = pool.filter(m => !removeIds.has(m.id));
+        await saveMrPool(env, newPool);
+        for (const r of toRemove) {
+          const episode = await loadMrEpisode(env, r.id);
+          if (!episode) continue;
+          if (episode.status === 'mature') {
+            if (episode.poolExitedAt == null) {
+              episode.poolExitedAt = now; episode.poolExitReason = 'dedup_cleanup';
+              await saveMrEpisode(env, episode);
+            }
+          } else if (episode.status !== 'exited') {
+            episode.status = 'exited'; episode.exitReason = 'dedup_cleanup'; episode.exitedAt = now;
+            await saveMrEpisode(env, episode);
+          }
+        }
+      }
+      return json({ dryRun, poolSizeBefore: pool.length, removedCount: toRemove.length, removed: toRemove, groups });
     }
 
     // MR REWATCH/RE-ARM - read-only, огледален на /mr-pool по-горе.

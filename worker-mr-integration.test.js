@@ -22,6 +22,7 @@ import {
   MR_WEAK_STREAK_LIMIT, MR_CHECK_INTERVAL_EARLY_MIN, MR_CHECK_INTERVAL_LATE_MIN,
   MR_LOCKED_WEAK_STREAK_SHADOW_LIMITS, applyLockedWeakStreakShadow, buildLockedWeakStreakShadowSummary,
   buildMatureRunnerShadowSummary,
+  MR_POOL_DEDUP_PRICE_TOLERANCE_PCT, planMrPoolDedupCleanup,
   extractMrSetupArmed, buildMrExperimentalSignal, sendTelegram,
   isSignificantMrCandidateForLiqWatch, registerLiqWatchSymbol,
   MR_EPISODE_SYMBOL_INDEX_MAX, mrEpisodeSymbolIndexKey, appendMrEpisodeSymbolIndex, loadMrEpisodesBySymbol,
@@ -717,6 +718,133 @@ describe('POST /mr-episode-armed-setup-fix-backfill - еднократна по�
     const res2 = await call(`?token=tok&cursor=${body1.nextCursor}`, { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
     const body2 = await res2.json();
     expect(body2.done).toBe(true);
+  });
+});
+
+describe('planMrPoolDedupCleanup + POST /mr-pool-dedup-cleanup (2026-12-04, т.1 от директивата - еднократно почистване на старите дубликати ОТПРЕДИ PR #224)', () => {
+  it('два pre-entry членове на СЪЩИЯ символ - пазим по-напред-ARMED-ия, премахваме другия', async () => {
+    const pool = [
+      { id: 'a', symbol: 'LYNUSDT', everHadEntry: false, lastCheckedAt: 1000 },
+      { id: 'b', symbol: 'LYNUSDT', everHadEntry: false, lastCheckedAt: 2000 },
+    ];
+    const kv = makeKv({
+      'mrepisode:a': JSON.stringify({ id: 'a', symbol: 'LYNUSDT', ss: { setup: { at: 1 }, armed: { at: 2 }, entry: null } }), // ARMED
+      'mrepisode:b': JSON.stringify({ id: 'b', symbol: 'LYNUSDT', ss: { setup: { at: 1 }, armed: null, entry: null } }), // само SETUP, по-нова
+    });
+    const { toRemove, groups } = await planMrPoolDedupCleanup({ ALERT_STATE: kv }, pool);
+    expect(toRemove).toEqual([{ id: 'b', symbol: 'LYNUSDT', keptId: 'a', reason: 'duplicate_pre_entry' }]);
+    expect(groups).toEqual([{ symbol: 'LYNUSDT', kept: 'a', removed: ['b'], independent: false }]);
+  });
+  it('два mature членове, СЪЩА посока и близка цена (<1%) - дубликат, пазим по-скоро проверения', async () => {
+    const pool = [
+      { id: 'a', symbol: 'HYPERUSDT', everHadEntry: true, lastCheckedAt: 1000 },
+      { id: 'b', symbol: 'HYPERUSDT', everHadEntry: true, lastCheckedAt: 5000 },
+    ];
+    const kv = makeKv({
+      'mrepisode:a': JSON.stringify({ id: 'a', symbol: 'HYPERUSDT', status: 'mature', ss: { entry: { at: 1, price: 100, direction: 'short' } } }),
+      'mrepisode:b': JSON.stringify({ id: 'b', symbol: 'HYPERUSDT', status: 'mature', ss: { entry: { at: 2, price: 100.5, direction: 'short' } } }), // 0.5% разлика - в толеранса
+    });
+    const { toRemove, groups } = await planMrPoolDedupCleanup({ ALERT_STATE: kv }, pool);
+    expect(toRemove).toEqual([{ id: 'a', symbol: 'HYPERUSDT', keptId: 'b', reason: 'duplicate_mature_same_signal' }]);
+    expect(groups).toEqual([{ symbol: 'HYPERUSDT', kept: 'b', removed: ['a'], independent: false }]);
+  });
+  it('два mature членове, РАЗЛИЧНА посока - НЕЗАВИСИМИ, нищо не се премахва', async () => {
+    const pool = [
+      { id: 'a', symbol: 'XUSDT', everHadEntry: true },
+      { id: 'b', symbol: 'XUSDT', everHadEntry: true },
+    ];
+    const kv = makeKv({
+      'mrepisode:a': JSON.stringify({ id: 'a', symbol: 'XUSDT', status: 'mature', ss: { entry: { at: 1, price: 100, direction: 'long' } } }),
+      'mrepisode:b': JSON.stringify({ id: 'b', symbol: 'XUSDT', status: 'mature', ss: { entry: { at: 2, price: 100, direction: 'short' } } }),
+    });
+    const { toRemove, groups } = await planMrPoolDedupCleanup({ ALERT_STATE: kv }, pool);
+    expect(toRemove).toEqual([]);
+    expect(groups.sort((g1, g2) => g1.kept.localeCompare(g2.kept))).toEqual([
+      { symbol: 'XUSDT', kept: 'a', removed: [], independent: true },
+      { symbol: 'XUSDT', kept: 'b', removed: [], independent: true },
+    ]);
+  });
+  it('два mature членове, СЪЩА посока, НО ЦЕНАТА се различава над толеранса - НЕЗАВИСИМИ', async () => {
+    const pool = [{ id: 'a', symbol: 'YUSDT', everHadEntry: true }, { id: 'b', symbol: 'YUSDT', everHadEntry: true }];
+    const kv = makeKv({
+      'mrepisode:a': JSON.stringify({ id: 'a', symbol: 'YUSDT', status: 'mature', ss: { entry: { at: 1, price: 100, direction: 'long' } } }),
+      'mrepisode:b': JSON.stringify({ id: 'b', symbol: 'YUSDT', status: 'mature', ss: { entry: { at: 2, price: 110, direction: 'long' } } }), // 10% разлика
+    });
+    const { toRemove } = await planMrPoolDedupCleanup({ ALERT_STATE: kv }, pool);
+    expect(toRemove).toEqual([]);
+  });
+  it('смесена група (1 mature + 1 pre-entry на същия символ) - пазим mature-ия ("полезното наблюдение след ENTRY")', async () => {
+    const pool = [{ id: 'a', symbol: 'ZUSDT', everHadEntry: true }, { id: 'b', symbol: 'ZUSDT', everHadEntry: false }];
+    const kv = makeKv({
+      'mrepisode:a': JSON.stringify({ id: 'a', symbol: 'ZUSDT', status: 'mature', ss: { entry: { at: 1, price: 100, direction: 'long' } } }),
+      'mrepisode:b': JSON.stringify({ id: 'b', symbol: 'ZUSDT', status: 'queued', ss: { entry: null } }),
+    });
+    const { toRemove } = await planMrPoolDedupCleanup({ ALERT_STATE: kv }, pool);
+    expect(toRemove).toEqual([{ id: 'b', symbol: 'ZUSDT', keptId: 'a', reason: 'superseded_by_mature' }]);
+  });
+  it('по 1 член на символ - без дубликати, групи:[]', async () => {
+    const pool = [{ id: 'a', symbol: 'ONLYUSDT', everHadEntry: false }];
+    const kv = makeKv({ 'mrepisode:a': JSON.stringify({ id: 'a', symbol: 'ONLYUSDT', ss: { entry: null } }) });
+    const { toRemove, groups } = await planMrPoolDedupCleanup({ ALERT_STATE: kv }, pool);
+    expect(toRemove).toEqual([]);
+    expect(groups).toEqual([]);
+  });
+
+  const call = (qs, env) => worker.fetch(new Request(`https://w.mock/mr-pool-dedup-cleanup${qs}`, { method: 'POST' }), env, { waitUntil() {} });
+  it('без/грешен token -> 401', async () => {
+    expect((await call('', { TELEMETRY_TOKEN: 'tok' })).status).toBe(401);
+  });
+  it('по подразбиране dryRun:true - НЕ пипа mrpool/mrepisode, връща плана', async () => {
+    const pool = [{ id: 'a', symbol: 'LYNUSDT', everHadEntry: false }, { id: 'b', symbol: 'LYNUSDT', everHadEntry: false }];
+    const kv = makeKv({
+      mrpool: JSON.stringify(pool),
+      'mrepisode:a': JSON.stringify({ id: 'a', symbol: 'LYNUSDT', ss: { entry: null } }),
+      'mrepisode:b': JSON.stringify({ id: 'b', symbol: 'LYNUSDT', ss: { entry: null } }),
+    });
+    const res = await call('?token=tok', { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+    const body = await res.json();
+    expect(body.dryRun).toBe(true);
+    expect(body.removedCount).toBe(1);
+    expect(JSON.parse(kv.m.get('mrpool'))).toHaveLength(2); // непипнато
+  });
+  it('?dryRun=false - реално премахва от mrpool, mature епизод пази status/experimental, задава poolExitedAt/poolExitReason', async () => {
+    const pool = [
+      { id: 'a', symbol: 'HYPERUSDT', everHadEntry: true, lastCheckedAt: 2000 },
+      { id: 'b', symbol: 'HYPERUSDT', everHadEntry: true, lastCheckedAt: 1000 },
+      { id: 'c', symbol: 'OTHERUSDT', everHadEntry: false },
+    ];
+    const kv = makeKv({
+      mrpool: JSON.stringify(pool),
+      'mrepisode:a': JSON.stringify({ id: 'a', symbol: 'HYPERUSDT', status: 'mature', experimental: { marker: 'keep-me' }, ss: { entry: { at: 1, price: 100, direction: 'long' } } }),
+      'mrepisode:b': JSON.stringify({ id: 'b', symbol: 'HYPERUSDT', status: 'mature', experimental: { marker: 'loser' }, ss: { entry: { at: 2, price: 100, direction: 'long' } } }),
+      'mrepisode:c': JSON.stringify({ id: 'c', symbol: 'OTHERUSDT', status: 'queued', ss: { entry: null } }),
+    });
+    const res = await call('?token=tok&dryRun=false', { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+    const body = await res.json();
+    expect(body.dryRun).toBe(false);
+    expect(body.removedCount).toBe(1);
+    const newPool = JSON.parse(kv.m.get('mrpool'));
+    expect(newPool.map(m => m.id).sort()).toEqual(['a', 'c']); // b премахнат, a и c останали
+    const epB = JSON.parse(kv.m.get('mrepisode:b'));
+    expect(epB.status).toBe('mature'); // НЕПРОМЕНЕН - никога не регресира
+    expect(epB.experimental).toEqual({ marker: 'loser' }); // непипнато
+    expect(epB.poolExitedAt).toBeTypeOf('number');
+    expect(epB.poolExitReason).toBe('dedup_cleanup');
+    const epA = JSON.parse(kv.m.get('mrepisode:a'));
+    expect(epA.poolExitedAt).toBeUndefined(); // останал в пула - не пипнат
+  });
+  it('?dryRun=false - премахнат PRE-ENTRY епизод получава обичайния status=exited/exitReason=dedup_cleanup (НЕ отключва REWATCH)', async () => {
+    const pool = [{ id: 'a', symbol: 'ZUSDT', everHadEntry: true }, { id: 'b', symbol: 'ZUSDT', everHadEntry: false }];
+    const kv = makeKv({
+      mrpool: JSON.stringify(pool),
+      'mrepisode:a': JSON.stringify({ id: 'a', symbol: 'ZUSDT', status: 'mature', ss: { entry: { at: 1, price: 1, direction: 'long' } } }),
+      'mrepisode:b': JSON.stringify({ id: 'b', symbol: 'ZUSDT', status: 'queued', ss: { entry: null } }),
+    });
+    await call('?token=tok&dryRun=false', { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+    const epB = JSON.parse(kv.m.get('mrepisode:b'));
+    expect(epB.status).toBe('exited');
+    expect(epB.exitReason).toBe('dedup_cleanup');
+    expect(kv.m.has('mrrewatch')).toBe(false); // нищо не е влязло в REWATCH
   });
 });
 
