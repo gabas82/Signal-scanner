@@ -635,6 +635,95 @@ describe('(D3) POST /mr-episode-index-backfill - еднократна поддр
   });
 });
 
+describe('POST /mr-episode-status-regression-fix-backfill - еднократна поправка на ИСТОРИЧЕСКИ записи (2026-12-04, находка на ретроспективния fork - PR #225 фиксът не беше ретроактивен)', () => {
+  const call = (qs, env) => worker.fetch(new Request(`https://w.mock/mr-episode-status-regression-fix-backfill${qs}`, { method: 'POST' }), env, { waitUntil() {} });
+  it('без/грешен token -> 401', async () => {
+    expect((await call('', { TELEMETRY_TOKEN: 'tok' })).status).toBe(401);
+  });
+  it('ss.entry съществува, но status!=mature (FIGHT/VANA сигнатура) -> възстановява mature, премества стария exitReason/exitedAt в poolExitedAt/poolExitReason', async () => {
+    const kv = makeKv({
+      'mrepisode:fight-1': JSON.stringify({
+        id: 'fight-1', symbol: 'FIGHTUSDT', status: 'exited', exitReason: 'weak_streak', exitedAt: 999,
+        experimental: { marker: 'keep-me' },
+        ss: { entry: { at: 1, price: 100, direction: 'short' } },
+      }),
+    });
+    const res = await call('?token=tok&dryRun=false', { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.dryRun).toBe(false);
+    expect(body.processed).toBe(1);
+    expect(body.corrected).toBe(1);
+    expect(body.affectedIds).toEqual(['fight-1']);
+    const saved = JSON.parse(kv.m.get('mrepisode:fight-1'));
+    expect(saved.status).toBe('mature');
+    expect(saved.exitReason).toBeNull();
+    expect(saved.exitedAt).toBeNull();
+    expect(saved.poolExitedAt).toBe(999); // старият exitedAt - преместен, не изфабрикуван
+    expect(saved.poolExitReason).toBe('weak_streak');
+    expect(saved.experimental).toEqual({ marker: 'keep-me' }); // непипнато
+  });
+  it('вече има poolExitedAt (напр. от друг backfill) -> НЕ се презаписва', async () => {
+    const kv = makeKv({
+      'mrepisode:x-1': JSON.stringify({
+        id: 'x-1', symbol: 'XUSDT', status: 'exited', exitReason: 'max_age', exitedAt: 999,
+        poolExitedAt: 500, poolExitReason: 'dedup_cleanup',
+        ss: { entry: { at: 1, price: 1, direction: 'long' } },
+      }),
+    });
+    await call('?token=tok&dryRun=false', { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+    const saved = JSON.parse(kv.m.get('mrepisode:x-1'));
+    expect(saved.poolExitedAt).toBe(500); // непроменен
+    expect(saved.poolExitReason).toBe('dedup_cleanup'); // непроменен
+    expect(saved.status).toBe('mature'); // статусът все пак се възстановява
+  });
+  it('status вече е mature -> непипнато, не се брои като засегнато', async () => {
+    const kv = makeKv({
+      'mrepisode:ok-1': JSON.stringify({ id: 'ok-1', symbol: 'OKUSDT', status: 'mature', ss: { entry: { at: 1, price: 1 } } }),
+    });
+    const res = await call('?token=tok&dryRun=false', { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+    const body = await res.json();
+    expect(body.corrected).toBe(0);
+    expect(body.affectedIds).toEqual([]);
+  });
+  it('без ss.entry (никога не е узрял) -> прескача се, дори status=exited', async () => {
+    const kv = makeKv({
+      'mrepisode:q-1': JSON.stringify({ id: 'q-1', symbol: 'QUSDT', status: 'exited', exitReason: 'no_chase', exitedAt: 1, ss: { entry: null } }),
+    });
+    const res = await call('?token=tok&dryRun=false', { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+    const body = await res.json();
+    expect(body.corrected).toBe(0);
+    const saved = JSON.parse(kv.m.get('mrepisode:q-1'));
+    expect(saved.status).toBe('exited'); // непроменен - легитимен pre-entry изход
+  });
+  it('по подразбиране dryRun:true - докладва, но НЕ пише', async () => {
+    const kv = makeKv({
+      'mrepisode:fight-1': JSON.stringify({ id: 'fight-1', symbol: 'FIGHTUSDT', status: 'exited', exitReason: 'weak_streak', exitedAt: 999, ss: { entry: { at: 1 } } }),
+    });
+    const res = await call('?token=tok', { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+    const body = await res.json();
+    expect(body.dryRun).toBe(true);
+    expect(body.corrected).toBe(1);
+    const saved = JSON.parse(kv.m.get('mrepisode:fight-1'));
+    expect(saved.status).toBe('exited'); // непроменено - dry run
+  });
+  it('пагинира с cursor, когато страницата не е пълна', async () => {
+    const kv = makeKv({
+      'mrepisode:a': JSON.stringify({ id: 'a', symbol: 'AUSDT', status: 'exited', exitReason: 'weak_streak', ss: { entry: { at: 1 } } }),
+      'mrepisode:b': JSON.stringify({ id: 'b', symbol: 'BUSDT', status: 'queued', ss: { entry: null } }),
+    });
+    const realList = kv.list.bind(kv);
+    kv.list = (opts) => realList({ ...opts, limit: 1 });
+    const res1 = await call('?token=tok', { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+    const body1 = await res1.json();
+    expect(body1.done).toBe(false);
+    expect(body1.nextCursor).toBeTruthy();
+    const res2 = await call(`?token=tok&cursor=${body1.nextCursor}`, { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+    const body2 = await res2.json();
+    expect(body2.done).toBe(true);
+  });
+});
+
 describe('POST /mr-episode-armed-setup-fix-backfill - еднократна поправка на ИСТОРИЧЕСКИ записи (2026-12-04, BILL SHORT казус) - без да измисля липсващи timestamps, само нулира доказано грешното поле', () => {
   const call = (qs, env) => worker.fetch(new Request(`https://w.mock/mr-episode-armed-setup-fix-backfill${qs}`, { method: 'POST' }), env, { waitUntil() {} });
   it('без/грешен token -> 401', async () => {
