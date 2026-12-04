@@ -10036,7 +10036,7 @@ export {
   mrEpisodeDayBucketKey, mrEpisodeDayBucketKeysInRange, appendMrEpisodeDayIndex, loadMrEpisodesByDayRange,
   processMrCandidateEvent, processMrPoolMember, runMrPoolAnalysis, admitMrCandidatesAndAnalyze,
   addMrShadowEntry, runMrShadowTracking, buildMrEpisodeSummary, MR_MISSED_OPPORTUNITY_PCT_THRESHOLD,
-  extractMrSetupArmed, buildMrExperimentalSignal, calcPracticalEntryZone,
+  extractMrSetupArmed, buildMrExperimentalSignal, calcPracticalEntryZone, calcDynamicMrRiskReward,
   MR_SIGNAL_SL_ATR_MULT, MR_SIGNAL_TP_ATR_MULT, MR_SIGNAL_ENTRY_ZONE_ATR_MULT,
   MR_SIGNAL_VALID_HOURS, MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE,
   // MR REWATCH/RE-ARM - изложени само за unit тестове.
@@ -11859,6 +11859,51 @@ function buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelay
   };
 }
 
+// DYNAMIC NET R:R (2026-12-04, т.5 от директивата) - "запазваме оригиналното
+// R:R за историческата статистика. Проучи допълнително динамично R:R
+// спрямо актуална, надеждна котировка, без презаписване на оригиналния
+// сигнал." - потвърдено от диагностиката: `episode.experimental` е
+// еднократен snapshot, никога не се презаписва след buildMrExperimentalSignal
+// (виж BACKFILL тестовете по-горе) - тая функция НИКОГА не пипа episode-а,
+// само ЧЕТЕ и смята отделно. "Надеждна актуална котировка" = ЖИВАТА Binance
+// цена (scanSymbolSignals винаги я взима прясно, за разлика от mrEvent.
+// venues.mexc, което е еднократна снимка от момента на детекция и никога
+// не се обновява - честно НЕ се представя като "обновено", costsReused
+// флагира това изрично). Преизползва СЪЩИТЕ SL/TP нива, вече избрани в
+// оригиналния сигнал (primarySl/primaryTp) - НЕ преизчислява нова структура,
+// само "ако влизахме СЕГА, при тия вече избрани нива, какво би било R:R".
+// Чиста функция (огледално на buildMrExperimentalSignal по-горе) - `result`
+// идва ВЕЧЕ изваден от повикващия (виж /mr-dynamic-rr по-долу), нулево
+// скрито мрежово извикване тук.
+function calcDynamicMrRiskReward(episode, result) {
+  if (!episode || !episode.experimental || !episode.ss?.entry) return null;
+  const exp = episode.experimental;
+  const { direction, primarySl, primaryTp } = exp;
+  if ((direction !== 'long' && direction !== 'short') || primarySl == null || primaryTp == null) return null;
+  const currentPrice = result?.price;
+  if (currentPrice == null) return null;
+  const riskPct = Math.abs(currentPrice - primarySl) / currentPrice * 100;
+  const rewardPct = Math.abs(primaryTp - currentPrice) / currentPrice * 100;
+  const riskRewardRatio = riskPct > 0 ? rewardPct / riskPct : null;
+  const totalCostPct = exp.costs?.totalCostPct ?? null;
+  const netRewardPct = totalCostPct != null ? rewardPct - totalCostPct : null;
+  const netRiskPct = totalCostPct != null ? riskPct + totalCostPct : null;
+  const netRiskRewardRatio = (netRiskPct != null && netRiskPct > 0) ? netRewardPct / netRiskPct : null;
+  const entryPrice = episode.ss.entry.price;
+  const priceMovedSinceEntryPct = (entryPrice != null && entryPrice > 0) ? (currentPrice - entryPrice) / entryPrice * 100 : null;
+  return {
+    currentPrice, priceMovedSinceEntryPct,
+    riskPct, rewardPct, riskRewardRatio,
+    netRiskPct, netRewardPct, netRiskRewardRatio,
+    originalNetRiskRewardRatio: exp.costs?.netRiskRewardRatio ?? null,
+    costsReused: {
+      totalCostPct,
+      mexcPremiumFromOriginalSnapshot: true, // няма живо извличане на MEXC премия - преизползва СЪЩИЯ разходен модел от момента на ENTRY
+      mexcSnapshotReliableAtEntry: exp.mexc?.executablePriceReliable ?? null,
+    },
+  };
+}
+
 // ---- MR INTEGRATION - анализ на ЕДИН pool член (ENTRY ENGINE, mrsigstate) --
 // Вика scanSymbolSignals ДИРЕКТНО (НЕ processWatchlistSymbol) - MR кандидатите
 // НЕ минават през обичайния CORE WhatsApp batch/известия (виж спецификацията
@@ -12584,6 +12629,39 @@ export default {
         count: records.length, truncated,
         records: records.slice(0, limit),
         summary: buildMrEpisodeSummary(records),
+      }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
+    }
+
+    // DYNAMIC NET R:R (2026-12-04, т.5) - виж коментара над
+    // calcDynamicMrRiskReward по-горе - read-only диагностичен ендпойнт,
+    // НИКОГА не пипа episode-а. 1 живо scanSymbolSignals извикване на
+    // заявка (същия разход като обикновен pool тик) - НЕ е закачен към
+    // scheduled(), само ad-hoc при изрична заявка.
+    if (path === "/mr-dynamic-rr" && request.method === "GET") {
+      const corsHeaders = { "Access-Control-Allow-Origin": "*" };
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      if (!expectedToken || suppliedToken !== expectedToken) {
+        return new Response(JSON.stringify({ error: "Unauthorized" }), {
+          status: 401, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      const id = url.searchParams.get("id");
+      if (!id) {
+        return new Response(JSON.stringify({ error: "missing id" }), {
+          status: 400, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      const episode = await loadMrEpisode(env, id);
+      if (!episode) {
+        return new Response(JSON.stringify({ error: "episode not found" }), {
+          status: 404, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      const result = await scanSymbolSignals(env, episode.symbol, 'mrsigstate');
+      const dynamic = calcDynamicMrRiskReward(episode, result);
+      return new Response(JSON.stringify({
+        id, symbol: episode.symbol, status: episode.status, dynamic,
       }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
     }
 

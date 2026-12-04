@@ -23,7 +23,7 @@ import {
   MR_LOCKED_WEAK_STREAK_SHADOW_LIMITS, applyLockedWeakStreakShadow, buildLockedWeakStreakShadowSummary,
   buildMatureRunnerShadowSummary,
   MR_POOL_DEDUP_PRICE_TOLERANCE_PCT, planMrPoolDedupCleanup,
-  extractMrSetupArmed, buildMrExperimentalSignal, calcPracticalEntryZone, sendTelegram,
+  extractMrSetupArmed, buildMrExperimentalSignal, calcPracticalEntryZone, calcDynamicMrRiskReward, sendTelegram,
   isSignificantMrCandidateForLiqWatch, registerLiqWatchSymbol,
   MR_EPISODE_SYMBOL_INDEX_MAX, mrEpisodeSymbolIndexKey, appendMrEpisodeSymbolIndex, loadMrEpisodesBySymbol,
   MR_EPISODE_DAY_INDEX_MAX_PER_DAY, MR_EPISODE_DAY_RANGE_READ_MAX,
@@ -1554,6 +1554,96 @@ describe('calcPracticalEntryZone (2026-12-04, т.4 от директивата -
   it('без TP/invalidation (само ATR зоната) - цялата теоретична зона остава практическа', () => {
     const r = calcPracticalEntryZone({ direction: 'short', entryZone: { low: 10, high: 20 }, primaryTp: null, invalidation: null });
     expect(r).toEqual({ low: 10, high: 20, admissible: true, reason: null });
+  });
+});
+
+describe('calcDynamicMrRiskReward (2026-12-04, т.5 от директивата) - динамично R:R спрямо актуална котировка, БЕЗ да презаписва оригиналния snapshot', () => {
+  function sampleMatureEpisode(overrides = {}) {
+    return {
+      id: 'ep-1', symbol: 'HYPERUSDT', status: 'mature',
+      ss: { entry: { at: 1, price: 100, direction: 'short' } },
+      experimental: {
+        direction: 'short', primarySl: 110, primaryTp: 90,
+        costs: { totalCostPct: 0.5, netRiskRewardRatio: 1.23 },
+        mexc: { executablePriceReliable: false },
+      },
+      ...overrides,
+    };
+  }
+  it('връща null при липсващ experimental/entry/невалидна посока/липсващ SL-TP', () => {
+    expect(calcDynamicMrRiskReward(null, { price: 100 })).toBeNull();
+    expect(calcDynamicMrRiskReward({ ss: { entry: null } }, { price: 100 })).toBeNull();
+    expect(calcDynamicMrRiskReward({ ss: { entry: { price: 1 } }, experimental: { direction: 'sideways', primarySl: 1, primaryTp: 1 } }, { price: 100 })).toBeNull();
+    expect(calcDynamicMrRiskReward({ ss: { entry: { price: 1 } }, experimental: { direction: 'long', primarySl: null, primaryTp: 1 } }, { price: 100 })).toBeNull();
+  });
+  it('без текуща цена (result.price=null) -> null', () => {
+    expect(calcDynamicMrRiskReward(sampleMatureEpisode(), { price: null })).toBeNull();
+  });
+  it('SHORT - преизчислява risk/reward спрямо ТЕКУЩАТА цена, преизползва СЪЩИТЕ SL/TP нива', () => {
+    // entry беше 100, SL=110, TP=90 - текущата цена вече е 95 (движение надолу, по-близо до TP)
+    const dyn = calcDynamicMrRiskReward(sampleMatureEpisode(), { price: 95 });
+    expect(dyn.currentPrice).toBe(95);
+    expect(dyn.riskPct).toBeCloseTo(Math.abs(95 - 110) / 95 * 100, 6); // ~15.79
+    expect(dyn.rewardPct).toBeCloseTo(Math.abs(90 - 95) / 95 * 100, 6); // ~5.26
+    expect(dyn.riskRewardRatio).toBeCloseTo(dyn.rewardPct / dyn.riskPct, 6);
+    expect(dyn.netRiskRewardRatio).toBeCloseTo((dyn.rewardPct - 0.5) / (dyn.riskPct + 0.5), 6);
+    expect(dyn.priceMovedSinceEntryPct).toBeCloseTo(-5, 6); // (95-100)/100*100
+    expect(dyn.originalNetRiskRewardRatio).toBe(1.23); // непипнат оригинален snapshot
+    expect(dyn.costsReused.mexcPremiumFromOriginalSnapshot).toBe(true);
+    expect(dyn.costsReused.mexcSnapshotReliableAtEntry).toBe(false);
+  });
+  it('НЕ пипа episode обекта по никакъв начин (без мутация, без презаписване)', () => {
+    const episode = sampleMatureEpisode();
+    const snapshot = JSON.stringify(episode);
+    calcDynamicMrRiskReward(episode, { price: 95 });
+    expect(JSON.stringify(episode)).toBe(snapshot);
+  });
+});
+
+describe('GET /mr-dynamic-rr (2026-12-04, т.5) - read-only ендпойнт, никога не пипа episode-а', () => {
+  afterEach(() => { globalThis.fetch = undefined; });
+  const flatRouter = () => async (url) => {
+    const s = String(url);
+    if (s.includes('/klines')) return new Response(JSON.stringify(Array.from({ length: 60 }, (_, i) => [i, '100', '100', '100', '100', '1', i, '1', 1, '1', '1', '0'])), { status: 200 });
+    return new Response(JSON.stringify({ code: -1 }), { status: 503 });
+  };
+  it('без/грешен token -> 401', async () => {
+    const res = await worker.fetch(new Request('https://w.mock/mr-dynamic-rr?id=x'), { ALERT_STATE: makeKv(), TELEMETRY_TOKEN: 'secret' }, { waitUntil() {} });
+    expect(res.status).toBe(401);
+  });
+  it('без ?id= -> 400', async () => {
+    const res = await worker.fetch(new Request('https://w.mock/mr-dynamic-rr?token=secret'), { ALERT_STATE: makeKv(), TELEMETRY_TOKEN: 'secret' }, { waitUntil() {} });
+    expect(res.status).toBe(400);
+  });
+  it('episode не съществува -> 404', async () => {
+    const res = await worker.fetch(new Request('https://w.mock/mr-dynamic-rr?token=secret&id=ghost'), { ALERT_STATE: makeKv(), TELEMETRY_TOKEN: 'secret' }, { waitUntil() {} });
+    expect(res.status).toBe(404);
+  });
+  it('mature episode с валиден experimental -> 200, dynamic обект, episode-ът остава НЕПИПНАТ в KV', async () => {
+    globalThis.fetch = flatRouter();
+    const episode = {
+      id: 'ep-1', symbol: 'THEUSDT', status: 'mature',
+      ss: { entry: { at: 1, price: 100, direction: 'short' } },
+      experimental: { direction: 'short', primarySl: 110, primaryTp: 90, costs: { totalCostPct: 0.5, netRiskRewardRatio: 1.1 }, mexc: { executablePriceReliable: false } },
+    };
+    const kv = makeKv({ 'mrepisode:ep-1': JSON.stringify(episode) });
+    const before = kv.m.get('mrepisode:ep-1');
+    const res = await worker.fetch(new Request('https://w.mock/mr-dynamic-rr?token=secret&id=ep-1'), { ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, { waitUntil() {} });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.id).toBe('ep-1');
+    expect(body.symbol).toBe('THEUSDT');
+    expect(body.dynamic).not.toBeNull();
+    expect(body.dynamic.currentPrice).toBeTypeOf('number');
+    expect(body.dynamic.originalNetRiskRewardRatio).toBe(1.1);
+    expect(kv.m.get('mrepisode:ep-1')).toBe(before); // байт-идентичен, нулева мутация
+  });
+  it('pre-entry episode (без experimental) -> 200, dynamic:null', async () => {
+    globalThis.fetch = flatRouter();
+    const kv = makeKv({ 'mrepisode:ep-2': JSON.stringify({ id: 'ep-2', symbol: 'THEUSDT', status: 'queued', ss: { entry: null } }) });
+    const res = await worker.fetch(new Request('https://w.mock/mr-dynamic-rr?token=secret&id=ep-2'), { ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, { waitUntil() {} });
+    const body = await res.json();
+    expect(body.dynamic).toBeNull();
   });
 });
 
