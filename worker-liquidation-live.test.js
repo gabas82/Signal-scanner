@@ -26,7 +26,7 @@ import { pathToFileURL } from 'url';
 import {
   isLiqLiveEnabled, fetchLiquidationOrdersLive, liqConfirmStatus, LIQ_CONFIRM_LABELS,
   buildTelemetryRecord, scanSymbolSignals, buildLiqConfirmLine,
-  calcLiquidationCascade, accumulateLiquidationGravity,
+  calcLiquidationCascade, accumulateLiquidationGravity, calcCapitulationExhaustionComposite,
 } from './worker/worker.js';
 const workerSrc = fs.readFileSync('./worker/worker.js', 'utf8');
 
@@ -215,10 +215,11 @@ describe('(E) END-TO-END scanSymbolSignals - LIQ_LIVE_ENABLED', () => {
       // baseCanFire, плюс atr1h - чисто адитивно върнато поле за MR
       // INTEGRATION-а, виж discussion-а "29.11", плюс oiCross - 2026-12-04,
       // т.2 от директивата, interpretOiPriceCross вече се смята отвътре,
-      // само изложен навън) са добавка към resultа - премахваме ги преди
-      // сравнение, останалото трябва да е 100% същото като старата
-      // production логика.
-      const { liquidationCascade, liquidationHasData, liqLiveEnabled, flushFired, baseFired, atr1h, oiCross, ...newResultOldShape } = newResult;
+      // само изложен навън, плюс capitulationExhaustionComposite - 2026-12-06,
+      // собственикът одобри - вече смятани показатели, само изложени навън)
+      // са добавка към resultа - премахваме ги преди сравнение, останалото
+      // трябва да е 100% същото като старата production логика.
+      const { liquidationCascade, liquidationHasData, liqLiveEnabled, flushFired, baseFired, atr1h, oiCross, capitulationExhaustionComposite, ...newResultOldShape } = newResult;
       expect(JSON.stringify(newResultOldShape)).toBe(JSON.stringify(oldResult));
       expect(liqLiveEnabled).toBe(false);
       // legacy пътят (CoinGlass, без CG_API_KEY) си остава мъртъв - потвърждение,
@@ -534,5 +535,96 @@ describe('(K) CORE сигнал - "Ликв. магнит" ред (найбли�
     expect(longShortIdx).toBeGreaterThan(-1);
     expect(magnetIdx).toBeGreaterThan(longShortIdx);
     expect(dividerIdx).toBeGreaterThan(magnetIdx);
+  });
+});
+
+// CAPITULATION/EXHAUSTION COMPOSITE (2026-12-06, собственикът одобри - "При
+// значителен спад на BTC... масови ликвидации на LONG, намаляващ OI, taker
+// buy pressure, стабилизиране на цената" + огледално за покачване) - 4
+// вече смятани показателя, НЕ нов модул. Разграничава ДЕЙСТВИТЕЛНО
+// реализирани ликвидации (calcLiquidationCascade) от прогнозни (liqGravity,
+// изрично НЕ ползван тук). Липсващи данни -> null, никога true/false default.
+describe('calcCapitulationExhaustionComposite (2026-12-06, т.5 от директивата - BTC capitulation/exhaustion композит)', () => {
+  it('всичките 4 показателя потвърждават bullishExhaustion (capitulation) - 4/4, confirmedCount=4', () => {
+    const r = calcCapitulationExhaustionComposite({
+      liquidationCascade: { bullish: false, bearish: true, buySumUsd: 0, sellSumUsd: 900000 }, // масови LONG ликвидации
+      liquidationHasData: true,
+      oiDeltaPct: -3.5, // OI намалява
+      takerDelta5m: 0.08, // buy pressure расте
+      base: true, // цената се стабилизира
+      distribution: false,
+    });
+    expect(r.bullishExhaustion).toEqual({
+      massLongLiquidations: true, oiDecreasing: true, takerBuyPressureRising: true, priceStabilizing: true,
+      coveredCount: 4, totalConditions: 4, confirmedCount: 4,
+    });
+  });
+
+  it('огледално - всичките 4 потвърждават bearishExhaustion (blowoff) при силно покачване', () => {
+    const r = calcCapitulationExhaustionComposite({
+      liquidationCascade: { bullish: true, bearish: false, buySumUsd: 800000, sellSumUsd: 0 }, // масови SHORT ликвидации
+      liquidationHasData: true,
+      oiDeltaPct: -2.1,
+      takerDelta5m: -0.06, // sell pressure расте
+      base: false,
+      distribution: true,
+    });
+    expect(r.bearishExhaustion).toEqual({
+      massShortLiquidations: true, oiDecreasing: true, takerSellPressureRising: true, priceStabilizing: true,
+      coveredCount: 4, totalConditions: 4, confirmedCount: 4,
+    });
+  });
+
+  it('ЛИПСВАЩИ ДАННИ (изрична директива) - liquidationHasData:false -> null, НЕ false (не отрицателен резултат само защото няма данни)', () => {
+    const r = calcCapitulationExhaustionComposite({
+      liquidationCascade: { bullish: false, bearish: false, buySumUsd: 0, sellSumUsd: 0 }, // би изглеждало "false", но hasData=false
+      liquidationHasData: false,
+      oiDeltaPct: null, takerDelta5m: null, base: false, distribution: false,
+    });
+    expect(r.bullishExhaustion.massLongLiquidations).toBeNull();
+    expect(r.bullishExhaustion.oiDecreasing).toBeNull();
+    expect(r.bullishExhaustion.takerBuyPressureRising).toBeNull();
+    expect(r.bullishExhaustion.priceStabilizing).toBe(false); // base/distribution си остават boolean (винаги смятани)
+    expect(r.bullishExhaustion.coveredCount).toBe(1); // само priceStabilizing - останалите 3 null
+    expect(r.bullishExhaustion.confirmedCount).toBe(0);
+  });
+
+  it('частично покритие (2/4) - coveredCount/confirmedCount правят частичната картина явна, не подвеждащо пълно 4/4 или 0/4', () => {
+    const r = calcCapitulationExhaustionComposite({
+      liquidationCascade: { bullish: false, bearish: true, buySumUsd: 0, sellSumUsd: 600000 },
+      liquidationHasData: true, // 1. confirmed
+      oiDeltaPct: null, // 2. unknown - НЕ се брои
+      takerDelta5m: null, // 3. unknown - НЕ се брои
+      base: true, distribution: false, // 4. confirmed
+    });
+    expect(r.bullishExhaustion.coveredCount).toBe(2);
+    expect(r.bullishExhaustion.confirmedCount).toBe(2);
+    expect(r.bullishExhaustion.totalConditions).toBe(4);
+  });
+
+  it('ДЕЙСТВИТЕЛНО РЕАЛИЗИРАНИ, НЕ прогнозни - функцията чете САМО liquidationCascade (forceOrder-базиран), НИКОГА liqGravity (структурна проверка, пази от бъдеща регресия)', () => {
+    const idx = workerSrc.indexOf('function calcCapitulationExhaustionComposite(');
+    expect(idx).toBeGreaterThan(-1);
+    const block = workerSrc.slice(idx, idx + 1600);
+    expect(block).toContain('liquidationCascade');
+    expect(block).not.toContain('liqGravity');
+    expect(block).not.toContain('accumulateLiquidationGravity');
+  });
+
+  it('wiring в scanSymbolSignals - подава takerFlow.delta5m (НЕ delta15m/delta1h), liquidationHasData (структурна проверка)', () => {
+    const idx = workerSrc.indexOf('const capitulationExhaustionComposite = calcCapitulationExhaustionComposite({');
+    expect(idx).toBeGreaterThan(-1);
+    const block = workerSrc.slice(idx, idx + 300);
+    expect(block).toContain('takerDelta5m: takerFlow.delta5m');
+    expect(block).toContain('liquidationHasData');
+  });
+
+  it('bullish/bearish споделят СЪЩОТО oiDecreasing (деливъридж е директоонно-неутрален сам по себе си, контекстуализиран от останалите 3) - структурна проверка', () => {
+    const idx = workerSrc.indexOf('function calcCapitulationExhaustionComposite(');
+    const block = workerSrc.slice(idx, idx + 1600);
+    const bullishConds = block.indexOf('bullishConds = [massLongLiquidations, oiDecreasing,');
+    const bearishConds = block.indexOf('bearishConds = [massShortLiquidations, oiDecreasing,');
+    expect(bullishConds).toBeGreaterThan(-1);
+    expect(bearishConds).toBeGreaterThan(-1);
   });
 });
