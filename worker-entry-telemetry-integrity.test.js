@@ -61,6 +61,35 @@ describe('buildTelemetryRecord() - episodeId коректност', () => {
     expect(rec.episodeId).toBeNull();
   });
 
+  it('momentumAgreement (2026-12-05) - подадено -> стои директно в record-а, НЕ влияе на decision/episodeId', () => {
+    const rec = buildTelemetryRecord({
+      symbol: 'BTCUSDT', direction: 'long', decision: 'confirmed',
+      setupMode: 'mean_reversion', setupAt: 1700000000000,
+      armedAt: 1700000100000, structRef: 100, triggerClose: 101, atr5m: 1,
+      momentumAgreement: 'diverging',
+    });
+    expect(rec.momentumAgreement).toBe('diverging');
+  });
+
+  it('momentumAgreement липсва (стари call sites/записи) -> null, НЕ undefined - обратна съвместимост', () => {
+    const rec = buildTelemetryRecord({
+      symbol: 'BTCUSDT', direction: 'long', decision: 'confirmed',
+      setupMode: 'mean_reversion', setupAt: 1700000000000,
+      armedAt: 1700000100000, structRef: 100, triggerClose: 101, atr5m: 1,
+    });
+    expect(rec.momentumAgreement).toBeNull();
+  });
+
+  it('wiring - ОБА buildTelemetryRecord call site-а (MEAN REVERSION и TREND CONTINUATION) подават momentumAgreement', () => {
+    expect(workerSrc).toContain('const momentumAgreement = classifyMomentumAgreement(setupState.direction, confidence.direction);');
+    const meanReversionIdx = workerSrc.indexOf("setupMode: 'mean_reversion', htfAligned: entryResult.htfAligned,");
+    expect(meanReversionIdx).toBeGreaterThan(-1);
+    expect(workerSrc.slice(meanReversionIdx, meanReversionIdx + 150)).toContain('momentumAgreement,');
+    const trendContinuationIdx = workerSrc.indexOf("setupMode: 'trend_continuation', htfAligned: trendEntryResult.htfAligned,");
+    expect(trendContinuationIdx).toBeGreaterThan(-1);
+    expect(workerSrc.slice(trendContinuationIdx, trendContinuationIdx + 150)).toContain('momentumAgreement');
+  });
+
   it('MEAN REVERSION - setupAt от state.setup.at -> episodeId коректно построен', () => {
     const rec = buildTelemetryRecord({
       symbol: 'ETHUSDT', direction: 'short', decision: 'confirmed',

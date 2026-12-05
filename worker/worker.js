@@ -2765,7 +2765,7 @@ function buildTelemetryRecord({
   reArmCount, triggerSource, structuralReferenceAtArm, structRefUnchanged,
   liqConfirm, vetoSource, liqSoftVetoed,
   liqGravityTier, liqGravityDirection, liqGravityDistancePct, liqCascadeBuyUsd, liqCascadeSellUsd,
-  htfTrend4h, priceSource,
+  htfTrend4h, priceSource, momentumAgreement,
 }) {
   const chaseDistance = (structRef != null && triggerClose != null) ? Math.abs(triggerClose - structRef) : null;
   const chaseDistanceAtrRatio = (atr5m > 0 && chaseDistance != null) ? chaseDistance / atr5m : null;
@@ -2795,6 +2795,14 @@ function buildTelemetryRecord({
     // Задължително подадено от call site-а (не се предполага default), за да не
     // се скрие случайно неправилна стойност.
     setupMode,
+    // MOMENTUM AGREEMENT (2026-12-05, виж classifyMomentumAgreement по-горе) -
+    // ЕДНА и съща, per-tick стойност за ОБА setupMode записа (сравнява MEAN
+    // REVERSION SETUP посоката с Momentum/SIGNAL_WEIGHTS посоката - виж
+    // call site-овете по-долу) - позволява retrospective сравнение на
+    // ENTRY/MISSED/VETO изходи при 'aligned' срещу 'diverging' през вече
+    // съществуващия Tag Outcome Tracker, БЕЗ нова telemetry инфраструктура.
+    // Observability-only - НЕ участва в decision логиката по-горе.
+    momentumAgreement: momentumAgreement ?? null,
     // HTF CONTEXT (Stage 3 trend4h/emaFilter alignment) - само за entryResult.
     // status==='entry' calcEntryTrigger връща htfAligned; за missed/veto няма
     // (никога не се изчислява confirmation15m score-а дотам) - оставаме null,
@@ -7616,6 +7624,7 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
         entryScore: entryResult.score,
         setupMode: 'mean_reversion', htfAligned: entryResult.htfAligned,
         setupAt: state.setup ? state.setup.at : null,
+        momentumAgreement,
         targetScore: targetScore.score, targetTier, targetDirection: targetScore.direction,
         // MR RE-ARM DIAGNOSTIC TELEMETRY (виж wiring-а в ARM формирането
         // по-горе) - четени от state.armed, стампвани тук преди state.armed
@@ -7888,7 +7897,7 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
         trapTier, trapDirection, flowWarmingTier, flowWarmingDirection,
         entryScore: trendEntryResult.score,
         setupMode: 'trend_continuation', htfAligned: trendEntryResult.htfAligned,
-        bothQuality,
+        bothQuality, momentumAgreement,
         timeFromArmMin: tcTimeFromArmMin, pctMoveFromArm: tcPctMoveFromArm, atrMoveFromArm: tcAtrMoveFromArm,
         setupAt: state.trendArmed.setupAt,
         targetScore: targetScore.score, targetTier, targetDirection: targetScore.direction,
