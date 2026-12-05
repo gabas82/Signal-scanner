@@ -186,3 +186,46 @@ describe('formatPrice (worker.js) - адаптивна точност за мн�
     expect(formatPrice(null)).toBeNull();
   });
 });
+
+// EXTERNAL SOURCE REACHABILITY (2026-12-06, собственикът предложи farside.co.uk
+// (ETF)/cryptoquant.com (on-chain)/data-api.binance.vision (спот)) - sandbox
+// средата няма достъп до тях - нужна е живата Worker edge проверка, огледално
+// на /mexc-diag прецедента.
+describe('/external-source-check endpoint - farside/cryptoquant/binance-spot reachability от Worker edge-а', () => {
+  const call = (path, env) => worker.fetch(new Request(`https://w.mock${path}`), env, { waitUntil() {} });
+
+  it('без/грешен token -> 401', async () => {
+    expect((await call('/external-source-check', { TELEMETRY_TOKEN: 'tok' })).status).toBe(401);
+    expect((await call('/external-source-check?token=bad', { TELEMETRY_TOKEN: 'tok' })).status).toBe(401);
+  });
+
+  it('коректен token -> 200, проверява ВСИЧКИТЕ 4 фиксирани хоста наведнъж (fetch мокнат)', async () => {
+    globalThis.fetch = async (u) => new Response(JSON.stringify({ ok: true, url: String(u) }), { status: 200 });
+    const res = await call('/external-source-check?token=tok', { TELEMETRY_TOKEN: 'tok' });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    const labels = body.results.map(r => r.label);
+    expect(labels).toEqual(['farside_etf', 'cryptoquant_apis', 'binance_spot_ticker', 'binance_spot_klines']);
+    expect(body.results.every(r => r.reachable === true)).toBe(true);
+  });
+
+  it('недостижим хост -> reachable:false, error, НЕ хвърля за останалите (Promise.all не fail-fast спира другите)', async () => {
+    globalThis.fetch = async (u) => {
+      if (String(u).includes('farside.co.uk')) throw new Error('connect_rejected');
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+    const res = await call('/external-source-check?token=tok', { TELEMETRY_TOKEN: 'tok' });
+    const body = await res.json();
+    const farside = body.results.find(r => r.label === 'farside_etf');
+    const others = body.results.filter(r => r.label !== 'farside_etf');
+    expect(farside.reachable).toBe(false);
+    expect(others.every(r => r.reachable === true)).toBe(true);
+  });
+
+  it('endpoint-ът НЕ пише в KV', async () => {
+    globalThis.fetch = async () => new Response(JSON.stringify({}), { status: 200 });
+    const kv = { put: async () => { throw new Error('must not write to KV'); } };
+    const res = await call('/external-source-check?token=tok', { TELEMETRY_TOKEN: 'tok', ALERT_STATE: kv });
+    expect(res.status).toBe(200);
+  });
+});
