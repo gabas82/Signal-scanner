@@ -25,6 +25,13 @@ Node.js, така че `npm install` няма какво да инсталира
 - `GET /longshort?symbol=BTCUSDT&period=1h&token=ТАЙНИЯ_КОД` — препраща към
   `https://fapi.binance.com/futures/data/globalLongShortAccountRatio`
   (съотношение дълги/къси позиции, за контекста в пазарните известия).
+- `GET /spot-ticker?symbol=BTCUSDT&token=ТАЙНИЯ_КОД` — препраща към
+  `https://data-api.binance.vision/api/v3/ticker/price` (Binance SPOT,
+  безплатен market-data endpoint, добавен 2026-12-05 за краткосрочен спот
+  flow анализ - директно от Cloudflare Workers данният хост връща 403, същата
+  причина като futures по-горе).
+- `GET /spot-klines?symbol=BTCUSDT&interval=5m&limit=500&token=ТАЙНИЯ_КОД` —
+  препраща към `https://data-api.binance.vision/api/v3/klines`.
 
 `token` е споделена тайна (задава се като `RELAY_TOKEN`), за да не може
 случаен човек, който намери публичния URL на приложението, да го ползва
