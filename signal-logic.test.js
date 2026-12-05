@@ -14,7 +14,8 @@ import {
   MAINTENANCE_RATE_MAJOR, MAINTENANCE_RATE_SEMI, MAINTENANCE_RATE_MINOR,
   DCA_ENTRY, DCA_LEVERAGE, carryForwardCoinExtras, isScanNowTab, carryForwardKlineExtras,
   isDeepAthDropCandidate, buildProjectedSeries, smaAt, projectMACrossDate, findLastMACross, buildRatioSeries,
-  getTrendDirection, findNearestHvnInDirection, calcMagnetBalance, calcTrendBalance, shouldRecordTrendObservation
+  getTrendDirection, findNearestHvnInDirection, calcMagnetBalance, calcTrendBalance, shouldRecordTrendObservation,
+  classifySparkChange, parseSparkKey,
 } from './signal-logic.js';
 
 function baseCoin(overrides = {}) {
@@ -1520,5 +1521,52 @@ describe('isDeepAthDropCandidate', () => {
   it('отхвърля монети без известен ath_change_percentage', () => {
     expect(isDeepAthDropCandidate(300, null)).toBe(false);
     expect(isDeepAthDropCandidate(300, undefined)).toBe(false);
+  });
+});
+
+// classifySparkChange/parseSparkKey (2026-12-05, т.1 от директивата - SPARK
+// NEW/STRENGTHENING/WEAKENING/UNCHANGED/смяна на посоката). Чисто интерпретира
+// key/prevKey, както идват от worker.js /spark-state - не пресмята SPARK
+// score/tier тук, не дублира calcSparkScore/getSparkTier.
+describe('parseSparkKey', () => {
+  it('"посока:tier" -> {direction, tier}', () => {
+    expect(parseSparkKey('long:spark')).toEqual({ direction: 'long', tier: 'spark' });
+    expect(parseSparkKey('short:extreme')).toEqual({ direction: 'short', tier: 'extreme' });
+  });
+  it('"none"/null/undefined -> {direction:null, tier:"none"}', () => {
+    expect(parseSparkKey('none')).toEqual({ direction: null, tier: 'none' });
+    expect(parseSparkKey(null)).toEqual({ direction: null, tier: 'none' });
+    expect(parseSparkKey(undefined)).toEqual({ direction: null, tier: 'none' });
+  });
+});
+
+describe('classifySparkChange - за SPARK таба, НЕ гейт/филтър, чисто показване', () => {
+  it('текущият key е "none" (няма активен кандидат сега) -> "none", независимо от prevKey', () => {
+    expect(classifySparkChange('none', 'long:spark')).toBe('none');
+  });
+
+  it('няма предходен запис (prevKey:null) -> "new"', () => {
+    expect(classifySparkChange('long:spark', null)).toBe('new');
+  });
+
+  it('предходният запис е бил "none" -> "new" (кандидатът се е появил от нищото)', () => {
+    expect(classifySparkChange('long:spark', 'none')).toBe('new');
+  });
+
+  it('същата посока, по-висок tier -> "strengthening"', () => {
+    expect(classifySparkChange('long:strongSpark', 'long:earlyWatch')).toBe('strengthening');
+  });
+
+  it('същата посока, по-нисък tier -> "weakening"', () => {
+    expect(classifySparkChange('long:earlyWatch', 'long:strongSpark')).toBe('weakening');
+  });
+
+  it('същата посока, същия tier -> "unchanged"', () => {
+    expect(classifySparkChange('long:spark', 'long:spark')).toBe('unchanged');
+  });
+
+  it('различна посока -> "flipped" (НЕ означава потвърдено обръщане на цената - виж discussion-а)', () => {
+    expect(classifySparkChange('short:spark', 'long:spark')).toBe('flipped');
+    expect(classifySparkChange('long:earlyWatch', 'short:extreme')).toBe('flipped');
   });
 });
