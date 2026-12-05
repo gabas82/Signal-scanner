@@ -31,6 +31,9 @@ import {
   mrEpisodeDayBucketKey, mrEpisodeDayBucketKeysInRange, appendMrEpisodeDayIndex, loadMrEpisodesByDayRange,
   saveMrEpisode, loadMrEpisode,
   resolveMrPriceScale, MR_PRICE_SCALE_CANDIDATES, MR_PRICE_SCALE_SANE_PCT_BOUND,
+  rankMrShadowF, rankMrShadowFBounded, MR_SHADOW_RANK_VARIANTS, computeMrPoolShadowDiff,
+  MR_SHADOW_RANK_KV_KEY, MR_SHADOW_RANK_LOG_MAX, loadMrShadowRank, saveMrShadowRank,
+  applyMrShadowRankDiffs, runMrPoolShadowRank,
 } from './worker/worker.js';
 import worker from './worker/worker.js';
 import fs from 'fs';
@@ -2663,5 +2666,140 @@ describe('admitMrCandidatesAndAnalyze - регистрира LIQ покрити�
     await admitMrCandidatesAndAnalyze(env, candidates, FIXED_NOW);
     const list = JSON.parse(kv.m.get('mrrewatch'));
     expect(list.find(e => e.symbol === 'WAKEUSDT').retryCount).toBe(1); // cooldown-ът (7200000ms от enteredAt) е изтекъл -> реално събуждане
+  });
+});
+
+describe('MR SHADOW RANK (т.1-2 от директивата, 2026-12-05) - shadow-only F/F2 срещу реалния ранг', () => {
+  function baseMember(overrides) {
+    return { active: false, lastScore: null, lastPrice: null, weakStreak: 0,
+      everHadSetup: false, everHadEntry: false, setupInvalidatedCount: 0,
+      firstAnalysisPrice: null, firstAnalysisAtr1h: null, lastCheckedAt: null, nextCheckAt: 0,
+      ...overrides };
+  }
+
+  it('rankMrShadowF - обръща знака на възрастта спрямо computeMrRank, но priority остава доминиращ при днешните константи', () => {
+    const now = 1700000000000;
+    const fresh4 = { priority: 4, enteredAt: now };
+    const old4 = { priority: 4, enteredAt: now - 700 * 60000 };
+    const fresh3 = { priority: 3, enteredAt: now };
+    expect(rankMrShadowF(old4, now)).toBeLessThan(rankMrShadowF(fresh4, now)); // старият печели (по-нисък ранг = по-добър)
+    expect(rankMrShadowF(fresh3, now)).toBeLessThan(rankMrShadowF(old4, now)); // но НЕ прескача priority=3 (gap 1000 > max бонус 720)
+  });
+
+  it('rankMrShadowFBounded - СЪЩАТА посока, но множител 1e7 прави границата структурно, не случайно, по-широка от rankMrShadowF', () => {
+    const now = 1700000000000;
+    const old4 = { priority: 4, enteredAt: now - 700 * 60000 };
+    const fresh3 = { priority: 3, enteredAt: now };
+    expect(rankMrShadowFBounded(fresh3, now)).toBeLessThan(rankMrShadowFBounded(old4, now));
+    const marginF = rankMrShadowF(old4, now) - rankMrShadowF(fresh3, now);
+    const marginF2 = rankMrShadowFBounded(old4, now) - rankMrShadowFBounded(fresh3, now);
+    expect(marginF2).toBeGreaterThan(marginF * 1000); // 1e7 множителят дава порядъци по-голям марж
+  });
+
+  it('computeMrPoolShadowDiff - стар priority=4 печели слот под F/F2 вместо нов priority=4 (capacity=2, конкретен печели/губи пример)', () => {
+    const now = 1700000000000;
+    const old4 = baseMember({ id: 'old4', symbol: 'OLDUSDT', priority: 4, kind: 'early', enteredAt: now - 700 * 60000 });
+    const fresh3 = baseMember({ id: 'fresh3', symbol: 'FRESH3USDT', priority: 3, kind: 'anomaly', enteredAt: now });
+    const fresh4 = baseMember({ id: 'fresh4', symbol: 'FRESH4USDT', priority: 4, kind: 'early', enteredAt: now });
+    const diffs = computeMrPoolShadowDiff({ currentPool: [old4, fresh3, fresh4], newCandidates: [], lockedSymbols: new Set(), now, capacity: 2 });
+    for (const variantKey of ['F', 'F2']) {
+      const v = diffs.filter(d => d.variant === variantKey);
+      expect(v.find(d => d.id === 'old4' && d.direction === 'gained')).toBeTruthy();
+      expect(v.find(d => d.id === 'fresh4' && d.direction === 'lost')).toBeTruthy();
+      expect(v.find(d => d.id === 'fresh3')).toBeUndefined(); // печели и в реалността, и в shadow-а - не е diff
+    }
+  });
+
+  it('computeMrPoolShadowDiff - locked (активен SETUP/ARMED) член е защитен еднакво в реалността и в shadow варианта - никога diff', () => {
+    const now = 1700000000000;
+    const locked4 = baseMember({ id: 'locked4', symbol: 'LOCKEDUSDT', priority: 4, kind: 'early', enteredAt: now - 1000 * 60000 });
+    const f1a = baseMember({ id: 'f1a', symbol: 'F1AUSDT', priority: 1, kind: 'anomaly', enteredAt: now });
+    const f1b = baseMember({ id: 'f1b', symbol: 'F1BUSDT', priority: 1, kind: 'anomaly', enteredAt: now });
+    const lockedSymbols = new Set(['LOCKEDUSDT']);
+    const diffs = computeMrPoolShadowDiff({ currentPool: [locked4, f1a, f1b], newCandidates: [], lockedSymbols, now, capacity: 1 });
+    expect(diffs.find(d => d.id === 'locked4')).toBeUndefined();
+  });
+
+  it('applyMrShadowRankDiffs - поддържа УНИКАЛНИ печели/губи сетове по id, не брой тик-решения', () => {
+    const s1 = applyMrShadowRankDiffs({ variants: {}, log: [] },
+      [{ variant: 'F', id: 'a', symbol: 'AUSDT', priority: 4, kind: 'early', waitMin: 10, direction: 'gained', at: 1 }]);
+    const s2 = applyMrShadowRankDiffs(s1,
+      [{ variant: 'F', id: 'a', symbol: 'AUSDT', priority: 4, kind: 'early', waitMin: 20, direction: 'gained', at: 2 }]);
+    expect(s2.variants.F.everGainedIds).toEqual(['a']); // без дублиране на id
+    expect(s2.log).toHaveLength(2); // логът пази всеки тик-запис поотделно за инспекция
+  });
+
+  it('applyMrShadowRankDiffs - log е ограничен до MR_SHADOW_RANK_LOG_MAX, но уникалните сетове НЕ се режат', () => {
+    let s = { variants: {}, log: [] };
+    for (let i = 0; i < MR_SHADOW_RANK_LOG_MAX + 10; i++) {
+      s = applyMrShadowRankDiffs(s, [{ variant: 'F', id: `id${i}`, symbol: 'X', priority: 4, kind: 'early', waitMin: 1, direction: 'gained', at: i }]);
+    }
+    expect(s.log.length).toBe(MR_SHADOW_RANK_LOG_MAX);
+    expect(s.variants.F.everGainedIds.length).toBe(MR_SHADOW_RANK_LOG_MAX + 10);
+  });
+
+  it('loadMrShadowRank/saveMrShadowRank - roundtrip през KV (mrShadowRank ключ)', async () => {
+    const kv = makeKv();
+    const env = { ALERT_STATE: kv };
+    await saveMrShadowRank(env, { variants: { F: { everGainedIds: ['x'], everLostIds: [] } }, log: [] });
+    expect(kv.m.has(MR_SHADOW_RANK_KV_KEY)).toBe(true);
+    const loaded = await loadMrShadowRank(env);
+    expect(loaded.variants.F.everGainedIds).toEqual(['x']);
+  });
+
+  it('runMrPoolShadowRank - структурно НИКОГА не вика scanSymbolSignals/processMrPoolMember/saveMrPool (чисто книговодство, нулев нов анализ/разход)', () => {
+    const idx = workerSrc.indexOf('async function runMrPoolShadowRank(');
+    expect(idx).toBeGreaterThan(-1);
+    const end = workerSrc.indexOf('\n}', idx);
+    const block = workerSrc.slice(idx, end);
+    expect(block).not.toContain('scanSymbolSignals');
+    expect(block).not.toContain('processMrPoolMember');
+    expect(block).not.toContain('saveMrPool(');
+  });
+
+  it('runMrPoolShadowRank - записва diff-и в mrShadowRank при реално разминаване', async () => {
+    const now = 1700000000000;
+    const old4 = baseMember({ id: 'old4', symbol: 'OLDUSDT', priority: 4, kind: 'early', enteredAt: now - 700 * 60000 });
+    const fresh3 = baseMember({ id: 'fresh3', symbol: 'FRESH3USDT', priority: 3, kind: 'anomaly', enteredAt: now });
+    const fresh4 = baseMember({ id: 'fresh4', symbol: 'FRESH4USDT', priority: 4, kind: 'early', enteredAt: now });
+    const kv = makeKv();
+    const env = { ALERT_STATE: kv };
+    await runMrPoolShadowRank(env, { currentPool: [old4, fresh3, fresh4], newCandidates: [], lockedSymbols: new Set(), now, capacity: 2 });
+    const state = JSON.parse(kv.m.get(MR_SHADOW_RANK_KV_KEY));
+    expect(state.variants.F.everGainedIds).toContain('old4');
+    expect(state.variants.F.everLostIds).toContain('fresh4');
+  });
+
+  it('runMrPoolShadowRank - НЕ пише в mrShadowRank, когато shadow решението съвпада с реалността (без разлика)', async () => {
+    const now = 1700000000000;
+    const a = baseMember({ id: 'a', symbol: 'AUSDT', priority: 1, kind: 'anomaly', enteredAt: now });
+    const kv = makeKv();
+    const env = { ALERT_STATE: kv };
+    await runMrPoolShadowRank(env, { currentPool: [a], newCandidates: [], lockedSymbols: new Set(), now, capacity: 15 });
+    expect(kv.m.has(MR_SHADOW_RANK_KV_KEY)).toBe(false);
+  });
+
+  it('wiring - runMrPoolShadowRank се вика ПРЕДИ computeMrPoolUpdate/saveMrPool в runMrPoolAnalysis и admitMrCandidatesAndAnalyze (структурна проверка)', () => {
+    const idxAnalysis = workerSrc.indexOf('async function runMrPoolAnalysis(');
+    const blockAnalysis = workerSrc.slice(idxAnalysis, idxAnalysis + 2500);
+    const shadowPos1 = blockAnalysis.indexOf('await runMrPoolShadowRank(env,');
+    const realPos1 = blockAnalysis.indexOf('const { newPool, exited } = computeMrPoolUpdate(');
+    expect(shadowPos1).toBeGreaterThan(-1);
+    expect(shadowPos1).toBeLessThan(realPos1);
+
+    const idxAdmit = workerSrc.indexOf('async function admitMrCandidatesAndAnalyze(');
+    const blockAdmit = workerSrc.slice(idxAdmit, idxAdmit + 2500);
+    const shadowPos2 = blockAdmit.indexOf('await runMrPoolShadowRank(env,');
+    const realPos2 = blockAdmit.indexOf('const { newPool } = computeMrPoolUpdate(');
+    expect(shadowPos2).toBeGreaterThan(-1);
+    expect(shadowPos2).toBeLessThan(realPos2);
+  });
+
+  it('computeMrPoolUpdate - без подаден rankFn използва computeMrRank по подразбиране (регресия - реалният пул остава непипнат)', () => {
+    const now = 1700000000000;
+    const a = baseMember({ id: 'a', symbol: 'AUSDT', priority: 2, kind: 'anomaly', enteredAt: now, lastScore: 3 });
+    const resultDefault = computeMrPoolUpdate({ currentPool: [a], newCandidates: [], lockedSymbols: new Set(), now, capacity: 15 });
+    const resultExplicit = computeMrPoolUpdate({ currentPool: [a], newCandidates: [], lockedSymbols: new Set(), now, capacity: 15, rankFn: computeMrRank });
+    expect(resultDefault.newPool).toEqual(resultExplicit.newPool);
   });
 });
