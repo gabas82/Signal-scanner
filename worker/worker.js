@@ -10330,6 +10330,9 @@ export {
   mrEpisodeDayBucketKey, mrEpisodeDayBucketKeysInRange, appendMrEpisodeDayIndex, loadMrEpisodesByDayRange,
   processMrCandidateEvent, processMrPoolMember, runMrPoolAnalysis, admitMrCandidatesAndAnalyze,
   resolveMrPriceScale, MR_PRICE_SCALE_CANDIDATES, MR_PRICE_SCALE_SANE_PCT_BOUND,
+  rankMrShadowF, rankMrShadowFBounded, MR_SHADOW_RANK_VARIANTS, computeMrPoolShadowDiff,
+  MR_SHADOW_RANK_KV_KEY, MR_SHADOW_RANK_LOG_MAX, loadMrShadowRank, saveMrShadowRank,
+  applyMrShadowRankDiffs, runMrPoolShadowRank,
   addMrShadowEntry, runMrShadowTracking, buildMrEpisodeSummary, MR_MISSED_OPPORTUNITY_PCT_THRESHOLD,
   extractMrSetupArmed, buildMrExperimentalSignal, fetchMexcLivePrice, formatPrice, calcPracticalEntryZone, calcDynamicMrRiskReward,
   MR_SIGNAL_SL_ATR_MULT, MR_SIGNAL_TP_ATR_MULT, MR_SIGNAL_ENTRY_ZONE_ATR_MULT,
@@ -10620,6 +10623,109 @@ function computeMrRank(member, now) {
   return member.priority * 1000 + ageMin - scoreBonus + maturePenalty - flushBonus;
 }
 
+// SHADOW RANK ВАРИАНТИ (2026-12-05, т.1 от директивата - "Вариант F — само в
+// shadow режим... сравняваме на един и същ тик сегашното подреждане с F и F
+// с ограничен възрастов бонус в рамките на същия приоритет"). ЧИСТИ функции,
+// НЕ заместват computeMrRank - подадени само като rankFn параметър на
+// computeMrPoolUpdate В SHADOW ИЗЧИСЛЕНИЕТО по-долу (computeMrPoolShadowDiff),
+// никога на реалния пул. Произлиза от офлайн сравнителния тест (т.2/5-1083
+// исторически кандидата) - там единствен подобри общото покритие (+3.6%) и
+// драстично намали чакането на EARLY (887->95 мин p90) без да пипа priority
+// 1/2 покритието - но при само ~69% съвпадение с реалните изходи приемаме го
+// "перспективен, не доказан" (собственика) - затова живо SHADOW, не реален
+// ранг.
+//
+// F: знакът на възрастовия член обърнат спрямо computeMrRank - чакането
+// ПОМАГА, не вреди. При днешните константи (maxAgeMin=720 < priority gap
+// 1000) математически НЕ може да прескочи priority tier - но тая граница е
+// СЛУЧАЙНА последица от константите, не гарантирана по конструкция.
+function rankMrShadowF(member, now) {
+  const ageMin = Math.min((now - member.enteredAt) / 60000, 720);
+  return member.priority * 1000 - ageMin;
+}
+// F2: СЪЩАТА идея, но ГАРАНТИРАНА по конструкция (лексикографско подреждане
+// priority после -ageMin, чрез множител 1e7 >> всякакъв възможен ageMin) -
+// възрастовият бонус структурно НЕ МОЖЕ да прескочи priority tier, независимо
+// от бъдещи промени в константите. Точно разликата, която собственика поиска
+// да видим "на един и същ тик" срещу F.
+function rankMrShadowFBounded(member, now) {
+  const ageMin = Math.min((now - member.enteredAt) / 60000, 720);
+  return member.priority * 1e7 - ageMin;
+}
+
+const MR_SHADOW_RANK_VARIANTS = [
+  { key: 'F', rankFn: rankMrShadowF },
+  { key: 'F2', rankFn: rankMrShadowFBounded },
+];
+
+// Диф МЕЖДУ реалното решение (computeMrPoolUpdate с computeMrRank, вече
+// изчислено от caller-а) и всеки shadow вариант - връща САМО различията
+// (кой печели/губи слот), НЕ пълното пренаписване на пула. "locked" защитата
+// (активен SETUP/ARMED) е безусловна И в реалността, И във shadow варианта
+// (computeMrPoolUpdate я прилага ПРЕДИ rankFn сортирането) - затова locked
+// членове НИКОГА не се появяват в diff-а, независимо от rankFn.
+function computeMrPoolShadowDiff({ currentPool, newCandidates, lockedSymbols, now, capacity = MR_POOL_CAPACITY }) {
+  const real = computeMrPoolUpdate({ currentPool, newCandidates, lockedSymbols, now, capacity });
+  const realActiveIds = new Set(real.newPool.filter(m => m.active).map(m => m.id));
+  const byId = new Map(real.newPool.map(m => [m.id, m]));
+  const diffs = [];
+  for (const variant of MR_SHADOW_RANK_VARIANTS) {
+    const shadow = computeMrPoolUpdate({ currentPool, newCandidates, lockedSymbols, now, capacity, rankFn: variant.rankFn });
+    const shadowActiveIds = new Set(shadow.newPool.filter(m => m.active).map(m => m.id));
+    const shadowById = new Map(shadow.newPool.map(m => [m.id, m]));
+    for (const id of shadowActiveIds) {
+      if (realActiveIds.has(id)) continue; // печели слот САМО в shadow-а
+      const m = shadowById.get(id);
+      diffs.push({ variant: variant.key, id, symbol: m.symbol, priority: m.priority, kind: m.kind,
+        waitMin: Math.round((now - m.enteredAt) / 60000), direction: 'gained', at: now });
+    }
+    for (const id of realActiveIds) {
+      if (shadowActiveIds.has(id)) continue; // печели слот САМО в реалността (губи при shadow-а)
+      const m = byId.get(id);
+      diffs.push({ variant: variant.key, id, symbol: m.symbol, priority: m.priority, kind: m.kind,
+        waitMin: Math.round((now - m.enteredAt) / 60000), direction: 'lost', at: now });
+    }
+  }
+  return diffs;
+}
+
+const MR_SHADOW_RANK_KV_KEY = 'mrShadowRank';
+const MR_SHADOW_RANK_LOG_MAX = 200; // ограничен лог за инспекция - уникалните печели/губи сетове растат отделно, без таван
+async function loadMrShadowRank(env) {
+  if (!env.ALERT_STATE) return { variants: {}, log: [] };
+  const raw = await env.ALERT_STATE.get(MR_SHADOW_RANK_KV_KEY);
+  return raw ? JSON.parse(raw) : { variants: {}, log: [] };
+}
+async function saveMrShadowRank(env, state) {
+  if (!env.ALERT_STATE) return;
+  await env.ALERT_STATE.put(MR_SHADOW_RANK_KV_KEY, JSON.stringify(state));
+}
+// Записва ТОЛКОВА diffs (виж т.2 от директивата "записваме само различията"),
+// поддържайки УНИКАЛНИ печели/губи сетове по id (не брой тик-решения - виж
+// "брой уникални кандидати... не само брой различни решения по тикове").
+// ЧИСТА книговодна функция - НИКОГА не вика scanSymbolSignals/processMrPoolMember,
+// НИКОГА не пипа mrpool/mrepisode/mrsigstate - само собствения си KV запис.
+function applyMrShadowRankDiffs(state, diffs) {
+  const next = { variants: { ...state.variants }, log: [...(state.log || [])] };
+  for (const d of diffs) {
+    const v = next.variants[d.variant] || { everGainedIds: [], everLostIds: [] };
+    const gained = new Set(v.everGainedIds);
+    const lost = new Set(v.everLostIds);
+    if (d.direction === 'gained') gained.add(d.id); else lost.add(d.id);
+    next.variants[d.variant] = { everGainedIds: [...gained], everLostIds: [...lost] };
+  }
+  next.log = [...next.log, ...diffs].slice(-MR_SHADOW_RANK_LOG_MAX);
+  return next;
+}
+async function runMrPoolShadowRank(env, { currentPool, newCandidates, lockedSymbols, now, capacity = MR_POOL_CAPACITY }) {
+  try {
+    const diffs = computeMrPoolShadowDiff({ currentPool, newCandidates, lockedSymbols, now, capacity });
+    if (!diffs.length) return;
+    const state = await loadMrShadowRank(env);
+    await saveMrShadowRank(env, applyMrShadowRankDiffs(state, diffs));
+  } catch (e) { console.error(`MR SHADOW RANK error: ${e.message}`); }
+}
+
 // kind==='early' (най-слабия MR tier, под прага) - ВИНАГИ лек режим (15 мин),
 // независимо от възрастта - виж спецификацията т.2.6.
 function computeMrCheckIntervalMin(member, now) {
@@ -10653,7 +10759,7 @@ function shouldMrMemberExit(member, now, isLocked) {
 // самите queued кандидати - само explicit exit причини по-горе премахват
 // член от пула; capacity-то решава САМО active:true/false (queued членове
 // остават в пула, "не се изхвърлят", виж спецификацията т.2.3).
-function computeMrPoolUpdate({ currentPool, newCandidates, lockedSymbols, now, capacity = MR_POOL_CAPACITY }) {
+function computeMrPoolUpdate({ currentPool, newCandidates, lockedSymbols, now, capacity = MR_POOL_CAPACITY, rankFn = computeMrRank }) {
   const isLocked = (symbol) => !!(lockedSymbols && lockedSymbols.has(symbol));
   const survivors = [];
   const exited = [];
@@ -10668,8 +10774,13 @@ function computeMrPoolUpdate({ currentPool, newCandidates, lockedSymbols, now, c
     return applyLockedWeakStreakShadow({ ...c, locked }, locked, now);
   })];
   const lockedMembers = pool.filter(m => m.locked);
+  // rankFn (по подразбиране computeMrRank, НЕПРОМЕНЕНО поведение за реалния
+  // пул) - параметризирано единствено за да обслужи SHADOW RANK сравнението
+  // по-долу (computeMrPoolShadowDiff), без да дублира partition логиката тук.
+  // locked членовете (активен SETUP/ARMED) са извън тая конкуренция И преди,
+  // и след тая промяна - защитата им е безусловна, независимо от rankFn.
   const unlockedMembers = pool.filter(m => !m.locked)
-    .sort((a, b) => computeMrRank(a, now) - computeMrRank(b, now));
+    .sort((a, b) => rankFn(a, now) - rankFn(b, now));
   const openSlots = Math.max(0, capacity - lockedMembers.length);
   // firstActiveAt - еднократен timestamp (виж директивата на собственика
   // "измерваме реалното време в опашката... при необходимост ще оптимизираме
@@ -12685,6 +12796,11 @@ async function runMrPoolAnalysis(env, now = Date.now()) {
       return { ...m, recentFlushShadow: { at: flushAt } };
     });
 
+    // SHADOW RANK (виж computeMrPoolShadowDiff по-горе) - ПРЕДИ реалния
+    // computeMrPoolUpdate да консумира mergedPoolWithFlushShadow (currentPool
+    // параметърът не се мутира от самата функция, но извикваме shadow-а с
+    // ТОЧНО същите входове за коректно "на един и същ тик" сравнение).
+    await runMrPoolShadowRank(env, { currentPool: mergedPoolWithFlushShadow, newCandidates: [], lockedSymbols, now });
     const { newPool, exited } = computeMrPoolUpdate({ currentPool: mergedPoolWithFlushShadow, newCandidates: [], lockedSymbols, now });
     await saveMrPool(env, newPool);
     for (const m of exited) {
@@ -12772,6 +12888,7 @@ async function admitMrCandidatesAndAnalyze(env, candidates, now = Date.now()) {
       const sigstate = await loadSymbolState(env, member.symbol, 'mrsigstate');
       if (sigstate.setup || sigstate.armed) lockedSymbols.add(member.symbol);
     }
+    await runMrPoolShadowRank(env, { currentPool: pool, newCandidates: candidates, lockedSymbols, now });
     const { newPool } = computeMrPoolUpdate({ currentPool: pool, newCandidates: candidates, lockedSymbols, now });
     await saveMrPool(env, newPool);
     const admittedIds = new Set(candidates.map(c => c.id));
@@ -14137,6 +14254,22 @@ export default {
         return { symbol, spark: state.spark ?? null };
       }));
       return json({ at: Date.now(), results });
+    }
+    // MR SHADOW RANK (2026-12-05, т.1-2 от директивата - "вариант F само в
+    // shadow режим... записваме само различията") - read-only инспекция на
+    // mrShadowRank (виж computeMrPoolShadowDiff/runMrPoolShadowRank по-горе).
+    // НЕ пипа mrpool/mrepisode/mrsigstate - чисто диагностичен прочит.
+    if (path === "/mr-shadow-rank" && request.method === "GET") {
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
+      if (!expectedToken || suppliedToken !== expectedToken) return json({ error: "Unauthorized" }, 401);
+      const state = await loadMrShadowRank(env);
+      const summary = {};
+      for (const [key, v] of Object.entries(state.variants || {})) {
+        summary[key] = { uniqueGained: (v.everGainedIds || []).length, uniqueLost: (v.everLostIds || []).length };
+      }
+      return json({ at: Date.now(), summary, variants: state.variants, log: state.log });
     }
     // CHRONOLOGICAL INDEX BACKFILL-И (2026-12-03, еднократна поддръжка) -
     // аналогично на /mr-episode-index-backfill и /tag-outcome-type-index-
