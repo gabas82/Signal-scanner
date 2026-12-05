@@ -74,6 +74,19 @@ function buildTicker24hrTarget(symbol) {
     : `https://fapi.binance.com/fapi/v1/ticker/24hr`;
 }
 
+// BINANCE SPOT (data-api.binance.vision) - за краткосрочен спот flow анализ
+// (2026-12-05, собственикът поиска проверка на безплатни източници). Същата
+// причина за relay като futures: Cloudflare Workers получава 403 директно
+// от data-api.binance.vision (datacenter IP блокиране), затова минава през
+// това вече съществуващо и платено DO приложение - нулев нов разход.
+function buildSpotTickerTarget(symbol) {
+  return `https://data-api.binance.vision/api/v3/ticker/price?symbol=${encodeURIComponent(symbol)}`;
+}
+
+function buildSpotKlinesTarget(symbol, interval, limit) {
+  return `https://data-api.binance.vision/api/v3/klines?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(interval)}&limit=${encodeURIComponent(limit)}`;
+}
+
 function requireToken(url, res) {
   const supplied = (url.searchParams.get('token') || '').trim();
   if (isValidToken(supplied, TOKEN, TOKEN_PREV)) return true;
@@ -210,6 +223,32 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  if (url.pathname === '/spot-ticker') {
+    if (!requireToken(url, res)) return;
+    const symbol = url.searchParams.get('symbol');
+    if (!symbol) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'symbol is required' }));
+      return;
+    }
+    proxyToBinance(buildSpotTickerTarget(symbol), res);
+    return;
+  }
+
+  if (url.pathname === '/spot-klines') {
+    if (!requireToken(url, res)) return;
+    const symbol = url.searchParams.get('symbol');
+    const interval = url.searchParams.get('interval');
+    const limit = url.searchParams.get('limit') || '500';
+    if (!symbol || !interval) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'symbol and interval are required' }));
+      return;
+    }
+    proxyToBinance(buildSpotKlinesTarget(symbol, interval, limit), res);
+    return;
+  }
+
   // BINANCE LIQUIDATION COLLECTOR - read-only достъп до събраните forceOrder
   // събития (виж liquidation-collector.js). Същата RELAY_TOKEN защита.
   //   /liquidations?symbol=BTCUSDT&since=<ms>&limit=<n>&token=...
@@ -262,4 +301,4 @@ if (require.main === module) {
   server.listen(PORT, () => console.log(`Relay listening on port ${PORT}`));
 }
 
-module.exports = { isValidToken, buildTicker24hrTarget, requireToken, server };
+module.exports = { isValidToken, buildTicker24hrTarget, buildSpotTickerTarget, buildSpotKlinesTarget, requireToken, server };

@@ -215,6 +215,11 @@ describe('relay/server.js процес - изолация на колектор�
       expect(r.body.enabled).toBe(false);
       expect((await relay.get('/klines?token=tkn')).status).toBe(400);   // съществуващ endpoint, непроменен
       expect((await relay.get('/klines?symbol=BTCUSDT')).status).toBe(401);
+      // SPOT (data-api.binance.vision) route-ове (2026-12-05) - същата auth/validation форма.
+      expect((await relay.get('/spot-ticker?token=tkn')).status).toBe(400);
+      expect((await relay.get('/spot-ticker?symbol=BTCUSDT')).status).toBe(401);
+      expect((await relay.get('/spot-klines?symbol=BTCUSDT&token=tkn')).status).toBe(400); // interval липсва
+      expect((await relay.get('/spot-klines?symbol=BTCUSDT&interval=5m')).status).toBe(401);
       expect(relay.log()).toContain('Liquidation collector: disabled');
     } finally { await relay.stop(); }
   });
