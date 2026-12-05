@@ -27,7 +27,7 @@ import {
   isLiqLiveEnabled, fetchLiquidationOrdersLive, liqConfirmStatus, LIQ_CONFIRM_LABELS,
   buildTelemetryRecord, scanSymbolSignals, buildLiqConfirmLine,
   calcLiquidationCascade, accumulateLiquidationGravity, calcCapitulationExhaustionComposite,
-  fetchSpotKlinesWorker, classifyMomentumAgreement,
+  fetchSpotKlinesWorker, classifyMomentumAgreement, buildMarketBreadthLine, MARKET_BREADTH_NOTABLE_PCT,
 } from './worker/worker.js';
 const workerSrc = fs.readFileSync('./worker/worker.js', 'utf8');
 
@@ -728,5 +728,65 @@ describe('classifyMomentumAgreement - наблюдателно поле, НЕ г
   it('wiring в scanSymbolSignals - смята от setupState.direction и confidence.direction (структурна проверка)', () => {
     const idx = workerSrc.indexOf('const momentumAgreement = classifyMomentumAgreement(setupState.direction, confidence.direction);');
     expect(idx).toBeGreaterThan(-1);
+  });
+});
+
+// buildMarketBreadthLine (2026-12-05, т.2 от директивата - "множество
+// инструменти едновременно показват сходна промяна... без да се броят
+// корелираните събития като независими потвърждения") - чисто observability
+// ред към съобщенията, НЕ гейт/филтър. Лагнато с 1 тик - виж wiring-а в
+// checkMarketSignals/processWatchlistSymbol (структурни проверки по-долу).
+describe('buildMarketBreadthLine - пазарен breadth контекст, НЕ гейт/филтър', () => {
+  it('под прага навсякъде -> null (нормален шум между символите, не пазарно-широко събитие)', () => {
+    expect(buildMarketBreadthLine({ total: 35, baseCount: 5, distributionCount: 2, oiIncreasingCount: 8, oiDecreasingCount: 3 })).toBeNull();
+  });
+
+  it('base над прага (>=30%) -> споменат; distribution под прага -> НЕ споменат', () => {
+    const line = buildMarketBreadthLine({ total: 35, baseCount: 24, distributionCount: 1, oiIncreasingCount: 0, oiDecreasingCount: 0 });
+    expect(line).toContain('ДЪНО 24/35');
+    expect(line).not.toContain('ВРЪХ');
+  });
+
+  it('няколко условия над прага едновременно -> всички се появяват в реда (т. 05.12.2026 03:25-03:29 казус: ДЪНО + OI↑ едновременно)', () => {
+    const line = buildMarketBreadthLine({ total: 35, baseCount: 24, distributionCount: 0, oiIncreasingCount: 22, oiDecreasingCount: 0 });
+    expect(line).toContain('ДЪНО 24/35');
+    expect(line).toContain('OI↑');
+  });
+
+  it('total:0 или breadth null -> null, НЕ хвърля', () => {
+    expect(buildMarketBreadthLine(null)).toBeNull();
+    expect(buildMarketBreadthLine({ total: 0, baseCount: 0, distributionCount: 0, oiIncreasingCount: 0, oiDecreasingCount: 0 })).toBeNull();
+  });
+
+  it('точно на прага (MARKET_BREADTH_NOTABLE_PCT=30%) -> включен (>=,  не >)', () => {
+    const line = buildMarketBreadthLine({ total: 10, baseCount: 3, distributionCount: 0, oiIncreasingCount: 0, oiDecreasingCount: 0 }, MARKET_BREADTH_NOTABLE_PCT);
+    expect(line).toContain('ДЪНО 3/10');
+  });
+});
+
+describe('MARKET BREADTH wiring в checkMarketSignals/processWatchlistSymbol - структурни проверки', () => {
+  it('breadth само за CORE watchlist (isCoreWatchlist = watchlist === WATCHLIST), НЕ за DISCOVERY pool', () => {
+    expect(workerSrc).toContain('const isCoreWatchlist = watchlist === WATCHLIST;');
+  });
+
+  it('breadthAccumulator се натрупва от capitulationExhaustionComposite.*.priceStabilizing + oiDeltaPct (вече смятани, нулев нов мрежов разход)', () => {
+    const idx = workerSrc.indexOf('if (breadthAccumulator) {');
+    expect(idx).toBeGreaterThan(-1);
+    const block = workerSrc.slice(idx, idx + 500);
+    expect(block).toContain('capitulationExhaustionComposite?.bullishExhaustion?.priceStabilizing');
+    expect(block).toContain('capitulationExhaustionComposite?.bearishExhaustion?.priceStabilizing');
+    expect(block).toContain('oiDeltaPct');
+  });
+
+  it('и двата processWatchlistSymbol call site-а (BTC + chunk Promise.all) подават breadthAccumulator/marketBreadthContext', () => {
+    expect(workerSrc).toContain('processWatchlistSymbol(env, btcPos, btcFlowContext, batch, capitulationBudget, breadthAccumulator, marketBreadthContext)');
+    expect(workerSrc).toContain('processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulationBudget, breadthAccumulator, marketBreadthContext)');
+  });
+
+  it('breadth снимката се записва в KV СЛЕД края на целия watchlist loop (следващия цикъл я чете, не текущия)', () => {
+    const putIdx = workerSrc.indexOf('await env.ALERT_STATE.put(MARKET_BREADTH_KV_KEY,');
+    const flushIdx = workerSrc.indexOf('await flushWhatsAppBatch(env, batch);', putIdx);
+    expect(putIdx).toBeGreaterThan(-1);
+    expect(flushIdx).toBeGreaterThan(putIdx);
   });
 });

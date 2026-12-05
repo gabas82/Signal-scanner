@@ -8168,15 +8168,52 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
 // sendWhatsApp вече е безопасен при паралелни извиквания (виж whatsAppChain
 // по-горе) - scheduled() вече пуска 6-те top-level задачи паралелно без
 // проблем за точно същата причина.
-async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulationBudget) {
+// MARKET BREADTH (2026-12-05, т.2 от директивата - "множество инструменти
+// едновременно показват сходна промяна... без да се броят корелираните
+// събития като независими потвърждения") - ЧИСТО observability ред,
+// добавян към съществуващо известие, НЕ нов гейт/филтър и НЕ променя
+// longScore/shortScore/newFired никъде. Лагнато с 1 тик (виж wiring-а в
+// checkMarketSignals по-долу - breadthAccumulator се пълни ПРЕЗ текущия
+// тик, но marketBreadthContext, което четат съобщенията, е от ПРЕДХОДНИЯ -
+// избягва двупроходна обработка на watchlist-а, която би нарушила
+// внимателно калибрираната Cloudflare wall-time батчинг стратегия, виж
+// SYMBOL_CHUNK_SIZE discussion-а). thresholdPct - под този %, разминаването
+// между символите е нормален шум, не пазарно-широко събитие.
+const MARKET_BREADTH_NOTABLE_PCT = 30;
+function buildMarketBreadthLine(breadth, thresholdPct = MARKET_BREADTH_NOTABLE_PCT) {
+  if (!breadth || !breadth.total) return null;
+  const pct = (count) => Math.round((count / breadth.total) * 100);
+  const parts = [];
+  if (pct(breadth.baseCount) >= thresholdPct) parts.push(`ДЪНО ${breadth.baseCount}/${breadth.total} (${pct(breadth.baseCount)}%)`);
+  if (pct(breadth.distributionCount) >= thresholdPct) parts.push(`ВРЪХ ${breadth.distributionCount}/${breadth.total} (${pct(breadth.distributionCount)}%)`);
+  if (pct(breadth.oiIncreasingCount) >= thresholdPct) parts.push(`OI↑ ${pct(breadth.oiIncreasingCount)}%`);
+  if (pct(breadth.oiDecreasingCount) >= thresholdPct) parts.push(`OI↓ ${pct(breadth.oiDecreasingCount)}%`);
+  if (!parts.length) return null;
+  return `🌐 Пазарен контекст (предх. тик): ${parts.join(', ')} - вероятно общопазарно, не изолирано за тази монета`;
+}
+async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulationBudget, breadthAccumulator = null, marketBreadthContext = null) {
     try {
-      const { newFired, activeFired, price, support, resistance, direction, longPct, shortPct, longScore, shortScore, majority, ratioOK, enoughScore, cyclePhase, cyclePhaseChanged, cycleLongScore, cycleShortScore, sparkKey, sparkFired, sparkDirection, sparkTier, sparkMaxScore, sparkOiDelta5m, sparkOiDelta15m, sparkOiDelta1h, sparkVolRatio, sparkChg1h, takerDelta5m, takerDelta15m, flowWarmingFired, flowWarmingDirection, flowWarmingTier, flowWarmingMaxScore, trapFired, trapDirection, trapTier, trapMaxScore, oiDeltaPct, reloadFired, reloadDirection, targetFired, targetTier, targetDirection, targetScore, targetDistancePct, targetLevelStrengthPct, targetPrice, targetMagnets, auctionFired, auctionTier, auctionDirection, auctionMaxScore, auctionWidthPct, auctionSkewRatio, migrationFired, migrationTier, migrationDirection, migrationMaxScore, migrationPct, migrationTodayPoc, migrationYesterdayPoc, liqGravityFired, liqGravityTier, liqGravityDirection, liqGravityMaxScore, liqGravityDistancePct, liqGravityClusterPrice, liqGravityClusterUsd, flushFired, baseFired, vahEvent, valEvent, setupFired, setupDirection, setupScore, setupBreakdown, armedFired, armedDirection, armedLowerHigh, armedHigherLow, armedStructureLossDown, armedStructureReclaimUp, entryResult, trendSetupFired, trendSetupDirection, trendSetupScore, trendSetupBreakdown, trendArmedFired, trendArmedDirection, trendEntryResult, liquidationCascade, liquidationHasData, liqLiveEnabled } = await scanSymbolSignals(env, pos.symbol);
+      const { newFired, activeFired, price, support, resistance, direction, longPct, shortPct, longScore, shortScore, majority, ratioOK, enoughScore, cyclePhase, cyclePhaseChanged, cycleLongScore, cycleShortScore, sparkKey, sparkFired, sparkDirection, sparkTier, sparkMaxScore, sparkOiDelta5m, sparkOiDelta15m, sparkOiDelta1h, sparkVolRatio, sparkChg1h, takerDelta5m, takerDelta15m, flowWarmingFired, flowWarmingDirection, flowWarmingTier, flowWarmingMaxScore, trapFired, trapDirection, trapTier, trapMaxScore, oiDeltaPct, reloadFired, reloadDirection, targetFired, targetTier, targetDirection, targetScore, targetDistancePct, targetLevelStrengthPct, targetPrice, targetMagnets, auctionFired, auctionTier, auctionDirection, auctionMaxScore, auctionWidthPct, auctionSkewRatio, migrationFired, migrationTier, migrationDirection, migrationMaxScore, migrationPct, migrationTodayPoc, migrationYesterdayPoc, liqGravityFired, liqGravityTier, liqGravityDirection, liqGravityMaxScore, liqGravityDistancePct, liqGravityClusterPrice, liqGravityClusterUsd, flushFired, baseFired, vahEvent, valEvent, setupFired, setupDirection, setupScore, setupBreakdown, armedFired, armedDirection, armedLowerHigh, armedHigherLow, armedStructureLossDown, armedStructureReclaimUp, entryResult, trendSetupFired, trendSetupDirection, trendSetupScore, trendSetupBreakdown, trendArmedFired, trendArmedDirection, trendEntryResult, liquidationCascade, liquidationHasData, liqLiveEnabled, capitulationExhaustionComposite } = await scanSymbolSignals(env, pos.symbol);
       if (pos.symbol === 'BTCUSDT') {
         btcFlowContext = {
           hasHardFactor: sparkTier !== 'none', direction: sparkDirection,
           oiDelta15m: sparkOiDelta15m, volRatio: sparkVolRatio,
         };
         if (env.ALERT_STATE) await env.ALERT_STATE.put('btcflowcontext', JSON.stringify(btcFlowContext));
+      }
+      // ПАЗАРЕН BREADTH КОНТЕКСТ (2026-12-05, т.2 от директивата) - само
+      // натрупване в споделения accumulator (виж wiring-а в checkMarketSignals
+      // по-долу) от вече смятани за ТОЗИ символ стойности (oiDeltaPct,
+      // capitulationExhaustionComposite.*.priceStabilizing = base/distribution) -
+      // нулева нова мрежова заявка. breadthAccumulator е null за DISCOVERY
+      // watchlist-а (виж isCoreWatchlist в checkMarketSignals) - breadth има
+      // смисъл само за пълния 35-символен CORE watchlist.
+      if (breadthAccumulator) {
+        breadthAccumulator.total++;
+        if (capitulationExhaustionComposite?.bullishExhaustion?.priceStabilizing === true) breadthAccumulator.baseCount++;
+        if (capitulationExhaustionComposite?.bearishExhaustion?.priceStabilizing === true) breadthAccumulator.distributionCount++;
+        if (oiDeltaPct != null && oiDeltaPct > 0) breadthAccumulator.oiIncreasingCount++;
+        if (oiDeltaPct != null && oiDeltaPct < 0) breadthAccumulator.oiDecreasingCount++;
       }
       // MIN_NOTIFY_SCORE - самотен слаб сигнал вече не праща цяло известие,
       // само защото нещо е "активно" (виж бележката при MIN_NOTIFY_SCORE).
@@ -8227,6 +8264,8 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
           const magnetDistance = liqGravityDistancePct == null ? '--' : (liqGravityDistancePct > 0 ? '+' : '') + liqGravityDistancePct.toFixed(1) + '%';
           lines.push(`🧲 Ликв. магнит: ${formatPrice(liqGravityClusterPrice)} USD (${Math.round(liqGravityClusterUsd).toLocaleString('en-US')} USD, ${magnetDistance})`);
         }
+        const breadthLine = buildMarketBreadthLine(marketBreadthContext);
+        if (breadthLine) lines.push(breadthLine);
         lines.push('──────────');
         // Две отделни секции (т.17) - "Нов сигнал" е ПРИЧИНАТА за това известие
         // точно сега; "Активни потвърждения" са по-стари сигнали от паметта
@@ -8679,10 +8718,26 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
 // сам. Останалите символи вече НЕ са задължени да чакат един друг (единствената
 // реална зависимост беше BTC), затова се обработват паралелно на партиди -
 // виж SYMBOL_CHUNK_SIZE по-долу защо партиди, не всички наведнъж.
+const MARKET_BREADTH_KV_KEY = 'market:breadth';
 async function checkMarketSignals(env, watchlist = WATCHLIST, btcFlowContextOverride = null) {
   let btcFlowContext = btcFlowContextOverride || { hasHardFactor: false, direction: 'long', oiDelta15m: null, volRatio: null };
   const btcPos = watchlist.find((p) => p.symbol === 'BTCUSDT');
   const restPositions = btcPos ? watchlist.filter((p) => p.symbol !== 'BTCUSDT') : watchlist;
+  // MARKET BREADTH - само за CORE watchlist-а (не DISCOVERY pool-а, виж
+  // runDiscoveryFullAnalysis call site-а по-долу - различен, по-малък и
+  // по-нестабилен набор символи, "пазарно-широк" контекст няма смисъл там).
+  // marketBreadthContext е от ПРЕДХОДНИЯ цикъл (1 тик лаг, виж discussion-а
+  // при buildMarketBreadthLine по-горе); breadthAccumulator се пълни СЕГА и
+  // се записва след края на целия watchlist loop по-долу.
+  const isCoreWatchlist = watchlist === WATCHLIST;
+  let marketBreadthContext = null;
+  if (isCoreWatchlist && env.ALERT_STATE) {
+    try {
+      const raw = await env.ALERT_STATE.get(MARKET_BREADTH_KV_KEY);
+      if (raw) marketBreadthContext = JSON.parse(raw);
+    } catch (e) { marketBreadthContext = null; }
+  }
+  const breadthAccumulator = isCoreWatchlist ? { total: 0, baseCount: 0, distributionCount: 0, oiIncreasingCount: 0, oiDecreasingCount: 0 } : null;
   // batch - локален за ТОВА извикване на checkMarketSignals (НЕ module-scope),
   // защото runDiscoveryFullAnalysis вика checkMarketSignals ВТОРИ път (за
   // pool watchlist-а) паралелно на този основен извикване (виж Promise.all в
@@ -8695,7 +8750,7 @@ async function checkMarketSignals(env, watchlist = WATCHLIST, btcFlowContextOver
   // сумира в едно известие по-долу вместо да залее WhatsApp опашката.
   const capitulationBudget = { count: 0, overflow: [] };
   if (btcPos) {
-    btcFlowContext = await processWatchlistSymbol(env, btcPos, btcFlowContext, batch, capitulationBudget);
+    btcFlowContext = await processWatchlistSymbol(env, btcPos, btcFlowContext, batch, capitulationBudget, breadthAccumulator, marketBreadthContext);
   }
   // SYMBOL_CHUNK_SIZE - предпазливо избран (виж discussion-а) - паралелизира
   // символите на малки партиди вместо "всички наведнъж", за да не претовари
@@ -8704,7 +8759,7 @@ async function checkMarketSignals(env, watchlist = WATCHLIST, btcFlowContextOver
   const SYMBOL_CHUNK_SIZE = 6;
   for (let i = 0; i < restPositions.length; i += SYMBOL_CHUNK_SIZE) {
     const chunk = restPositions.slice(i, i + SYMBOL_CHUNK_SIZE);
-    await Promise.all(chunk.map((pos) => processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulationBudget)));
+    await Promise.all(chunk.map((pos) => processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulationBudget, breadthAccumulator, marketBreadthContext)));
   }
   if (capitulationBudget.overflow.length > 0) {
     batch.push([
@@ -8712,6 +8767,11 @@ async function checkMarketSignals(env, watchlist = WATCHLIST, btcFlowContextOver
       capitulationBudget.overflow.join(', '),
       `⚠️ Лимит ${CAPITULATION_ALERT_MAX_PER_TICK} пълни известия/тик (претоварна защита) - виж логове за детайли`,
     ].join('\n'));
+  }
+  // MARKET BREADTH - запис на ТОЗИ цикъл след края на целия watchlist loop,
+  // прочита се от СЛЕДВАЩИЯ цикъл (виж marketBreadthContext по-горе).
+  if (breadthAccumulator && env.ALERT_STATE) {
+    await env.ALERT_STATE.put(MARKET_BREADTH_KV_KEY, JSON.stringify({ ...breadthAccumulator, at: Date.now() }));
   }
   await flushWhatsAppBatch(env, batch);
 }
@@ -10144,7 +10204,7 @@ export {
   buildTcMissingEpisodeIds, buildTcCohortStatus, listKvKeysWithTruncation,
   // COINGLASS LIQUIDATION DIAGNOSTICS - изложени само за unit тестове.
   fetchLiquidationOrdersWorker, calcLiquidationCascade, calcCapitulationExhaustionComposite, accumulateLiquidationGravity,
-  fetchSpotKlinesWorker, classifyMomentumAgreement,
+  fetchSpotKlinesWorker, classifyMomentumAgreement, buildMarketBreadthLine, MARKET_BREADTH_NOTABLE_PCT, MARKET_BREADTH_KV_KEY,
   findNearestLiquidationCluster, calcLiquidationGravityScore, getLiquidationGravityTier,
   isLiqDiagEnabled, toCoinGlassCoin, classifyCoinGlassLiqResponse, normalizeLiqDiagOrders,
   buildLiqDiagUrl, fetchLiquidationOrdersDiag, detectLiqDiagTruncation, applyLiqShadowStep,
