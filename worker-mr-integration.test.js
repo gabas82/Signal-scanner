@@ -30,6 +30,7 @@ import {
   MR_EPISODE_DAY_INDEX_MAX_PER_DAY, MR_EPISODE_DAY_RANGE_READ_MAX,
   mrEpisodeDayBucketKey, mrEpisodeDayBucketKeysInRange, appendMrEpisodeDayIndex, loadMrEpisodesByDayRange,
   saveMrEpisode, loadMrEpisode,
+  resolveMrPriceScale, MR_PRICE_SCALE_CANDIDATES, MR_PRICE_SCALE_SANE_PCT_BOUND,
 } from './worker/worker.js';
 import worker from './worker/worker.js';
 import fs from 'fs';
@@ -1526,14 +1527,14 @@ describe('(F) processMrPoolMember - sigstate изолация (mrsigstate:, НИ
 
   it('улавя VETO (ss.vetoCount/lastVeto) от entryResult/trendEntryResult, НЕ презаписва episode.status (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 6000);
+    const block = workerSrc.slice(idx, idx + 6800);
     expect(block).toContain("episode.ss.vetoCount = (episode.ss.vetoCount || 0) + 1;");
     expect(block).toContain("episode.ss.lastVeto = {");
   });
 
   it('episode.status никога не регресира от "mature" (GRVT регресия, поправка 29.11 - структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 5500);
+    const block = workerSrc.slice(idx, idx + 6000);
     expect(block).toContain("if (!episode.ss.setup && ssSetup && episode.status !== 'mature') {");
     expect(block).toContain("if (!episode.ss.armed && ssArmed && episode.status !== 'mature') {");
     const idxShadow = workerSrc.indexOf('async function runMrShadowTracking(');
@@ -1668,6 +1669,74 @@ describe('(F) processMrPoolMember - sigstate изолация (mrsigstate:, НИ
     expect(saved.metrics.queueWaitMs).toBe(firstActiveAt - enteredAt);
     expect(saved.metrics.analysisLagMs).toBe(FIXED_NOW - firstActiveAt);
     expect(typeof saved.metrics.pctMoveWhileQueued).toBe('number'); // mr.price=100, реалната цена от klines fixture-а е различна
+  });
+
+  describe('resolveMrPriceScale - "1000LUNC/1000CHEEMS" казус (т.5 от собственика)', () => {
+    it('разпознава ~1000x контрактен мащаб (1000LUNC/1000CHEEMS казуса)', () => {
+      expect(resolveMrPriceScale(4.113450122468054e-05, 0.04115)).toBe(1000);
+      expect(resolveMrPriceScale(2.978111949801413e-07, 0.000294)).toBe(1000);
+    });
+
+    it('разпознава ~1 000 000x мащаб (1MBABYDOGE-стил контракти)', () => {
+      expect(resolveMrPriceScale(0.0000001, 0.0987)).toBe(1000000);
+    });
+
+    it('НЕ коригира, когато mr.price вече е в същия мащаб като result.price (1MBABYDOGEUSDT реалния казус - нормално движение, без мащабен проблем)', () => {
+      expect(resolveMrPriceScale(100, 99.35)).toBe(1); // -0.65% реално движение, НЕ мащаб
+    });
+
+    it('НЕ коригира екстремно, но истинско движение (над MR_PRICE_SCALE_SANE_PCT_BOUND дори след опит за корекция)', () => {
+      // съотношение ~1000, но корегираното "остатъчно" движение е >300% - не е просто мащаб
+      expect(resolveMrPriceScale(0.0001, 0.5)).toBe(1); // ratio=5000, /1000=5 -> 400% "остатък" > bound
+    });
+
+    it('null/0/липсващи цени -> без корекция (мащаб 1)', () => {
+      expect(resolveMrPriceScale(null, 100)).toBe(1);
+      expect(resolveMrPriceScale(100, null)).toBe(1);
+      expect(resolveMrPriceScale(0, 100)).toBe(1);
+      expect(resolveMrPriceScale(-1, 100)).toBe(1);
+    });
+  });
+
+  it('pctMoveWhileQueued се нормализира за "1000X"-контрактен символ, НЕ показва изкуствен ~99900% скок (1000LUNC/1000CHEEMS казус)', async () => {
+    Date.now = () => FIXED_NOW;
+    globalThis.fetch = router();
+    const kv = makeKv();
+    const env = { ALERT_STATE: kv, RELAY_URL: 'https://relay.mock', RELAY_TOKEN: 'secret' };
+    const member = {
+      id: 'evt-1000x', symbol: '1000LUNCUSDT', priority: 3, kind: 'anomaly', enteredAt: FIXED_NOW,
+      active: true, lastScore: null, lastPrice: null, weakStreak: 0,
+      everHadSetup: false, everHadEntry: false, setupInvalidatedCount: 0,
+      firstAnalysisPrice: null, firstAnalysisAtr1h: null, lastCheckedAt: null, nextCheckAt: FIXED_NOW,
+    };
+    // fixture-ът (klines() по-горе) дава close ~100 за ВСЕКИ символ; mr.price=0.1
+    // симулира реалната 1000LUNC цена (Migration Radar, нескалирана) срещу
+    // result.price~100 (нашия Binance "1000X"-контракт fetch).
+    const episode = buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-1000x', price: 0.1 }), '1000LUNCUSDT', FIXED_NOW);
+    await kv.put('mrepisode:evt-1000x', JSON.stringify(episode));
+    await processMrPoolMember(env, member, FIXED_NOW);
+    const saved = JSON.parse(kv.m.get('mrepisode:evt-1000x'));
+    expect(Math.abs(saved.metrics.pctMoveWhileQueued)).toBeLessThan(20); // БЕЗ фикса: ~99900%
+  });
+
+  it('pctMoveWhileQueued НЕ се разваля за "1000X"-кандидат символ, чието mr.price вече е в същия мащаб (контролен случай, пази от свръх-корекция)', async () => {
+    Date.now = () => FIXED_NOW;
+    globalThis.fetch = router();
+    const kv = makeKv();
+    const env = { ALERT_STATE: kv, RELAY_URL: 'https://relay.mock', RELAY_TOKEN: 'secret' };
+    const member = {
+      id: 'evt-1000x-ok', symbol: '1000LUNCUSDT', priority: 3, kind: 'anomaly', enteredAt: FIXED_NOW,
+      active: true, lastScore: null, lastPrice: null, weakStreak: 0,
+      everHadSetup: false, everHadEntry: false, setupInvalidatedCount: 0,
+      firstAnalysisPrice: null, firstAnalysisAtr1h: null, lastCheckedAt: null, nextCheckAt: FIXED_NOW,
+    };
+    // Тук mr.price=100 - вече в СЪЩИЯ мащаб като result.price (~100) - реалния
+    // 1MBABYDOGEUSDT казус. Не бива да се умножи погрешка по 1000.
+    const episode = buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-1000x-ok', price: 100 }), '1000LUNCUSDT', FIXED_NOW);
+    await kv.put('mrepisode:evt-1000x-ok', JSON.stringify(episode));
+    await processMrPoolMember(env, member, FIXED_NOW);
+    const saved = JSON.parse(kv.m.get('mrepisode:evt-1000x-ok'));
+    expect(Math.abs(saved.metrics.pctMoveWhileQueued)).toBeLessThan(20); // ако погрешка умножим по 1000 -> щеше да е ~-99.9%+ изкривено
   });
 });
 
@@ -1821,7 +1890,7 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
 
   it('processMrPoolMember вика sendTelegram (НЕ sendWhatsApp) за Ф3 известието (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 14000);
+    const block = workerSrc.slice(idx, idx + 14500);
     expect(block).toContain('await sendTelegram(env, text);');
     expect(block).not.toContain('await sendWhatsApp(env, text);');
   });
@@ -1834,25 +1903,25 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
   // изпълнимост безусловно щом имаше ЧИСЛО, независимо от venue.
   it('MEXC формулировка - винаги "референтна цена", НИКЪДЕ безусловно "изпълнима" (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 14000);
+    const block = workerSrc.slice(idx, idx + 14500);
     expect(block).toContain('MEXC референтна цена: ~$');
     expect(block).not.toContain('MEXC изпълнима цена:');
   });
   it('MEXC формулировка - SPOT venue явно маркиран като НЕ пряко изпълним за фючърсния контракт', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 14000);
+    const block = workerSrc.slice(idx, idx + 14500);
     expect(block).toContain("referenceVenue === 'mexc_spot'");
     expect(block).toContain('друг инструмент, НЕ пряко изпълнима за фючърсния контракт');
   });
   it('MEXC формулировка - futures venue явно маркиран като потвърден за контракта', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 14000);
+    const block = workerSrc.slice(idx, idx + 14500);
     expect(block).toContain("referenceVenue === 'mexc_futures'");
     expect(block).toContain('потвърдено за фючърсния контракт');
   });
   it('MEXC формулировка - спред/финансиране от стар snapshot изрично обозначени отделно от самата цена', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 14000);
+    const block = workerSrc.slice(idx, idx + 14500);
     expect(block).toContain("spreadFundingSource === 'mr_snapshot'");
     expect(block).toContain('Спред/финансиране: от по-стария MR snapshot');
   });
