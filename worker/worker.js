@@ -10329,6 +10329,7 @@ export {
   MR_EPISODE_DAY_INDEX_PREFIX, MR_EPISODE_DAY_INDEX_MAX_PER_DAY, MR_EPISODE_DAY_RANGE_READ_MAX,
   mrEpisodeDayBucketKey, mrEpisodeDayBucketKeysInRange, appendMrEpisodeDayIndex, loadMrEpisodesByDayRange,
   processMrCandidateEvent, processMrPoolMember, runMrPoolAnalysis, admitMrCandidatesAndAnalyze,
+  resolveMrPriceScale, MR_PRICE_SCALE_CANDIDATES, MR_PRICE_SCALE_SANE_PCT_BOUND,
   addMrShadowEntry, runMrShadowTracking, buildMrEpisodeSummary, MR_MISSED_OPPORTUNITY_PCT_THRESHOLD,
   extractMrSetupArmed, buildMrExperimentalSignal, fetchMexcLivePrice, formatPrice, calcPracticalEntryZone, calcDynamicMrRiskReward,
   MR_SIGNAL_SL_ATR_MULT, MR_SIGNAL_TP_ATR_MULT, MR_SIGNAL_ENTRY_ZONE_ATR_MULT,
@@ -12372,6 +12373,39 @@ function calcDynamicMrRiskReward(episode, result) {
   };
 }
 
+// PRICE SCALE NORMALIZATION (2026-12-05, т.5 от собственика - "1000LUNC/
+// 1000CHEEMS" казус) - откри се в реални /mr-episodes данни: pctMoveWhileQueued
+// показваше ~99900%/~98600% за тия два символа. Причина - Binance търгува
+// "1000X"/"1MX" контракти за монети с твърде ниска цена (1000SATS/1000BONK/
+// 1000PEPE/1000LUNC/1000CHEEMS/1MBABYDOGE и др., виж коментара при WATCHLIST
+// '1000PEPEUSDT' - "борсата търгува контракт за 1000 token-а наведнъж"),
+// чиято котирана цена е цената на 1000 (или 1 000 000) токена, не на 1.
+// episode.mr.price (от Migration Radar) и result.price (нашия собствен fetch,
+// виж по-долу) понякога идват в РАЗЛИЧЕН мащаб за същия символ - но НЕ винаги:
+// 1MBABYDOGEUSDT в реалните данни няма тоя проблем (MR вече е в същия мащаб
+// като нашия fetch там). Затова корекцията е DATA-DRIVEN (кой множител от
+// познатите Binance конвенции приближава съотношението result/mrPrice до 1),
+// НЕ твърдо приписана по име на символа - статичен "1000-префикс -> ÷1000"
+// би развалил коректни случаи като 1MBABYDOGEUSDT. Засяга САМО диагностичната
+// pctMoveWhileQueued метрика (единственото място, където mr.price и
+// result.price се сравняват директно - виж грепа по workerSrc) - НИКАКВА
+// ENTRY/SL/TP/ранг логика не ползва mr.price, затова няма риск за реалните
+// решения, само за статистиката/отчетността.
+const MR_PRICE_SCALE_CANDIDATES = [1000, 1000000];
+const MR_PRICE_SCALE_SANE_PCT_BOUND = 300; // над това дори корегирано движение не е "просто мащаб" - приемаме го за истинско (екстремно) движение
+function resolveMrPriceScale(mrPrice, resultPrice) {
+  if (mrPrice == null || mrPrice <= 0 || resultPrice == null || resultPrice <= 0) return 1;
+  const ratio = resultPrice / mrPrice;
+  let best = { mult: 1, logDiff: Math.abs(Math.log(ratio)) };
+  for (const mult of MR_PRICE_SCALE_CANDIDATES) {
+    const logDiff = Math.abs(Math.log(ratio / mult));
+    if (logDiff < best.logDiff) best = { mult, logDiff };
+  }
+  if (best.mult === 1) return 1;
+  const correctedPct = Math.abs((ratio / best.mult - 1) * 100);
+  return correctedPct <= MR_PRICE_SCALE_SANE_PCT_BOUND ? best.mult : 1;
+}
+
 // ---- MR INTEGRATION - анализ на ЕДИН pool член (ENTRY ENGINE, mrsigstate) --
 // Вика scanSymbolSignals ДИРЕКТНО (НЕ processWatchlistSymbol) - MR кандидатите
 // НЕ минават през обичайния CORE WhatsApp batch/известия (виж спецификацията
@@ -12403,11 +12437,16 @@ async function processMrPoolMember(env, member, now) {
       // блокираната от MR посока не е известно тук - просто % промяна).
       const firstActiveAt = member.firstActiveAt ?? now;
       const mrPrice = episode.mr.price;
+      // МАЩАБНА НОРМАЛИЗАЦИЯ (виж resolveMrPriceScale/коментара по-горе) -
+      // mrPriceScaled е mrPrice, коригирана да е в СЪЩИЯ мащаб като result.price,
+      // само ако данните действително го изискват (DATA-DRIVEN, не по име).
+      const mrPriceScale = resolveMrPriceScale(mrPrice, result.price);
+      const mrPriceScaled = mrPrice != null ? mrPrice * mrPriceScale : null;
       episode.metrics = {
         queueWaitMs: firstActiveAt - member.enteredAt,
         analysisLagMs: now - firstActiveAt,
-        pctMoveWhileQueued: (mrPrice != null && mrPrice > 0 && result.price != null)
-          ? ((result.price - mrPrice) / mrPrice) * 100 : null,
+        pctMoveWhileQueued: (mrPriceScaled != null && mrPriceScaled > 0 && result.price != null)
+          ? ((result.price - mrPriceScaled) / mrPriceScaled) * 100 : null,
       };
     }
   }
