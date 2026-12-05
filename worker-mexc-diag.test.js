@@ -8,6 +8,7 @@ import { describe, it, expect, afterEach } from 'vitest';
 import worker, {
   fetchMexcDiagEndpoint, runMexcDiagProbe, MEXC_DIAG_SPOT_URL, MEXC_DIAG_FUTURES_CANDIDATES,
   MEXC_DIAG_SPOT_KLINE_URL, MEXC_DIAG_FUTURES_KLINE_CANDIDATES, formatPrice,
+  sparkCanFire, markSparkFired, WATCHLIST,
 } from './worker/worker.js';
 
 const realFetch = globalThis.fetch;
@@ -282,5 +283,88 @@ describe('/relay-diag endpoint - потвърждава живите relay route
     const others = body.results.filter(r => r.label !== 'spot_ticker');
     expect(spot.reachable).toBe(false);
     expect(others.every(r => r.reachable === true)).toBe(true);
+  });
+});
+
+// markSparkFired prevKey (2026-12-05, т.1 от директивата - SPARK история за
+// NEW/STRENGTHENING/WEAKENING/UNCHANGED/смяна на посоката).
+describe('markSparkFired - prevKey (чисто добавъчно, не променя sparkCanFire)', () => {
+  it('първо маркиране (state.spark празен) -> prevKey:null', () => {
+    const state = {};
+    markSparkFired(state, 'long:spark');
+    expect(state.spark.key).toBe('long:spark');
+    expect(state.spark.prevKey).toBeNull();
+    expect(typeof state.spark.at).toBe('number');
+  });
+
+  it('второ маркиране -> prevKey е СТАРИЯ key (за STRENGTHENING/WEAKENING/смяна на посоката класификация)', () => {
+    const state = {};
+    markSparkFired(state, 'long:earlyWatch');
+    markSparkFired(state, 'long:spark');
+    expect(state.spark.prevKey).toBe('long:earlyWatch');
+    expect(state.spark.key).toBe('long:spark');
+  });
+
+  it('смяна на посоката -> prevKey/key показват двете различни посоки директно', () => {
+    const state = {};
+    markSparkFired(state, 'long:spark');
+    markSparkFired(state, 'short:spark');
+    expect(state.spark.prevKey).toBe('long:spark');
+    expect(state.spark.key).toBe('short:spark');
+  });
+
+  it('sparkCanFire остава байт-идентична (не зависи от prevKey)', () => {
+    const state = { spark: { key: 'long:spark', prevKey: 'long:earlyWatch', at: 1000 } };
+    expect(sparkCanFire(state, 'long:spark')).toBe(false);
+    expect(sparkCanFire(state, 'short:spark')).toBe(true);
+    expect(sparkCanFire(state, 'none')).toBe(false);
+  });
+});
+
+// /spark-state endpoint (2026-12-05) - read-only изложение на вече пазеното
+// state.spark per символ, за SPARK таба (signal-scanner.html) да изведе
+// категорията на промяната + точния час, вместо часа на презареждането.
+describe('/spark-state endpoint - излага state.spark за watchlist символите', () => {
+  const call = (path, env) => worker.fetch(new Request(`https://w.mock${path}`), env, { waitUntil() {} });
+  function makeKv(preset = {}) {
+    return { get: async (key) => (key in preset ? JSON.stringify(preset[key]) : null), put: async () => {} };
+  }
+
+  it('без/грешен token -> 401', async () => {
+    expect((await call('/spark-state', { TELEMETRY_TOKEN: 'tok', ALERT_STATE: makeKv() })).status).toBe(401);
+    expect((await call('/spark-state?token=bad', { TELEMETRY_TOKEN: 'tok', ALERT_STATE: makeKv() })).status).toBe(401);
+  });
+
+  it('без symbols параметър -> целия WATCHLIST, по 1 резултат на символ', async () => {
+    const res = await call('/spark-state?token=tok', { TELEMETRY_TOKEN: 'tok', ALERT_STATE: makeKv() });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.results.length).toBe(WATCHLIST.length);
+    expect(body.results.every(r => r.spark === null)).toBe(true);
+  });
+
+  it('с symbols параметър -> само подадените символи, в същия ред', async () => {
+    const preset = {
+      'sigstate:BTCUSDT': { spark: { key: 'long:spark', prevKey: 'long:earlyWatch', at: 1700000000000 } },
+      'sigstate:ETHUSDT': { spark: { key: 'short:earlyWatch', prevKey: null, at: 1700000100000 } },
+    };
+    const res = await call('/spark-state?token=tok&symbols=BTCUSDT,ETHUSDT', { TELEMETRY_TOKEN: 'tok', ALERT_STATE: makeKv(preset) });
+    const body = await res.json();
+    expect(body.results).toEqual([
+      { symbol: 'BTCUSDT', spark: { key: 'long:spark', prevKey: 'long:earlyWatch', at: 1700000000000 } },
+      { symbol: 'ETHUSDT', spark: { key: 'short:earlyWatch', prevKey: null, at: 1700000100000 } },
+    ]);
+  });
+
+  it('символ без записано state.spark -> spark:null, НЕ хвърля', async () => {
+    const res = await call('/spark-state?token=tok&symbols=BTCUSDT', { TELEMETRY_TOKEN: 'tok', ALERT_STATE: makeKv({ 'sigstate:BTCUSDT': {} }) });
+    const body = await res.json();
+    expect(body.results).toEqual([{ symbol: 'BTCUSDT', spark: null }]);
+  });
+
+  it('endpoint-ът НЕ пише в KV (read-only)', async () => {
+    const kv = { get: async () => null, put: async () => { throw new Error('must not write to KV'); } };
+    const res = await call('/spark-state?token=tok&symbols=BTCUSDT', { TELEMETRY_TOKEN: 'tok', ALERT_STATE: kv });
+    expect(res.status).toBe(200);
   });
 });
