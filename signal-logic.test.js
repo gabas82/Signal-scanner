@@ -15,7 +15,7 @@ import {
   DCA_ENTRY, DCA_LEVERAGE, carryForwardCoinExtras, isScanNowTab, carryForwardKlineExtras,
   isDeepAthDropCandidate, buildProjectedSeries, smaAt, projectMACrossDate, findLastMACross, buildRatioSeries,
   getTrendDirection, findNearestHvnInDirection, calcMagnetBalance, calcTrendBalance, shouldRecordTrendObservation,
-  classifySparkChange, parseSparkKey,
+  classifySparkChange, parseSparkKey, buildCardSummaryLine,
 } from './signal-logic.js';
 
 function baseCoin(overrides = {}) {
@@ -1568,5 +1568,36 @@ describe('classifySparkChange - за SPARK таба, НЕ гейт/филтър,
   it('различна посока -> "flipped" (НЕ означава потвърдено обръщане на цената - виж discussion-а)', () => {
     expect(classifySparkChange('short:spark', 'long:spark')).toBe('flipped');
     expect(classifySparkChange('long:earlyWatch', 'short:extreme')).toBe('flipped');
+  });
+});
+
+// buildCardSummaryLine (2026-12-05, т.3 от директивата - "UNI: възможен
+// отскок срещу 4h тренда · няма потвърден вход"). Сравнява calcSetupQuality
+// (блендинг - виж функцията) срещу sig.ls/sig.ss от calcSignal (точковата
+// оценка зад цветните точки на картата, dotClass в renderCard) - точно
+// случая BTC/SOL от директивата.
+describe('buildCardSummaryLine - разминаване SETUP (структурна) срещу Моментум (точкова)', () => {
+  it('SETUP грейд липсва (none) -> null, нищо интересно за докладване', () => {
+    expect(buildCardSummaryLine('BTC', { ls: 1, ss: 3 }, { grade: 'none', side: 'short' })).toBeNull();
+  });
+
+  it('SETUP LONG, но sig.ls<sig.ss (точките сочат SHORT) -> явно разминаване (т. BTC/SOL казус)', () => {
+    const line = buildCardSummaryLine('BTC', { ls: 1, ss: 3 }, { grade: 'setup', side: 'long' });
+    expect(line).toBe('BTC: SETUP LONG (структурна оценка) срещу Моментум SHORT (точкова оценка) · няма потвърден вход');
+  });
+
+  it('SETUP SHORT и sig.ls>sig.ss (точките сочат LONG) -> явно разминаване, огледално', () => {
+    const line = buildCardSummaryLine('UNI', { ls: 4, ss: 1 }, { grade: 'setup', side: 'short' });
+    expect(line).toBe('UNI: SETUP SHORT (структурна оценка) срещу Моментум LONG (точкова оценка) · няма потвърден вход');
+  });
+
+  it('SETUP и sig съгласни -> различен текст, явно "съгласни", пак "не потвърден вход"', () => {
+    const line = buildCardSummaryLine('ETH', { ls: 4, ss: 1 }, { grade: 'setup', side: 'long' });
+    expect(line).toBe('ETH: SETUP LONG и Моментум съгласни (LONG) · контекст, не потвърден вход');
+  });
+
+  it('работи и за grade:"watch" (НАБЛЮДАВАЙ), не само "setup"', () => {
+    const line = buildCardSummaryLine('SOL', { ls: 1, ss: 2 }, { grade: 'watch', side: 'short' });
+    expect(line).toContain('SOL:');
   });
 });

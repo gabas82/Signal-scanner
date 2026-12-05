@@ -759,6 +759,26 @@ function calcSetupQuality(coin) {
   return {grade:'none', side, pts, label:null};
 }
 
+// ЕДИНИЧЕН МОБИЛЕН РЕД (2026-12-05, т.3 от директивата - "UNI: възможен
+// отскок срещу 4h тренда · няма потвърден вход") - сравнява ДВЕ вече смятани
+// независими оценки на СЪЩАТА карта: calcSetupQuality (блендинг от funding/
+// longPct/OI/goldenCross/detectBottom-Top/liqBias - структурна/макро оценка)
+// срещу sig.ls/sig.ss от calcSignal (точковата оценка зад цветните точки на
+// картата, виж dotClass в renderCard). Точно случая BTC/SOL: SETUP таг сочи
+// една посока, докато цветните точки (sig.ls/ss) показват друга - двете НЕ
+// се сливат тук, само се прави явно разминаването им. null, ако SETUP/
+// НАБЛЮДАВАЙ изобщо не е активен (нищо интересно за докладване).
+function buildCardSummaryLine(symbol, sig, setup) {
+  if (!setup || setup.grade === 'none') return null;
+  const sigDir = sig.ls >= sig.ss ? 'long' : 'short';
+  const setupLabel = setup.side === 'long' ? 'LONG' : 'SHORT';
+  const sigLabel = sigDir === 'long' ? 'LONG' : 'SHORT';
+  if (setup.side !== sigDir) {
+    return `${symbol}: SETUP ${setupLabel} (структурна оценка) срещу Моментум ${sigLabel} (точкова оценка) · няма потвърден вход`;
+  }
+  return `${symbol}: SETUP ${setupLabel} и Моментум съгласни (${sigLabel}) · контекст, не потвърден вход`;
+}
+
 function isManipulable(coin) { return coin.vol24 < 30000000 || coin.oi < 3000000; }
 
 function formatNum(n) {
@@ -1901,7 +1921,7 @@ if (typeof module !== 'undefined' && module.exports) {
     MAINTENANCE_RATE_MAJOR, MAINTENANCE_RATE_SEMI, MAINTENANCE_RATE_MINOR,
     SYMBOL_MAP, fixSymbol, calcSMA, calcStdDev, calcRSI, detectBottom, detectTop,
     buildProjectedSeries, smaAt, projectMACrossDate, findLastMACross, buildRatioSeries,
-    calcSignal, calcSetupQuality, calcLiquidityBias, calcWallBias, calcAltRadarScore, calcAltRadarSignal,
+    calcSignal, calcSetupQuality, buildCardSummaryLine, calcLiquidityBias, calcWallBias, calcAltRadarScore, calcAltRadarSignal,
     calcRSISeries, calcEMASeries, calcFlushSignal, calcBaseSignal, calcBaseDivergenceStrength, calcSqueezeSignal, calcShiftSignal, calcImpulseSignal,
     calcBlowoffSignal, calcDistributionSignal, calcDistributionDivergenceStrength, calcDumpSqueezeSignal, calcShiftDownSignal,
     calcATR, calcTrueRangeSeries, calcWarmingTier, calc4HBigVolume, calcDumpCascade,
