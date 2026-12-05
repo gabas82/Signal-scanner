@@ -6512,15 +6512,32 @@ function markCyclePhase(state, newPhase) {
 function sparkCanFire(state, key) {
   return key !== 'none' && state.spark?.key !== key;
 }
+// sparkHistoryChanged (2026-12-05, Вариант Б от директивата - "регистрираме
+// и действителното излизане от активно SPARK състояние") - ОТДЕЛНА от
+// sparkCanFire нарочно: sparkCanFire остава байт-идентична и продължава да
+// пази ИЗВЕСТИЯТА (WhatsApp) от спам - никога не пали за 'none' (не пращаме
+// известие "спря да бъде SPARK"). Тук обаче искаме историята (state.spark)
+// да НАПРАВИ разлика между "никога нямаше запис" и "доказано отпаднал от
+// активен статус" - затова тази проверка НЯМА ограничението key !== 'none'.
+// Вика се ВИНАГИ, когато key реално се различава от последния запис
+// (включително при отпадане към 'none'), независимо от sparkCanFire/
+// известията по-горе - двата механизма остават напълно разделени.
+function sparkHistoryChanged(state, key) {
+  // Пазим "Непроменено състояние - без излишни KV записи": монета, която
+  // никога не е имала запис И продължава да е 'none', няма какво да запише.
+  if (!state.spark && key === 'none') return false;
+  return state.spark?.key !== key;
+}
 // prevKey (2026-12-05, т.1 от директивата - "NEW/STRENGTHENING/WEAKENING/
 // UNCHANGED/смяна на посоката") - пази предходния key В СЪЩИЯ запис (нулев
 // нов KV namespace), за да може /spark-state по-долу да изведе категорията
 // на промяната, а `at` остава точния момент на САМАТА промяна (не на
-// клиентското презареждане). ВНИМАНИЕ: markSparkFired се вика САМО когато
-// sparkCanFire е true (key активен И различен от текущия) - ако кандидатът
-// избледнее обратно до 'none', state.spark НЕ се обновява (sparkCanFire
-// изисква key !== 'none') и пази последния активен prevKey/key, докато не
-// се активира отново - приемлив edge case, не прекриваме с нова логика.
+// клиентското презареждане). От Вариант Б насам markSparkFired се вика през
+// sparkHistoryChanged (не sparkCanFire) - затова `key` МОЖЕ вече да бъде
+// 'none' тук (реално отпадане от активен статус), което прави prevKey='none'
+// за следващата активация разпознаваемо като доказан NONE->SPARK преход
+// (виж classifySparkChange в signal-logic.js) - разграничено от "никога
+// нямаше запис" (prevKey===null, "Няма предишни данни").
 function markSparkFired(state, key) {
   const prevKey = state.spark ? state.spark.key : null;
   state.spark = { key, prevKey, at: Date.now() };
@@ -7183,7 +7200,10 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
   // sparkHasHardFactor е false, но проверяваме и тук изрично за защита.
   const sparkKey = (sparkMaxScore >= 4 && sparkHasHardFactor && !sparkExtension.extended) ? `${sparkDirection}:${sparkTier}` : 'none';
   const sparkFired = sparkCanFire(state, sparkKey);
-  if (sparkFired) markSparkFired(state, sparkKey);
+  // Вариант Б (2026-12-05) - историята (markSparkFired) се обновява през
+  // sparkHistoryChanged, НЕ през sparkFired/sparkCanFire - sparkFired
+  // продължава да управлява САМО известията, байт-идентично на преди.
+  if (sparkHistoryChanged(state, sparkKey)) markSparkFired(state, sparkKey);
 
   // Taker buy/sell обем (виж calcTakerFlowDelta по-горе) - засега само се
   // смята и връща, не участва в sparkKey/sparkFired/cyclePhase - инфраструктура
@@ -10221,7 +10241,7 @@ export {
   // COINGLASS LIQUIDATION DIAGNOSTICS - изложени само за unit тестове.
   fetchLiquidationOrdersWorker, calcLiquidationCascade, calcCapitulationExhaustionComposite, accumulateLiquidationGravity,
   fetchSpotKlinesWorker, classifyMomentumAgreement, buildMarketBreadthLine, MARKET_BREADTH_NOTABLE_PCT, MARKET_BREADTH_KV_KEY,
-  sparkCanFire, markSparkFired, loadSymbolState, saveSymbolState,
+  sparkCanFire, markSparkFired, sparkHistoryChanged, loadSymbolState, saveSymbolState,
   findNearestLiquidationCluster, calcLiquidationGravityScore, getLiquidationGravityTier,
   isLiqDiagEnabled, toCoinGlassCoin, classifyCoinGlassLiqResponse, normalizeLiqDiagOrders,
   buildLiqDiagUrl, fetchLiquidationOrdersDiag, detectLiqDiagTruncation, applyLiqShadowStep,

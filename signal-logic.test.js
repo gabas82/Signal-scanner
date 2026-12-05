@@ -16,6 +16,7 @@ import {
   isDeepAthDropCandidate, buildProjectedSeries, smaAt, projectMACrossDate, findLastMACross, buildRatioSeries,
   getTrendDirection, findNearestHvnInDirection, calcMagnetBalance, calcTrendBalance, shouldRecordTrendObservation,
   classifySparkChange, parseSparkKey, buildCardSummaryLine,
+  isSparkChangeFresh, buildSparkChangeBadgeText, SPARK_CHANGE_FRESHNESS_MS, formatClockTime,
 } from './signal-logic.js';
 
 function baseCoin(overrides = {}) {
@@ -1545,11 +1546,17 @@ describe('classifySparkChange - за SPARK таба, НЕ гейт/филтър,
     expect(classifySparkChange('none', 'long:spark')).toBe('none');
   });
 
-  it('няма предходен запис (prevKey:null) -> "new"', () => {
-    expect(classifySparkChange('long:spark', null)).toBe('new');
+  // Вариант А+Б (2026-12-05) - РАЗГРАНИЧЕНО: 'new' изисква ДОКАЗАН преход
+  // none->активен (prevKey реално показва 'none', виж sparkHistoryChanged в
+  // worker.js); "никога нямаше запис" вече е отделна категория ('no_history'),
+  // за да не гадаем кое от двете е - виж discussion-а "Първоначален запис без
+  // история — 'Няма предишни данни'. NONE → SPARK — NEW.".
+  it('няма предходен запис изобщо (prevKey:null) -> "no_history" (НЕ "new" - не можем да докажем преход, виж тестовете по-долу)', () => {
+    expect(classifySparkChange('long:spark', null)).toBe('no_history');
+    expect(classifySparkChange('long:spark', undefined)).toBe('no_history');
   });
 
-  it('предходният запис е бил "none" -> "new" (кандидатът се е появил от нищото)', () => {
+  it('предходният запис ДОКАЗАНО е бил "none" -> "new" (действителен none->SPARK преход, не просто липса на история)', () => {
     expect(classifySparkChange('long:spark', 'none')).toBe('new');
   });
 
@@ -1568,6 +1575,53 @@ describe('classifySparkChange - за SPARK таба, НЕ гейт/филтър,
   it('различна посока -> "flipped" (НЕ означава потвърдено обръщане на цената - виж discussion-а)', () => {
     expect(classifySparkChange('short:spark', 'long:spark')).toBe('flipped');
     expect(classifySparkChange('long:earlyWatch', 'short:extreme')).toBe('flipped');
+  });
+});
+
+// isSparkChangeFresh / buildSparkChangeBadgeText (2026-12-05, Вариант А -
+// "възраст на промяната ≠ текущо аналитично състояние"). Прагът влияе САМО
+// на подредбата/видимостта - НИКОГА на самия етикет/час (виж discussion-а).
+describe('isSparkChangeFresh - 25-мин праг, само за приоритет/видимост', () => {
+  const NOW = 1700000000000;
+  it('точно на прага (25 мин) -> свежо (<=, не <)', () => {
+    expect(isSparkChangeFresh(NOW - SPARK_CHANGE_FRESHNESS_MS, NOW)).toBe(true);
+  });
+  it('1мс над прага -> остаряло', () => {
+    expect(isSparkChangeFresh(NOW - SPARK_CHANGE_FRESHNESS_MS - 1, NOW)).toBe(false);
+  });
+  it('null/undefined -> остаряло (fail-safe, не "свежо по подразбиране")', () => {
+    expect(isSparkChangeFresh(null, NOW)).toBe(false);
+    expect(isSparkChangeFresh(undefined, NOW)).toBe(false);
+  });
+});
+
+describe('buildSparkChangeBadgeText - текстът на баджа, НИКОГА релейбъл на остарели промени към UNCHANGED', () => {
+  const NOW = 1700000000000; // 2023-11-14T22:13:20.000Z
+  it('свежа промяна + injected formatRelative -> "{label} · {relative}"', () => {
+    const text = buildSparkChangeBadgeText('strengthening', NOW - 2 * 60000, NOW, (at) => `${Math.round((NOW - at) / 60000)}мин преди`);
+    expect(text).toBe('📈 УСИЛВА СЕ · 2мин преди');
+  });
+
+  it('свежа промяна БЕЗ injected formatRelative -> само label, без хвърляне', () => {
+    const text = buildSparkChangeBadgeText('strengthening', NOW - 2 * 60000, NOW);
+    expect(text).toBe('📈 УСИЛВА СЕ');
+  });
+
+  it('остаряла промяна (>25мин) -> "Последна отчетена промяна: усилване, {час}", НЕ преименувана на UNCHANGED', () => {
+    const text = buildSparkChangeBadgeText('strengthening', NOW - 47 * 60000, NOW);
+    expect(text).toContain('Последна отчетена промяна: усилване,');
+    expect(text).not.toContain('УСИЛВА СЕ');
+  });
+
+  it('no_history -> винаги "Няма предишни данни", независимо от възрастта (изрична директива)', () => {
+    expect(buildSparkChangeBadgeText('no_history', NOW - 60000, NOW)).toBe('ℹ️ Няма предишни данни');
+    expect(buildSparkChangeBadgeText('no_history', NOW - 5 * 3600000, NOW)).toBe('ℹ️ Няма предишни данни');
+  });
+
+  it('"none"/"unknown"/null -> null (нищо за показване)', () => {
+    expect(buildSparkChangeBadgeText('none', NOW, NOW)).toBeNull();
+    expect(buildSparkChangeBadgeText('unknown', null, NOW)).toBeNull();
+    expect(buildSparkChangeBadgeText(null, NOW, NOW)).toBeNull();
   });
 });
 

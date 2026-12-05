@@ -1241,6 +1241,11 @@ const SPARK_CHANGE_LABELS = {
   // "смяна на посоката" - изрично НЕ "обръщане"/"reversal" (виж discussion-а
   // "последното не означава потвърдено обръщане на цената").
   flipped: '🔄 СМЯНА НА ПОСОКАТА',
+  // "Няма предишни данни" (2026-12-05, Вариант А+Б) - РАЗГРАНИЧЕНО от 'new':
+  // 'new' сега изисква ДОКАЗАН преход none->активен (prevKey реално показва
+  // 'none', виж sparkHistoryChanged в worker.js); тук просто няма изобщо
+  // предишен запис (първи път виждаме тази монета) - не гадаем кое от двете е.
+  no_history: 'ℹ️ Няма предишни данни',
 };
 function parseSparkKey(key) {
   if (!key || key === 'none') return { direction: null, tier: 'none' };
@@ -1250,7 +1255,7 @@ function parseSparkKey(key) {
 function classifySparkChange(key, prevKey) {
   const cur = parseSparkKey(key);
   if (cur.tier === 'none') return 'none';
-  if (prevKey == null) return 'new';
+  if (prevKey == null) return 'no_history';
   const prev = parseSparkKey(prevKey);
   if (prev.tier === 'none') return 'new';
   if (prev.direction !== cur.direction) return 'flipped';
@@ -1259,6 +1264,42 @@ function classifySparkChange(key, prevKey) {
   if (curIdx > prevIdx) return 'strengthening';
   if (curIdx < prevIdx) return 'weakening';
   return 'unchanged';
+}
+
+// ВАРИАНТ А - ВЪЗРАСТ НА ПРОМЯНАТА (2026-12-05) - прагът важи САМО за
+// приоритет в подредбата/броячите, НИКОГА за самия етикет/час - "възраст на
+// промяната ≠ текущо аналитично състояние" (изрична директива). Остарялите
+// промени не се преименуват на UNCHANGED - просто спират да изместват
+// по-актуалните нагоре.
+const SPARK_CHANGE_FRESHNESS_MS = 25 * 60 * 1000;
+function isSparkChangeFresh(sparkStateAt, now = Date.now()) {
+  return sparkStateAt != null && (now - sparkStateAt) <= SPARK_CHANGE_FRESHNESS_MS;
+}
+
+// "Последна отчетена промяна: усилване, 14:12" - за остарели промени (извън
+// прага), вместо подвеждащото сегашно време "📈 УСИЛВА СЕ · 47мин преди",
+// което звучи като случващо се точно сега. Часът е местно време на браузъра
+// (мобилен изглед), не UTC - собственикът гледа от телефона си.
+const SPARK_CHANGE_VERB = {
+  new: 'нов кандидат', strengthening: 'усилване', weakening: 'отслабване', flipped: 'смяна на посоката',
+};
+function formatClockTime(ts) {
+  return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+// formatRelative - по избор injected функция (напр. mrAgo от signal-scanner.html)
+// за "· 2мин преди" опашката при ПРЕСНИ промени - signal-logic.js остава
+// чист/тестваем, без да import-ва HTML-специфични helper-и.
+function buildSparkChangeBadgeText(sparkChange, sparkStateAt, now = Date.now(), formatRelative = null) {
+  if (sparkChange === 'no_history') return SPARK_CHANGE_LABELS.no_history;
+  if (sparkChange == null || sparkChange === 'none' || sparkChange === 'unknown') return null;
+  const label = SPARK_CHANGE_LABELS[sparkChange];
+  if (!label) return null;
+  if (isSparkChangeFresh(sparkStateAt, now)) {
+    const rel = typeof formatRelative === 'function' ? formatRelative(sparkStateAt) : null;
+    return rel ? `${label} · ${rel}` : label;
+  }
+  const verb = SPARK_CHANGE_VERB[sparkChange] || sparkChange;
+  return `Последна отчетена промяна: ${verb}, ${formatClockTime(sparkStateAt)}`;
 }
 
 // ═══ IDEA 07 - "RELATIVE FLOW" (BTC-independent flow) ═══════════════════════
@@ -1935,6 +1976,7 @@ if (typeof module !== 'undefined' && module.exports) {
     calcSqueezeCondition, calcPriceExtension, getSparkCoinTier, calcSparkScore,
     getSparkTier, SPARK_LABELS, SPARK_OI_THRESHOLD, SPARK_VOL_RATIO_THRESHOLD,
     classifySparkChange, parseSparkKey, SPARK_TIER_ORDER, SPARK_CHANGE_LABELS,
+    isSparkChangeFresh, buildSparkChangeBadgeText, SPARK_CHANGE_FRESHNESS_MS, SPARK_CHANGE_VERB, formatClockTime,
     SPARK_FUNDING_EXTREME, SPARK_EXTENSION_1H_PCT, SPARK_EXTENSION_4H_PCT,
     calcRelativeFlow, RELATIVE_FLOW_LABELS,
     calcTakerBuyPressure, calcTakerFlowDelta,
