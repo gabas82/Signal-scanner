@@ -1542,12 +1542,29 @@ function calcLiquidationCascade(orders, opts = {}) {
 // НИКОГА default към едното или другото. coveredCount/totalConditions прави
 // частичната картина явна (напр. 2/4, не подвеждащо 0/4 или фалшиво пълно
 // 4/4). Чисто observability - контекст, НЕ veto/гейт, симетрично LONG/SHORT.
-function calcCapitulationExhaustionComposite({ liquidationCascade, liquidationHasData, oiDeltaPct, takerDelta5m, base, distribution }) {
+// spotTakerDelta5m (2026-12-05, собственикът поиска "разграничаваме реалния
+// спот натиск от спекулативното движение във фючърсите", след разширяването
+// на relay-я с /spot-klines) - ЧИСТО ДОБАВЪЧНО: takerBuyPressureRising/
+// takerSellPressureRising (futures, т.3 по-горе) остават НЕПРОМЕНЕНИ,
+// coveredCount/totalConditions/confirmedCount продължават да броят ТОЧНО
+// същите 4 futures-базирани условия (нулева промяна в съществуващия
+// coverage/score за никой съществуващ caller). Спот полетата са чисто
+// observability add-on - *Spot вариантите на двете посоки + agreement флаг
+// (съвпада ли спот с futures посоката, или реалния спот пазар изостава от
+// фючърсната спекулация - точно разликата, която потребителят поиска да се
+// направи видима). null при липсващи спот данни (relay/Binance spot
+// недостъпни) - никога default към false/true.
+function calcCapitulationExhaustionComposite({ liquidationCascade, liquidationHasData, oiDeltaPct, takerDelta5m, spotTakerDelta5m = null, base, distribution }) {
   const massLongLiquidations = liquidationHasData ? !!(liquidationCascade && liquidationCascade.bearish) : null;
   const massShortLiquidations = liquidationHasData ? !!(liquidationCascade && liquidationCascade.bullish) : null;
   const oiDecreasing = oiDeltaPct != null ? oiDeltaPct < 0 : null;
   const takerBuyPressureRising = takerDelta5m != null ? takerDelta5m > 0 : null;
   const takerSellPressureRising = takerDelta5m != null ? takerDelta5m < 0 : null;
+  const takerBuyPressureRisingSpot = spotTakerDelta5m != null ? spotTakerDelta5m > 0 : null;
+  const takerSellPressureRisingSpot = spotTakerDelta5m != null ? spotTakerDelta5m < 0 : null;
+  const spotFuturesTakerAgreement = (takerBuyPressureRising != null && takerBuyPressureRisingSpot != null)
+    ? (takerBuyPressureRising === takerBuyPressureRisingSpot ? 'agree' : 'diverge')
+    : null;
   const priceStabilizingBullish = typeof base === 'boolean' ? base : null;
   const priceStabilizingBearish = typeof distribution === 'boolean' ? distribution : null;
 
@@ -1562,12 +1579,13 @@ function calcCapitulationExhaustionComposite({ liquidationCascade, liquidationHa
   return {
     bullishExhaustion: {
       massLongLiquidations, oiDecreasing, takerBuyPressureRising, priceStabilizing: priceStabilizingBullish,
-      ...countCoverage(bullishConds),
+      ...countCoverage(bullishConds), takerBuyPressureRisingSpot,
     },
     bearishExhaustion: {
       massShortLiquidations, oiDecreasing, takerSellPressureRising, priceStabilizing: priceStabilizingBearish,
-      ...countCoverage(bearishConds),
+      ...countCoverage(bearishConds), takerSellPressureRisingSpot,
     },
+    spotFuturesTakerAgreement,
   };
 }
 
@@ -1779,6 +1797,31 @@ async function fetchTakerLongShortWorker(env, symbol, period = '5m', limit = 13)
     const data = await r.json();
     if (!Array.isArray(data) || !data.length) return null;
     return data.map(d => ({ time: d.timestamp, buyVol: parseFloat(d.buyVol), sellVol: parseFloat(d.sellVol) })).filter(d => isFinite(d.buyVol) && isFinite(d.sellVol));
+  } catch (e) {
+    return null;
+  }
+}
+
+// Binance SPOT klines (data-api.binance.vision през relay-я /spot-klines,
+// PR #250, 2026-12-05) - за истински спот taker buy/sell delta, за
+// разлика от fetchTakerLongShortWorker по-горе (FUTURES-only). Binance
+// kline формат: index 5 = обем (base asset), index 9 = "taker buy base
+// asset volume" (агресивни купувачи) - sellVol = volume - takerBuyVol.
+// Връща СЪЩАТА {time, buyVol, sellVol} форма като fetchTakerLongShortWorker,
+// за да може calcTakerFlowDelta да се преизползва байт-идентично за спот
+// поток (виж calcSpotTakerFlowDelta extraction по-долу) - нулева нова логика.
+async function fetchSpotKlinesWorker(env, symbol, interval = '5m', limit = 13) {
+  try {
+    const r = await fetchWithTimeout(`${env.RELAY_URL}/spot-klines?symbol=${symbol}&interval=${interval}&limit=${limit}&token=${encodeURIComponent(env.RELAY_TOKEN)}`);
+    if (!r.ok) return null;
+    const data = await r.json();
+    if (!Array.isArray(data) || !data.length) return null;
+    return data.map(k => {
+      const volume = parseFloat(k[5]);
+      const takerBuyVol = parseFloat(k[9]);
+      if (!isFinite(volume) || !isFinite(takerBuyVol)) return null;
+      return { time: k[0], buyVol: takerBuyVol, sellVol: volume - takerBuyVol };
+    }).filter(Boolean);
   } catch (e) {
     return null;
   }
@@ -6657,6 +6700,24 @@ function computeDirectionConfidence(longScore, shortScore) {
   return { direction, confident, longPct, shortPct, longScore, shortScore, total, majority, ratioOK, enoughScore };
 }
 
+// MOMENTUM AGREEMENT (2026-12-05, собственикът поиска видимост на
+// взаимодействието между Bottom/Top Detector (calcSetupState - TARGET+VAH/
+// VAL, MEAN REVERSION) и Momentum (computeDirectionConfidence по-горе,
+// SIGNAL_WEIGHTS/family-capped резултат) - двата режима работят напълно
+// независимо по дизайн (виж discussion-а за SUI конфликт кейса: TARGET
+// SHORT + TREND CONTINUATION LONG едновременно, часове наред - умишлено, за
+// да не доминира автоматично единия механизъм) - затова тук НЕ ги сливаме и
+// НЕ добавяме нов гейт/veto, само правим разминаването ВИДИМО като отделно,
+// чисто observability поле (точно случая от 05.12.2026 03:25-03:29 - LONG
+// SETUP на BTC/BNB/UNI/... докато Momentum продължава SHORT). 'no_setup'/
+// 'no_momentum_direction' разграничени изрично от 'aligned'/'diverging' -
+// никога default към едното.
+function classifyMomentumAgreement(setupDirection, momentumDirection) {
+  if (!setupDirection) return 'no_setup';
+  if (!momentumDirection) return 'no_momentum_direction';
+  return setupDirection === momentumDirection ? 'aligned' : 'diverging';
+}
+
 // kvPrefix (по избор, default 'sigstate' - 100% същото поведение за всеки
 // съществуващ caller) - MR INTEGRATION (29.11, виж discussion-а "MR→SS
 // независимост на статистиката") подава 'mrsigstate' за кандидатите от
@@ -6995,7 +7056,7 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
   // входният масив вече идва от друг източник. liqLiveEnabled=false (default)
   // -> liquidationFetch идва от legacy пътя, байт-идентично на старото поведение.
   const liqLiveEnabled = isLiqLiveEnabled(env);
-  const [oiHist, wallsRaw, chg24h, longShortCycle, fundingCycle, liquidationFetch, takerHist] = await Promise.all([
+  const [oiHist, wallsRaw, chg24h, longShortCycle, fundingCycle, liquidationFetch, takerHist, spotKlinesHist] = await Promise.all([
     fetchOpenInterestHistWorker(env, symbol, '5m', 13),
     fetchOrderBookWallsWorker(env, symbol, price),
     fetch24hChangeWorker(env, symbol),
@@ -7003,6 +7064,7 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
     fetchFundingWorker(env, symbol),
     liqLiveEnabled ? fetchLiquidationOrdersLive(env, symbol) : fetchLiquidationOrdersWorker(env, symbol).then(orders => ({ orders, hasData: orders != null })),
     fetchTakerLongShortWorker(env, symbol, '5m', 13),
+    fetchSpotKlinesWorker(env, symbol, '5m', 13),
   ]);
   const liquidationOrders = liquidationFetch.orders;
   // hasData разграничава "няма данни" (relay недостъпен/грешка/изключен) от
@@ -7109,12 +7171,18 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
   // смята и връща, не участва в sparkKey/sparkFired/cyclePhase - инфраструктура
   // за предстоящите IDEA 01/05/06 детектори (виж git history за плана).
   const takerFlow = calcTakerFlowDelta(takerHist);
+  // SPOT TAKER FLOW (2026-12-05) - calcTakerFlowDelta преизползван байт-
+  // идентично върху spotKlinesHist (виж fetchSpotKlinesWorker по-горе) -
+  // истински спот buy/sell delta, за разлика от takerFlow по-горе (futures).
+  const spotTakerFlow = calcTakerFlowDelta(spotKlinesHist);
   // CAPITULATION/EXHAUSTION COMPOSITE (2026-12-06) - виж дефиницията на
   // calcCapitulationExhaustionComposite по-горе - реюзва ВСИЧКИ вече смятани
   // по-горе стойности (liquidationCascade/liquidationHasData/oiDeltaPct/
-  // takerFlow.delta5m/base/distribution), нулева нова заявка.
+  // takerFlow.delta5m/spotTakerFlow.delta5m/base/distribution), нулева нова
+  // заявка (spotKlinesHist вече изтеглен в Promise.all по-горе).
   const capitulationExhaustionComposite = calcCapitulationExhaustionComposite({
-    liquidationCascade, liquidationHasData, oiDeltaPct, takerDelta5m: takerFlow.delta5m, base, distribution,
+    liquidationCascade, liquidationHasData, oiDeltaPct, takerDelta5m: takerFlow.delta5m,
+    spotTakerDelta5m: spotTakerFlow.delta5m, base, distribution,
   });
 
   // ---- FLOW WARMING (виж дефинициите непосредствено след fetchTakerLongShortWorker
@@ -7357,6 +7425,10 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
   });
   const setupFired = setupCanFire(state, setupState.direction);
   if (setupFired) markSetupFired(state, setupState.direction, setupState.score, price);
+  // MOMENTUM AGREEMENT (виж classifyMomentumAgreement по-горе) - чисто
+  // observability, сравнява setupState.direction (MEAN REVERSION SETUP) с
+  // confidence.direction (Momentum/SIGNAL_WEIGHTS) - и двата вече смятани.
+  const momentumAgreement = classifyMomentumAgreement(setupState.direction, confidence.direction);
   // MR LIFECYCLE TELEMETRY (2026-11-26, VETO RETROSPECTIVE Stage 1 директива) -
   // SETUP CREATED, огледално на TC LIFECYCLE TELEMETRY (buildTcSetupCreatedRecord
   // по-горе) - затваря установения blind spot: MR нямаше SETUP/ARMED-ниво
@@ -8041,6 +8113,7 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
     flushFired, baseFired,
     vahEvent, valEvent,
     setupFired, setupDirection: setupState.direction, setupScore: setupState.score, setupBreakdown: setupState.breakdown,
+    momentumAgreement,
     armedFired, armedDirection, armedLowerHigh, armedHigherLow, armedStructureLossDown, armedStructureReclaimUp,
     entryResult,
     trendSetupFired, trendSetupDirection: trendSetupState.direction, trendSetupScore: trendSetupState.score, trendSetupBreakdown: trendSetupState.breakdown,
@@ -10062,6 +10135,7 @@ export {
   buildTcMissingEpisodeIds, buildTcCohortStatus, listKvKeysWithTruncation,
   // COINGLASS LIQUIDATION DIAGNOSTICS - изложени само за unit тестове.
   fetchLiquidationOrdersWorker, calcLiquidationCascade, calcCapitulationExhaustionComposite, accumulateLiquidationGravity,
+  fetchSpotKlinesWorker, classifyMomentumAgreement,
   findNearestLiquidationCluster, calcLiquidationGravityScore, getLiquidationGravityTier,
   isLiqDiagEnabled, toCoinGlassCoin, classifyCoinGlassLiqResponse, normalizeLiqDiagOrders,
   buildLiqDiagUrl, fetchLiquidationOrdersDiag, detectLiqDiagTruncation, applyLiqShadowStep,

@@ -27,6 +27,7 @@ import {
   isLiqLiveEnabled, fetchLiquidationOrdersLive, liqConfirmStatus, LIQ_CONFIRM_LABELS,
   buildTelemetryRecord, scanSymbolSignals, buildLiqConfirmLine,
   calcLiquidationCascade, accumulateLiquidationGravity, calcCapitulationExhaustionComposite,
+  fetchSpotKlinesWorker, classifyMomentumAgreement,
 } from './worker/worker.js';
 const workerSrc = fs.readFileSync('./worker/worker.js', 'utf8');
 
@@ -219,7 +220,7 @@ describe('(E) END-TO-END scanSymbolSignals - LIQ_LIVE_ENABLED', () => {
       // собственикът одобри - вече смятани показатели, само изложени навън)
       // са добавка към resultа - премахваме ги преди сравнение, останалото
       // трябва да е 100% същото като старата production логика.
-      const { liquidationCascade, liquidationHasData, liqLiveEnabled, flushFired, baseFired, atr1h, oiCross, capitulationExhaustionComposite, ...newResultOldShape } = newResult;
+      const { liquidationCascade, liquidationHasData, liqLiveEnabled, flushFired, baseFired, atr1h, oiCross, capitulationExhaustionComposite, momentumAgreement, ...newResultOldShape } = newResult;
       expect(JSON.stringify(newResultOldShape)).toBe(JSON.stringify(oldResult));
       expect(liqLiveEnabled).toBe(false);
       // legacy пътят (CoinGlass, без CG_API_KEY) си остава мъртъв - потвърждение,
@@ -556,7 +557,7 @@ describe('calcCapitulationExhaustionComposite (2026-12-06, т.5 от дирек�
     });
     expect(r.bullishExhaustion).toEqual({
       massLongLiquidations: true, oiDecreasing: true, takerBuyPressureRising: true, priceStabilizing: true,
-      coveredCount: 4, totalConditions: 4, confirmedCount: 4,
+      coveredCount: 4, totalConditions: 4, confirmedCount: 4, takerBuyPressureRisingSpot: null,
     });
   });
 
@@ -571,7 +572,7 @@ describe('calcCapitulationExhaustionComposite (2026-12-06, т.5 от дирек�
     });
     expect(r.bearishExhaustion).toEqual({
       massShortLiquidations: true, oiDecreasing: true, takerSellPressureRising: true, priceStabilizing: true,
-      coveredCount: 4, totalConditions: 4, confirmedCount: 4,
+      coveredCount: 4, totalConditions: 4, confirmedCount: 4, takerSellPressureRisingSpot: null,
     });
   });
 
@@ -621,10 +622,111 @@ describe('calcCapitulationExhaustionComposite (2026-12-06, т.5 от дирек�
 
   it('bullish/bearish споделят СЪЩОТО oiDecreasing (деливъридж е директоонно-неутрален сам по себе си, контекстуализиран от останалите 3) - структурна проверка', () => {
     const idx = workerSrc.indexOf('function calcCapitulationExhaustionComposite(');
-    const block = workerSrc.slice(idx, idx + 1600);
+    const block = workerSrc.slice(idx, idx + 2400);
     const bullishConds = block.indexOf('bullishConds = [massLongLiquidations, oiDecreasing,');
     const bearishConds = block.indexOf('bearishConds = [massShortLiquidations, oiDecreasing,');
     expect(bullishConds).toBeGreaterThan(-1);
     expect(bearishConds).toBeGreaterThan(-1);
+  });
+
+  // SPOT TAKER FLOW (2026-12-05) - чисто добавъчно: futures-базираните
+  // takerBuyPressureRising/takerSellPressureRising и coveredCount/
+  // confirmedCount/totalConditions ОСТАВАТ непроменени (4 условия, futures),
+  // спот полетата са observability add-on - виж discussion-а "разграничаваме
+  // реалния спот натиск от спекулативното движение във фючърсите".
+  it('spotTakerDelta5m положителен -> takerBuyPressureRisingSpot:true, НЕ променя futures coveredCount/confirmedCount (4 условия непроменени)', () => {
+    const r = calcCapitulationExhaustionComposite({
+      liquidationCascade: { bullish: false, bearish: true, buySumUsd: 0, sellSumUsd: 600000 },
+      liquidationHasData: true, oiDeltaPct: -2, takerDelta5m: 5, spotTakerDelta5m: 8, base: true, distribution: false,
+    });
+    expect(r.bullishExhaustion.takerBuyPressureRisingSpot).toBe(true);
+    expect(r.bullishExhaustion.coveredCount).toBe(4);
+    expect(r.bullishExhaustion.confirmedCount).toBe(4);
+    expect(r.bullishExhaustion.totalConditions).toBe(4);
+  });
+
+  it('spotTakerDelta5m липсва (null, по подразбиране) -> *Spot полетата null, НЕ false - байт-идентично поведение за всеки стар caller без параметъра', () => {
+    const r = calcCapitulationExhaustionComposite({
+      liquidationCascade: { bullish: false, bearish: true, buySumUsd: 0, sellSumUsd: 600000 },
+      liquidationHasData: true, oiDeltaPct: -2, takerDelta5m: 5, base: true, distribution: false,
+    });
+    expect(r.bullishExhaustion.takerBuyPressureRisingSpot).toBeNull();
+    expect(r.bearishExhaustion.takerSellPressureRisingSpot).toBeNull();
+    expect(r.spotFuturesTakerAgreement).toBeNull();
+    // futures-базираните условия/coverage напълно непроменени
+    expect(r.bullishExhaustion.coveredCount).toBe(4);
+  });
+
+  it('futures и spot taker посоки съвпадат -> spotFuturesTakerAgreement:"agree"; разминават се -> "diverge" (точно разликата, която трябва да е видима)', () => {
+    const agree = calcCapitulationExhaustionComposite({
+      liquidationCascade: null, liquidationHasData: false, oiDeltaPct: null,
+      takerDelta5m: 3, spotTakerDelta5m: 1.5, base: null, distribution: null,
+    });
+    expect(agree.spotFuturesTakerAgreement).toBe('agree');
+    const diverge = calcCapitulationExhaustionComposite({
+      liquidationCascade: null, liquidationHasData: false, oiDeltaPct: null,
+      takerDelta5m: 3, spotTakerDelta5m: -1.5, base: null, distribution: null,
+    });
+    expect(diverge.spotFuturesTakerAgreement).toBe('diverge');
+  });
+
+  it('wiring в scanSymbolSignals - подава spotTakerDelta5m: spotTakerFlow.delta5m (структурна проверка)', () => {
+    const idx = workerSrc.indexOf('const capitulationExhaustionComposite = calcCapitulationExhaustionComposite({');
+    const block = workerSrc.slice(idx, idx + 300);
+    expect(block).toContain('spotTakerDelta5m: spotTakerFlow.delta5m');
+  });
+});
+
+// fetchSpotKlinesWorker (2026-12-05) - Binance SPOT klines през relay-я
+// /spot-klines (PR #250) - index 5 = обем, index 9 = taker buy base volume,
+// огледално на fetchTakerLongShortWorker, но за реалния спот пазар.
+describe('fetchSpotKlinesWorker - парсва Binance SPOT kline масива в {time, buyVol, sellVol}', () => {
+  const realFetch = globalThis.fetch;
+  afterEach(() => { globalThis.fetch = realFetch; });
+
+  it('валиден kline отговор -> buyVol=takerBuyBaseVol (index 9), sellVol=volume-takerBuyBaseVol (index 5 - index 9)', async () => {
+    globalThis.fetch = async () => new Response(JSON.stringify([
+      [1000, '1', '2', '0.5', '1.5', '100', 1299, '0', 0, '60', '0', '0'],
+    ]), { status: 200 });
+    const r = await fetchSpotKlinesWorker({ RELAY_URL: 'https://relay.mock', RELAY_TOKEN: 'tok' }, 'BTCUSDT');
+    expect(r).toEqual([{ time: 1000, buyVol: 60, sellVol: 40 }]);
+  });
+
+  it('relay отговор не-ОК (напр. 503, route все още не е deploy-нат) -> null, НЕ хвърля', async () => {
+    globalThis.fetch = async () => new Response(JSON.stringify({ error: 'unavailable' }), { status: 503 });
+    const r = await fetchSpotKlinesWorker({ RELAY_URL: 'https://relay.mock', RELAY_TOKEN: 'tok' }, 'BTCUSDT');
+    expect(r).toBeNull();
+  });
+
+  it('мрежова грешка -> null, НЕ хвърля (fail-closed, огледално на fetchTakerLongShortWorker)', async () => {
+    globalThis.fetch = async () => { throw new Error('connect_rejected'); };
+    const r = await fetchSpotKlinesWorker({ RELAY_URL: 'https://relay.mock', RELAY_TOKEN: 'tok' }, 'BTCUSDT');
+    expect(r).toBeNull();
+  });
+});
+
+// classifyMomentumAgreement (2026-12-05) - прави видимо разминаването между
+// Bottom/Top Detector (calcSetupState, MEAN REVERSION) и Momentum
+// (computeDirectionConfidence, SIGNAL_WEIGHTS) - ТОЧНО случая от 05.12.2026
+// 03:25-03:29 (LONG SETUP, Momentum продължава SHORT). Чисто observability -
+// НЕ гейт/veto, двата механизма остават напълно независими в поведението си.
+describe('classifyMomentumAgreement - наблюдателно поле, НЕ гейт/veto', () => {
+  it('SETUP и Momentum сочат СЪЩАТА посока -> "aligned"', () => {
+    expect(classifyMomentumAgreement('long', 'long')).toBe('aligned');
+    expect(classifyMomentumAgreement('short', 'short')).toBe('aligned');
+  });
+  it('SETUP и Momentum сочат РАЗЛИЧНА посока -> "diverging" (т. 05.12.2026 03:25-03:29 казус: LONG SETUP, Momentum SHORT)', () => {
+    expect(classifyMomentumAgreement('long', 'short')).toBe('diverging');
+    expect(classifyMomentumAgreement('short', 'long')).toBe('diverging');
+  });
+  it('няма активен SETUP -> "no_setup" (разграничено от истинско съвпадение/разминаване)', () => {
+    expect(classifyMomentumAgreement(null, 'long')).toBe('no_setup');
+  });
+  it('Momentum няма ясна посока (longScore===shortScore) -> "no_momentum_direction"', () => {
+    expect(classifyMomentumAgreement('long', null)).toBe('no_momentum_direction');
+  });
+  it('wiring в scanSymbolSignals - смята от setupState.direction и confidence.direction (структурна проверка)', () => {
+    const idx = workerSrc.indexOf('const momentumAgreement = classifyMomentumAgreement(setupState.direction, confidence.direction);');
+    expect(idx).toBeGreaterThan(-1);
   });
 });
