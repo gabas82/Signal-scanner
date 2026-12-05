@@ -6512,8 +6512,18 @@ function markCyclePhase(state, newPhase) {
 function sparkCanFire(state, key) {
   return key !== 'none' && state.spark?.key !== key;
 }
+// prevKey (2026-12-05, т.1 от директивата - "NEW/STRENGTHENING/WEAKENING/
+// UNCHANGED/смяна на посоката") - пази предходния key В СЪЩИЯ запис (нулев
+// нов KV namespace), за да може /spark-state по-долу да изведе категорията
+// на промяната, а `at` остава точния момент на САМАТА промяна (не на
+// клиентското презареждане). ВНИМАНИЕ: markSparkFired се вика САМО когато
+// sparkCanFire е true (key активен И различен от текущия) - ако кандидатът
+// избледнее обратно до 'none', state.spark НЕ се обновява (sparkCanFire
+// изисква key !== 'none') и пази последния активен prevKey/key, докато не
+// се активира отново - приемлив edge case, не прекриваме с нова логика.
 function markSparkFired(state, key) {
-  state.spark = { key, at: Date.now() };
+  const prevKey = state.spark ? state.spark.key : null;
+  state.spark = { key, prevKey, at: Date.now() };
 }
 
 // FLOW WARMING - огледално на sparkCanFire/markSparkFired по-горе, собствен
@@ -10205,6 +10215,7 @@ export {
   // COINGLASS LIQUIDATION DIAGNOSTICS - изложени само за unit тестове.
   fetchLiquidationOrdersWorker, calcLiquidationCascade, calcCapitulationExhaustionComposite, accumulateLiquidationGravity,
   fetchSpotKlinesWorker, classifyMomentumAgreement, buildMarketBreadthLine, MARKET_BREADTH_NOTABLE_PCT, MARKET_BREADTH_KV_KEY,
+  sparkCanFire, markSparkFired, loadSymbolState, saveSymbolState,
   findNearestLiquidationCluster, calcLiquidationGravityScore, getLiquidationGravityTier,
   isLiqDiagEnabled, toCoinGlassCoin, classifyCoinGlassLiqResponse, normalizeLiqDiagOrders,
   buildLiqDiagUrl, fetchLiquidationOrdersDiag, detectLiqDiagTruncation, applyLiqShadowStep,
@@ -14038,6 +14049,29 @@ export default {
       );
       const redacted = results.map(r => ({ ...r, url: r.url.replace(/token=[^&]+/, 'token=***') }));
       return json({ at: Date.now(), symbol, results: redacted });
+    }
+    // SPARK STATE (2026-12-05, т.1 от директивата - "NEW/STRENGTHENING/
+    // WEAKENING/UNCHANGED/смяна на посоката, часът да е на самата промяна")
+    // - read-only, излага вече пазения per-символ state.spark (key/prevKey/at,
+    // виж markSparkFired по-горе) за целия watchlist (или подаден списък) -
+    // нулева нова логика/мрежов разход, само видимост на вече съществуващ
+    // KV запис. SPARK табът (signal-scanner.html) го чете ЕДНОКРАТНО отгоре
+    // на собственото си клиентско пресмятане, за да изведе категорията на
+    // промяната с точния час, вместо часа на презареждането на страницата.
+    if (path === "/spark-state" && request.method === "GET") {
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { "Content-Type": "application/json" } });
+      if (!expectedToken || suppliedToken !== expectedToken) return json({ error: "Unauthorized" }, 401);
+      const symbolsParam = url.searchParams.get("symbols");
+      const symbols = symbolsParam
+        ? symbolsParam.split(",").map(s => s.trim().toUpperCase()).filter(Boolean)
+        : WATCHLIST.map(w => w.symbol);
+      const results = await Promise.all(symbols.map(async (symbol) => {
+        const state = await loadSymbolState(env, symbol);
+        return { symbol, spark: state.spark ?? null };
+      }));
+      return json({ at: Date.now(), results });
     }
     // CHRONOLOGICAL INDEX BACKFILL-И (2026-12-03, еднократна поддръжка) -
     // аналогично на /mr-episode-index-backfill и /tag-outcome-type-index-
