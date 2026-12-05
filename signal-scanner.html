@@ -682,7 +682,7 @@ async function loadGravity() {
       // distancePct = (clusterPrice - price) / price - чисто клиентска
       // promяна, нулева нова логика/заявка.
       const gravityRefLine = g.price != null
-        ? `<div class="wall-row" style="font-size:9px;color:var(--text2);">спрямо цена $${formatPrice(g.price)} при изчислението</div>` : '';
+        ? `<div class="wall-row" style="font-size:9px;color:var(--text2);">спрямо цена $${formatPrice(g.price)} при изчислението · ликвидационен магнит, предиктивен - не TP</div>` : '';
       el.style.display = '';
       el.innerHTML = `<div class="wall-row"><span style="color:var(--blue)">🧲 GRAVITY: $${formatPrice(g.clusterPrice)} (${formatNum(g.clusterUsd)})</span><span style="color:${dirColor}">${dirArrow} ${distTxt}</span></div>${gravityRefLine}`;
     } catch (e) { /* не блокираме updateStats() заради една карта */ }
@@ -1802,6 +1802,11 @@ function getTVLink(symbol) { return `https://www.tradingview.com/chart/?symbol=B
   const sig = calcSignal(coin); const manip = isManipulable(coin);
   const isBottom = detectBottom(coin); const isTop = detectTop(coin);
   const setup = calcSetupQuality(coin);
+  // ЕДИНИЧЕН МОБИЛЕН РЕД (т.3 от директивата, 05.12.2026) - виж
+  // buildCardSummaryLine в signal-logic.js - сравнява SETUP (структурна
+  // оценка) срещу Моментум (sig.ls/sig.ss, точковата оценка зад цветните
+  // точки по-долу). null, ако SETUP/НАБЛЮДАВАЙ изобщо не е активен.
+  const cardSummaryLine = buildCardSummaryLine(coin.symbol, sig, setup);
   const sc = sig.signal.toLowerCase(); const delay = idx * 0.05;
   const fColor = coin.funding > 0.05 ? 'var(--red)' : coin.funding < -0.01 ? 'var(--green)' : 'var(--text2)';
   const fSign = coin.funding > 0 ? '+' : '';
@@ -2086,6 +2091,7 @@ function getTVLink(symbol) { return `https://www.tradingview.com/chart/?symbol=B
       : `<div class="ath-bar"><span style="color:var(--text2);font-size:9px;">ATH/ATL/MCap: недостъпен за тази монета</span></div>`;
   return `
   <div class="coin-card signal-${sc}${detectorClass}" style="animation-delay:${delay}s">
+    ${cardSummaryLine ? `<div style="padding:4px 8px;margin-bottom:4px;border-radius:4px;background:rgba(255,255,255,0.05);font-size:10px;color:var(--text2);font-weight:600;">${cardSummaryLine}</div>` : ''}
     <div class="card-top">
       <div class="coin-left">
         <div class="coin-icon">${coin.symbol.slice(0,3)}</div>

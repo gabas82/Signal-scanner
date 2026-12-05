@@ -8245,7 +8245,13 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
         // никъде - процентът е ясно надписан "Сигнали: LONG X% / SHORT Y%",
         // не вероятност за успех.
         if (direction && ratioOK) {
-          lines.push(`📍 Посока: ${direction === 'long' ? 'LONG 🔵' : 'SHORT 🔴'}`);
+          // т.3 от директивата (05.12.2026) - "нужно е да се вижда какво
+          // описва всяка [оценка]" - "Посока" идва ИЗРИЧНО от Моментум/
+          // SIGNAL_WEIGHTS (свещен модел, 5м тик), НЕ от SETUP/ARMED/ENTRY
+          // (TARGET+VAH/VAL, структурен) - двете могат легитимно да сочат
+          // различни посоки (виж classifyMomentumAgreement) - суфиксът прави
+          // явно, че това само по себе си не е потвърден вход.
+          lines.push(`📍 Моментум: ${direction === 'long' ? 'LONG 🔵' : 'SHORT 🔴'} (свещен модел, само контекст - не е вход сам по себе си)`);
           lines.push(`📊 Сигнали: LONG ${longPct}% / SHORT ${shortPct}%`);
           lines.push(`✅ Точки: ${longScore.toFixed(2)} LONG / ${shortScore.toFixed(2)} SHORT`);
           if (enoughScore) {
