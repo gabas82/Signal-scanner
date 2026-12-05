@@ -1207,6 +1207,40 @@ function getSparkTier(score, hasHardFactor) {
   return 'none';
 }
 
+// SPARK CHANGE CLASSIFICATION (2026-12-05, т.1 от директивата - "NEW/
+// STRENGTHENING/WEAKENING/UNCHANGED/смяна на посоката, часът да е на самата
+// промяна") - чисто ПОКАЗВАНЕ на вече пазения сървърен запис (worker.js
+// state.spark {key, prevKey, at}, виж /spark-state endpoint-а), НЕ дублира
+// SPARK score/tier логиката тук - key/prevKey идват директно от сървъра,
+// тази функция само ги интерпретира за UI. key/prevKey формат: "посока:tier"
+// (напр. "long:spark") или "none"/null (без активен кандидат/без запис).
+const SPARK_TIER_ORDER = ['none', 'earlyWatch', 'spark', 'strongSpark', 'highProbability', 'extreme'];
+const SPARK_CHANGE_LABELS = {
+  new: '🆕 НОВ', strengthening: '📈 УСИЛВА СЕ', weakening: '📉 ОТСЛАБВА',
+  unchanged: '⏺ БЕЗ ПРОМЯНА',
+  // "смяна на посоката" - изрично НЕ "обръщане"/"reversal" (виж discussion-а
+  // "последното не означава потвърдено обръщане на цената").
+  flipped: '🔄 СМЯНА НА ПОСОКАТА',
+};
+function parseSparkKey(key) {
+  if (!key || key === 'none') return { direction: null, tier: 'none' };
+  const [direction, tier] = key.split(':');
+  return { direction, tier };
+}
+function classifySparkChange(key, prevKey) {
+  const cur = parseSparkKey(key);
+  if (cur.tier === 'none') return 'none';
+  if (prevKey == null) return 'new';
+  const prev = parseSparkKey(prevKey);
+  if (prev.tier === 'none') return 'new';
+  if (prev.direction !== cur.direction) return 'flipped';
+  const prevIdx = SPARK_TIER_ORDER.indexOf(prev.tier);
+  const curIdx = SPARK_TIER_ORDER.indexOf(cur.tier);
+  if (curIdx > prevIdx) return 'strengthening';
+  if (curIdx < prevIdx) return 'weakening';
+  return 'unchanged';
+}
+
 // ═══ IDEA 07 - "RELATIVE FLOW" (BTC-independent flow) ═══════════════════════
 // Разграничава "монетата се събужда сама" от "монетата просто следва BTC".
 // Изцяло построен ВЪРХУ вече изчисления SPARK hard-factor gate (виж
@@ -1880,6 +1914,7 @@ if (typeof module !== 'undefined' && module.exports) {
     calcOiMultiDelta, calcVolAcceleration, calcPriceChangePct, calcStructureShift,
     calcSqueezeCondition, calcPriceExtension, getSparkCoinTier, calcSparkScore,
     getSparkTier, SPARK_LABELS, SPARK_OI_THRESHOLD, SPARK_VOL_RATIO_THRESHOLD,
+    classifySparkChange, parseSparkKey, SPARK_TIER_ORDER, SPARK_CHANGE_LABELS,
     SPARK_FUNDING_EXTREME, SPARK_EXTENSION_1H_PCT, SPARK_EXTENSION_4H_PCT,
     calcRelativeFlow, RELATIVE_FLOW_LABELS,
     calcTakerBuyPressure, calcTakerFlowDelta,

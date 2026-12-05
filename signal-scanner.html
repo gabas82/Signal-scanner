@@ -1294,15 +1294,51 @@ async function loadSpark() {
   }
   if (results.length === 0) { content.innerHTML = `<div class="no-results">НЯМА SPARK КАНДИДАТИ В МОМЕНТА</div>`; return; }
 
+  // SPARK ИСТОРИЯ (2026-12-05, т.1 от директивата) - /spark-state (виж
+  // worker.js) излага вече пазения сървърен state.spark {key, prevKey, at}
+  // per символ - само за резултатите, които вече минаха SPARK филтъра по-горе
+  // (не целия watchlist, по-кратък URL). Best-effort - при грешка/без token
+  // sparkChange остава 'unknown' за всички, таба продължава да работи точно
+  // както преди тази промяна (чисто добавъчно, никога блокиращо).
+  try {
+    const token = getMrToken();
+    if (token) {
+      const symbolsParam = results.map(c => c.fullSymbol).join(',');
+      const stateRes = await fetchT(`${WORKER_URL}/spark-state?token=${encodeURIComponent(token)}&symbols=${encodeURIComponent(symbolsParam)}`);
+      if (stateRes.status === 401) {
+        try { localStorage.removeItem(MR_TOKEN_STORAGE_KEY); } catch (e) {}
+      } else if (stateRes.ok) {
+        const stateBody = await stateRes.json();
+        const bysymbol = {};
+        for (const r of (stateBody.results || [])) bysymbol[r.symbol] = r.spark;
+        for (const coin of results) {
+          const spark = bysymbol[coin.fullSymbol] || null;
+          coin.sparkSignal.sparkStateAt = spark ? spark.at : null;
+          coin.sparkSignal.sparkChange = spark ? classifySparkChange(spark.key, spark.prevKey) : 'unknown';
+        }
+      }
+    }
+  } catch (e) { /* best-effort - sparkChange остава 'unknown', таба работи нормално */ }
+  for (const coin of results) {
+    if (coin.sparkSignal.sparkChange === undefined) coin.sparkSignal.sparkChange = 'unknown';
+  }
+
   // try/catch тук, НЕ само в горния цикъл - ако сортирането или renderCard()
   // хвърлят грешка, без тази защита екранът би останал завинаги на
   // "СКАНИРАНЕ..." (виж discussion-а "табовете замръзват").
   try {
-    // Точка 11 от предложението - сортиране: 1) най-висок SPARK score, 2) IDEA 07
-    // COIN-SPECIFIC напред (виж calcRelativeFlow) - "монетата се събужда сама" е
-    // по-интересно от "цял пазар/BTC се движи заедно", 3) най-силно OI ускорение,
-    // 4) най-силно обемно ускорение, 5) най-малко Price Extension.
+    // Точка 11 от предложението - сортиране: 0) NEW/FLIPPED (т.1 от
+    // директивата - "най-отгоре съществените промени") напред пред всичко
+    // останало, 0.5) STRENGTHENING напред пред UNCHANGED/WEAKENING, после
+    // непроменено: 1) най-висок SPARK score, 2) IDEA 07 COIN-SPECIFIC напред
+    // (виж calcRelativeFlow) - "монетата се събужда сама" е по-интересно от
+    // "цял пазар/BTC се движи заедно", 3) най-силно OI ускорение, 4) най-силно
+    // обемно ускорение, 5) най-малко Price Extension.
+    const SPARK_CHANGE_RANK = { new: 3, flipped: 3, strengthening: 2, unchanged: 1, weakening: 1, none: 0, unknown: 0 };
     results.sort((a, b) => {
+      const aChangeRank = SPARK_CHANGE_RANK[a.sparkSignal.sparkChange] ?? 0;
+      const bChangeRank = SPARK_CHANGE_RANK[b.sparkSignal.sparkChange] ?? 0;
+      if (bChangeRank !== aChangeRank) return bChangeRank - aChangeRank;
       // IDEA 05 - "FLOW WARMING" - "leader" tier е приоритет ПРЕД самия SPARK
       // score: точно тази комбинация (виж calcFlowWarmingScore) е сигналът,
       // който трябва да изпъкне НАЙ-ОТГОРЕ, дори ако все още няма достатъчно
@@ -1326,8 +1362,19 @@ async function loadSpark() {
 
     const longCount = results.filter(c => c.sparkSignal.longScore >= c.sparkSignal.shortScore).length;
     const shortCount = results.length - longCount;
+    // SPARK ИСТОРИЯ обобщение (т.1 от директивата) - само ако поне 1 запис
+    // реално е различен от 'unknown' (token наличен и четенето е успяло).
+    const newCount = results.filter(c => c.sparkSignal.sparkChange === 'new').length;
+    const strengtheningCount = results.filter(c => c.sparkSignal.sparkChange === 'strengthening').length;
+    const flippedCount = results.filter(c => c.sparkSignal.sparkChange === 'flipped').length;
+    const changeSummaryParts = [];
+    if (newCount > 0) changeSummaryParts.push(`🆕 ${newCount} нови`);
+    if (strengtheningCount > 0) changeSummaryParts.push(`📈 ${strengtheningCount} усилват се`);
+    if (flippedCount > 0) changeSummaryParts.push(`🔄 ${flippedCount} смяна на посоката`);
+    const changeSummaryLine = changeSummaryParts.length
+      ? `<div style="padding:0 14px 6px;font-family:'Share Tech Mono',monospace;font-size:9px;color:var(--text2);">${changeSummaryParts.join(' · ')}</div>` : '';
     const html = results.map((c,i) => renderCard(c,i)).join('');
-    content.innerHTML = `<div style="padding:8px 14px;font-family:'Share Tech Mono',monospace;font-size:10px;color:var(--orange);">🚀 ${results.length} SPARK КАНДИДАТА · LONG: ${longCount} / SHORT: ${shortCount}</div><div class="coins-list">${html}</div>`;
+    content.innerHTML = `<div style="padding:8px 14px;font-family:'Share Tech Mono',monospace;font-size:10px;color:var(--orange);">🚀 ${results.length} SPARK КАНДИДАТА · LONG: ${longCount} / SHORT: ${shortCount}</div>${changeSummaryLine}<div class="coins-list">${html}</div>`;
     loadWalls();
   } catch (e) {
     content.innerHTML = `<div class="error-msg">ГРЕШКА ПРИ ПОКАЗВАНЕ НА РЕЗУЛТАТИТЕ<br>${e.message}</div>`;
@@ -1820,6 +1867,16 @@ function getTVLink(symbol) { return `https://www.tradingview.com/chart/?symbol=B
     // се събужда сама, докато BTC е спокоен", което търсим за ранно откриване.
     const flowLabel = RELATIVE_FLOW_LABELS[coin.sparkSignal.relativeFlow];
     if (flowLabel) tags.push(`<span class="tag" style="background:rgba(120,80,220,0.2);color:#a78bfa">${flowLabel}</span>`);
+  }
+  // SPARK ИСТОРИЯ (2026-12-05, т.1 от директивата) - sparkChange идва от
+  // /spark-state (виж loadSpark по-горе, read-only сървърен state.spark
+  // запис) - часът е на САМАТА промяна (state.spark.at), не на презареждането
+  // на страницата. 'none'/'unknown' -> без бадж (няма активен SPARK кандидат
+  // сега, или token/четенето не е налично - таба продължава да работи).
+  const sparkChangeLabel = SPARK_CHANGE_LABELS[coin.sparkSignal?.sparkChange];
+  if (sparkChangeLabel) {
+    const sparkChangeColor = coin.sparkSignal.sparkChange === 'new' || coin.sparkSignal.sparkChange === 'flipped' ? '#facc15' : 'var(--text2)';
+    tags.push(`<span class="tag" style="background:rgba(250,204,21,0.12);color:${sparkChangeColor}">${sparkChangeLabel} · ${mrAgo(coin.sparkSignal.sparkStateAt)}</span>`);
   }
   // IDEA 05 - "FLOW WARMING" (виж calcFlowWarmingScore в signal-logic.js) -
   // ЗАДЪЛЖИТЕЛНО извън sparkLabel гейта по-горе: целта на детектора е точно
