@@ -12699,7 +12699,20 @@ async function processMrPoolMember(env, member, now) {
         experimental.riskRewardRatio != null ? `R:R: ${experimental.riskRewardRatio.toFixed(2)} (нето след такси: ${experimental.costs.netRiskRewardRatio != null ? experimental.costs.netRiskRewardRatio.toFixed(2) : '—'})` : null,
         `Валидност: ${experimental.validityHours}ч`,
         experimental.extension.tier ? `Разширение: ${experimental.extension.tier === 'extended' ? '⚠️ ВЕЧЕ ИЗТЕГЛЕН (' + experimental.extension.alreadyMovedAtr.toFixed(1) + 'x ATR)' : 'свеж (' + experimental.extension.alreadyMovedAtr.toFixed(1) + 'x ATR)'}` : null,
-        experimental.reversalRisk.fundingAgainstPosition ? '⚠️ Финансирането подсказва пренаселена позиция (риск от squeeze)' : null,
+        // ПОСОКА НА SQUEEZE РИСКА (2026-12-05, EIGEN SHORT казус - собственикът
+        // поиска изрично обозначаване) - fundingAgainstPosition (виж
+        // изчислението по-горе) по конструкция винаги значи "риск СРЕЩУ
+        // текущата посока на входа" - за SHORT това е ЕДИНСТВЕНО нагоре
+        // (SHORT SQUEEZE), за LONG ЕДИНСТВЕНО надолу (LONG SQUEEZE). Явно
+        // отбелязваме, че оценката е от funding в MR snapshot-а (виж
+        // mexcSpreadFundingSource по-горе - НИКОГА от жив фийд), НЕ от
+        // потвърдено ценово движение - чиста формулировка, нулева промяна в
+        // данните/логиката зад fundingAgainstPosition.
+        experimental.reversalRisk.fundingAgainstPosition
+          ? (experimental.direction === 'short'
+              ? '⚠️ Потенциален SHORT SQUEEZE ↑ · риск срещу SHORT ENTRY (по финансиране от MR snapshot, не потвърдено движение)'
+              : '⚠️ Потенциален LONG SQUEEZE ↓ · риск срещу LONG ENTRY (по финансиране от MR snapshot, не потвърдено движение)')
+          : null,
         // MEXC ФОРМУЛИРОВКА (2026-12-04 BILL SHORT, 2026-12-05 собственикът -
         // "референтна цена с час на свещта и източник", "спот да не се
         // представя като изпълнима за фючърсния контракт", "спред/funding от

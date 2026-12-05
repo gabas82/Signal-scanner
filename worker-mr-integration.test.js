@@ -1893,7 +1893,7 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
 
   it('processMrPoolMember вика sendTelegram (НЕ sendWhatsApp) за Ф3 известието (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 14500);
+    const block = workerSrc.slice(idx, idx + 15500);
     expect(block).toContain('await sendTelegram(env, text);');
     expect(block).not.toContain('await sendWhatsApp(env, text);');
   });
@@ -1906,27 +1906,62 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
   // изпълнимост безусловно щом имаше ЧИСЛО, независимо от venue.
   it('MEXC формулировка - винаги "референтна цена", НИКЪДЕ безусловно "изпълнима" (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 14500);
+    const block = workerSrc.slice(idx, idx + 15500);
     expect(block).toContain('MEXC референтна цена: ~$');
     expect(block).not.toContain('MEXC изпълнима цена:');
   });
   it('MEXC формулировка - SPOT venue явно маркиран като НЕ пряко изпълним за фючърсния контракт', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 14500);
+    const block = workerSrc.slice(idx, idx + 15500);
     expect(block).toContain("referenceVenue === 'mexc_spot'");
     expect(block).toContain('друг инструмент, НЕ пряко изпълнима за фючърсния контракт');
   });
   it('MEXC формулировка - futures venue явно маркиран като потвърден за контракта', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 14500);
+    const block = workerSrc.slice(idx, idx + 15500);
     expect(block).toContain("referenceVenue === 'mexc_futures'");
     expect(block).toContain('потвърдено за фючърсния контракт');
   });
   it('MEXC формулировка - спред/финансиране от стар snapshot изрично обозначени отделно от самата цена', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 14500);
+    const block = workerSrc.slice(idx, idx + 15500);
     expect(block).toContain("spreadFundingSource === 'mr_snapshot'");
     expect(block).toContain('Спред/финансиране: от по-стария MR snapshot');
+  });
+
+  // SQUEEZE ПОСОКА (2026-12-05, EIGEN SHORT казус - собственикът поиска изрично
+  // обозначаване на посоката и явна бележка, че оценката е по MR snapshot
+  // funding, не потвърдено движение) - старата неутрална формулировка
+  // ("риск от squeeze" без посока) е премахната изцяло, не само допълнена.
+  it('SQUEEZE формулировка - старата посока-неутрална реплика е премахната изцяло', () => {
+    const idx = workerSrc.indexOf('async function processMrPoolMember(');
+    const block = workerSrc.slice(idx, idx + 15500);
+    expect(block).not.toContain('Финансирането подсказва пренаселена позиция (риск от squeeze)');
+  });
+  it('SQUEEZE формулировка - SHORT вход сочи изрично SHORT SQUEEZE ↑ риск срещу SHORT ENTRY', () => {
+    const idx = workerSrc.indexOf('async function processMrPoolMember(');
+    const block = workerSrc.slice(idx, idx + 15500);
+    expect(block).toContain('⚠️ Потенциален SHORT SQUEEZE ↑ · риск срещу SHORT ENTRY');
+  });
+  it('SQUEEZE формулировка - LONG вход сочи изрично LONG SQUEEZE ↓ риск срещу LONG ENTRY', () => {
+    const idx = workerSrc.indexOf('async function processMrPoolMember(');
+    const block = workerSrc.slice(idx, idx + 15500);
+    expect(block).toContain('⚠️ Потенциален LONG SQUEEZE ↓ · риск срещу LONG ENTRY');
+  });
+  it('SQUEEZE формулировка - изрично уточнява, че оценката е по MR snapshot funding, не потвърдено движение (и за двете посоки)', () => {
+    const idx = workerSrc.indexOf('async function processMrPoolMember(');
+    const block = workerSrc.slice(idx, idx + 15500);
+    expect(block).toContain('(по финансиране от MR snapshot, не потвърдено движение)');
+    const occurrences = block.split('по финансиране от MR snapshot, не потвърдено движение').length - 1;
+    expect(occurrences).toBe(2); // и SHORT, и LONG клона
+  });
+  it('SQUEEZE формулировка - избира клона по experimental.direction, не по статичен текст (структурна проверка на ternary-а)', () => {
+    const idx = workerSrc.indexOf('async function processMrPoolMember(');
+    const block = workerSrc.slice(idx, idx + 15500);
+    const squeezeIdx = block.indexOf('experimental.reversalRisk.fundingAgainstPosition');
+    expect(squeezeIdx).toBeGreaterThan(-1);
+    const nearby = block.slice(squeezeIdx, squeezeIdx + 500);
+    expect(nearby).toContain("experimental.direction === 'short'");
   });
 });
 
