@@ -229,3 +229,58 @@ describe('/external-source-check endpoint - farside/cryptoquant/binance-spot rea
     expect(res.status).toBe(200);
   });
 });
+
+// RELAY LIVE DIAGNOSTIC (2026-12-05, след разширяването на DO relay-я с
+// /spot-ticker и /spot-klines - "провери след деплоя както новите spot
+// endpoints, така и досегашните futures endpoints").
+describe('/relay-diag endpoint - потвърждава живите relay routes (стари futures + нови spot)', () => {
+  const call = (path, env) => worker.fetch(new Request(`https://w.mock${path}`), env, { waitUntil() {} });
+  const baseEnv = { TELEMETRY_TOKEN: 'tok', RELAY_URL: 'https://relay.mock', RELAY_TOKEN: 'super-secret-relay-token' };
+
+  it('без/грешен TELEMETRY token -> 401', async () => {
+    expect((await call('/relay-diag', baseEnv)).status).toBe(401);
+    expect((await call('/relay-diag?token=bad', baseEnv)).status).toBe(401);
+  });
+
+  it('relay не конфигуриран (липсва RELAY_URL/RELAY_TOKEN) -> 500, не 401/200', async () => {
+    const res = await call('/relay-diag?token=tok', { TELEMETRY_TOKEN: 'tok' });
+    expect(res.status).toBe(500);
+  });
+
+  it('коректен token -> 200, проверява 8 съществуващи futures + 2 нови spot route-а', async () => {
+    globalThis.fetch = async (u) => new Response(JSON.stringify({ ok: true }), { status: 200 });
+    const res = await call('/relay-diag?token=tok&symbol=BTCUSDT', baseEnv);
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.symbol).toBe('BTCUSDT');
+    const labels = body.results.map(r => r.label);
+    expect(labels).toEqual([
+      'futures_klines', 'futures_ticker', 'futures_ticker24hr', 'futures_funding',
+      'futures_longshort', 'futures_openinterest', 'futures_takerlongshort', 'futures_depth',
+      'spot_ticker', 'spot_klines',
+    ]);
+    expect(body.results.every(r => r.reachable === true && r.httpStatus === 200)).toBe(true);
+  });
+
+  it('RELAY_TOKEN стойността НИКОГА не се echo-ва в отговора - url полето е редактирано', async () => {
+    globalThis.fetch = async (u) => new Response(JSON.stringify({ ok: true }), { status: 200 });
+    const res = await call('/relay-diag?token=tok', baseEnv);
+    const body = await res.json();
+    const bodyText = JSON.stringify(body);
+    expect(bodyText).not.toContain('super-secret-relay-token');
+    expect(body.results.every(r => r.url.includes('token=***'))).toBe(true);
+  });
+
+  it('недостижим route (напр. spot пада) -> reachable:false само за него, другите непроменени', async () => {
+    globalThis.fetch = async (u) => {
+      if (String(u).includes('/spot-ticker')) throw new Error('connect_rejected');
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+    const res = await call('/relay-diag?token=tok', baseEnv);
+    const body = await res.json();
+    const spot = body.results.find(r => r.label === 'spot_ticker');
+    const others = body.results.filter(r => r.label !== 'spot_ticker');
+    expect(spot.reachable).toBe(false);
+    expect(others.every(r => r.reachable === true)).toBe(true);
+  });
+});

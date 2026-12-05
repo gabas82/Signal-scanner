@@ -13863,6 +13863,39 @@ export default {
       );
       return json({ at: Date.now(), results });
     }
+
+    // RELAY LIVE DIAGNOSTIC (2026-12-05, собственикът поиска живо потвърждение
+    // след разширяването на DO relay-я с /spot-ticker и /spot-klines - "провери
+    // след деплоя както новите spot endpoints, така и досегашните futures
+    // endpoints"). Reuse на fetchMexcDiagEndpoint (напълно generic). Token-ът
+    // за самия relay (RELAY_TOKEN) НИКОГА не се echo-ва в отговора - url полето
+    // се редактира преди връщане, за да не изтече тайната в API отговора.
+    if (path === "/relay-diag" && request.method === "GET") {
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { "Content-Type": "application/json" } });
+      if (!expectedToken || suppliedToken !== expectedToken) return json({ error: "Unauthorized" }, 401);
+      if (!env.RELAY_URL || !env.RELAY_TOKEN) return json({ error: "relay not configured" }, 500);
+      const symbol = (url.searchParams.get("symbol") || "BTCUSDT").trim().toUpperCase();
+      const relayToken = encodeURIComponent(env.RELAY_TOKEN);
+      const RELAY_DIAG_PATHS = {
+        futures_klines: `/klines?symbol=${symbol}&interval=5m&limit=2&token=${relayToken}`,
+        futures_ticker: `/ticker?symbol=${symbol}&token=${relayToken}`,
+        futures_ticker24hr: `/ticker24hr?symbol=${symbol}&token=${relayToken}`,
+        futures_funding: `/funding?symbol=${symbol}&token=${relayToken}`,
+        futures_longshort: `/longshort?symbol=${symbol}&period=1h&token=${relayToken}`,
+        futures_openinterest: `/openinterest?symbol=${symbol}&period=5m&limit=2&token=${relayToken}`,
+        futures_takerlongshort: `/takerlongshort?symbol=${symbol}&period=5m&limit=2&token=${relayToken}`,
+        futures_depth: `/depth?symbol=${symbol}&limit=5&token=${relayToken}`,
+        spot_ticker: `/spot-ticker?symbol=${symbol}&token=${relayToken}`,
+        spot_klines: `/spot-klines?symbol=${symbol}&interval=5m&limit=2&token=${relayToken}`,
+      };
+      const results = await Promise.all(
+        Object.entries(RELAY_DIAG_PATHS).map(([label, p]) => fetchMexcDiagEndpoint(`${env.RELAY_URL}${p}`, label))
+      );
+      const redacted = results.map(r => ({ ...r, url: r.url.replace(/token=[^&]+/, 'token=***') }));
+      return json({ at: Date.now(), symbol, results: redacted });
+    }
     // CHRONOLOGICAL INDEX BACKFILL-И (2026-12-03, еднократна поддръжка) -
     // аналогично на /mr-episode-index-backfill и /tag-outcome-type-index-
     // backfill: append-ът на новия хронологичен индекс важи само за НОВИ
