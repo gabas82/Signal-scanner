@@ -5,10 +5,11 @@
 // на реалния въпрос за Worker-а). Публични ticker ендпойнти - без търговски
 // API ключ. Директен ESM import, огледално на другите *-diagnostics тестове.
 import { describe, it, expect, afterEach } from 'vitest';
+import fs from 'fs';
 import worker, {
   fetchMexcDiagEndpoint, runMexcDiagProbe, MEXC_DIAG_SPOT_URL, MEXC_DIAG_FUTURES_CANDIDATES,
   MEXC_DIAG_SPOT_KLINE_URL, MEXC_DIAG_FUTURES_KLINE_CANDIDATES, formatPrice,
-  sparkCanFire, markSparkFired, WATCHLIST,
+  sparkCanFire, markSparkFired, sparkHistoryChanged, WATCHLIST,
 } from './worker/worker.js';
 
 const realFetch = globalThis.fetch;
@@ -318,6 +319,55 @@ describe('markSparkFired - prevKey (чисто добавъчно, не пром
     expect(sparkCanFire(state, 'long:spark')).toBe(false);
     expect(sparkCanFire(state, 'short:spark')).toBe(true);
     expect(sparkCanFire(state, 'none')).toBe(false);
+  });
+});
+
+// sparkHistoryChanged (2026-12-05, Вариант Б - "регистрираме и действителното
+// излизане от активно SPARK състояние"). ОТДЕЛНА от sparkCanFire нарочно -
+// sparkCanFire пази известията (никога не пали за 'none'), sparkHistoryChanged
+// пази историята (пали и за 'none' - доказано отпадане).
+describe('sparkHistoryChanged - отделна от sparkCanFire, пали и при отпадане до "none"', () => {
+  it('key активен и различен от текущия -> true (огледално на sparkCanFire за този случай)', () => {
+    const state = { spark: { key: 'long:earlyWatch', prevKey: null, at: 1000 } };
+    expect(sparkHistoryChanged(state, 'long:spark')).toBe(true);
+  });
+
+  it('key е "none", но текущият запис е активен -> true (ТУК Е РАЗЛИКАТА от sparkCanFire, която би върнала false)', () => {
+    const state = { spark: { key: 'long:spark', prevKey: null, at: 1000 } };
+    expect(sparkHistoryChanged(state, 'none')).toBe(true);
+    expect(sparkCanFire(state, 'none')).toBe(false);
+  });
+
+  it('key непроменен -> false (никакви излишни KV записи при реално непроменено състояние)', () => {
+    const state = { spark: { key: 'long:spark', prevKey: null, at: 1000 } };
+    expect(sparkHistoryChanged(state, 'long:spark')).toBe(false);
+  });
+
+  it('няма предишен запис (state.spark undefined), key е "none" -> false (нищо за записване)', () => {
+    const state = {};
+    expect(sparkHistoryChanged(state, 'none')).toBe(false);
+  });
+
+  it('интеграционен сценарий: отпадане после повторно влизане -> prevKey коректно показва доказан "none" преход (NEW при повторно влизане)', () => {
+    const state = {};
+    markSparkFired(state, 'long:spark'); // първа активация
+    // "отпада" - sparkHistoryChanged(state, 'none') е true, markSparkFired се вика с 'none'
+    expect(sparkHistoryChanged(state, 'none')).toBe(true);
+    markSparkFired(state, 'none');
+    expect(state.spark).toEqual({ key: 'none', prevKey: 'long:spark', at: expect.any(Number) });
+    // повторно влизане
+    expect(sparkHistoryChanged(state, 'long:strongSpark')).toBe(true);
+    markSparkFired(state, 'long:strongSpark');
+    expect(state.spark.prevKey).toBe('none'); // доказан NONE -> SPARK преход за classifySparkChange
+  });
+
+  it('wiring в scanSymbolSignals - markSparkFired се вика през sparkHistoryChanged, НЕ през sparkFired (структурна проверка)', () => {
+    const workerSrc = fs.readFileSync('./worker/worker.js', 'utf8');
+    const idx = workerSrc.indexOf('const sparkFired = sparkCanFire(state, sparkKey);');
+    expect(idx).toBeGreaterThan(-1);
+    const block = workerSrc.slice(idx, idx + 400);
+    expect(block).toContain('if (sparkHistoryChanged(state, sparkKey)) markSparkFired(state, sparkKey);');
+    expect(block).not.toContain('if (sparkFired) markSparkFired');
   });
 });
 
