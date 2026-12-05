@@ -1517,6 +1517,60 @@ function calcLiquidationCascade(orders, opts = {}) {
   return { bullish: buySumUsd >= usdMin, bearish: sellSumUsd >= usdMin, buySumUsd, sellSumUsd };
 }
 
+// ═══ CAPITULATION/EXHAUSTION COMPOSITE (2026-12-06, одобрено от собственика)
+// ═══════════════════════════════════════════════════════════════════════════
+// Комбинира 4 вече смятани показателя (НЕ нов модул, нулев допълнителен
+// мрежов разход - всичките вече се смятат за всеки символ в scanSymbolSignals,
+// виж call site-а там) - за "значителен спад -> продажбите се изчерпват"
+// (bullishExhaustion) И симетрично "силно покачване -> покупките се
+// изчерпват" (bearishExhaustion):
+//   1. МАСОВИ ЛИКВИДАЦИИ - calcLiquidationCascade. ИЗРИЧНО ДЕЙСТВИТЕЛНО
+//      РЕАЛИЗИРАНИ (от реални forceOrder събития), НЕ прогнозна/очаквана
+//      каскада - за прогнозната страна виж liqGravity/accumulateLiquidation
+//      Gravity другаде ("къде БИХА могли да се задействат ликвидации" - това
+//      е отделен, предиктивен концепт, съзнателно НЕ ползван тук, по изрична
+//      директива "разграничаваме прогнозните от действително реализираните").
+//   2. OI ДЕЛТА - намаляващ OI (деливъридж/затваряне на позиции).
+//   3. FUTURES TAKER-FLOW DELTA - изрично FUTURES proxy (Binance futures
+//      taker buy/sell ratio), НЕ спот поток - спот все още няма източник в
+//      тоя Worker (виж discussion-а за data-api.binance.vision).
+//   4. BASE/DISTRIBUTION SIGNAL - "цената се стабилизира въпреки
+//      продължаващия натиск" (bullDiv+vol dry+RSI recover за base, огледално
+//      за distribution) - вече смятан, само за CAPITULATION ALERT извикван.
+// ЛИПСВАЩИ ДАННИ (изрична директива "не се броят нито като потвърждение,
+// нито като отрицателен резултат") - всяко под-условие е true/false/null,
+// НИКОГА default към едното или другото. coveredCount/totalConditions прави
+// частичната картина явна (напр. 2/4, не подвеждащо 0/4 или фалшиво пълно
+// 4/4). Чисто observability - контекст, НЕ veto/гейт, симетрично LONG/SHORT.
+function calcCapitulationExhaustionComposite({ liquidationCascade, liquidationHasData, oiDeltaPct, takerDelta5m, base, distribution }) {
+  const massLongLiquidations = liquidationHasData ? !!(liquidationCascade && liquidationCascade.bearish) : null;
+  const massShortLiquidations = liquidationHasData ? !!(liquidationCascade && liquidationCascade.bullish) : null;
+  const oiDecreasing = oiDeltaPct != null ? oiDeltaPct < 0 : null;
+  const takerBuyPressureRising = takerDelta5m != null ? takerDelta5m > 0 : null;
+  const takerSellPressureRising = takerDelta5m != null ? takerDelta5m < 0 : null;
+  const priceStabilizingBullish = typeof base === 'boolean' ? base : null;
+  const priceStabilizingBearish = typeof distribution === 'boolean' ? distribution : null;
+
+  const countCoverage = (conds) => {
+    const covered = conds.filter(c => c != null);
+    const confirmed = covered.filter(c => c === true);
+    return { coveredCount: covered.length, totalConditions: conds.length, confirmedCount: confirmed.length };
+  };
+  const bullishConds = [massLongLiquidations, oiDecreasing, takerBuyPressureRising, priceStabilizingBullish];
+  const bearishConds = [massShortLiquidations, oiDecreasing, takerSellPressureRising, priceStabilizingBearish];
+
+  return {
+    bullishExhaustion: {
+      massLongLiquidations, oiDecreasing, takerBuyPressureRising, priceStabilizing: priceStabilizingBullish,
+      ...countCoverage(bullishConds),
+    },
+    bearishExhaustion: {
+      massShortLiquidations, oiDecreasing, takerSellPressureRising, priceStabilizing: priceStabilizingBearish,
+      ...countCoverage(bearishConds),
+    },
+  };
+}
+
 // ═══ "SPARK" - ранно откриване ПРЕДИ импулса ═══════════════════════════════
 // ВАЖНО: НЕ е същото като съществуващия "🚀 PRE-IMPULSE" таг по-долу (Etap 3
 // от Build-Up Detector-а) - онзи е ПОСЛЕДНАТА стъпка от вече потвърден 4ч
@@ -7055,6 +7109,13 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
   // смята и връща, не участва в sparkKey/sparkFired/cyclePhase - инфраструктура
   // за предстоящите IDEA 01/05/06 детектори (виж git history за плана).
   const takerFlow = calcTakerFlowDelta(takerHist);
+  // CAPITULATION/EXHAUSTION COMPOSITE (2026-12-06) - виж дефиницията на
+  // calcCapitulationExhaustionComposite по-горе - реюзва ВСИЧКИ вече смятани
+  // по-горе стойности (liquidationCascade/liquidationHasData/oiDeltaPct/
+  // takerFlow.delta5m/base/distribution), нулева нова заявка.
+  const capitulationExhaustionComposite = calcCapitulationExhaustionComposite({
+    liquidationCascade, liquidationHasData, oiDeltaPct, takerDelta5m: takerFlow.delta5m, base, distribution,
+  });
 
   // ---- FLOW WARMING (виж дефинициите непосредствено след fetchTakerLongShortWorker
   // по-горе) - реюзва вече изчислените oiMulti/volAccel/sparkChg1h (нула нови
@@ -7996,6 +8057,12 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
     // поле, симетрично по дизайн (самата функция не гледа посока на сигнала,
     // само цена/OI) - не нова логика, само видимост.
     oiCross,
+    // CAPITULATION/EXHAUSTION COMPOSITE (2026-12-06, собственикът одобри -
+    // ликвидационна каскада [реализирана]/OI делта/futures taker-flow
+    // delta/base-distribution signal) - виж calcCapitulationExhaustionComposite
+    // по-горе. Чисто observability контекст, симетрично LONG/SHORT, НЕ
+    // veto/гейт - никой съществуващ caller не го чете.
+    capitulationExhaustionComposite,
   };
 }
 
@@ -9994,7 +10061,7 @@ export {
   // PR #141 review fix - изложени само за unit тестове.
   buildTcMissingEpisodeIds, buildTcCohortStatus, listKvKeysWithTruncation,
   // COINGLASS LIQUIDATION DIAGNOSTICS - изложени само за unit тестове.
-  fetchLiquidationOrdersWorker, calcLiquidationCascade, accumulateLiquidationGravity,
+  fetchLiquidationOrdersWorker, calcLiquidationCascade, calcCapitulationExhaustionComposite, accumulateLiquidationGravity,
   findNearestLiquidationCluster, calcLiquidationGravityScore, getLiquidationGravityTier,
   isLiqDiagEnabled, toCoinGlassCoin, classifyCoinGlassLiqResponse, normalizeLiqDiagOrders,
   buildLiqDiagUrl, fetchLiquidationOrdersDiag, detectLiqDiagTruncation, applyLiqShadowStep,
