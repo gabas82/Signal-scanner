@@ -13837,6 +13837,32 @@ export default {
       const livePrice = await fetchMexcLivePrice(symbol);
       return json({ symbol, mexcFuturesSymbol: toMexcFuturesSymbol(symbol), futures, spot, fetchMexcLivePriceResult: livePrice, formatPriceSample: formatPrice(livePrice?.price ?? null) });
     }
+
+    // EXTERNAL SOURCE REACHABILITY (2026-12-06, собственикът предложи ETF
+    // (farside.co.uk)/CryptoQuant за on-chain данни) - sandbox средата на
+    // тая conversation НЯМА достъп до farside.co.uk/cryptoquant.com
+    // (отделен network allowlist, виж discussion-а - същия случай като
+    // api.mexc.com по-рано), което казва нищо за Worker-а самия (различна
+    // мрежа изцяло). Reuse на fetchMexcDiagEndpoint (напълно generic - НЕ
+    // MEXC-специфична логика вътре) - фиксиран allowlist от хостове (НЕ
+    // произволен URL - избягва да стане общ open-fetch proxy), само GET,
+    // read-only, нулев KV/recurring разход.
+    const EXTERNAL_SOURCE_DIAG_URLS = {
+      farside_etf: 'https://farside.co.uk/bitcoin-etf-flow-all-data/',
+      cryptoquant_apis: 'https://www.cryptoquant.com/apis',
+      binance_spot_ticker: 'https://data-api.binance.vision/api/v3/ticker/price?symbol=BTCUSDT',
+      binance_spot_klines: 'https://data-api.binance.vision/api/v3/klines?symbol=BTCUSDT&interval=5m&limit=2',
+    };
+    if (path === "/external-source-check" && request.method === "GET") {
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { "Content-Type": "application/json" } });
+      if (!expectedToken || suppliedToken !== expectedToken) return json({ error: "Unauthorized" }, 401);
+      const results = await Promise.all(
+        Object.entries(EXTERNAL_SOURCE_DIAG_URLS).map(([label, u]) => fetchMexcDiagEndpoint(u, label))
+      );
+      return json({ at: Date.now(), results });
+    }
     // CHRONOLOGICAL INDEX BACKFILL-И (2026-12-03, еднократна поддръжка) -
     // аналогично на /mr-episode-index-backfill и /tag-outcome-type-index-
     // backfill: append-ът на новия хронологичен индекс важи само за НОВИ
