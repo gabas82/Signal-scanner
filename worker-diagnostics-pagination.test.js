@@ -94,9 +94,14 @@ describe('Структурна проверка - и 4-те endpoint-а вече
     // осемте backfill-а са еднократни, умишлено ЕДНА страница на HTTP
     // извикване с cursor, подаден от повикващия - хелперът прави 1
     // invocation = пълен while-цикъл, което тук не пасва (backfill-ът трябва
-    // да е резюмируем между извиквания).
+    // да е резюмируем между извиквания). (10) drainMrPoolPending (06.12, виж
+    // MR POOL ADMISSION RACE FIX в worker.js) - собствен do/while вътре в
+    // САМАТА функция (ЕДНО извикване = пълен drain, за разлика от
+    // backfill-ите по-горе), затова пак не пасва на listKvKeysWithTruncation
+    // (той е за еднократна, truncation-honest диагностика, не за "изчерпай
+    // ВСИЧКО, после изтрий").
     const bareListMatches = [...workerSrc.matchAll(/\.list\(\{\s*prefix:(?!\s*,\s*cursor)/g)];
-    expect(bareListMatches.length).toBe(9);
+    expect(bareListMatches.length).toBe(10);
   });
   it('MAX_KEYS_SCANNED за всичките 4 е безопасно под Cloudflare subrequest лимита (500, не 10000/5000/2000 както при първия, счупен опит)', () => {
     const matches = [...workerSrc.matchAll(/const MAX_KEYS_SCANNED = (\d+);/g)].map(m => Number(m[1]));

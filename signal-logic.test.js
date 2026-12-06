@@ -17,6 +17,7 @@ import {
   getTrendDirection, findNearestHvnInDirection, calcMagnetBalance, calcTrendBalance, shouldRecordTrendObservation,
   classifySparkChange, parseSparkKey, buildCardSummaryLine,
   isSparkChangeFresh, buildSparkChangeBadgeText, SPARK_CHANGE_FRESHNESS_MS, formatClockTime,
+  isMrExperimentalExpired, splitMrMatureEpisodes,
 } from './signal-logic.js';
 
 function baseCoin(overrides = {}) {
@@ -1522,6 +1523,52 @@ describe('isDeepAthDropCandidate', () => {
   it('отхвърля монети без известен ath_change_percentage', () => {
     expect(isDeepAthDropCandidate(300, null)).toBe(false);
     expect(isDeepAthDropCandidate(300, undefined)).toBe(false);
+  });
+});
+
+// Потвърден дефект (06.12) - MR RADAR показваше ВСИЧКИ "зрели" сигнали
+// наравно, без да отчита validUntil. isMrExperimentalExpired/
+// splitMrMatureEpisodes са чистата поправка - виж signal-scanner.html
+// renderMrRadar wiring-а за реалната употреба.
+describe('isMrExperimentalExpired', () => {
+  it('не е изтекъл, ако now е преди validUntil', () => {
+    expect(isMrExperimentalExpired({ validUntil: 2000 }, 1000)).toBe(false);
+  });
+  it('не е изтекъл точно в момента на validUntil (граница - все още валиден)', () => {
+    expect(isMrExperimentalExpired({ validUntil: 1000 }, 1000)).toBe(false);
+  });
+  it('е изтекъл веднага след validUntil', () => {
+    expect(isMrExperimentalExpired({ validUntil: 1000 }, 1001)).toBe(true);
+  });
+  it('третира липсващ/null experimental или validUntil като НЕ изтекъл (защитно - не скрива тихо)', () => {
+    expect(isMrExperimentalExpired(null, 1000)).toBe(false);
+    expect(isMrExperimentalExpired({}, 1000)).toBe(false);
+    expect(isMrExperimentalExpired({ validUntil: null }, 1000)).toBe(false);
+  });
+});
+
+describe('splitMrMatureEpisodes', () => {
+  it('разделя епизодите на активни/изтекли по experimental.validUntil', () => {
+    const episodes = [
+      { symbol: 'A', experimental: { validUntil: 2000 } }, // активен
+      { symbol: 'B', experimental: { validUntil: 500 } },  // изтекъл
+      { symbol: 'C', experimental: { validUntil: 1000 } }, // активен (граница)
+    ];
+    const { active, expired } = splitMrMatureEpisodes(episodes, 1000);
+    expect(active.map(r => r.symbol)).toEqual(['A', 'C']);
+    expect(expired.map(r => r.symbol)).toEqual(['B']);
+  });
+  it('реалният PROM-разследването случай - всички 11 "зрели" сигнала с validityHours 2-4ч, 21.6-67.6ч стари, трябва да паднат в expired', () => {
+    const now = 1796466015419 + 21.6 * 3600000; // IDOLUSDT ENTRY момент + 21.6ч възраст
+    const episodes = [
+      { symbol: 'IDOLUSDT', experimental: { validUntil: 1796481615419 } }, // validityHours=2 от ENTRY
+    ];
+    const { active, expired } = splitMrMatureEpisodes(episodes, now);
+    expect(active).toEqual([]);
+    expect(expired.map(r => r.symbol)).toEqual(['IDOLUSDT']);
+  });
+  it('празен вход -> празни изходи', () => {
+    expect(splitMrMatureEpisodes([], 1000)).toEqual({ active: [], expired: [] });
   });
 });
 

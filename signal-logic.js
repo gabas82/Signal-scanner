@@ -1926,6 +1926,27 @@ function isDeepAthDropCandidate(idx, athChangePct) {
   return idx >= FILTER200_MIN_RANK_IDX && athChangePct != null && athChangePct <= FILTER200_ATH_DROP_PCT;
 }
 
+// MR RADAR "ЗРЕЛИ ЕКСПЕРИМЕНТАЛНИ СИГНАЛИ" - потвърден дефект (06.12, живата
+// проверка на собственика на 11 показани сигнала показа ВСИЧКИ 11 вече
+// изтекли по validUntil, 21.6-67.6ч стари при validityHours 2-4) -
+// matureEpisodes = episodes.filter(r => r.experimental) никога не четеше
+// experimental.validUntil, затова изтекли сигнали се показваха наравно с
+// актуалните, без никакво разграничение. Чиста функция - разделя вече
+// филтрираните (r.experimental truthy) епизоди на активни/изтекли по текущия
+// момент. null validUntil (не би трябвало да се случва, но защитно) се води
+// "активен" - по-безопасно е да го покажем, отколкото тихо да го скрием.
+function isMrExperimentalExpired(experimental, now) {
+  if (!experimental || experimental.validUntil == null) return false;
+  return now > experimental.validUntil;
+}
+function splitMrMatureEpisodes(matureEpisodes, now) {
+  const active = [], expired = [];
+  for (const r of matureEpisodes) {
+    (isMrExperimentalExpired(r.experimental, now) ? expired : active).push(r);
+  }
+  return { active, expired };
+}
+
 // fetchCoinData() в signal-scanner.html пресъздава allCoins обекта за всяка монета
 // при всеки refresh цикъл, преди loadAthAtlAsync() да е имал шанс да презареди
 // бавните (rate-limited) CoinGecko ATH/ATL/MCap данни за тази монета. Без това,
@@ -1990,6 +2011,7 @@ if (typeof module !== 'undefined' && module.exports) {
     splitCandlesByUtcDay, getTodayYesterdayCandles, calcValueMigrationScore, getValueMigrationTier,
     MIGRATION_LABELS, MIGRATION_MIN_PCT, MIGRATION_MIN_CANDLES,
     carryForwardCoinExtras, isScanNowTab, carryForwardKlineExtras,
-    isDeepAthDropCandidate, FILTER200_MIN_RANK_IDX, FILTER200_ATH_DROP_PCT
+    isDeepAthDropCandidate, FILTER200_MIN_RANK_IDX, FILTER200_ATH_DROP_PCT,
+    isMrExperimentalExpired, splitMrMatureEpisodes
   };
 }
