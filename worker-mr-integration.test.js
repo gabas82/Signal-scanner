@@ -24,7 +24,7 @@ import {
   buildMatureRunnerShadowSummary,
   MR_POOL_DEDUP_PRICE_TOLERANCE_PCT, planMrPoolDedupCleanup,
   TAG_OUTCOME_FLUSH_SHADOW_LOOKBACK_MS, buildRecentFlushBySymbol, buildRecentFlushShadowSummary, tagOutcomeTypeIndexKey,
-  extractMrSetupArmed, buildMrExperimentalSignal, calcPracticalEntryZone, calcDynamicMrRiskReward, sendTelegram,
+  extractMrSetupArmed, buildMrExperimentalSignal, calcPracticalEntryZone, calcDynamicMrRiskReward, sendTelegram, formatPrice, formatPracticalZoneText,
   isSignificantMrCandidateForLiqWatch, registerLiqWatchSymbol,
   MR_EPISODE_SYMBOL_INDEX_MAX, mrEpisodeSymbolIndexKey, appendMrEpisodeSymbolIndex, loadMrEpisodesBySymbol,
   MR_EPISODE_DAY_INDEX_MAX_PER_DAY, MR_EPISODE_DAY_RANGE_READ_MAX,
@@ -2138,22 +2138,71 @@ describe('calcPracticalEntryZone (2026-12-04, т.4 от директивата -
     const r = calcPracticalEntryZone({ direction: 'short', entryZone: { low: 0.004331, high: 0.004429 }, primaryTp: 0.004357, invalidation: 0.004396 });
     expect(r).toEqual({ low: 0.004357, high: 0.004396, admissible: true, reason: null, lowExclusive: false, highExclusive: false });
   });
+
+  // РАВЕНСТВО ОТ САМОТО НАЧАЛО (2026-12-06, независима проверка на PR #264) -
+  // старата проверка "newLow===slExcluded && newLow>low" пропускаше случая,
+  // когато entryZone.low/high ВЕЧЕ е точно равна на SL (max()/min() не я
+  // "премества", защото вече е там) - lowIsBinding/highIsBinding оставаха
+  // false, а те трябваше да бъдат true. Огледално LONG/SHORT.
+  it('LONG - entryZone.low е ВЕЧЕ точно равна на SL (без tick) -> все пак lowExclusive:true (не само когато max() я променя)', () => {
+    const r = calcPracticalEntryZone({
+      direction: 'long', entryZone: { low: 102, high: 110 }, primarySl: 102, primaryTp: null, invalidation: null,
+    });
+    expect(r.low).toBe(102);
+    expect(r.lowExclusive).toBe(true);
+  });
+  it('SHORT, огледално - entryZone.high е ВЕЧЕ точно равна на SL (без tick) -> highExclusive:true', () => {
+    const r = calcPracticalEntryZone({
+      direction: 'short', entryZone: { low: 90, high: 98 }, primarySl: 98, primaryTp: null, invalidation: null,
+    });
+    expect(r.high).toBe(98);
+    expect(r.highExclusive).toBe(true);
+  });
+  it('LONG - entryZone.low ВЕЧЕ точно равна на SL+tick (известен tick) -> lowExclusive:false (реална допустима цена, не само "непроменена")', () => {
+    const r = calcPracticalEntryZone({
+      direction: 'long', entryZone: { low: 102.01, high: 110 }, primarySl: 102, primaryTp: null, invalidation: null, tickSize: 0.01,
+    });
+    expect(r.low).toBeCloseTo(102.01, 8);
+    expect(r.lowExclusive).toBe(false);
+  });
 });
 
 describe('ПРАКТИЧЕСКА ВХОДНА ЗОНА В СЪОБЩЕНИЕТО (2026-12-04, т.3 от директивата - "как вече изградената practicalEntryZone може да предотврати представянето на противоречиви входни диапазони?") - показваме я явно, вкл. ⚠️ при admissible:false', () => {
-  it('structural - редът с практическата зона стои ВЕДНАГА след "Входна зона", ПРЕДИ MAX CHASE, с явно ⚠️ при admissible:false', () => {
+  it('structural - редът с практическата зона стои ВЕДНАГА след "Входна зона", ПРЕДИ MAX CHASE', () => {
     const idx = workerSrc.indexOf('`Входна зона: ${formatPrice(experimental.entryZone.low)}');
     expect(idx).toBeGreaterThan(-1);
     const block = workerSrc.slice(idx, idx + 2000);
-    expect(block).toContain('experimental.practicalEntryZone?.admissible');
-    expect(block).toContain('Практическа зона (съгласувана с TP/SL/обезсилване)');
-    expect(block).toContain('⚠️ Няма практическа входна зона');
-    // ⚠️ редът идва ПРЕДИ MAX CHASE (следващия ред в масива) - собственикът вижда
-    // предупреждението преди да стигне до chase/SL/TP детайлите.
+    expect(block).toContain('formatPracticalZoneText(experimental.practicalEntryZone)');
     const maxChaseIdx = block.indexOf('MAX CHASE');
-    const practicalIdx = block.indexOf('practicalEntryZone?.admissible');
+    const practicalIdx = block.indexOf('formatPracticalZoneText');
     expect(practicalIdx).toBeGreaterThan(-1);
     expect(practicalIdx).toBeLessThan(maxChaseIdx);
+  });
+});
+
+// formatPracticalZoneText (2026-12-06, независима проверка на PR #264 -
+// "известието... трябва изрично да пише 'над 0.00762', а не да включва
+// самата SL цена") - директни unit тестове на самата функция.
+describe('formatPracticalZoneText (2026-12-06) - изрично "над"/"под" словo за exclusive граници', () => {
+  it('admissible, без exclusive граници - обикновен диапазон, без "над"/"под"', () => {
+    expect(formatPracticalZoneText({ low: 100, high: 110, admissible: true, reason: null, lowExclusive: false, highExclusive: false }))
+      .toBe(`Практическа зона (съгласувана с TP/SL/обезсилване): ${formatPrice(100)} - ${formatPrice(110)}`);
+  });
+  it('lowExclusive:true (LONG, SL граница) - "над X", не просто X', () => {
+    const text = formatPracticalZoneText({ low: 0.00762, high: 0.007822, admissible: true, reason: null, lowExclusive: true, highExclusive: false });
+    expect(text).toContain('над');
+    expect(text).not.toMatch(/: 0\.0076200? -/); // не показва голата SL цена като обикновена долна граница
+  });
+  it('highExclusive:true (SHORT, SL граница) - "под Y", не просто Y', () => {
+    const text = formatPracticalZoneText({ low: 0.067, high: 0.0679, admissible: true, reason: null, lowExclusive: false, highExclusive: true });
+    expect(text).toContain('под');
+  });
+  it('admissible:false - текстът "Няма практическа входна зона", с reason', () => {
+    expect(formatPracticalZoneText({ low: null, high: null, admissible: false, reason: 'sl_or_beyond' }))
+      .toContain('⚠️ Няма практическа входна зона (sl_or_beyond)');
+  });
+  it('null zone -> null (без грешка)', () => {
+    expect(formatPracticalZoneText(null)).toBeNull();
   });
 });
 
