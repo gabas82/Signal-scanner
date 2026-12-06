@@ -10341,6 +10341,7 @@ export {
   // MR POOL ADMISSION RACE FIX (06.12) - изложени само за unit тестове.
   mrPoolPendingKey, writeMrPoolPending, drainMrPoolPending, mergeMissingPoolMembers, saveMrPoolSafely,
   planMrPoolOrphanRecovery,
+  isDormantMrPoolMember, findSupersedableMrPoolMember,
   // MR REWATCH/RE-ARM - изложени само за unit тестове.
   MR_REWATCH_CAPACITY, MR_REWATCH_CHECK_INTERVAL_MIN, MR_REWATCH_MAX_AGE_MS,
   MR_REWATCH_WEAK_STREAK_COOLDOWN_MS, MR_REWATCH_WEAK_STREAK_MAX_RETRIES,
@@ -10581,6 +10582,34 @@ async function findMrAlreadyActive(env, symbol) {
     } catch (e) { /* не блокира mr-candidate обработката заради счупен mrpool запис */ }
   }
   return null;
+}
+
+// SUPERSEDE DORMANT DUPLICATE (06.12, собственикът донесе реален PROM казус
+// - MR изпрати НОВ, по-силен priority=1 "coincidence" сигнал за символ, чийто
+// ПРЕДИШЕН mrpool член (priority=3 "anomaly", възстановен от
+// /mr-pool-orphan-recovery по-рано тоя ден) никога не бе анализиран - findMrAlreadyActive
+// видя "вече има PROM в mrpool" и мълчаливо отхвърли по-силния сигнал, точно
+// обратното на целта "по-ранни и по-надеждни сигнали, без отслабване на
+// защитите"). ЧИСТО bounded upgrade - НЕ пипа CORE/DISCOVERY проверките, НЕ
+// пипа член, който вече е показал ПОНЕ един признак на живот (lastCheckedAt/
+// firstAnalysisPrice/SETUP) - само "същия символ, НИКОГА докоснат от анализ,
+// и новия сигнал е СТРИКТНО по-силен приоритет (по-ниско число)" отстъпва
+// мястото си. ENTRY/VETO логиката изобщо не се пипа - само КОЙ епизод заема
+// "слота" преди анализа да е започнал.
+function isDormantMrPoolMember(member) {
+  return !member.everHadSetup && !member.everHadEntry
+    && member.firstAnalysisPrice == null && member.lastCheckedAt == null;
+}
+async function findSupersedableMrPoolMember(env, symbol, newPriority) {
+  if (!env.ALERT_STATE || newPriority == null) return null;
+  try {
+    const rawMrPool = await env.ALERT_STATE.get('mrpool');
+    const mrPool = rawMrPool ? JSON.parse(rawMrPool) : [];
+    const member = mrPool.find(m => m.symbol === symbol && !m.everHadEntry);
+    if (!member || !isDormantMrPoolMember(member)) return null;
+    if (member.priority == null || !(newPriority < member.priority)) return null;
+    return member;
+  } catch (e) { return null; }
 }
 
 // ---- MR INTEGRATION - mrpool ранкиране/капацитет (чиста функция) -----------
@@ -11406,21 +11435,46 @@ async function processMrCandidateEvent(env, event, now) {
   }
   const alreadyIn = await findMrAlreadyActive(env, binanceSymbol);
   if (alreadyIn) {
-    await env.ALERT_STATE.put(`mrevent:${event.id}`, JSON.stringify({ ...event, receivedAt: now, status: `already_in_${alreadyIn}` }));
-    const episode = buildMrEpisodeFromEvent(event, binanceSymbol, now);
-    episode.already_in = alreadyIn;
-    episode.status = 'skipped_already_active';
-    await saveMrEpisode(env, episode);
-    await appendMrEpisodeSymbolIndex(env, binanceSymbol, episode.id);
-    await appendMrEpisodeDayIndex(env, episode.id, episode.ss.received);
-    // SHADOW TRACKING (директива на собственика, 29.11) - "не дублираме
-    // анализа, но не трябва да губим информацията за съвпадението, времето
-    // на откриване от всяка система и последващото развитие" - виж
-    // runMrShadowTracking по-долу: read-only snapshot на ВЕЧЕ съществуващото
-    // sigstate:{symbol} (CORE/DISCOVERY-ното, НЕ mrsigstate:) - нулев нов
-    // анализ, нулева нова мрежова заявка.
-    await addMrShadowEntry(env, event.id, binanceSymbol, now);
-    return { status: `already_in_${alreadyIn}` };
+    // SUPERSEDE DORMANT DUPLICATE (виж findSupersedableMrPoolMember по-горе)
+    // - само за alreadyIn==='mrpool', само ако старият член е ИЗЦЯЛО
+    // недокоснат от анализ И новия сигнал е стриктно по-силен приоритет.
+    // CORE/DISCOVERY случаите (alreadyIn !== 'mrpool') винаги следват
+    // обичайния skip-клон по-долу - тия системи са извън обхвата на тая
+    // поправка.
+    const supersedable = alreadyIn === 'mrpool'
+      ? await findSupersedableMrPoolMember(env, binanceSymbol, event.priority)
+      : null;
+    if (supersedable) {
+      const oldEpisode = await loadMrEpisode(env, supersedable.id);
+      if (oldEpisode && oldEpisode.status !== 'mature' && oldEpisode.status !== 'exited') {
+        oldEpisode.status = 'exited';
+        oldEpisode.exitReason = 'superseded_by_stronger_candidate';
+        oldEpisode.exitedAt = now;
+        await saveMrEpisode(env, oldEpisode);
+      }
+      const poolBeforeSupersede = await loadMrPool(env);
+      const poolWithoutDormant = poolBeforeSupersede.filter(m => m.id !== supersedable.id);
+      await saveMrPoolSafely(env, poolBeforeSupersede, poolWithoutDormant);
+      // продължава НАПРЕД (НЕ early return) - новия сигнал минава по
+      // обичайния accept клон по-долу, точно както ако символът въобще не
+      // бе присъствал в mrpool.
+    } else {
+      await env.ALERT_STATE.put(`mrevent:${event.id}`, JSON.stringify({ ...event, receivedAt: now, status: `already_in_${alreadyIn}` }));
+      const episode = buildMrEpisodeFromEvent(event, binanceSymbol, now);
+      episode.already_in = alreadyIn;
+      episode.status = 'skipped_already_active';
+      await saveMrEpisode(env, episode);
+      await appendMrEpisodeSymbolIndex(env, binanceSymbol, episode.id);
+      await appendMrEpisodeDayIndex(env, episode.id, episode.ss.received);
+      // SHADOW TRACKING (директива на собственика, 29.11) - "не дублираме
+      // анализа, но не трябва да губим информацията за съвпадението, времето
+      // на откриване от всяка система и последващото развитие" - виж
+      // runMrShadowTracking по-долу: read-only snapshot на ВЕЧЕ съществуващото
+      // sigstate:{symbol} (CORE/DISCOVERY-ното, НЕ mrsigstate:) - нулев нов
+      // анализ, нулева нова мрежова заявка.
+      await addMrShadowEntry(env, event.id, binanceSymbol, now);
+      return { status: `already_in_${alreadyIn}` };
+    }
   }
   await env.ALERT_STATE.put(`mrevent:${event.id}`, JSON.stringify({ ...event, receivedAt: now, status: 'accepted' }));
   await saveMrEpisode(env, buildMrEpisodeFromEvent(event, binanceSymbol, now));

@@ -37,6 +37,7 @@ import {
   classifyMrDynamicRiskStatus, buildMrEntrySnapshot, MR_VOLUME_PROFILE_LOOKBACK_DAYS, MR_PRACTICAL_ZONE_SL_EPSILON_REL,
   mrPoolPendingKey, writeMrPoolPending, drainMrPoolPending, mergeMissingPoolMembers, saveMrPoolSafely,
   planMrPoolOrphanRecovery,
+  isDormantMrPoolMember, findSupersedableMrPoolMember,
 } from './worker/worker.js';
 import worker from './worker/worker.js';
 import fs from 'fs';
@@ -513,6 +514,97 @@ describe('(D) processMrCandidateEvent - дедуп/no_binance_contract/already_i
     const kv = makeKv({ mrpool: JSON.stringify([{ id: 'other-evt', symbol: 'THEUSDT', everHadEntry: true }]) });
     const result = await processMrCandidateEvent({ ALERT_STATE: kv }, sampleEvent(), 1795900000000);
     expect(result.status).toBe('accepted');
+  });
+});
+
+// SUPERSEDE DORMANT DUPLICATE (06.12, реалният PROM казус - виж
+// findSupersedableMrPoolMember/isDormantMrPoolMember в worker.js). Стар,
+// НИКОГА анализиран mrpool член със по-слаб priority отстъпва мястото си на
+// нов, стриктно по-силен (по-ниско число) сигнал за СЪЩИЯ символ, вместо
+// новия да бъде мълчаливо отхвърлен.
+describe('isDormantMrPoolMember / findSupersedableMrPoolMember / SUPERSEDE DORMANT DUPLICATE wiring в processMrCandidateEvent', () => {
+  function dormantMember(overrides = {}) {
+    return {
+      id: 'old-evt', symbol: 'PROMUSDT', priority: 3, kind: 'anomaly', enteredAt: 1000, active: false,
+      lastScore: null, lastPrice: 4.365, weakStreak: 0, everHadSetup: false, everHadEntry: false,
+      setupInvalidatedCount: 0, firstAnalysisPrice: null, firstAnalysisAtr1h: null, lastCheckedAt: null,
+      nextCheckAt: 1000, ...overrides,
+    };
+  }
+
+  it('isDormantMrPoolMember - true за напълно недокоснат член (нулево everHadSetup/everHadEntry/firstAnalysisPrice/lastCheckedAt)', () => {
+    expect(isDormantMrPoolMember(dormantMember())).toBe(true);
+  });
+  it('isDormantMrPoolMember - false щом ИМА поне един признак на живот (firstAnalysisPrice/lastCheckedAt/everHadSetup)', () => {
+    expect(isDormantMrPoolMember(dormantMember({ firstAnalysisPrice: 4.3 }))).toBe(false);
+    expect(isDormantMrPoolMember(dormantMember({ lastCheckedAt: 2000 }))).toBe(false);
+    expect(isDormantMrPoolMember(dormantMember({ everHadSetup: true }))).toBe(false);
+  });
+
+  it('findSupersedableMrPoolMember - връща dormant члена, когато новия priority е СТРИКТНО по-силен (по-ниско число)', async () => {
+    const kv = makeKv({ mrpool: JSON.stringify([dormantMember()]) });
+    const member = await findSupersedableMrPoolMember({ ALERT_STATE: kv }, 'PROMUSDT', 1); // priority 1 < 3
+    expect(member?.id).toBe('old-evt');
+  });
+  it('findSupersedableMrPoolMember - null, ако новия priority НЕ е по-силен (равен или по-слаб)', async () => {
+    const kv = makeKv({ mrpool: JSON.stringify([dormantMember()]) });
+    expect(await findSupersedableMrPoolMember({ ALERT_STATE: kv }, 'PROMUSDT', 3)).toBeNull(); // равен
+    expect(await findSupersedableMrPoolMember({ ALERT_STATE: kv }, 'PROMUSDT', 4)).toBeNull(); // по-слаб
+  });
+  it('findSupersedableMrPoolMember - null, ако стария член вече е показал признак на живот (не е dormant)', async () => {
+    const kv = makeKv({ mrpool: JSON.stringify([dormantMember({ lastCheckedAt: 2000, lastScore: 1 })]) });
+    expect(await findSupersedableMrPoolMember({ ALERT_STATE: kv }, 'PROMUSDT', 1)).toBeNull();
+  });
+  it('findSupersedableMrPoolMember - null, ако member.priority е непознат (undefined) - регресия за старото MR POOL DEDUP GAP поведение', async () => {
+    const kv = makeKv({ mrpool: JSON.stringify([{ id: 'other-evt', symbol: 'THEUSDT', everHadEntry: false }]) });
+    expect(await findSupersedableMrPoolMember({ ALERT_STATE: kv }, 'THEUSDT', 1)).toBeNull();
+  });
+
+  it('РЕАЛНИЯТ PROM СЛУЧАЙ - по-силен priority=1 "coincidence" сигнал ЗАМЕСТВА dormant priority=3 "anomaly" член (вместо skipped_already_active), старият епизод излиза с exitReason="superseded_by_stronger_candidate", НЕ се трие от пула', async () => {
+    const kv = makeKv({
+      mrpool: JSON.stringify([dormantMember()]),
+      'mrepisode:old-evt': JSON.stringify({
+        id: 'old-evt', symbol: 'PROMUSDT', coin: 'prometeus', base: 'PROM', kind: 'anomaly', level: 'anomaly', priority: 3, signs: ['price', 'oi_z'],
+        mr: { first_sign: null, detected: 1, sent: 1, price: 4.365, score: 2 },
+        ss: { received: 1000, first_analysis: null, setup: null, armed: null, entry: null, signal_sent: null, vetoCount: 0, lastVeto: null },
+        already_in: null, status: 'queued', exitReason: null, exitedAt: null,
+      }),
+    });
+    const now = 1796548512546;
+    const event = sampleEvent({ id: 'new-coincidence-evt', kind: 'anomaly', level: 'coincidence', priority: 1, price: 4.4765, symbols: { binance_usdm: 'PROMUSDT' } });
+    const result = await processMrCandidateEvent({ ALERT_STATE: kv }, event, now);
+    // новия сигнал минава нормално - НЕ skipped_already_active.
+    expect(result.status).toBe('accepted');
+    expect(result.candidate).toMatchObject({ id: 'new-coincidence-evt', symbol: 'PROMUSDT', priority: 1 });
+    // старият episode е маркиран - статус/причина/час, НЕ изтрит.
+    const oldEpisode = JSON.parse(kv.m.get('mrepisode:old-evt'));
+    expect(oldEpisode.status).toBe('exited');
+    expect(oldEpisode.exitReason).toBe('superseded_by_stronger_candidate');
+    expect(oldEpisode.exitedAt).toBe(now);
+    // старият член е премахнат от mrpool (новия ВСЕ ОЩЕ не е добавен тук -
+    // processMrCandidateEvent само подготвя candidate-а, admitMrCandidatesAndAnalyze
+    // (отделна, вече тествана функция) прави реалното добавяне).
+    const pool = JSON.parse(kv.m.get('mrpool'));
+    expect(pool.find(m => m.id === 'old-evt')).toBeUndefined();
+  });
+
+  it('РЕГРЕСИЯ - по-слаб или равен priority за dormant член -> старото поведение (skipped_already_active), НЕ се замества', async () => {
+    const kv = makeKv({ mrpool: JSON.stringify([dormantMember({ priority: 1 })]) }); // старият е ВЕЧЕ priority 1 - нищо не го надбива
+    const event = sampleEvent({ id: 'weaker-evt', priority: 3, symbols: { binance_usdm: 'PROMUSDT' } });
+    const result = await processMrCandidateEvent({ ALERT_STATE: kv }, event, 2000000);
+    expect(result.status).toBe('already_in_mrpool');
+    expect(result.candidate).toBeUndefined();
+    const pool = JSON.parse(kv.m.get('mrpool'));
+    expect(pool.find(m => m.id === 'old-evt')).toBeDefined(); // старият остава непипнат
+  });
+
+  it('РЕГРЕСИЯ - стар член, вече показал признак на живот (lastCheckedAt), НЕ се замества дори при по-силен нов priority - запазваме реалния прогрес', async () => {
+    const kv = makeKv({ mrpool: JSON.stringify([dormantMember({ lastCheckedAt: 1500, lastScore: 1 })]) });
+    const event = sampleEvent({ id: 'stronger-but-blocked-evt', priority: 1, symbols: { binance_usdm: 'PROMUSDT' } });
+    const result = await processMrCandidateEvent({ ALERT_STATE: kv }, event, 2000000);
+    expect(result.status).toBe('already_in_mrpool');
+    const pool = JSON.parse(kv.m.get('mrpool'));
+    expect(pool.find(m => m.id === 'old-evt')).toBeDefined();
   });
 });
 
