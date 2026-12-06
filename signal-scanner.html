@@ -2235,8 +2235,12 @@ function renderMrEpisodeRow(r) {
   let expHtml = '';
   if (exp) {
     const extTier = exp.extension?.tier === 'extended' ? '<span style="color:var(--orange)">⚠️ ИЗТЕГЛЕН</span>' : (exp.extension?.tier === 'fresh' ? '<span style="color:var(--green)">свеж</span>' : '—');
+    const expiredNow = isMrExperimentalExpired(exp, Date.now());
+    const validityBadge = expiredNow
+      ? '<span style="color:var(--text2)">🕐 ИЗТЕКЪЛ</span>'
+      : '<span style="color:var(--green)">🟢 АКТУАЛЕН</span>';
     expHtml = `<div style="margin-top:4px;padding-top:4px;border-top:1px dashed var(--border);color:var(--text2);">
-      🧪 ${exp.direction === 'long' ? 'LONG' : 'SHORT'} @ ${mrFmtPrice(exp.entryPriceBinance)} ·
+      🧪 ${validityBadge} · ${exp.direction === 'long' ? 'LONG' : 'SHORT'} @ ${mrFmtPrice(exp.entryPriceBinance)} ·
       SL ${mrFmtPrice(exp.primarySl)} (${exp.primarySlSource ?? '—'}) ·
       TP ${mrFmtPrice(exp.primaryTp)} (${exp.primaryTpSource ?? '—'}) ·
       R:R ${exp.riskRewardRatio != null ? exp.riskRewardRatio.toFixed(2) : '—'}
@@ -2271,6 +2275,11 @@ function renderMrRadar(pool, episodesData) {
   const byStatus = summary.byStatus || {};
   const episodes = episodesData.records || [];
   const matureEpisodes = episodes.filter(r => r.experimental);
+  // АКТУАЛНИ/ИЗТЕКЛИ разделяне по experimental.validUntil (06.12 фикс - виж
+  // splitMrMatureEpisodes в signal-logic.js защо е нужно: преди това ВСИЧКИ
+  // "зрели" сигнали се показваха наравно, независимо дали validUntil вече е
+  // минал).
+  const { active: matureActiveEpisodes, expired: matureExpiredEpisodes } = splitMrMatureEpisodes(matureEpisodes, Date.now());
   const missedOrRejected = episodes.filter(r => r.exitReason || r.status === 'skipped_already_active' || r.status === 'no_binance_contract');
 
   const statsHtml = `
@@ -2278,7 +2287,8 @@ function renderMrRadar(pool, episodesData) {
       <div style="background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:6px 12px;"><div style="font-size:8px;color:var(--text2);">ПУЛ</div><div style="font-size:14px;color:var(--accent);">${pool.activeCount}/${pool.capacity}</div></div>
       <div style="background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:6px 12px;"><div style="font-size:8px;color:var(--text2);">ОПАШКА</div><div style="font-size:14px;color:var(--text2);">${pool.queuedCount}</div></div>
       <div style="background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:6px 12px;"><div style="font-size:8px;color:var(--text2);">ЕПИЗОДИ</div><div style="font-size:14px;color:var(--text);">${summary.total ?? 0}</div></div>
-      <div style="background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:6px 12px;"><div style="font-size:8px;color:var(--text2);">ЗРЕЛИ (🧪)</div><div style="font-size:14px;color:var(--green);">${matureEpisodes.length}</div></div>
+      <div style="background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:6px 12px;"><div style="font-size:8px;color:var(--text2);">ЗРЕЛИ АКТУАЛНИ (🧪)</div><div style="font-size:14px;color:var(--green);">${matureActiveEpisodes.length}</div></div>
+      <div style="background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:6px 12px;"><div style="font-size:8px;color:var(--text2);">ЗРЕЛИ ИЗТЕКЛИ</div><div style="font-size:14px;color:var(--text2);">${matureExpiredEpisodes.length}</div></div>
       <div style="background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:6px 12px;"><div style="font-size:8px;color:var(--text2);">SHADOW</div><div style="font-size:14px;color:var(--blue);">${(summary.alreadyIn?.core ?? 0) + (summary.alreadyIn?.discovery ?? 0)}</div></div>
       <div style="background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:6px 12px;"><div style="font-size:8px;color:var(--text2);">ОПАШКА (ср.)</div><div style="font-size:14px;color:var(--text);">${mrFmtMs(summary.queueWaitMsAvg)}</div></div>
       <div style="background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:6px 12px;"><div style="font-size:8px;color:var(--text2);">ПРОПУСНАТИ</div><div style="font-size:14px;color:var(--orange);">${summary.missedOpportunityCount ?? 0}</div></div>
@@ -2289,7 +2299,8 @@ function renderMrRadar(pool, episodesData) {
 
   const activeHtml = pool.active?.length ? pool.active.map(m => renderMrPoolCard(m, true)).join('') : '<div style="padding:0 14px;color:var(--text2);font-size:10px;">Няма активни кандидати в момента.</div>';
   const queuedHtml = pool.queued?.length ? pool.queued.map(m => renderMrPoolCard(m, false)).join('') : '<div style="padding:0 14px;color:var(--text2);font-size:10px;">Опашката е празна.</div>';
-  const matureHtml = matureEpisodes.length ? matureEpisodes.map(renderMrEpisodeRow).join('') : '<div style="padding:0 14px;color:var(--text2);font-size:10px;">Още няма зрели (🧪) сигнали.</div>';
+  const matureActiveHtml = matureActiveEpisodes.length ? matureActiveEpisodes.map(renderMrEpisodeRow).join('') : '<div style="padding:0 14px;color:var(--text2);font-size:10px;">Няма актуални (валидни) зрели сигнали в момента.</div>';
+  const matureExpiredHtml = matureExpiredEpisodes.length ? matureExpiredEpisodes.map(renderMrEpisodeRow).join('') : '<div style="padding:0 14px;color:var(--text2);font-size:10px;">Няма изтекли зрели сигнали.</div>';
   const missedHtml = missedOrRejected.length ? missedOrRejected.slice(0, 30).map(renderMrEpisodeRow).join('') : '<div style="padding:0 14px;color:var(--text2);font-size:10px;">Няма пропуснати/отхвърлени записи.</div>';
   const allHtml = episodes.length ? episodes.slice(0, 50).map(renderMrEpisodeRow).join('') : '<div style="padding:0 14px;color:var(--text2);font-size:10px;">Още няма получени кандидати.</div>';
 
@@ -2300,8 +2311,10 @@ function renderMrRadar(pool, episodesData) {
     <div style="padding:0 14px;">${activeHtml}</div>
     ${sectionTitle('⏳ ЧАКАЩИ В ОПАШКАТА (' + (pool.queued?.length ?? 0) + ')', 'var(--text2)')}
     <div style="padding:0 14px;">${queuedHtml}</div>
-    ${sectionTitle('🧪 ЗРЕЛИ ЕКСПЕРИМЕНТАЛНИ СИГНАЛИ (' + matureEpisodes.length + ')', 'var(--green)')}
-    <div style="padding:0 14px;">${matureHtml}</div>
+    ${sectionTitle('🧪 ЗРЕЛИ ЕКСПЕРИМЕНТАЛНИ СИГНАЛИ - АКТУАЛНИ (' + matureActiveEpisodes.length + ')', 'var(--green)')}
+    <div style="padding:0 14px;">${matureActiveHtml}</div>
+    ${sectionTitle('🕐 ЗРЕЛИ ЕКСПЕРИМЕНТАЛНИ СИГНАЛИ - ИЗТЕКЛИ (' + matureExpiredEpisodes.length + ')', 'var(--text2)')}
+    <div style="padding:0 14px;">${matureExpiredHtml}</div>
     ${sectionTitle('❌ ПРОПУСНАТИ/ОТХВЪРЛЕНИ (' + missedOrRejected.length + ')', 'var(--orange)')}
     <div style="padding:0 14px;">${missedHtml}</div>
     ${sectionTitle('📋 ВСИЧКИ ПОЛУЧЕНИ КАНДИДАТИ (' + episodes.length + (episodesData.truncated ? ', ограничено' : '') + ')', 'var(--text)')}

@@ -10338,6 +10338,9 @@ export {
   classifyMrDynamicRiskStatus, buildMrEntrySnapshot, MR_VOLUME_PROFILE_LOOKBACK_DAYS, formatPracticalZoneText,
   MR_SIGNAL_SL_ATR_MULT, MR_SIGNAL_TP_ATR_MULT, MR_SIGNAL_ENTRY_ZONE_ATR_MULT,
   MR_SIGNAL_VALID_HOURS, MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE,
+  // MR POOL ADMISSION RACE FIX (06.12) - изложени само за unit тестове.
+  mrPoolPendingKey, writeMrPoolPending, drainMrPoolPending, mergeMissingPoolMembers, saveMrPoolSafely,
+  planMrPoolOrphanRecovery,
   // MR REWATCH/RE-ARM - изложени само за unit тестове.
   MR_REWATCH_CAPACITY, MR_REWATCH_CHECK_INTERVAL_MIN, MR_REWATCH_MAX_AGE_MS,
   MR_REWATCH_WEAK_STREAK_COOLDOWN_MS, MR_REWATCH_WEAK_STREAK_MAX_RETRIES,
@@ -10798,6 +10801,103 @@ function computeMrPoolUpdate({ currentPool, newCandidates, lockedSymbols, now, c
   return { newPool, exited };
 }
 
+// MRPOOL ADMISSION WRITE-AHEAD LOG (06.12, собственикът поиска отстраняване
+// на "PROM queued, без активен запис в MR pool" - пълният одит показа 119 от
+// последните 200 скорошни кандидата в СЪЩАТА съдба: status='queued',
+// ss.first_analysis=null, И липсва от живия mrpool съвсем - не просто
+// изчакващи в опашката (queuedCount на живо беше 0, а не 119).
+//
+// КОРЕН НА ПРОБЛЕМА: admitMrCandidatesAndAnalyze (webhook, по кандидат) И
+// runMrPoolAnalysis (периодичен тик) правят НЕЗАЩИТЕН read-modify-write на
+// ЕДИН споделен 'mrpool' KV ключ - без заключване/CAS. Ако runMrPoolAnalysis
+// (който може да отнеме секунди - processMrPoolMember прави реални fetch-и
+// за всеки active член) прочете пула ПРЕДИ webhook-ът да е записал новия
+// кандидат, после webhook-ът запише своя newPool, а СЛЕД това
+// runMrPoolAnalysis довърши и запише СВОЯ newPool (пресметнат от стар read,
+// без новия кандидат) - webhook-ът записа се ГУБИ мълчаливо, без грешка.
+// Обратното (webhook записва последно) също губи runMrPoolAnalysis-ова
+// актуализация. Точно тоя "lost update" обяснява защо само 2 члена (от
+// капацитет 15) оцеляваха активни в живия пул, докато episode записите за
+// останалите 119 си стоят "queued" завинаги.
+//
+// ФИКС (durable backstop, НЕ CAS/lock - Workers KV няма такъв примитив, а
+// Durable Object би била нова инфраструктура/разход, неодобрена):
+// admitMrCandidatesAndAnalyze ПЪРВО пише ВСЕКИ admitted кандидат на свой
+// СОБСТВЕН KV ключ (mrpoolpending:{id} - независим PUT, без read-modify-
+// write, затова НЕ може да се загуби в same-key race), ПРЕДИ да опита
+// обичайния "бърз път" (непроменена логика/ранкинг по-долу - "незабавен
+// анализ" спецификацията остава същата за uncontested случая). Ако бързият
+// път спечели competition-а, кандидатът влиза в mrpool веднага, точно както
+// досега. Ако ГО ЗАГУБИ (презаписан мълчаливо) - следващият runMrPoolAnalysis
+// тик (виж drainMrPoolPending wiring-а там) ГАРАНТИРАНО го намира (защото
+// pending ключът му е durable, независим) и го добавя като newCandidate,
+// със ЗАПАЗЕН оригинален enteredAt - queueWaitMs/ранкинг остават коректни,
+// само първият реален анализ се отлага с до ~един тик (минути, не "никога").
+// ЗЕРО промяна на computeMrPoolUpdate/ранкинг/capacity логиката - чисто
+// durability backstop.
+function mrPoolPendingKey(id) {
+  return `mrpoolpending:${id}`;
+}
+async function writeMrPoolPending(env, candidates) {
+  if (!env.ALERT_STATE || !candidates.length) return;
+  await Promise.all(candidates.map(c => env.ALERT_STATE.put(mrPoolPendingKey(c.id), JSON.stringify(c))));
+}
+// currentPoolIds - members ВЕЧЕ в живия пул (бързия път е спечелил за тях) -
+// техните pending ключове само се чистят (staleKeys), НЕ се преповтарят като
+// newCandidate (би създало дубликат със същия id в pool масива).
+async function drainMrPoolPending(env, currentPoolIds) {
+  if (!env.ALERT_STATE) return { recovered: [], staleKeys: [] };
+  let allKeys = [];
+  let cursor;
+  do {
+    const listResult = await env.ALERT_STATE.list({ prefix: 'mrpoolpending:', cursor, limit: 1000 });
+    allKeys.push(...listResult.keys);
+    cursor = listResult.list_complete ? undefined : listResult.cursor;
+  } while (cursor);
+  const recovered = [];
+  const staleKeys = [];
+  for (const k of allKeys) {
+    const id = k.name.slice('mrpoolpending:'.length);
+    staleKeys.push(k.name); // и спечелените, и възстановените се чистят СЛЕД успешен save - виж wiring-а.
+    if (currentPoolIds.has(id)) continue;
+    const raw = await env.ALERT_STATE.get(k.name);
+    if (!raw) continue;
+    try { recovered.push(JSON.parse(raw)); } catch (e) { /* повреден запис - изхвърляме, не блокираме дрейна */ }
+  }
+  return { recovered, staleKeys };
+}
+
+// ДОПЪЛНИТЕЛНА защита (defense-in-depth, покрай pending write-ahead log-а
+// по-горе) - преди всеки saveMrPool, преизчита живия пул и "осинови" членове,
+// които ВЕЧЕ са там, но липсват от нашия локално пресметнат пул (друг
+// паралелен writer ги е добавил МЕЖДУ нашия read и тоя save) - пренасят се
+// НЕПИПНАТИ, вместо да изчезнат при overwrite. НЕ решава обратния случай
+// (поле на member, присъстващ И в двата пула, обновено от другия writer -
+// нашата локална версия печели за тоя член тоя цикъл) - но тоя случай е
+// самолечим на следващия тик (member пак се анализира), за разлика от изцяло
+// изгубен нов кандидат, затова pending log-ът по-горе остава основната
+// защита за НЕГО.
+// baselinePool - пулът, прочетен ПРЕДИ нашето изчисление (ПРЕДИ
+// computeMrPoolUpdate) - нужен, за да различим "член, КОЙТО СМЕ премахнали
+// НАПРАВО ние тоя цикъл" (присъства в baseline, липсва от working - ЛЕГИТИМНО
+// премахване, НЕ го връщаме) от "член, добавен от ДРУГ паралелен writer
+// между нашия read и тоя save" (липсва и от baseline, И от working -
+// действително нов, осиновяваме го). Без baseline, mergeMissingPoolMembers
+// би върнал ВСЕКИ легитимно излязъл член (напр. weak_streak/max_age изход) -
+// точно обратното на целта (виж regression теста "СТАТУС МОНОТОННОСТ").
+function mergeMissingPoolMembers(freshPool, baselinePool, workingPool) {
+  const baselineIds = new Set(baselinePool.map(m => m.id));
+  const workingIds = new Set(workingPool.map(m => m.id));
+  const missing = freshPool.filter(m => !baselineIds.has(m.id) && !workingIds.has(m.id));
+  return missing.length ? [...workingPool, ...missing] : workingPool;
+}
+async function saveMrPoolSafely(env, baselinePool, workingPool) {
+  const fresh = await loadMrPool(env);
+  const merged = mergeMissingPoolMembers(fresh, baselinePool, workingPool);
+  await saveMrPool(env, merged);
+  return merged;
+}
+
 async function loadMrPool(env) {
   if (!env.ALERT_STATE) return [];
   const raw = await env.ALERT_STATE.get('mrpool');
@@ -10885,6 +10985,42 @@ async function planMrPoolDedupCleanup(env, pool) {
     }
   }
   return { toRemove, groups };
+}
+
+// MR POOL ORPHAN RECOVERY (06.12, еднократно почистване на историческите
+// жертви на race-а - виж коментара над writeMrPoolPending/drainMrPoolPending
+// по-горе за пълния технически контекст). Одитът (/mr-episodes последните
+// 200 записа) показа 119 episode-а със status='queued'/ss.first_analysis=
+// null, ВСИЧКИ отсъстващи от живия mrpool съвсем - бъдещите admission-и вече
+// се самолекуват (pending log), но тия ИСТОРИЧЕСКИ жертви нямат pending
+// запис (създадени преди фикса) и биха си стояли "queued" завинаги без тая
+// еднократна стъпка. Чиста функция - episode с age >= MR_POOL_MAX_AGE_MS се
+// третира като вече просрочен (щеше да излезе с 'max_age', ако въобще беше
+// влязъл в пула) - само housekeeping на episode статуса, НЕ влиза в пула.
+// По-младите се връщат в пула като обикновен newCandidate (ТОЧНО същия
+// candidate shape като processMrCandidateEvent) - минават през нормалния
+// ранкинг/capacity, никакъв специален "прескок на реда".
+function planMrPoolOrphanRecovery(episodes, livePoolIds, now, maxAgeMs = MR_POOL_MAX_AGE_MS) {
+  const toRecover = [];
+  const toExpire = [];
+  for (const ep of episodes) {
+    if (ep.status !== 'queued') continue;
+    if ((ep.ss?.first_analysis ?? null) != null) continue;
+    if (livePoolIds.has(ep.id)) continue; // не е всъщност осиротял - бързият път го е приел нормално.
+    const enteredAt = ep.ss?.received ?? (ep.mr?.sent != null ? ep.mr.sent * 1000 : null);
+    if (enteredAt == null) continue; // без надежден timestamp - не пипаме, housekeeping-ът не е сигурен достатъчно.
+    if (now - enteredAt >= maxAgeMs) {
+      toExpire.push({ id: ep.id, symbol: ep.symbol, enteredAt });
+    } else {
+      toRecover.push({
+        id: ep.id, symbol: ep.symbol, kind: ep.kind ?? null, priority: ep.priority,
+        enteredAt, active: false, lastScore: null, lastPrice: ep.mr?.price ?? null,
+        weakStreak: 0, everHadSetup: false, everHadEntry: false, setupInvalidatedCount: 0,
+        firstAnalysisPrice: null, firstAnalysisAtr1h: null, lastCheckedAt: null, nextCheckAt: now,
+      });
+    }
+  }
+  return { toRecover, toExpire };
 }
 
 // ═══ MR REWATCH/RE-ARM (2026-11-30, директива на собственика след EUL
@@ -12965,7 +13101,13 @@ async function runMrPoolAnalysis(env, now = Date.now()) {
   if (!env.ALERT_STATE) return;
   try {
     const pool = await loadMrPool(env);
-    if (!pool.length) return;
+    // PENDING DRAIN (виж drainMrPoolPending/writeMrPoolPending по-горе) -
+    // ПРЕДИ ранния return по-долу, иначе кандидат, чийто "бърз път" е загубил
+    // race-а СЪЩО когато живият пул е бил празен (напр. всичко е узряло/
+    // излязло между тиковете), никога не би бил възстановен.
+    const currentPoolIds = new Set(pool.map(m => m.id));
+    const { recovered, staleKeys } = await drainMrPoolPending(env, currentPoolIds);
+    if (!pool.length && !recovered.length) return;
 
     const lockedSymbols = new Set();
     for (const member of pool) {
@@ -13003,9 +13145,15 @@ async function runMrPoolAnalysis(env, now = Date.now()) {
     // computeMrPoolUpdate да консумира mergedPoolWithFlushShadow (currentPool
     // параметърът не се мутира от самата функция, но извикваме shadow-а с
     // ТОЧНО същите входове за коректно "на един и същ тик" сравнение).
-    await runMrPoolShadowRank(env, { currentPool: mergedPoolWithFlushShadow, newCandidates: [], lockedSymbols, now });
-    const { newPool, exited } = computeMrPoolUpdate({ currentPool: mergedPoolWithFlushShadow, newCandidates: [], lockedSymbols, now });
-    await saveMrPool(env, newPool);
+    await runMrPoolShadowRank(env, { currentPool: mergedPoolWithFlushShadow, newCandidates: recovered, lockedSymbols, now });
+    const { newPool, exited } = computeMrPoolUpdate({ currentPool: mergedPoolWithFlushShadow, newCandidates: recovered, lockedSymbols, now });
+    await saveMrPoolSafely(env, pool, newPool);
+    // Чистим pending ключовете САМО СЛЕД успешен save по-горе (ако save-ът
+    // хвърли, catch-ът по-долу прескача delete-а - ключовете остават за
+    // следващ опит, НЕ губим нищо при грешка).
+    if (staleKeys.length) {
+      await Promise.all(staleKeys.map(k => env.ALERT_STATE.delete(k)));
+    }
     for (const m of exited) {
       const episode = await loadMrEpisode(env, m.id);
       if (!episode) continue;
@@ -13077,6 +13225,12 @@ async function registerLiqWatchSymbol(env, symbol) {
 async function admitMrCandidatesAndAnalyze(env, candidates, now = Date.now()) {
   if (!env.ALERT_STATE || !candidates.length) return;
   try {
+    // WRITE-AHEAD LOG ПЪРВО (виж коментара над writeMrPoolPending/
+    // drainMrPoolPending по-горе) - durable, независим от race-а по-долу.
+    // Ако "бързият път" (computeMrPoolUpdate+save по-долу) загуби
+    // competition-а с паралелен writer, следващият runMrPoolAnalysis тик
+    // гарантирано възстановява кандидата от тия ключове.
+    await writeMrPoolPending(env, candidates);
     const toWatch = candidates.filter(isSignificantMrCandidateForLiqWatch);
     if (toWatch.length) await Promise.all(toWatch.map(c => registerLiqWatchSymbol(env, c.symbol)));
     // WEAK_STREAK REWATCH wake (виж секцията по-горе) - прясно пристигнал MR
@@ -13093,9 +13247,14 @@ async function admitMrCandidatesAndAnalyze(env, candidates, now = Date.now()) {
     }
     await runMrPoolShadowRank(env, { currentPool: pool, newCandidates: candidates, lockedSymbols, now });
     const { newPool } = computeMrPoolUpdate({ currentPool: pool, newCandidates: candidates, lockedSymbols, now });
-    await saveMrPool(env, newPool);
+    const savedPool = await saveMrPoolSafely(env, pool, newPool);
     const admittedIds = new Set(candidates.map(c => c.id));
-    const toAnalyzeNow = newPool.filter(m => admittedIds.has(m.id) && m.active);
+    // Пропускаме анализ, ако кандидатът изобщо не оцеля в savedPool (race -
+    // mergeMissingPoolMembers не би го премахнал, той си е в newPool; реална
+    // причина само ако някой друг writer го е изхвърлил между save-а по-горе
+    // и тук - крайно рядко, но processMrPoolMember изисква реален member обект).
+    const savedById = new Map(savedPool.map(m => [m.id, m]));
+    const toAnalyzeNow = newPool.filter(m => admittedIds.has(m.id) && m.active && savedById.has(m.id));
     const processed = [];
     for (const member of toAnalyzeNow) {
       const updated = await processMrPoolMember(env, member, now);
@@ -13104,7 +13263,7 @@ async function admitMrCandidatesAndAnalyze(env, candidates, now = Date.now()) {
     }
     if (processed.length) {
       const byId = new Map(processed.map(m => [m.id, m]));
-      await saveMrPool(env, newPool.map(m => byId.get(m.id) || m));
+      await saveMrPoolSafely(env, savedPool, savedPool.map(m => byId.get(m.id) || m));
     }
   } catch (e) { console.error(`MR INTEGRATION candidate admission error: ${e.message}`); }
 }
@@ -13858,6 +14017,53 @@ export default {
         }
       }
       return json({ dryRun, poolSizeBefore: pool.length, removedCount: toRemove.length, removed: toRemove, groups });
+    }
+
+    // MR POOL ORPHAN RECOVERY (06.12, виж planMrPoolOrphanRecovery по-горе за
+    // пълния контекст) - еднократна ръчна стъпка за ИСТОРИЧЕСКИТЕ жертви на
+    // admission race-а (създадени преди write-ahead log фикса, затова без
+    // pending запис, затова не биха се самолекували на следващия тик).
+    // ?dryRun=true (по подразбиране) показва плана без да пипа пула/episode-ите.
+    // ?since/?until (ms epoch) - прозорец за сканиране на mrepisode: (ден
+    // индекс, виж /mr-episodes); по подразбиране последните 4 дни (над
+    // MR_POOL_MAX_AGE_MS=48ч таван - достатъчно да хване всичко, което все
+    // още БИ било recoverable).
+    if (path === "/mr-pool-orphan-recovery" && request.method === "POST") {
+      const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      if (!expectedToken || suppliedToken !== expectedToken) return json({ error: "Unauthorized" }, 401);
+      if (!env.ALERT_STATE) return json({ error: "ALERT_STATE not configured" }, 500);
+      const dryRun = url.searchParams.get("dryRun") !== "false";
+      const now = Date.now();
+      const until = url.searchParams.get("until") ? Number(url.searchParams.get("until")) : now;
+      const since = url.searchParams.get("since") ? Number(url.searchParams.get("since")) : until - 4 * 24 * 3600000;
+      const byRange = await loadMrEpisodesByDayRange(env, since, until);
+      const pool = await loadMrPool(env);
+      const livePoolIds = new Set(pool.map(m => m.id));
+      const { toRecover, toExpire } = planMrPoolOrphanRecovery(byRange.records, livePoolIds, now);
+      if (!dryRun) {
+        if (toRecover.length) {
+          const lockedSymbols = new Set();
+          for (const member of pool) {
+            const sigstate = await loadSymbolState(env, member.symbol, 'mrsigstate');
+            if (sigstate.setup || sigstate.armed) lockedSymbols.add(member.symbol);
+          }
+          const { newPool } = computeMrPoolUpdate({ currentPool: pool, newCandidates: toRecover, lockedSymbols, now });
+          await saveMrPoolSafely(env, pool, newPool);
+        }
+        for (const r of toExpire) {
+          const episode = await loadMrEpisode(env, r.id);
+          if (!episode || episode.status === 'mature' || episode.status === 'exited') continue;
+          episode.status = 'exited'; episode.exitReason = 'max_age'; episode.exitedAt = now;
+          await saveMrEpisode(env, episode);
+        }
+      }
+      return json({
+        dryRun, scanned: byRange.records.length, scannedTruncated: byRange.truncated ?? false,
+        recoveredCount: toRecover.length, recovered: toRecover.map(r => ({ id: r.id, symbol: r.symbol })),
+        expiredCount: toExpire.length, expired: toExpire,
+      });
     }
 
     // MR REWATCH/RE-ARM - read-only, огледален на /mr-pool по-горе.

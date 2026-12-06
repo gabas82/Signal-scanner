@@ -35,6 +35,8 @@ import {
   MR_SHADOW_RANK_KV_KEY, MR_SHADOW_RANK_LOG_MAX, loadMrShadowRank, saveMrShadowRank,
   applyMrShadowRankDiffs, runMrPoolShadowRank,
   classifyMrDynamicRiskStatus, buildMrEntrySnapshot, MR_VOLUME_PROFILE_LOOKBACK_DAYS, MR_PRACTICAL_ZONE_SL_EPSILON_REL,
+  mrPoolPendingKey, writeMrPoolPending, drainMrPoolPending, mergeMissingPoolMembers, saveMrPoolSafely,
+  planMrPoolOrphanRecovery,
 } from './worker/worker.js';
 import worker from './worker/worker.js';
 import fs from 'fs';
@@ -2926,6 +2928,164 @@ describe('admitMrCandidatesAndAnalyze - регистрира LIQ покрити�
   });
 });
 
+// MR POOL ADMISSION RACE FIX (06.12) - PROM/1000SATSUSDT/MERLUSDT реалният
+// случай: 119 от последните 200 mrepisode записа - status='queued',
+// ss.first_analysis=null, И отсъстват от живия mrpool СЪВСЕМ (не просто
+// чакащи в опашката - queuedCount на живо беше 0). Виж коментара над
+// writeMrPoolPending/drainMrPoolPending/saveMrPoolSafely в worker.js за
+// пълния технически контекст на "lost update" race-а.
+describe('MR POOL ADMISSION RACE FIX - write-ahead log (mrpoolpending:) + merge-safe save', () => {
+  const FIXED_NOW = 1800000000000;
+  function candidate(id, symbol, overrides = {}) {
+    return {
+      id, symbol, priority: 3, kind: 'anomaly', enteredAt: FIXED_NOW, active: false,
+      lastScore: null, lastPrice: null, weakStreak: 0, everHadSetup: false, everHadEntry: false,
+      setupInvalidatedCount: 0, firstAnalysisPrice: null, firstAnalysisAtr1h: null,
+      lastCheckedAt: null, nextCheckAt: FIXED_NOW, ...overrides,
+    };
+  }
+
+  it('writeMrPoolPending/drainMrPoolPending - round trip: записаните кандидати се връщат като "recovered", ако липсват от currentPoolIds', async () => {
+    const kv = makeKv();
+    await writeMrPoolPending({ ALERT_STATE: kv }, [candidate('p1', 'PROMUSDT'), candidate('p2', 'MERLUSDT')]);
+    expect(kv.m.has(mrPoolPendingKey('p1'))).toBe(true);
+    expect(kv.m.has(mrPoolPendingKey('p2'))).toBe(true);
+    const { recovered, staleKeys } = await drainMrPoolPending({ ALERT_STATE: kv }, new Set());
+    expect(recovered.map(c => c.id).sort()).toEqual(['p1', 'p2']);
+    expect(staleKeys.sort()).toEqual([mrPoolPendingKey('p1'), mrPoolPendingKey('p2')].sort());
+  });
+
+  it('drainMrPoolPending - кандидат, вече присъстващ в currentPoolIds ("бързият път" е спечелил), се връща само в staleKeys (чистене), НЕ в recovered (без дубликат)', async () => {
+    const kv = makeKv();
+    await writeMrPoolPending({ ALERT_STATE: kv }, [candidate('p1', 'PROMUSDT')]);
+    const { recovered, staleKeys } = await drainMrPoolPending({ ALERT_STATE: kv }, new Set(['p1']));
+    expect(recovered).toEqual([]);
+    expect(staleKeys).toEqual([mrPoolPendingKey('p1')]);
+  });
+
+  it('mergeMissingPoolMembers - добавя членове, присъстващи САМО в freshPool (друг writer ги е добавил междувременно, отсъстват и от baseline, и от working), пренесени непипнати', () => {
+    const baseline = [{ id: 'a', v: 1 }];
+    const working = [{ id: 'a', v: 1 }];
+    const fresh = [{ id: 'a', v: 999 }, { id: 'b', v: 2 }]; // 'a' в working печели (локалната ни версия), 'b' се осиновява
+    expect(mergeMissingPoolMembers(fresh, baseline, working)).toEqual([{ id: 'a', v: 1 }, { id: 'b', v: 2 }]);
+  });
+
+  it('mergeMissingPoolMembers - член, присъстващ в baseline, но ЛЕГИТИМНО премахнат от working (напр. излязъл от пула тоя цикъл) - НЕ се връща, дори да е още във freshPool (regression за СТАТУС МОНОТОННОСТ казуса)', () => {
+    const baseline = [{ id: 'exited-1', v: 1 }];
+    const working = []; // нашето изчисление легитимно го е премахнало
+    const fresh = [{ id: 'exited-1', v: 1 }]; // в storage-а още е старата версия - нормално, ние още не сме записали
+    expect(mergeMissingPoolMembers(fresh, baseline, working)).toEqual([]);
+  });
+
+  it('saveMrPoolSafely - осиновява "a" от живия пул, записан от друг паралелен writer между нашия read и save (отсъства от baseline И working)', async () => {
+    const kv = makeKv({ mrpool: JSON.stringify([{ id: 'a', symbol: 'AUSDT' }]) });
+    const merged = await saveMrPoolSafely({ ALERT_STATE: kv }, [], [{ id: 'b', symbol: 'BUSDT' }]);
+    expect(merged.map(m => m.id).sort()).toEqual(['a', 'b']);
+    expect(JSON.parse(kv.m.get('mrpool')).map(m => m.id).sort()).toEqual(['a', 'b']);
+  });
+
+  it('РЕАЛНИЯТ PROM СЛУЧАЙ, възпроизведен детерминистично: admitMrCandidatesAndAnalyze-ова save-а бива "изтрит" от симулиран паралелен stale writer СЛЕД нея - СЛЕДВАЩИЯТ runMrPoolAnalysis тик възстановява кандидата от pending log-а, а не го губи завинаги', async () => {
+    const kv = makeKv();
+    const env = { ALERT_STATE: kv };
+    await admitMrCandidatesAndAnalyze(env, [candidate('prom-1', 'PROMUSDT')], FIXED_NOW);
+    // Потвърждение, че "бързият път" наистина е успял първо (contract на теста).
+    expect(JSON.parse(kv.m.get('mrpool')).some(m => m.id === 'prom-1')).toBe(true);
+    // СИМУЛИРАНЕ НА RACE-а - паралелен writer (напр. застъпващ се runMrPoolAnalysis
+    // тик, чийто read е станал ПРЕДИ горния save) приключва СЛЕД нас и презаписва
+    // mrpool без да знае за prom-1 - точно "lost update" механизмът от реалния инцидент.
+    await kv.put('mrpool', JSON.stringify([]));
+    expect(JSON.parse(kv.m.get('mrpool'))).toEqual([]); // контролна проверка - кандидатът е "изгубен" точно като живия PROM случай
+    // Pending записът обаче е durable, независим ключ - оцелял е race-а.
+    expect(kv.m.has(mrPoolPendingKey('prom-1'))).toBe(true);
+    await runMrPoolAnalysis(env, FIXED_NOW + 300000);
+    const poolAfter = JSON.parse(kv.m.get('mrpool'));
+    expect(poolAfter.some(m => m.id === 'prom-1')).toBe(true); // ВЪЗСТАНОВЕН, не изгубен завинаги
+    expect(kv.m.has(mrPoolPendingKey('prom-1'))).toBe(false); // pending ключът е изчистен след успешния drain+save
+  });
+
+  it('runMrPoolAnalysis - не прескача drain-а само защото живият пул е празен (guard-ът проверява И recovered.length)', async () => {
+    const kv = makeKv();
+    await writeMrPoolPending({ ALERT_STATE: kv }, [candidate('orphan-1', 'ORPHANUSDT')]);
+    // mrpool key изобщо не съществува (празен пул) - без фикса (!pool.length)
+    // сам би спрял тика тук, drain-ът никога не би се случил.
+    await runMrPoolAnalysis({ ALERT_STATE: kv }, FIXED_NOW);
+    const pool = JSON.parse(kv.m.get('mrpool') || '[]');
+    expect(pool.some(m => m.id === 'orphan-1')).toBe(true);
+  });
+});
+
+describe('planMrPoolOrphanRecovery - еднократно почистване на историческите жертви на admission race-а (без pending запис, създадени преди фикса)', () => {
+  const NOW = 1800000000000;
+  function episode(id, symbol, overrides = {}) {
+    return {
+      id, symbol, kind: 'early', priority: 3,
+      mr: { first_sign: null, detected: 1, sent: Math.floor((NOW - 1000) / 1000), price: 1.23, score: 2 },
+      ss: { received: NOW - 1000, first_analysis: null, setup: null, armed: null, entry: null, signal_sent: null, vetoCount: 0, lastVeto: null },
+      already_in: null, status: 'queued', exitReason: null, exitedAt: null,
+      ...overrides,
+    };
+  }
+  it('кандидат, осиротял (отсъстващ от livePoolIds), под 48ч стар -> toRecover, с ЗАПАЗЕН оригинален enteredAt (ss.received)', () => {
+    const ep = episode('orphan-1', 'PROMUSDT');
+    const { toRecover, toExpire } = planMrPoolOrphanRecovery([ep], new Set(), NOW);
+    expect(toExpire).toEqual([]);
+    expect(toRecover).toHaveLength(1);
+    expect(toRecover[0]).toMatchObject({ id: 'orphan-1', symbol: 'PROMUSDT', enteredAt: NOW - 1000, active: false });
+  });
+  it('кандидат, осиротял, НАД 48ч стар -> toExpire (max_age housekeeping), НЕ влиза в пула', () => {
+    const ep = episode('old-1', 'OLDUSDT', { ss: { received: NOW - 49 * 3600000, first_analysis: null, setup: null, armed: null, entry: null, signal_sent: null, vetoCount: 0, lastVeto: null } });
+    const { toRecover, toExpire } = planMrPoolOrphanRecovery([ep], new Set(), NOW);
+    expect(toRecover).toEqual([]);
+    expect(toExpire).toEqual([{ id: 'old-1', symbol: 'OLDUSDT', enteredAt: NOW - 49 * 3600000 }]);
+  });
+  it('кандидат, ВЕЧЕ присъстващ в живия пул (livePoolIds) - НЕ всъщност осиротял, прескача се изцяло', () => {
+    const ep = episode('fine-1', 'FINEUSDT');
+    const { toRecover, toExpire } = planMrPoolOrphanRecovery([ep], new Set(['fine-1']), NOW);
+    expect(toRecover).toEqual([]);
+    expect(toExpire).toEqual([]);
+  });
+  it('status !== "queued" или ss.first_analysis вече попълнен -> не е "осиротял", прескача се', () => {
+    const matured = episode('m-1', 'MATUSDT', { status: 'mature' });
+    const analyzed = episode('a-1', 'AUSDT', { ss: { received: NOW - 1000, first_analysis: NOW - 500, setup: null, armed: null, entry: null, signal_sent: null, vetoCount: 0, lastVeto: null } });
+    const { toRecover, toExpire } = planMrPoolOrphanRecovery([matured, analyzed], new Set(), NOW);
+    expect(toRecover).toEqual([]);
+    expect(toExpire).toEqual([]);
+  });
+  it('/mr-pool-orphan-recovery endpoint - dryRun=true (по подразбиране) не пипа mrpool/episode-ите, само докладва плана', async () => {
+    Date.now = () => NOW;
+    const ep = episode('orphan-2', 'PROMUSDT');
+    const kv = makeKv({
+      [mrEpisodeDayBucketKey(NOW)]: JSON.stringify(['orphan-2']),
+      'mrepisode:orphan-2': JSON.stringify(ep),
+    });
+    const res = await worker.fetch(new Request(`https://w.mock/mr-pool-orphan-recovery?token=secret&since=${NOW - 86400000}&until=${NOW}`, { method: 'POST' }), { ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, { waitUntil() {} });
+    const body = await res.json();
+    expect(body.dryRun).toBe(true);
+    expect(body.recoveredCount).toBe(1);
+    expect(JSON.parse(kv.m.get('mrepisode:orphan-2')).status).toBe('queued'); // непипнат
+    expect(kv.m.has('mrpool')).toBe(false); // нищо не е записано в пула
+  });
+  it('/mr-pool-orphan-recovery endpoint - dryRun=false реално връща recoverable кандидата в mrpool и маркира просрочените episode-и exited/max_age', async () => {
+    Date.now = () => NOW;
+    const recoverable = episode('orphan-3', 'PROMUSDT');
+    const expired = episode('old-2', 'OLDUSDT', { ss: { received: NOW - 49 * 3600000, first_analysis: null, setup: null, armed: null, entry: null, signal_sent: null, vetoCount: 0, lastVeto: null } });
+    const kv = makeKv({
+      [mrEpisodeDayBucketKey(NOW)]: JSON.stringify(['orphan-3', 'old-2']),
+      'mrepisode:orphan-3': JSON.stringify(recoverable),
+      'mrepisode:old-2': JSON.stringify(expired),
+    });
+    const res = await worker.fetch(new Request(`https://w.mock/mr-pool-orphan-recovery?token=secret&dryRun=false&since=${NOW - 86400000}&until=${NOW}`, { method: 'POST' }), { ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, { waitUntil() {} });
+    const body = await res.json();
+    expect(body.dryRun).toBe(false);
+    expect(body.recoveredCount).toBe(1);
+    expect(body.expiredCount).toBe(1);
+    const pool = JSON.parse(kv.m.get('mrpool'));
+    expect(pool.some(m => m.id === 'orphan-3')).toBe(true);
+    expect(JSON.parse(kv.m.get('mrepisode:old-2')).status).toBe('exited');
+    expect(JSON.parse(kv.m.get('mrepisode:old-2')).exitReason).toBe('max_age');
+  });
+});
+
 describe('MR SHADOW RANK (т.1-2 от директивата, 2026-12-05) - shadow-only F/F2 срещу реалния ранг', () => {
   function baseMember(overrides) {
     return { active: false, lastScore: null, lastPrice: null, weakStreak: 0,
@@ -3038,7 +3198,7 @@ describe('MR SHADOW RANK (т.1-2 от директивата, 2026-12-05) - shad
 
   it('wiring - runMrPoolShadowRank се вика ПРЕДИ computeMrPoolUpdate/saveMrPool в runMrPoolAnalysis и admitMrCandidatesAndAnalyze (структурна проверка)', () => {
     const idxAnalysis = workerSrc.indexOf('async function runMrPoolAnalysis(');
-    const blockAnalysis = workerSrc.slice(idxAnalysis, idxAnalysis + 2500);
+    const blockAnalysis = workerSrc.slice(idxAnalysis, idxAnalysis + 3500);
     const shadowPos1 = blockAnalysis.indexOf('await runMrPoolShadowRank(env,');
     const realPos1 = blockAnalysis.indexOf('const { newPool, exited } = computeMrPoolUpdate(');
     expect(shadowPos1).toBeGreaterThan(-1);

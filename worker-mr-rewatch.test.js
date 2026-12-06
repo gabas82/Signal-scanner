@@ -30,6 +30,19 @@ function makeKv(seed = {}) {
     get: async (k) => (m.has(k) ? m.get(k) : null),
     put: async (k, v) => { m.set(k, v); },
     delete: async (k) => { m.delete(k); },
+    // list() - необходим за drainMrPoolPending (06.12, MR POOL ADMISSION
+    // RACE FIX), който runMrPoolAnalysis вече вика безусловно. Без него
+    // .list() хвърля, catch-ът в runMrPoolAnalysis го поглъща мълчаливо и
+    // ЦЯЛАТА останала логика (вкл. exited-episode handling, точно това,
+    // което тия тестове проверяват) никога не се изпълнява.
+    list: async ({ prefix = '', cursor, limit = 1000 } = {}) => {
+      const allKeys = [...m.keys()].filter(k => k.startsWith(prefix)).sort();
+      const start = cursor ? parseInt(cursor, 10) : 0;
+      const page = allKeys.slice(start, start + limit);
+      const nextStart = start + limit;
+      const list_complete = nextStart >= allKeys.length;
+      return { keys: page.map(name => ({ name })), list_complete, cursor: list_complete ? undefined : String(nextStart) };
+    },
   };
 }
 
