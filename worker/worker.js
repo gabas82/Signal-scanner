@@ -10335,7 +10335,7 @@ export {
   applyMrShadowRankDiffs, runMrPoolShadowRank,
   addMrShadowEntry, runMrShadowTracking, buildMrEpisodeSummary, MR_MISSED_OPPORTUNITY_PCT_THRESHOLD,
   extractMrSetupArmed, buildMrExperimentalSignal, fetchMexcLivePrice, formatPrice, calcPracticalEntryZone, calcDynamicMrRiskReward,
-  classifyMrDynamicRiskStatus, buildMrEntrySnapshot, MR_VOLUME_PROFILE_LOOKBACK_DAYS,
+  classifyMrDynamicRiskStatus, buildMrEntrySnapshot, MR_VOLUME_PROFILE_LOOKBACK_DAYS, formatPracticalZoneText,
   MR_SIGNAL_SL_ATR_MULT, MR_SIGNAL_TP_ATR_MULT, MR_SIGNAL_ENTRY_ZONE_ATR_MULT,
   MR_SIGNAL_VALID_HOURS, MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE,
   // MR REWATCH/RE-ARM - изложени само за unit тестове.
@@ -12188,6 +12188,13 @@ function compareSlPoliciesAfterPartialClose({ candles, entryPrice, direction, sl
 // готов за бъдещ caller - никой още не го подава, нулева нова заявка)
 // изчисляваме ТОЧНАТА съседна допустима цена (SL+/-1 тик) и тя вече Е
 // допустима сама по себе си (inclusive).
+// БЪДЕЩА БЕЛЕЖКА (2026-12-06, независима проверка на PR #264) - когато
+// реален tickSize стане наличен, "SL+/-1 тик" тук предполага, че самата SL
+// цена вече лежи ТОЧНО върху борсовата решетка. Структурни нива (support/
+// resistance/VWAP и др.) обикновено НЕ са тик-подравнени - бъдещата
+// реализация трябва първо да подравни/закръгли самата SL цена към
+// решетката (за LONG нагоре, за SHORT надолу - "излизане извън решетката"
+// никога не бива да я приближава), преди да добавя/изважда един тик.
 // ЕДИНИЧНА КОТИРОВКА (т.3 от проверката) - когато SL+tick съвпада ТОЧНО с
 // другата граница (TP/invalidation/entryZone), това е ЕДНА реална
 // допустима цена, не празна зона - admissible само в тоя специален случай
@@ -12205,14 +12212,17 @@ function calcPracticalEntryZone({ direction, entryZone, primarySl, primaryTp, in
     const ceilCandidates = [invalidation, slExcluded].filter(v => v != null);
     if (ceilCandidates.length) {
       const newHigh = Math.min(high, ...ceilCandidates);
-      if (slExcluded != null && newHigh === slExcluded && newHigh < high) slIsBindingHigh = true;
+      // == (не < high) - независима проверка на PR #264: SL е binding и
+      // когато ПЪРВОНАЧАЛНАТА entryZone.high вече е ТОЧНО равна на SL -
+      // не само когато max()/min() реално я е "преместила".
+      if (slExcluded != null && newHigh === slExcluded) slIsBindingHigh = true;
       high = newHigh;
     }
   } else {
     const floorCandidates = [invalidation, slExcluded].filter(v => v != null);
     if (floorCandidates.length) {
       const newLow = Math.max(low, ...floorCandidates);
-      if (slExcluded != null && newLow === slExcluded && newLow > low) slIsBindingLow = true;
+      if (slExcluded != null && newLow === slExcluded) slIsBindingLow = true;
       low = newLow;
     }
     if (primaryTp != null) high = Math.min(high, primaryTp);
@@ -12229,6 +12239,24 @@ function calcPracticalEntryZone({ direction, entryZone, primarySl, primaryTp, in
     lowExclusive: direction === 'long' && slIsBindingLow && !slKnownTick,
     highExclusive: direction === 'short' && slIsBindingHigh && !slKnownTick,
   };
+}
+
+// ИЗРИЧНО EXCLUSIVE СЛОВО (2026-12-06, независима проверка на PR #264 -
+// "известието... трябва изрично да пише 'над 0.00762', а не да включва
+// самата SL цена") - lowExclusive/highExclusive (виж calcPracticalEntryZone
+// по-горе) показват КОГА границата е самата SL цена (недопустима сама по
+// себе си), не просто число - текстът трябва да отрази разликата, не само
+// да покаже границата като обикновена цена. lowExclusive и highExclusive
+// никога не са едновременно true (зависят от посоката), затова не се
+// нуждаем от допълнителна логика за комбиниране на двете.
+function formatPracticalZoneText(zone) {
+  if (!zone) return null;
+  if (!zone.admissible) {
+    return `⚠️ Няма практическа входна зона (${zone.reason ?? 'unknown'}) - възможно е цената вече да е отвъд SL/обезсилването за тази посока`;
+  }
+  const lowStr = zone.lowExclusive ? `над ${formatPrice(zone.low)}` : formatPrice(zone.low);
+  const highStr = zone.highExclusive ? `под ${formatPrice(zone.high)}` : formatPrice(zone.high);
+  return `Практическа зона (съгласувана с TP/SL/обезсилване): ${lowStr} - ${highStr}`;
 }
 
 // MEXC LIVE PRICE AT ENTRY (2026-12-04, т.4 от директивата - "подобри
@@ -12837,10 +12865,9 @@ async function processMrPoolMember(env, member, now) {
         // при admissible:false - НЕ пресмятаме нищо ново, само излагаме.
         // (2026-12-06, WLFI LONG казус) - зоната вече включва SL в
         // пресечната точка (виж calcPracticalEntryZone), не само TP/
-        // обезсилване - текстът на съобщението отразява и трите.
-        experimental.practicalEntryZone?.admissible
-          ? `Практическа зона (съгласувана с TP/SL/обезсилване): ${formatPrice(experimental.practicalEntryZone.low)} - ${formatPrice(experimental.practicalEntryZone.high)}`
-          : `⚠️ Няма практическа входна зона (${experimental.practicalEntryZone?.reason ?? 'unknown'}) - възможно е цената вече да е отвъд SL/обезсилването за тази посока`,
+        // обезсилване - текстът на съобщението отразява и трите, вкл.
+        // exclusive словото ("над"/"под") виж formatPracticalZoneText.
+        formatPracticalZoneText(experimental.practicalEntryZone),
         experimental.maxChase != null ? `⚠️ MAX CHASE: ${formatPrice(experimental.maxChase)}` : null,
         experimental.primarySl != null ? `🛑 SL: ${formatPrice(experimental.primarySl)} (${experimental.primarySlSource})` : null,
         experimental.primaryTp != null ? `🎯 TP: ${formatPrice(experimental.primaryTp)} (${experimental.primaryTpSource})` : null,
