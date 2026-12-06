@@ -2029,7 +2029,7 @@ describe('calcPracticalEntryZone (2026-12-04, т.4 от директивата -
   });
   it('без TP/invalidation (само ATR зоната) - цялата теоретична зона остава практическа', () => {
     const r = calcPracticalEntryZone({ direction: 'short', entryZone: { low: 10, high: 20 }, primaryTp: null, invalidation: null });
-    expect(r).toEqual({ low: 10, high: 20, admissible: true, reason: null });
+    expect(r).toEqual({ low: 10, high: 20, admissible: true, reason: null, lowExclusive: false, highExclusive: false });
   });
 
   // т.3 от директивата (2026-12-04) - STRK SHORT/1000BONK LONG казусите, "референтната и
@@ -2060,47 +2060,83 @@ describe('calcPracticalEntryZone (2026-12-04, т.4 от директивата -
   // че INVALIDATION е по-далеч"). Точните WLFI числа: zone.low=0.007618076...,
   // primarySl=0.00762 (vp_val, по-тясна граница от invalidation=0.00753) -
   // ПРЕДИ фикса зоната включваше 0.007618-0.00762 (вътре в SL).
-  it('WLFI LONG (реалните числа) - SL (0.00762) е по-тясна граница от invalidation (0.00753) -> изключен от зоната', () => {
+  // (2026-12-06, независима проверка на PR #263) - БЕЗ tickSize границата е
+  // буквално SL цената, БЕЗ изкуствен margin - маркирана lowExclusive:true
+  // (самата цена не е допустима, но числото не е изместено произволно).
+  it('WLFI LONG (реалните числа) - SL (0.00762) е по-тясна граница от invalidation (0.00753) -> изключен от зоната (exclusive, без margin)', () => {
     const r = calcPracticalEntryZone({
       direction: 'long',
       entryZone: { low: 0.007618076275606502, high: 0.007821923724393498 },
       primarySl: 0.00762, primaryTp: 0.013002, invalidation: 0.00753,
     });
-    // low трябва да е СТРИКТНО над SL (0.00762), не равно и не под - старата
-    // zone.low (0.007618) падаше ПОД SL, затова беше проблемът.
-    expect(r.low).toBeGreaterThan(0.00762);
-    expect(r.admissible).toBe(true); // margin-ът е малък спрямо zone.high (0.007822) - остава тънка, но реална зона
+    expect(r.low).toBe(0.00762); // точната SL цена, НЕ изместена
+    expect(r.lowExclusive).toBe(true); // но маркирана като недопустима сама по себе си
+    expect(r.admissible).toBe(true);
   });
-  it('SHORT, огледално - SL (по-тясна граница) под invalidation изключва горната част на зоната', () => {
+  it('SHORT, огледално - SL (по-тясна граница) под invalidation изключва горната част на зоната (exclusive, без margin)', () => {
     const r = calcPracticalEntryZone({
       direction: 'short', entryZone: { low: 0.0670, high: 0.0690 }, primarySl: 0.0679, primaryTp: null, invalidation: 0.0879,
     });
-    expect(r.high).toBeLessThan(0.0679); // строго под SL, не на самия SL
+    expect(r.high).toBe(0.0679); // точната SL цена
+    expect(r.highExclusive).toBe(true);
     expect(r.admissible).toBe(true);
   });
-  it('цена точно на SL - изключена (строго, не включваща граница)', () => {
+  it('цена точно на SL - границата е точно SL (без margin), маркирана exclusive', () => {
     const r = calcPracticalEntryZone({
       direction: 'long', entryZone: { low: 100, high: 110 }, primarySl: 102, primaryTp: null, invalidation: null,
     });
-    expect(r.low).toBeGreaterThan(102);
-    expect(102).toBeLessThan(r.low); // 102 самостоятелно пада ИЗВЪН зоната
+    expect(r.low).toBe(102);
+    expect(r.lowExclusive).toBe(true);
   });
   it('SL по-близо до входа, отколкото TP -> празна зона, reason="sl_or_beyond" (не генеричния "no_admissible_range")', () => {
     const r = calcPracticalEntryZone({
       direction: 'long', entryZone: { low: 100, high: 110 }, primarySl: 109, primaryTp: 108, invalidation: 95,
     });
     expect(r.admissible).toBe(false);
-    expect(r.reason).toBe('sl_or_beyond'); // SL (109+margin) > TP(108) -> SL е причината, не TP/invalidation комбинацията
+    expect(r.reason).toBe('sl_or_beyond'); // SL(109) > TP(108), без tick -> SL е причината
   });
-  it('реален tickSize (ако е наличен) замества относителния placeholder margin - точна граница', () => {
+  it('реален tickSize (ако е наличен) дава ТОЧНАТА съседна допустима цена (inclusive), не exclusive placeholder', () => {
     const withoutTick = calcPracticalEntryZone({ direction: 'long', entryZone: { low: 100, high: 110 }, primarySl: 102, primaryTp: null, invalidation: null });
     const withTick = calcPracticalEntryZone({ direction: 'long', entryZone: { low: 100, high: 110 }, primarySl: 102, primaryTp: null, invalidation: null, tickSize: 0.01 });
+    expect(withoutTick.low).toBe(102);
+    expect(withoutTick.lowExclusive).toBe(true);
     expect(withTick.low).toBeCloseTo(102.01, 8);
-    expect(withTick.low).not.toBeCloseTo(withoutTick.low, 8); // различни margin-и - tickSize наистина се ползва, не се игнорира
+    expect(withTick.lowExclusive).toBe(false); // с реален tick SL+1тик Е допустима цена
   });
-  it('без primarySl (null) - поведението остава байт-идентично на старата функция (регресия)', () => {
+
+  // ЕДИНИЧНА ДОПУСТИМА КОТИРОВКА (2026-12-06, т.3 от независимата проверка
+  // на PR #263) - при ИЗВЕСТЕН tick size, ако SL+1тик съвпада ТОЧНО с
+  // другата граница (TP/invalidation/zone), това е ЕДНА реална допустима
+  // цена - валидна зона (low===high), НЕ празна. Огледално LONG/SHORT,
+  // вкл. тесни диапазони.
+  it('LONG, тесен диапазон - SL+1тик съвпада точно с TP -> единична допустима котировка, НЕ празна зона', () => {
+    const r = calcPracticalEntryZone({
+      direction: 'long', entryZone: { low: 100, high: 110 }, primarySl: 102, primaryTp: 103, invalidation: null, tickSize: 1,
+    });
+    expect(r.admissible).toBe(true);
+    expect(r.low).toBe(103);
+    expect(r.high).toBe(103); // единична котировка
+    expect(r.lowExclusive).toBe(false);
+  });
+  it('SHORT, тесен диапазон, огледално - SL-1тик съвпада точно с TP -> единична допустима котировка', () => {
+    const r = calcPracticalEntryZone({
+      direction: 'short', entryZone: { low: 90, high: 100 }, primarySl: 98, primaryTp: 97, invalidation: null, tickSize: 1,
+    });
+    expect(r.admissible).toBe(true);
+    expect(r.low).toBe(97);
+    expect(r.high).toBe(97);
+    expect(r.highExclusive).toBe(false);
+  });
+  it('СЪЩОТО съвпадение, но БЕЗ известен tick size -> остава празна зона (exclusive граница никога не дава единична котировка)', () => {
+    const r = calcPracticalEntryZone({
+      direction: 'long', entryZone: { low: 100, high: 110 }, primarySl: 102, primaryTp: 102, invalidation: null,
+    });
+    expect(r.admissible).toBe(false);
+    expect(r.reason).toBe('sl_or_beyond');
+  });
+  it('без primarySl (null) - поведението остава байт-идентично на старата функция (регресия), lowExclusive/highExclusive=false', () => {
     const r = calcPracticalEntryZone({ direction: 'short', entryZone: { low: 0.004331, high: 0.004429 }, primaryTp: 0.004357, invalidation: 0.004396 });
-    expect(r).toEqual({ low: 0.004357, high: 0.004396, admissible: true, reason: null });
+    expect(r).toEqual({ low: 0.004357, high: 0.004396, admissible: true, reason: null, lowExclusive: false, highExclusive: false });
   });
 });
 
@@ -2174,32 +2210,49 @@ describe('calcDynamicMrRiskReward (2026-12-04, т.5 от директивата)
     expect(dyn.status).toBe('active');
     expect(dyn.slBreached).toBe(false);
   });
-  it('status="sl_breached_needs_reassessment", когато цената е ОТВЪД SL - дори риска (Math.abs) да изглежда положителен', () => {
+  it('status="sl_breached_needs_reassessment" -> riskPct/rewardPct/R:R стават null (НЕ подвеждащо положително R:R, независима проверка на PR #263)', () => {
     // SHORT, SL=110 - цена 115 е ОТВЪД SL (нагоре, срещу SHORT-а).
     const dyn = calcDynamicMrRiskReward(sampleMatureEpisode(), { price: 115 });
     expect(dyn.status).toBe('sl_breached_needs_reassessment');
     expect(dyn.slBreached).toBe(true);
-    expect(dyn.riskPct).toBeGreaterThan(0); // Math.abs си остава положителен - точно рискът, който status-ът компенсира
+    expect(dyn.riskPct).toBeNull();
+    expect(dyn.rewardPct).toBeNull();
+    expect(dyn.riskRewardRatio).toBeNull();
+    expect(dyn.netRiskPct).toBeNull();
+    expect(dyn.netRewardPct).toBeNull();
+    expect(dyn.netRiskRewardRatio).toBeNull();
   });
-  it('status="invalidation_breached" има приоритет пред sl_breached, когато и двете са вярни', () => {
+  it('status="invalidation_breached" има приоритет пред sl_breached, когато и двете са вярни - R:R family също null', () => {
     const dyn = calcDynamicMrRiskReward(sampleMatureEpisode({
       experimental: { direction: 'short', primarySl: 110, primaryTp: 90, invalidation: 112, costs: {} },
     }), { price: 115 }); // отвъд SL(110) И invalidation(112)
     expect(dyn.status).toBe('invalidation_breached');
     expect(dyn.slBreached).toBe(true);
     expect(dyn.invalidationBreached).toBe(true);
+    expect(dyn.riskPct).toBeNull();
+    expect(dyn.riskRewardRatio).toBeNull();
   });
-  it('status="tp_reached" има приоритет пред всичко останало', () => {
+  it('status="tp_reached" има приоритет пред всичко останало - R:R family null (целта вече достигната, не прогноза занапред)', () => {
     const dyn = calcDynamicMrRiskReward(sampleMatureEpisode(), { price: 88 }); // SHORT TP=90, 88 е отвъд (надолу)
     expect(dyn.status).toBe('tp_reached');
     expect(dyn.tpReached).toBe(true);
+    expect(dyn.riskPct).toBeNull();
+    expect(dyn.rewardPct).toBeNull();
   });
-  it('status="max_chase_breached", когато нищо друго не е пробито, но MAX CHASE е', () => {
+  it('status="max_chase_breached", когато нищо друго не е пробито, но MAX CHASE е - R:R family null', () => {
     const dyn = calcDynamicMrRiskReward(sampleMatureEpisode({
       experimental: { direction: 'short', primarySl: 110, primaryTp: 80, maxChase: 97, costs: {} },
     }), { price: 95 }); // под maxChase(97) за SHORT = вече избягал допълнително надолу, но не SL/TP/invalidation
     expect(dyn.status).toBe('max_chase_breached');
     expect(dyn.maxChaseBreached).toBe(true);
+    expect(dyn.riskPct).toBeNull();
+  });
+  it('status="active" - riskPct/rewardPct са знакови (не Math.abs), но съвпадат по величина с преди, щом цената е от правилната страна', () => {
+    // SHORT, entry=100, SL=110, TP=90, цена=95 - между TP и SL, нормален активен случай.
+    const dyn = calcDynamicMrRiskReward(sampleMatureEpisode(), { price: 95 });
+    expect(dyn.status).toBe('active');
+    expect(dyn.riskPct).toBeCloseTo((110 - 95) / 95 * 100, 6); // знаково: SL-price за SHORT, същата величина като Math.abs тук
+    expect(dyn.rewardPct).toBeCloseTo((95 - 90) / 95 * 100, 6);
   });
 });
 
@@ -2344,7 +2397,7 @@ describe('(G) buildMrExperimentalSignal - Ф3 (SL/TP/invalidation/R:R/validity/c
     expect(sig.validityHours).toBe(4); // mean_reversion
     expect(sig.dataQuality).toContain('no_mexc_venue_data');
     // practicalEntryZone (2026-12-04, т.4) - wiring: ползва СЪЩИЯ primaryTp/invalidation, който сигналът вече е избрал.
-    expect(sig.practicalEntryZone).toEqual(calcPracticalEntryZone({ direction: 'long', entryZone: sig.entryZone, primaryTp: sig.primaryTp, invalidation: sig.invalidation }));
+    expect(sig.practicalEntryZone).toEqual(calcPracticalEntryZone({ direction: 'long', entryZone: sig.entryZone, primarySl: sig.primarySl, primaryTp: sig.primaryTp, invalidation: sig.invalidation }));
   });
 
   it('SHORT без никакви структурни нива - пада на ATR fallback за SL/TP, флагира dataQuality', () => {
@@ -2636,14 +2689,26 @@ describe('MAX CHASE / INVALIDATION / STOP LOSS разделяне (2026-12-06, �
     expect(sig.invalidation).toBe(0.004450); // resistance, над входа
     expect(sig.invalidationSource).toBe('extreme_ref');
     // practicalEntryZone (т.4) автоматично реюзва коригираното invalidation - никаква отделна промяна там.
-    expect(sig.practicalEntryZone).toEqual(calcPracticalEntryZone({ direction: 'short', entryZone: sig.entryZone, primaryTp: sig.primaryTp, invalidation: sig.invalidation }));
+    expect(sig.practicalEntryZone).toEqual(calcPracticalEntryZone({ direction: 'short', entryZone: sig.entryZone, primarySl: sig.primarySl, primaryTp: sig.primaryTp, invalidation: sig.invalidation }));
   });
 
-  it('calcDynamicMrRiskReward продължава да ползва primarySl/primaryTp, НЕ invalidation - непроменено от разделянето', () => {
+  // (2026-12-06) - калибрирано след т.2 от независимата проверка на PR
+  // #263: invalidation вече легитимно влиза в calcDynamicMrRiskReward (през
+  // classifyMrDynamicRiskStatus, за самия СТАТУС), но ИСТИНСКИЯТ инвариант
+  // от разделянето - riskPct/rewardPct НИКОГА да не се смятат спрямо
+  // invalidation, само спрямо primarySl/primaryTp - си остава непроменен.
+  it('calcDynamicMrRiskReward продължава да смята riskPct/rewardPct спрямо primarySl/primaryTp, НЕ invalidation (invalidation само за статус)', () => {
     const idx = workerSrc.indexOf('function calcDynamicMrRiskReward(');
-    const block = workerSrc.slice(idx, idx + 600);
+    const block = workerSrc.slice(idx, idx + 1500);
     expect(block).toContain('const { direction, primarySl, primaryTp } = exp;');
-    expect(block).not.toContain('invalidation');
+    const riskPctIdx = block.indexOf('const riskPct =');
+    const rewardPctIdx = block.indexOf('const rewardPct =');
+    expect(riskPctIdx).toBeGreaterThan(-1);
+    expect(rewardPctIdx).toBeGreaterThan(-1);
+    const riskPctLine = block.slice(riskPctIdx, block.indexOf('\n', riskPctIdx));
+    const rewardPctLine = block.slice(rewardPctIdx, block.indexOf('\n', rewardPctIdx));
+    expect(riskPctLine).not.toContain('invalidation');
+    expect(rewardPctLine).not.toContain('invalidation');
   });
 
   it('съобщението показва явен fallback етикет, когато invalidationSource="primary_sl_fallback"', () => {
