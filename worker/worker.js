@@ -7341,7 +7341,7 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
   // достатъчно данни за стабилен POC/Value Area. Резултатите засега само се
   // връщат - следващите идеи (02/03/04) ще ги ползват за target/destination
   // score и т.н., затова НЕ участват все още в checkMarketSignals по-долу.
-  const volumeProfile = buildVolumeProfile(c1dClosed.slice(-30));
+  const volumeProfile = buildVolumeProfile(c1dClosed.slice(-MR_VOLUME_PROFILE_LOOKBACK_DAYS));
   const vpPoc = calcPOC(volumeProfile);
   const vpValueArea = calcValueArea(volumeProfile);
   const vpNodes = getHVNLVN(volumeProfile);
@@ -10335,6 +10335,7 @@ export {
   applyMrShadowRankDiffs, runMrPoolShadowRank,
   addMrShadowEntry, runMrShadowTracking, buildMrEpisodeSummary, MR_MISSED_OPPORTUNITY_PCT_THRESHOLD,
   extractMrSetupArmed, buildMrExperimentalSignal, fetchMexcLivePrice, formatPrice, calcPracticalEntryZone, calcDynamicMrRiskReward,
+  classifyMrDynamicRiskStatus, buildMrEntrySnapshot, MR_VOLUME_PROFILE_LOOKBACK_DAYS, MR_PRACTICAL_ZONE_SL_EPSILON_REL,
   MR_SIGNAL_SL_ATR_MULT, MR_SIGNAL_TP_ATR_MULT, MR_SIGNAL_ENTRY_ZONE_ATR_MULT,
   MR_SIGNAL_VALID_HOURS, MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE,
   // MR REWATCH/RE-ARM - изложени само за unit тестове.
@@ -11354,6 +11355,14 @@ function extractMrSetupArmed(sigstate) {
 const MR_SIGNAL_SL_ATR_MULT = 1.0;
 const MR_SIGNAL_TP_ATR_MULT = 3.0;
 const MR_SIGNAL_ENTRY_ZONE_ATR_MULT = 0.25;
+// VOLUME PROFILE LOOKBACK (2026-12-06, WLFI LONG казус - "показваме периода,
+// от който е изчислен историческият POC") - вече СЪЩЕСТВУВАЩИЯ прозорец
+// (виж buildVolumeProfile(c1dClosed.slice(-N)) в scanSymbolSignals), просто
+// извлечен в именувана константа, за да се показва изрично при vp_poc_target/
+// hvn_magnet TP - НЕ смята възраст на КОНКРЕТНИЯ POC bucket (би изисквало
+// buildVolumeProfile да пази per-bucket timestamp - отделна бъдеща стъпка,
+// не тая).
+const MR_VOLUME_PROFILE_LOOKBACK_DAYS = 30;
 const MR_SIGNAL_VALID_HOURS = { mean_reversion: 4, trend_continuation: 2 };
 // MEXC USDM taker fee - статична оценка (НЕ fetch-ната на живо от борсата),
 // виж dataQuality:'fee_estimate_static_not_live' по-долу - честна флагировка.
@@ -12165,21 +12174,44 @@ function compareSlPoliciesAfterPartialClose({ candles, entryPrice, direction, sl
 // реалната R:R сметка ползва само triggerClose, не entryZone). Симетрично
 // LONG/SHORT: "практически допустимо" = онази част от теоретичната зона,
 // която е СЛЕД TP (целта още не е постигната) И ПРЕДИ invalidation (все
-// още не е обезсилено) - за SHORT това е над TP и под invalidation, за
-// LONG - обратно. Ако пресечната точка е празна/обратна, няма допустима
-// зона - изрично флагирано (reason), не просто null без обяснение.
-function calcPracticalEntryZone({ direction, entryZone, primaryTp, invalidation }) {
+// още не е обезсилено) И ПРЕДИ SL (2026-12-06, WLFI LONG казус - "зоната
+// не трябва да допуска вход на самия SL или отвъд него") - за SHORT това е
+// над TP и под invalidation/SL, за LONG - обратно. Ако пресечната точка е
+// празна/обратна, няма допустима зона - изрично флагирано (reason), не
+// просто null без обяснение; "Няма практическа входна зона" текстът по-долу.
+// SL ИЗКЛЮЧВАНЕ - СТРИКТНО (не включва самата SL цена): без реален tick
+// size (НЯМАМЕ го никъде в системата днес - нито Binance, нито MEXC step
+// size се извлича) ползваме минимален margin - подаден `tickSize`, ако
+// някога стане наличен (параметърът е готов, но никой caller не го подава
+// още - нулева нова заявка), иначе малка относителна граница спрямо самия
+// SL (0.01% - placeholder, НЕ претендира за точност на борсов тик).
+const MR_PRACTICAL_ZONE_SL_EPSILON_REL = 0.0001;
+function calcPracticalEntryZone({ direction, entryZone, primarySl, primaryTp, invalidation, tickSize = null }) {
   if (!entryZone || entryZone.low == null || entryZone.high == null) return { low: null, high: null, admissible: false, reason: 'no_entry_zone' };
   if (direction !== 'long' && direction !== 'short') return { low: null, high: null, admissible: false, reason: 'no_direction' };
-  let low = entryZone.low, high = entryZone.high;
+  const slMargin = primarySl != null ? (tickSize != null && tickSize > 0 ? tickSize : Math.abs(primarySl) * MR_PRACTICAL_ZONE_SL_EPSILON_REL) : null;
+  const slExcluded = (primarySl != null && slMargin != null)
+    ? (direction === 'long' ? primarySl + slMargin : primarySl - slMargin)
+    : null;
+  let low = entryZone.low, high = entryZone.high, slIsBinding = false;
   if (direction === 'short') {
     if (primaryTp != null) low = Math.max(low, primaryTp);
-    if (invalidation != null) high = Math.min(high, invalidation);
+    const ceilCandidates = [invalidation, slExcluded].filter(v => v != null);
+    if (ceilCandidates.length) {
+      const newHigh = Math.min(high, ...ceilCandidates);
+      if (slExcluded != null && newHigh === slExcluded && newHigh < high) slIsBinding = true;
+      high = newHigh;
+    }
   } else {
-    if (invalidation != null) low = Math.max(low, invalidation);
+    const floorCandidates = [invalidation, slExcluded].filter(v => v != null);
+    if (floorCandidates.length) {
+      const newLow = Math.max(low, ...floorCandidates);
+      if (slExcluded != null && newLow === slExcluded && newLow > low) slIsBinding = true;
+      low = newLow;
+    }
     if (primaryTp != null) high = Math.min(high, primaryTp);
   }
-  if (!(low < high)) return { low: null, high: null, admissible: false, reason: 'no_admissible_range' };
+  if (!(low < high)) return { low: null, high: null, admissible: false, reason: slIsBinding ? 'sl_or_beyond' : 'no_admissible_range' };
   return { low, high, admissible: true, reason: null };
 }
 
@@ -12222,6 +12254,44 @@ async function fetchMexcLivePrice(symbol, fetchImpl = fetch) {
     }
   } catch (e) { /* няма MEXC данни - fallback към stale snapshot в buildMrExperimentalSignal */ }
   return null;
+}
+
+// ENTRY SNAPSHOT (2026-12-06, т.4 от директивата) - еднократен запис на
+// цена/OI/Funding/CVD-Taker Flow/SPARK състояние В МОМЕНТА НА ENTRY, с
+// източник/борса/час/прозорец за всяко поле, когато са известни. ЧИСТО
+// копиране на СТОЙНОСТИ, ВЕЧЕ изчислени от СЪЩИЯ scanSymbolSignals тик
+// (result) и СЪЩИЯ mrEvent/mexcLivePrice, вече извлечени от caller-а (виж
+// processMrPoolMember) - нулева нова мрежова заявка. Напълно отделно от
+// rolling oiPriceCrossShadow (който се ПРЕЗАПИСВА всеки тик) - тук пишем
+// ЕДНОКРАТНО, при самия ENTRY, никога повторно (виж wiring-а по-долу -
+// guard-нато зад "!episode.entrySnapshot").
+// "Записано при ENTRY не означава непременно измерено при ENTRY" - funding
+// идва от mrEvent (стар MR snapshot от момента на детекция, mr.detected),
+// докато price/OI/CVD/SPARK идват от СЪЩИЯ жив тик като самия ENTRY -
+// measuredAt разграничава това явно за всяко поле поотделно.
+function buildMrEntrySnapshot({ result, mrEvent, mexcLivePrice, now }) {
+  const mexcVenue = mrEvent?.venues?.mexc ?? null;
+  const mrDetectedAtMs = mrEvent?.times?.detected != null ? mrEvent.times.detected * 1000 : null;
+  return {
+    writtenAt: now,
+    price: {
+      binance: { price: result?.price ?? null, venue: 'binance_futures', measuredAt: now },
+      mexc: mexcLivePrice
+        ? { price: mexcLivePrice.price, venue: mexcLivePrice.venue, candleAt: mexcLivePrice.candleAt ?? null, measuredAt: now }
+        : null,
+    },
+    oi: { deltaPct: result?.oiDeltaPct ?? null, windowMin: 15, venue: 'binance_futures', measuredAt: now },
+    // funding ВИНАГИ от mr_snapshot (виж коментара при mexcSpreadFundingSource
+    // по-горе - "НИКОГА от жив фийд") - measuredAt тук е mr.detected, НЕ now.
+    funding: mexcVenue?.funding != null
+      ? { pct: mexcVenue.funding, venue: 'mexc_futures', source: 'mr_snapshot', measuredAt: mrDetectedAtMs }
+      : null,
+    takerFlow: { delta5m: result?.takerDelta5m ?? null, delta15m: result?.takerDelta15m ?? null, venue: 'binance_futures', measuredAt: now },
+    spark: {
+      key: result?.sparkKey ?? null, direction: result?.sparkDirection ?? null,
+      tier: result?.sparkTier ?? null, maxScore: result?.sparkMaxScore ?? null, measuredAt: now,
+    },
+  };
 }
 
 function buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelayLiveState = null, mexcLivePrice = null }) {
@@ -12411,7 +12481,7 @@ function buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelay
   // които остават единствената база за текущите veto/гейт решения.
   const tpLadder = buildTpLadder({ tpVariants: tpCandidates, entryPrice, direction, atr });
   const runnerPlan = tpLadder ? buildRunnerPlan({ tpLadder, atr }) : null;
-  const practicalEntryZone = calcPracticalEntryZone({ direction, entryZone, primaryTp: primaryTp ? primaryTp.price : null, invalidation });
+  const practicalEntryZone = calcPracticalEntryZone({ direction, entryZone, primarySl: primarySl ? primarySl.price : null, primaryTp: primaryTp ? primaryTp.price : null, invalidation });
 
   return {
     direction, mode: matureEntry.mode,
@@ -12420,6 +12490,12 @@ function buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelay
     primarySl: primarySl ? primarySl.price : null, primarySlSource: primarySl ? primarySl.source : null,
     primaryTp: primaryTp ? primaryTp.price : null, primaryTpSource: primaryTp ? primaryTp.source : null,
     riskRewardRatio, riskPct, rewardPct,
+    // ИЗРИЧНА БАЗА (виж calcDynamicMrRiskReward.riskRewardBasis за живата
+    // версия) - R:R тук е ВИНАГИ спрямо entryPrice (triggerClose - Binance
+    // аналитичната цена В МОМЕНТА НА СИГНАЛА), никога спрямо MEXC
+    // референтна или действителен fill (действителен fill не се записва
+    // никъде автоматично в системата днес).
+    riskRewardBasis: 'binance_analytical',
     tpLadder, runnerPlan,
     extension: { alreadyMovedPct, alreadyMovedAtr, extremeRef, tier: extensionTier },
     reversalRisk: { fundingAgainstPosition },
@@ -12455,6 +12531,36 @@ function buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelay
 // Чиста функция (огледално на buildMrExperimentalSignal по-горе) - `result`
 // идва ВЕЧЕ изваден от повикващия (виж /mr-dynamic-rr по-долу), нулево
 // скрито мрежово извикване тук.
+// СТАТУС (2026-12-06, WLFI LONG казус - "не показваме подвеждащо
+// положително R:R вследствие на Math.abs") - знакови сравнения спрямо
+// посоката, НЕ Math.abs: Math.abs дава положително число за riskPct
+// дори когато currentPrice вече е ОТВЪД primarySl (грешната страна) -
+// скрива точно състоянието, което искаме да покажем. Приоритет при
+// съвпадение (напр. цена отвъд и SL, и invalidation едновременно):
+// tp_reached > invalidation_breached > sl_breached > max_chase_breached >
+// active - по-тежкото структурно състояние печели.
+// ВАЖНО РАЗГРАНИЧЕНИЕ: "цената СЕГА (последна проверена свещ) е отвъд SL"
+// НЕ е "стопът е бил задействан" - нямаме tick-ниво данни, само периодични
+// close цени от scanSymbolSignals - истинско изпълнение/slippage остава
+// непознато. status тук е наблюдение на текущо състояние, не исторически
+// trigger факт.
+function classifyMrDynamicRiskStatus({ direction, currentPrice, primarySl, invalidation, primaryTp, maxChase }) {
+  const sign = direction === 'long' ? 1 : -1;
+  // "Достигнат ИЛИ преминат" (т.2 от директивата) - <=0, не само <0: точно
+  // на нивото се брои за достигнат, не само отвъд него.
+  const slBreached = primarySl != null && sign * (currentPrice - primarySl) <= 0;
+  const invalidationBreached = invalidation != null && sign * (currentPrice - invalidation) <= 0;
+  const tpReached = primaryTp != null && sign * (currentPrice - primaryTp) >= 0;
+  // MAX CHASE е В ПОСОКАТА на входа (вече избягал допълнително преди/след
+  // ENTRY) - отделно от SL/invalidation/TP риск-стълбицата, не ѝ замества приоритета.
+  const maxChaseBreached = maxChase != null && sign * (currentPrice - maxChase) > 0;
+  if (tpReached) return { status: 'tp_reached', slBreached, invalidationBreached, tpReached, maxChaseBreached };
+  if (invalidationBreached) return { status: 'invalidation_breached', slBreached, invalidationBreached, tpReached, maxChaseBreached };
+  if (slBreached) return { status: 'sl_breached_needs_reassessment', slBreached, invalidationBreached, tpReached, maxChaseBreached };
+  if (maxChaseBreached) return { status: 'max_chase_breached', slBreached, invalidationBreached, tpReached, maxChaseBreached };
+  return { status: 'active', slBreached, invalidationBreached, tpReached, maxChaseBreached };
+}
+
 function calcDynamicMrRiskReward(episode, result) {
   if (!episode || !episode.experimental || !episode.ss?.entry) return null;
   const exp = episode.experimental;
@@ -12471,11 +12577,22 @@ function calcDynamicMrRiskReward(episode, result) {
   const netRiskRewardRatio = (netRiskPct != null && netRiskPct > 0) ? netRewardPct / netRiskPct : null;
   const entryPrice = episode.ss.entry.price;
   const priceMovedSinceEntryPct = (entryPrice != null && entryPrice > 0) ? (currentPrice - entryPrice) / entryPrice * 100 : null;
+  const statusInfo = classifyMrDynamicRiskStatus({
+    direction, currentPrice, primarySl, invalidation: exp.invalidation ?? null, primaryTp, maxChase: exp.maxChase ?? null,
+  });
   return {
+    ...statusInfo,
     currentPrice, priceMovedSinceEntryPct,
     riskPct, rewardPct, riskRewardRatio,
     netRiskPct, netRewardPct, netRiskRewardRatio,
     originalNetRiskRewardRatio: exp.costs?.netRiskRewardRatio ?? null,
+    // ИЗРИЧНА БАЗА (2026-12-06, WLFI LONG казус - "спрямо коя цена е
+    // изчислено R:R") - тая функция винаги смята спрямо ЖИВАТА currentPrice
+    // и вече избраните SL/TP от оригиналния сигнал - НЕ Binance
+    // аналитичната цена при сигнала (виж experimental.riskRewardBasis за
+    // тая), НЕ MEXC референтна, НЕ действителен fill (не се записва никъде
+    // автоматично в системата днес - честно отсъствие, не предположение).
+    riskRewardBasis: 'live_price_vs_signal_levels',
     costsReused: {
       totalCostPct,
       mexcPremiumFromOriginalSnapshot: true, // няма живо извличане на MEXC премия - преизползва СЪЩИЯ разходен модел от момента на ENTRY
@@ -12663,6 +12780,14 @@ async function processMrPoolMember(env, member, now) {
     const mexcLivePrice = await fetchMexcLivePrice(member.symbol);
     const experimental = buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelayLiveState, mexcLivePrice });
     episode.experimental = experimental;
+    // ENTRY SNAPSHOT (виж buildMrEntrySnapshot по-горе) - пише се ЕДНОКРАТНО
+    // тук, в СЪЩИЯ момент като experimental (първия и единствен реален
+    // ENTRY за тоя episode - целия блок е зад "!episode.ss.entry" guard-а
+    // по-горе) - defensive "!episode.entrySnapshot" пази от презаписване
+    // дори при бъдещо пренареждане на кода.
+    if (!episode.entrySnapshot) {
+      episode.entrySnapshot = buildMrEntrySnapshot({ result, mrEvent, mexcLivePrice, now });
+    }
     const text = [
       '🧪 MR → SS ЕКСПЕРИМЕНТАЛЕН',
       `${symbolNoUsdt} - ${dirIcon}`,
@@ -12682,12 +12807,22 @@ async function processMrPoolMember(env, member, now) {
         // съдържа цени, вече отвъд структурното обезсилване за посоката
         // (точно STRK/1000BONK). Показваме я явно, вкл. явно предупреждение
         // при admissible:false - НЕ пресмятаме нищо ново, само излагаме.
+        // (2026-12-06, WLFI LONG казус) - зоната вече включва SL в
+        // пресечната точка (виж calcPracticalEntryZone), не само TP/
+        // обезсилване - текстът на съобщението отразява и трите.
         experimental.practicalEntryZone?.admissible
-          ? `Практическа зона (съгласувана с TP/обезсилване): ${formatPrice(experimental.practicalEntryZone.low)} - ${formatPrice(experimental.practicalEntryZone.high)}`
-          : `⚠️ Няма съгласуван диапазон между входната зона и TP/обезсилването (${experimental.practicalEntryZone?.reason ?? 'unknown'}) - възможно е цената вече да е отвъд обезсилването за тази посока`,
+          ? `Практическа зона (съгласувана с TP/SL/обезсилване): ${formatPrice(experimental.practicalEntryZone.low)} - ${formatPrice(experimental.practicalEntryZone.high)}`
+          : `⚠️ Няма практическа входна зона (${experimental.practicalEntryZone?.reason ?? 'unknown'}) - възможно е цената вече да е отвъд SL/обезсилването за тази посока`,
         experimental.maxChase != null ? `⚠️ MAX CHASE: ${formatPrice(experimental.maxChase)}` : null,
         experimental.primarySl != null ? `🛑 SL: ${formatPrice(experimental.primarySl)} (${experimental.primarySlSource})` : null,
         experimental.primaryTp != null ? `🎯 TP: ${formatPrice(experimental.primaryTp)} (${experimental.primaryTpSource})` : null,
+        // (2026-12-06, WLFI LONG казус - "показваме периода, от който е
+        // изчислен историческият POC") - само статичния прозорец (винаги
+        // 30 дни, вече известно), НЕ възрастта на конкретния POC bucket
+        // (виж коментара при MR_VOLUME_PROFILE_LOOKBACK_DAYS - отделна бъдеща стъпка).
+        (experimental.primaryTpSource === 'vp_poc_target' || experimental.primaryTpSource === 'hvn_magnet')
+          ? `ℹ️ TP база: исторически обемен профил (последните ${MR_VOLUME_PROFILE_LOOKBACK_DAYS} дни) - далечна цел, не автоматично невалидна, но не потвърдена спрямо валидността на сигнала`
+          : null,
         // ИЗРИЧЕН ИЗТОЧНИК (2026-12-06) - "fallback към primarySl, но с ясно
         // обозначаване на източника" - extreme_ref (нормален случай) срещу
         // primary_sl_fallback (extremeRef липсва/грешна страна - виж
@@ -12696,7 +12831,7 @@ async function processMrPoolMember(env, member, now) {
         experimental.invalidation != null
           ? `❌ Обезсилване: ${formatPrice(experimental.invalidation)}${experimental.invalidationSource === 'primary_sl_fallback' ? ' (fallback към SL - структурно ниво липсва/грешна страна)' : ''}`
           : null,
-        experimental.riskRewardRatio != null ? `R:R: ${experimental.riskRewardRatio.toFixed(2)} (нето след такси: ${experimental.costs.netRiskRewardRatio != null ? experimental.costs.netRiskRewardRatio.toFixed(2) : '—'})` : null,
+        experimental.riskRewardRatio != null ? `R:R: ${experimental.riskRewardRatio.toFixed(2)} (нето след такси: ${experimental.costs.netRiskRewardRatio != null ? experimental.costs.netRiskRewardRatio.toFixed(2) : '—'}; спрямо Binance аналитична цена $${formatPrice(experimental.entryPriceBinance)}, не MEXC/действителен fill)` : null,
         `Валидност: ${experimental.validityHours}ч`,
         experimental.extension.tier ? `Разширение: ${experimental.extension.tier === 'extended' ? '⚠️ ВЕЧЕ ИЗТЕГЛЕН (' + experimental.extension.alreadyMovedAtr.toFixed(1) + 'x ATR)' : 'свеж (' + experimental.extension.alreadyMovedAtr.toFixed(1) + 'x ATR)'}` : null,
         // ПОСОКА НА SQUEEZE РИСКА (2026-12-05, EIGEN SHORT казус - собственикът
