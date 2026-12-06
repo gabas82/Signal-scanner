@@ -10335,7 +10335,7 @@ export {
   applyMrShadowRankDiffs, runMrPoolShadowRank,
   addMrShadowEntry, runMrShadowTracking, buildMrEpisodeSummary, MR_MISSED_OPPORTUNITY_PCT_THRESHOLD,
   extractMrSetupArmed, buildMrExperimentalSignal, fetchMexcLivePrice, formatPrice, calcPracticalEntryZone, calcDynamicMrRiskReward,
-  classifyMrDynamicRiskStatus, buildMrEntrySnapshot, MR_VOLUME_PROFILE_LOOKBACK_DAYS, MR_PRACTICAL_ZONE_SL_EPSILON_REL,
+  classifyMrDynamicRiskStatus, buildMrEntrySnapshot, MR_VOLUME_PROFILE_LOOKBACK_DAYS,
   MR_SIGNAL_SL_ATR_MULT, MR_SIGNAL_TP_ATR_MULT, MR_SIGNAL_ENTRY_ZONE_ATR_MULT,
   MR_SIGNAL_VALID_HOURS, MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE,
   // MR REWATCH/RE-ARM - изложени само за unit тестове.
@@ -12179,40 +12179,56 @@ function compareSlPoliciesAfterPartialClose({ candles, entryPrice, direction, sl
 // над TP и под invalidation/SL, за LONG - обратно. Ако пресечната точка е
 // празна/обратна, няма допустима зона - изрично флагирано (reason), не
 // просто null без обяснение; "Няма практическа входна зона" текстът по-долу.
-// SL ИЗКЛЮЧВАНЕ - СТРИКТНО (не включва самата SL цена): без реален tick
-// size (НЯМАМЕ го никъде в системата днес - нито Binance, нито MEXC step
-// size се извлича) ползваме минимален margin - подаден `tickSize`, ако
-// някога стане наличен (параметърът е готов, но никой caller не го подава
-// още - нулева нова заявка), иначе малка относителна граница спрямо самия
-// SL (0.01% - placeholder, НЕ претендира за точност на борсов тик).
-const MR_PRACTICAL_ZONE_SL_EPSILON_REL = 0.0001;
+// SL ИЗКЛЮЧВАНЕ (2026-12-06, независима проверка на PR #263 - "премахни
+// изкуствения 0.01% margin... без реален tick size строга отворена
+// граница, без произволно изместване на цената") - БЕЗ tickSize НЕ
+// изместваме числото изкуствено - границата е буквално самата SL цена,
+// маркирана exclusive (не допустима сама по себе си, виж lowExclusive/
+// highExclusive по-долу). САМО с реален tickSize (подаден параметър,
+// готов за бъдещ caller - никой още не го подава, нулева нова заявка)
+// изчисляваме ТОЧНАТА съседна допустима цена (SL+/-1 тик) и тя вече Е
+// допустима сама по себе си (inclusive).
+// ЕДИНИЧНА КОТИРОВКА (т.3 от проверката) - когато SL+tick съвпада ТОЧНО с
+// другата граница (TP/invalidation/entryZone), това е ЕДНА реална
+// допустима цена, не празна зона - admissible само в тоя специален случай
+// позволява low===high, НИКОГА при exclusive (без tick) граница.
 function calcPracticalEntryZone({ direction, entryZone, primarySl, primaryTp, invalidation, tickSize = null }) {
   if (!entryZone || entryZone.low == null || entryZone.high == null) return { low: null, high: null, admissible: false, reason: 'no_entry_zone' };
   if (direction !== 'long' && direction !== 'short') return { low: null, high: null, admissible: false, reason: 'no_direction' };
-  const slMargin = primarySl != null ? (tickSize != null && tickSize > 0 ? tickSize : Math.abs(primarySl) * MR_PRACTICAL_ZONE_SL_EPSILON_REL) : null;
-  const slExcluded = (primarySl != null && slMargin != null)
-    ? (direction === 'long' ? primarySl + slMargin : primarySl - slMargin)
+  const slKnownTick = tickSize != null && tickSize > 0;
+  const slExcluded = primarySl != null
+    ? (slKnownTick ? (direction === 'long' ? primarySl + tickSize : primarySl - tickSize) : primarySl)
     : null;
-  let low = entryZone.low, high = entryZone.high, slIsBinding = false;
+  let low = entryZone.low, high = entryZone.high, slIsBindingLow = false, slIsBindingHigh = false;
   if (direction === 'short') {
     if (primaryTp != null) low = Math.max(low, primaryTp);
     const ceilCandidates = [invalidation, slExcluded].filter(v => v != null);
     if (ceilCandidates.length) {
       const newHigh = Math.min(high, ...ceilCandidates);
-      if (slExcluded != null && newHigh === slExcluded && newHigh < high) slIsBinding = true;
+      if (slExcluded != null && newHigh === slExcluded && newHigh < high) slIsBindingHigh = true;
       high = newHigh;
     }
   } else {
     const floorCandidates = [invalidation, slExcluded].filter(v => v != null);
     if (floorCandidates.length) {
       const newLow = Math.max(low, ...floorCandidates);
-      if (slExcluded != null && newLow === slExcluded && newLow > low) slIsBinding = true;
+      if (slExcluded != null && newLow === slExcluded && newLow > low) slIsBindingLow = true;
       low = newLow;
     }
     if (primaryTp != null) high = Math.min(high, primaryTp);
   }
-  if (!(low < high)) return { low: null, high: null, admissible: false, reason: slIsBinding ? 'sl_or_beyond' : 'no_admissible_range' };
-  return { low, high, admissible: true, reason: null };
+  // Единичната-допустима-котировка изключение: само когато SL границата е
+  // ИЗВЕСТЕН ТИК (inclusive, реална цена) И тя точно се допира до другата
+  // граница - НИКОГА когато SL границата е exclusive (без tick size).
+  const singleQuoteValid = (slIsBindingLow || slIsBindingHigh) && slKnownTick && low === high;
+  if (!(low < high) && !singleQuoteValid) {
+    return { low: null, high: null, admissible: false, reason: (slIsBindingLow || slIsBindingHigh) ? 'sl_or_beyond' : 'no_admissible_range' };
+  }
+  return {
+    low, high, admissible: true, reason: null,
+    lowExclusive: direction === 'long' && slIsBindingLow && !slKnownTick,
+    highExclusive: direction === 'short' && slIsBindingHigh && !slKnownTick,
+  };
 }
 
 // MEXC LIVE PRICE AT ENTRY (2026-12-04, т.4 от директивата - "подобри
@@ -12568,18 +12584,30 @@ function calcDynamicMrRiskReward(episode, result) {
   if ((direction !== 'long' && direction !== 'short') || primarySl == null || primaryTp == null) return null;
   const currentPrice = result?.price;
   if (currentPrice == null) return null;
-  const riskPct = Math.abs(currentPrice - primarySl) / currentPrice * 100;
-  const rewardPct = Math.abs(primaryTp - currentPrice) / currentPrice * 100;
-  const riskRewardRatio = riskPct > 0 ? rewardPct / riskPct : null;
-  const totalCostPct = exp.costs?.totalCostPct ?? null;
-  const netRewardPct = totalCostPct != null ? rewardPct - totalCostPct : null;
-  const netRiskPct = totalCostPct != null ? riskPct + totalCostPct : null;
-  const netRiskRewardRatio = (netRiskPct != null && netRiskPct > 0) ? netRewardPct / netRiskPct : null;
-  const entryPrice = episode.ss.entry.price;
-  const priceMovedSinceEntryPct = (entryPrice != null && entryPrice > 0) ? (currentPrice - entryPrice) / entryPrice * 100 : null;
   const statusInfo = classifyMrDynamicRiskStatus({
     direction, currentPrice, primarySl, invalidation: exp.invalidation ?? null, primaryTp, maxChase: exp.maxChase ?? null,
   });
+  // ЗНАКОВИ, НЕ Math.abs (2026-12-06, независима проверка на PR #263 -
+  // "при status, различен от active, да няма подвеждащо приложимо
+  // положително R:R... маркирай неприложимите стойности като null/N-A").
+  // Положително = разстоянието все още е В ПРАВИЛНАТА посока (нормален
+  // активен случай); отрицателно би значело нивото вече е пробито - но
+  // при status!=='active' цялата R:R family пада на null, status/breach
+  // флаговете (винаги върнати) обясняват защо.
+  const isActive = statusInfo.status === 'active';
+  const riskPct = isActive
+    ? (direction === 'long' ? (currentPrice - primarySl) / currentPrice * 100 : (primarySl - currentPrice) / currentPrice * 100)
+    : null;
+  const rewardPct = isActive
+    ? (direction === 'long' ? (primaryTp - currentPrice) / currentPrice * 100 : (currentPrice - primaryTp) / currentPrice * 100)
+    : null;
+  const riskRewardRatio = (isActive && riskPct > 0) ? rewardPct / riskPct : null;
+  const totalCostPct = exp.costs?.totalCostPct ?? null;
+  const netRewardPct = (isActive && totalCostPct != null) ? rewardPct - totalCostPct : null;
+  const netRiskPct = (isActive && totalCostPct != null) ? riskPct + totalCostPct : null;
+  const netRiskRewardRatio = (netRiskPct != null && netRiskPct > 0) ? netRewardPct / netRiskPct : null;
+  const entryPrice = episode.ss.entry.price;
+  const priceMovedSinceEntryPct = (entryPrice != null && entryPrice > 0) ? (currentPrice - entryPrice) / entryPrice * 100 : null;
   return {
     ...statusInfo,
     currentPrice, priceMovedSinceEntryPct,
