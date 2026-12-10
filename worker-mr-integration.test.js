@@ -2643,6 +2643,74 @@ describe('(G) buildMrExperimentalSignal - Ф3 (SL/TP/invalidation/R:R/validity/c
     expect(sig.notificationSuppressedReason).toBeNull();
   });
 
+  // РЕАЛНИЯТ SOPH LONG СЛУЧАЙ (10.12, собственикът - "MAX CHASE 0.000623 при
+  // актуална MEXC референция 0.000625 и реален вход 0.0006254, зоната е
+  // коригирана, но сигналът е изпратен при цена извън нея"). zoneUnusable/
+  // rrUnusable по-горе покриват САМО "зоната самата по себе си е невалидна/
+  // празна" - НЕ "зоната е валидна, но текущата изпълнима MEXC цена вече е
+  // избягала извън нея" - именно тоя пропуск. Фикстурата тук реюзва
+  // ТОЧНО "качествения сигнал" фикстурата по-горе (admissible:true, добро
+  // R:R) - единствената разлика е mexcLivePrice извън зоната.
+  describe('ЦЕНА ИЗВЪН PRACTICAL ZONE (10.12, реален SOPH LONG казус)', () => {
+    const goodMatureEntry = { direction: 'long', mode: 'mean_reversion', triggerClose: 100, structRef: 130 };
+    const goodResult = {
+      price: 100, atr1h: 2, support: 95, resistance: 140, vpVal: 93, vpVah: 150,
+      targetDirection: 'long', targetPrice: 115,
+      liqGravityDirection: 'long', liqGravityClusterPrice: 120, liqGravityClusterUsd: 500000,
+      targetMagnets: [{ price: 110 }],
+    };
+
+    it('LONG - mexcLivePrice НАД zone.high (аналог на SOPH: 0.0006247 > 0.0006233) -> notificationSuppressed=true, reason=price_outside_practical_zone', () => {
+      const mexcLivePrice = { price: 101, venue: 'mexc_futures', candleAt: NOW };
+      const sig = buildMrExperimentalSignal({ matureEntry: goodMatureEntry, result: goodResult, mrEvent: null, now: NOW, mexcLivePrice });
+      expect(sig.practicalEntryZone.admissible).toBe(true); // зоната самата по себе си е наред - СЪЩИЯТ пропуск като SOPH
+      expect(sig.mexc.executablePrice).toBe(101);
+      expect(sig.mexc.executablePriceReliable).toBe(true);
+      expect(101).toBeGreaterThan(sig.practicalEntryZone.high); // потвърждава реалния пропуск, не измислен сценарий
+      expect(sig.notificationSuppressed).toBe(true);
+      expect(sig.notificationSuppressedReason).toBe('price_outside_practical_zone');
+    });
+
+    it('SHORT - mexcLivePrice ПОД zone.low (симетрично на LONG случая)', () => {
+      const matureEntry = { direction: 'short', mode: 'mean_reversion', triggerClose: 100, structRef: 70 };
+      const result = {
+        price: 100, atr1h: 2, support: 60, resistance: 105, vpVal: 65, vpVah: 107,
+        targetDirection: 'short', targetPrice: 85,
+        liqGravityDirection: 'short', liqGravityClusterPrice: 80, liqGravityClusterUsd: 500000,
+        targetMagnets: [{ price: 90 }],
+      };
+      const mexcLivePrice = { price: 99, venue: 'mexc_futures', candleAt: NOW };
+      const sig = buildMrExperimentalSignal({ matureEntry, result, mrEvent: null, now: NOW, mexcLivePrice });
+      expect(sig.practicalEntryZone.admissible).toBe(true);
+      expect(99).toBeLessThan(sig.practicalEntryZone.low);
+      expect(sig.notificationSuppressed).toBe(true);
+      expect(sig.notificationSuppressedReason).toBe('price_outside_practical_zone');
+    });
+
+    it('mexcLivePrice ВЪТРЕ в zone (нормален случай) -> notificationSuppressed остава false (регресия върху съществуващото поведение)', () => {
+      const mexcLivePrice = { price: 100, venue: 'mexc_futures', candleAt: NOW }; // 100 е вътре в [99.5, 100.5]
+      const sig = buildMrExperimentalSignal({ matureEntry: goodMatureEntry, result: goodResult, mrEvent: null, now: NOW, mexcLivePrice });
+      expect(sig.notificationSuppressed).toBe(false);
+      expect(sig.notificationSuppressedReason).toBeNull();
+    });
+
+    it('без mexcLivePrice/mrEvent (mexcExecutablePrice=null) -> липсващи данни НЕ блокират, notificationSuppressed остава false', () => {
+      const sig = buildMrExperimentalSignal({ matureEntry: goodMatureEntry, result: goodResult, mrEvent: null, now: NOW });
+      expect(sig.mexc.executablePrice).toBeNull();
+      expect(sig.notificationSuppressed).toBe(false);
+    });
+
+    it('стара/непотвърдена MEXC snapshot котировка (mexcVenueStale), дори извън зоната -> НЕ суспендира (не вярваме на ненадеждна цена да отсъди известието)', () => {
+      // mrEvent.times.sent много по-стар от validityHours (4ч за mean_reversion) -> mexcVenueStale=true.
+      const staleMrEvent = { times: { sent: Math.floor((NOW - 10 * 3600000) / 1000) }, venues: { mexc: { contract: true, premium: 1.0, spread: 0.001, funding: 0.0001 } } };
+      const sig = buildMrExperimentalSignal({ matureEntry: goodMatureEntry, result: goodResult, mrEvent: staleMrEvent, now: NOW });
+      expect(sig.dataQuality).toContain('mexc_venue_data_stale');
+      expect(sig.mexc.executablePriceReliable).toBe(false);
+      expect(sig.mexc.executablePrice).toBeGreaterThan(sig.practicalEntryZone.high); // наистина извън зоната по число
+      expect(sig.notificationSuppressed).toBe(false); // но НЕ вярваме на тая остаряла цена да суспендира
+    });
+  });
+
   it('LONG с пълни структурни нива - избира структурен SL/TP (НЕ ATR fallback), R:R положително', () => {
     const matureEntry = { direction: 'long', mode: 'mean_reversion', triggerClose: 100, structRef: 90 };
     const result = {

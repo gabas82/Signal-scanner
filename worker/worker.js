@@ -12768,8 +12768,33 @@ function buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelay
   //     лош сигнал (виж isMrExperimentalExpired за същия защитен принцип).
   const zoneUnusable = !practicalEntryZone.admissible;
   const rrUnusable = netRiskRewardRatio != null && netRiskRewardRatio < MR_SIGNAL_MIN_NET_RR;
-  const notificationSuppressed = zoneUnusable || rrUnusable;
-  const notificationSuppressedReason = zoneUnusable ? 'no_admissible_entry_zone' : (rrUnusable ? 'unfavorable_net_rr' : null);
+  // ЦЕНА ИЗВЪН PRACTICAL ZONE ПРИ САМИЯ МОМЕНТ НА СИГНАЛА (10.12, реален SOPH
+  // LONG казус - zone [0.00062144, 0.0006233] admissible:true (zoneUnusable
+  // горе проверява само "съществува ли НЯКАКЪВ допустим диапазон", НЕ дали
+  // текущата изпълнима цена е В него), но mexcExecutablePrice=0.0006247 -
+  // вече над high. Известието представяше сигнала като незабавно изпълним
+  // ENTRY, докато реално цената вече е избягала отвъд зоната - СЪЩИЯТ клас
+  // проблем като COMP/ESPORTS (06.12), само че зоната тук НЕ е празна,
+  // просто вече не покрива текущата цена. Проверка СПРЯМО АКТУАЛНАТА
+  // ИЗПЪЛНИМА MEXC ЦЕНА (не Binance entryPriceBinance - MEXC е реалната
+  // изпълнима борса за позицията), ЦЯЛАТА зона (low И high, не само MAX
+  // CHASE страната), симетрично LONG/SHORT. Само когато MEXC цената е
+  // РЕАЛНО надеждна (mexcExecutablePriceReliable) - стара/непотвърдена
+  // котировка не бива да суспендира известие заради собствената си
+  // неточност (същия принцип като "null никога не блокира" по-долу).
+  // Suppress-ът (reuse на СЪЩИЯ notificationSuppressed/REWATCH механизъм,
+  // НЕ нов) естествено разграничава "незабавно изпълним" (цена В зоната -
+  // известие веднага) от "условен" (цена извън зоната - REWATCH продължава
+  // да следи, а СЛЕДВАЩОТО processMrPoolMember извикване през
+  // runMrRewatchAnalysis автоматично пресмята experimental отново и праща
+  // известие, АКО/КОГАТО цената се върне в зоната - никакъв нов trigger път).
+  const priceOutsideZone = !zoneUnusable && mexcExecutablePrice != null && mexcExecutablePriceReliable === true
+    && (mexcExecutablePrice > practicalEntryZone.high || mexcExecutablePrice < practicalEntryZone.low);
+  const notificationSuppressed = zoneUnusable || rrUnusable || priceOutsideZone;
+  const notificationSuppressedReason = zoneUnusable ? 'no_admissible_entry_zone'
+    : rrUnusable ? 'unfavorable_net_rr'
+    : priceOutsideZone ? 'price_outside_practical_zone'
+    : null;
 
   return {
     direction, mode: matureEntry.mode,
