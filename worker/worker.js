@@ -10337,7 +10337,7 @@ export {
   extractMrSetupArmed, buildMrExperimentalSignal, fetchMexcLivePrice, formatPrice, calcPracticalEntryZone, calcDynamicMrRiskReward,
   classifyMrDynamicRiskStatus, buildMrEntrySnapshot, MR_VOLUME_PROFILE_LOOKBACK_DAYS, formatPracticalZoneText,
   MR_SIGNAL_SL_ATR_MULT, MR_SIGNAL_TP_ATR_MULT, MR_SIGNAL_ENTRY_ZONE_ATR_MULT,
-  MR_SIGNAL_VALID_HOURS, MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE,
+  MR_SIGNAL_VALID_HOURS, MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE, MR_SIGNAL_MIN_NET_RR,
   // MR POOL ADMISSION RACE FIX (06.12) - изложени само за unit тестове.
   mrPoolPendingKey, writeMrPoolPending, drainMrPoolPending, mergeMissingPoolMembers, saveMrPoolSafely,
   planMrPoolOrphanRecovery,
@@ -11557,6 +11557,15 @@ const MR_SIGNAL_VALID_HOURS = { mean_reversion: 4, trend_continuation: 2 };
 // MEXC USDM taker fee - статична оценка (НЕ fetch-ната на живо от борсата),
 // виж dataQuality:'fee_estimate_static_not_live' по-долу - честна флагировка.
 const MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE = 0.05;
+// MIN NET R:R ЗА "ИЗПОЛЗВАЕМ" ВХОД (06.12, реален ESPORTS казус - нетно R:R
+// 0.24 (риск 4.34%, печалба 1.06%) бе показано като обикновен ENTRY без
+// никакво разграничение от качествен вход). Праг 1 ("печалбата да е поне
+// равна на риска, нето след разходи") - най-простата, защитима граница
+// "не изпращаме сигнал с обърната/равна на нулата очаквана полза", не
+// изфабрикуван висок таван. Използва СЕ само за гейтването на известието
+// (виж wiring-а в processMrPoolMember) - НЕ пипа риск/R:R изчисленията
+// самите, НЕ пипа ENTRY/VETO.
+const MR_SIGNAL_MIN_NET_RR = 1;
 
 // ═══ DCA RESEARCH EXTENSION (2026-11-30, директива на собственика -
 // "изследователски варианти, не задължителни входни нива") ═══════════════════
@@ -12389,7 +12398,7 @@ function compareSlPoliciesAfterPartialClose({ candles, entryPrice, direction, sl
 // другата граница (TP/invalidation/entryZone), това е ЕДНА реална
 // допустима цена, не празна зона - admissible само в тоя специален случай
 // позволява low===high, НИКОГА при exclusive (без tick) граница.
-function calcPracticalEntryZone({ direction, entryZone, primarySl, primaryTp, invalidation, tickSize = null }) {
+function calcPracticalEntryZone({ direction, entryZone, primarySl, primaryTp, invalidation, maxChase = null, tickSize = null }) {
   if (!entryZone || entryZone.low == null || entryZone.high == null) return { low: null, high: null, admissible: false, reason: 'no_entry_zone' };
   if (direction !== 'long' && direction !== 'short') return { low: null, high: null, admissible: false, reason: 'no_direction' };
   const slKnownTick = tickSize != null && tickSize > 0;
@@ -12417,12 +12426,34 @@ function calcPracticalEntryZone({ direction, entryZone, primarySl, primaryTp, in
     }
     if (primaryTp != null) high = Math.min(high, primaryTp);
   }
+  // MAX CHASE СЪГЛАСУВАНЕ (06.12, реален COMP/ESPORTS казус, донесен от
+  // собственика - COMP: практическата зона [11.612, 11.828] беше ЦЯЛА
+  // отвъд MAX CHASE (11.6), въпреки това се водеше admissible:true и ENTRY
+  // излезе; ESPORTS: реалната входна цена (0.00913) беше над MAX CHASE
+  // (0.00908), а зоната - никога пресечена с него - показваше технически
+  // "допустим" диапазон, несъгласуван с предупреждението за MAX CHASE в
+  // СЪЩОТО известие). calcPracticalEntryZone досега пресичаше само със SL/
+  // TP/обезсилване, никога с maxChase - показваното предупреждение
+  // ("⚠️ MAX CHASE: ...") оставаше чисто информативно, без връзка с
+  // "допустимата" зона до него. Симетрично LONG/SHORT: MAX CHASE е горна
+  // граница за LONG (не гоним цена над него), долна за SHORT. Без tick-size
+  // изключение тук (за разлика от SL по-горе) - maxChase е структурна
+  // референция, не борсова цена - при колапс до/под точка зоната е просто
+  // недопустима, никога "единична допустима котировка".
+  let maxChaseBinding = false;
+  if (maxChase != null) {
+    if (direction === 'long' && maxChase < high) { high = maxChase; maxChaseBinding = true; }
+    else if (direction === 'short' && maxChase > low) { low = maxChase; maxChaseBinding = true; }
+  }
   // Единичната-допустима-котировка изключение: само когато SL границата е
   // ИЗВЕСТЕН ТИК (inclusive, реална цена) И тя точно се допира до другата
-  // граница - НИКОГА когато SL границата е exclusive (без tick size).
-  const singleQuoteValid = (slIsBindingLow || slIsBindingHigh) && slKnownTick && low === high;
+  // граница - НИКОГА когато SL границата е exclusive (без tick size), и
+  // НИКОГА когато maxChase е свил зоната (виж коментара по-горе).
+  const singleQuoteValid = !maxChaseBinding && (slIsBindingLow || slIsBindingHigh) && slKnownTick && low === high;
   if (!(low < high) && !singleQuoteValid) {
-    return { low: null, high: null, admissible: false, reason: (slIsBindingLow || slIsBindingHigh) ? 'sl_or_beyond' : 'no_admissible_range' };
+    const reason = maxChaseBinding ? 'beyond_max_chase'
+      : (slIsBindingLow || slIsBindingHigh) ? 'sl_or_beyond' : 'no_admissible_range';
+    return { low: null, high: null, admissible: false, reason };
   }
   return {
     low, high, admissible: true, reason: null,
@@ -12442,7 +12473,10 @@ function calcPracticalEntryZone({ direction, entryZone, primarySl, primaryTp, in
 function formatPracticalZoneText(zone) {
   if (!zone) return null;
   if (!zone.admissible) {
-    return `⚠️ Няма практическа входна зона (${zone.reason ?? 'unknown'}) - възможно е цената вече да е отвъд SL/обезсилването за тази посока`;
+    const explain = zone.reason === 'beyond_max_chase'
+      ? 'цената вече е отвъд MAX CHASE за тази посока'
+      : 'възможно е цената вече да е отвъд SL/обезсилването за тази посока';
+    return `⚠️ Няма практическа входна зона (${zone.reason ?? 'unknown'}) - ${explain}`;
   }
   const lowStr = zone.lowExclusive ? `над ${formatPrice(zone.low)}` : formatPrice(zone.low);
   const highStr = zone.highExclusive ? `под ${formatPrice(zone.high)}` : formatPrice(zone.high);
@@ -12715,7 +12749,23 @@ function buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelay
   // които остават единствената база за текущите veto/гейт решения.
   const tpLadder = buildTpLadder({ tpVariants: tpCandidates, entryPrice, direction, atr });
   const runnerPlan = tpLadder ? buildRunnerPlan({ tpLadder, atr }) : null;
-  const practicalEntryZone = calcPracticalEntryZone({ direction, entryZone, primarySl: primarySl ? primarySl.price : null, primaryTp: primaryTp ? primaryTp.price : null, invalidation });
+  const practicalEntryZone = calcPracticalEntryZone({ direction, entryZone, primarySl: primarySl ? primarySl.price : null, primaryTp: primaryTp ? primaryTp.price : null, invalidation, maxChase });
+
+  // НЕ-ИЗПОЛЗВАЕМ ВХОД (06.12, реални COMP/ESPORTS казуси, донесени от
+  // собственика - "при празна допустима зона или неизгодно R:R да няма
+  // известие, представено като използваем ENTRY"). Чисто изчислено тук
+  // (pure, директно тестваемо), caller-ят (processMrPoolMember) само ЧЕТЕ
+  // notificationSuppressed, за да реши дали да прати Telegram известието
+  // или да отвори REWATCH наблюдение. Два независими, обективни признака:
+  // (1) practicalEntryZone.admissible===false (вкл. 'beyond_max_chase' след
+  //     днешния фикс по-горе - COMP казус); (2) netRiskRewardRatio ПОЗНАТО
+  //     число под MR_SIGNAL_MIN_NET_RR (ESPORTS - 0.24). null (липсващи
+  //     данни) НИКОГА не блокира - отсъствие на данни не е доказателство за
+  //     лош сигнал (виж isMrExperimentalExpired за същия защитен принцип).
+  const zoneUnusable = !practicalEntryZone.admissible;
+  const rrUnusable = netRiskRewardRatio != null && netRiskRewardRatio < MR_SIGNAL_MIN_NET_RR;
+  const notificationSuppressed = zoneUnusable || rrUnusable;
+  const notificationSuppressedReason = zoneUnusable ? 'no_admissible_entry_zone' : (rrUnusable ? 'unfavorable_net_rr' : null);
 
   return {
     direction, mode: matureEntry.mode,
@@ -12746,6 +12796,7 @@ function buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelay
     },
     liqContextUnavailable,
     dataQuality,
+    notificationSuppressed, notificationSuppressedReason,
   };
 }
 
@@ -13025,6 +13076,10 @@ async function processMrPoolMember(env, member, now) {
     // snapshot, напълно непроменено поведение).
     const mexcLivePrice = await fetchMexcLivePrice(member.symbol);
     const experimental = buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelayLiveState, mexcLivePrice });
+    // НЕ-ИЗПОЛЗВАЕМ ВХОД (06.12, реални COMP/ESPORTS казуси) - вече изцяло
+    // изчислено в buildMrExperimentalSignal (notificationSuppressed/Reason,
+    // виж коментара там) - тук само четем, за да решим известие срещу REWATCH.
+    const notificationSuppressed = !!(experimental && experimental.notificationSuppressed);
     episode.experimental = experimental;
     // ENTRY SNAPSHOT (виж buildMrEntrySnapshot по-горе) - пише се ЕДНОКРАТНО
     // тук, в СЪЩИЯ момент като experimental (първия и единствен реален
@@ -13114,11 +13169,33 @@ async function processMrPoolMember(env, member, now) {
         experimental.dataQuality.length ? `🔎 ${experimental.dataQuality.join(', ')}` : null,
       ].filter(Boolean) : []),
     ].join('\n');
-    episode.ss.signal_sent = now;
-    // TELEGRAM, НЕ sendWhatsApp - отделен канал по изрична заявка на
-    // собственика (30.11), за да не се губят/смесват с обичайните CORE/
-    // DISCOVERY WhatsApp известия.
-    await sendTelegram(env, text);
+    if (!notificationSuppressed) {
+      episode.ss.signal_sent = now;
+      // TELEGRAM, НЕ sendWhatsApp - отделен канал по изрична заявка на
+      // собственика (30.11), за да не се губят/смесват с обичайните CORE/
+      // DISCOVERY WhatsApp известия.
+      await sendTelegram(env, text);
+    } else if (!episode.rewatchChildId) {
+      // НАБЛЮДЕНИЕ ЗА НОВА ВХОДНА ВЪЗМОЖНОСТ (06.12, изрична заявка на
+      // собственика - "при перспективни, но закъснели сигнали да се
+      // запазва наблюдението за нова входна възможност"). Реюзваме СЪЩИТЕ
+      // REWATCH функции като no_chase пътя по-долу (buildRewatchEpisode/
+      // buildRewatchListEntry/addRewatchEntry) - нов, отделен origin
+      // ('mr_signal_not_usable'), НЕ shouldEnterRewatch (тя изрично връща
+      // false щом everHadEntry е true - правилно за "истински пропуснат
+      // ENTRY", но тук реалният Entry Engine Е засякъл вход, само
+      // екперименталният слой го определи като неизползваем за
+      // представяне - различен случай, затова отделен, явен trigger тук,
+      // без да пипаме shouldEnterRewatch-ия контракт/тестове).
+      const rewatchId = `${episode.id}_rewatch`;
+      episode.rewatchChildId = rewatchId;
+      const pseudoExitedMember = { ...updated, exitReason: 'mr_signal_not_usable' };
+      await saveMrEpisode(env, buildRewatchEpisode(episode, rewatchId, now));
+      await appendMrEpisodeSymbolIndex(env, member.symbol, rewatchId);
+      await appendMrEpisodeDayIndex(env, rewatchId, now);
+      const rewatchList = await loadMrRewatchList(env);
+      await saveMrRewatchList(env, addRewatchEntry(rewatchList, buildRewatchListEntry(rewatchId, episode.id, pseudoExitedMember, now)));
+    }
   } else if (episode && episode.ss.entry && !episode.experimental) {
     // BACKFILL (поправка 29.11, GRVT референтен случай) - episode-ът вече е
     // узрял ПРЕДИ Ф3 да е deploy-нат (entry е записан, но episode.experimental

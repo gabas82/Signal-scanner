@@ -35,6 +35,7 @@ import {
   MR_SHADOW_RANK_KV_KEY, MR_SHADOW_RANK_LOG_MAX, loadMrShadowRank, saveMrShadowRank,
   applyMrShadowRankDiffs, runMrPoolShadowRank,
   classifyMrDynamicRiskStatus, buildMrEntrySnapshot, MR_VOLUME_PROFILE_LOOKBACK_DAYS, MR_PRACTICAL_ZONE_SL_EPSILON_REL,
+  MR_SIGNAL_MIN_NET_RR,
   mrPoolPendingKey, writeMrPoolPending, drainMrPoolPending, mergeMissingPoolMembers, saveMrPoolSafely,
   planMrPoolOrphanRecovery,
   isDormantMrPoolMember, findSupersedableMrPoolMember,
@@ -1986,9 +1987,34 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
     expect(res.status).toBe(400);
   });
 
+  // NOTIFICATION SUPPRESSED / REWATCH WIRING (06.12, структурна проверка -
+  // виж pure-функционалните тестове в "(G) buildMrExperimentalSignal" за
+  // самото notificationSuppressed изчисление; тук само проверяваме, че
+  // processMrPoolMember реално ГЕЙТВА sendTelegram с него и отваря REWATCH
+  // в обратния случай, вместо просто да показва флага).
+  it('sendTelegram е зад "if (!notificationSuppressed)" guard (структурна проверка - гейтването реално блокира известието, не само го флагира)', () => {
+    const idx = workerSrc.indexOf('async function processMrPoolMember(');
+    const block = workerSrc.slice(idx, idx + 20000);
+    const guardIdx = block.indexOf('if (!notificationSuppressed) {');
+    const sendIdx = block.indexOf('await sendTelegram(env, text);');
+    expect(guardIdx).toBeGreaterThan(-1);
+    expect(sendIdx).toBeGreaterThan(guardIdx);
+  });
+  it('notificationSuppressed=true отваря REWATCH (buildRewatchEpisode/buildRewatchListEntry/addRewatchEntry) с origin "mr_signal_not_usable", зад "!episode.rewatchChildId" guard', () => {
+    const idx = workerSrc.indexOf('async function processMrPoolMember(');
+    const block = workerSrc.slice(idx, idx + 20000);
+    const elseIdx = block.indexOf('} else if (!episode.rewatchChildId) {');
+    expect(elseIdx).toBeGreaterThan(-1);
+    const rewatchBlock = block.slice(elseIdx, elseIdx + 1800);
+    expect(rewatchBlock).toContain("exitReason: 'mr_signal_not_usable'");
+    expect(rewatchBlock).toContain('buildRewatchEpisode(episode, rewatchId, now)');
+    expect(rewatchBlock).toContain('buildRewatchListEntry(rewatchId, episode.id, pseudoExitedMember, now)');
+    expect(rewatchBlock).toContain('addRewatchEntry(');
+    expect(rewatchBlock).not.toContain('await sendTelegram'); // не праща известие в тоя клон
+  });
   it('processMrPoolMember вика sendTelegram (НЕ sendWhatsApp) за Ф3 известието (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 17000);
+    const block = workerSrc.slice(idx, idx + 20000);
     expect(block).toContain('await sendTelegram(env, text);');
     expect(block).not.toContain('await sendWhatsApp(env, text);');
   });
@@ -2001,25 +2027,25 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
   // изпълнимост безусловно щом имаше ЧИСЛО, независимо от venue.
   it('MEXC формулировка - винаги "референтна цена", НИКЪДЕ безусловно "изпълнима" (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 17000);
+    const block = workerSrc.slice(idx, idx + 20000);
     expect(block).toContain('MEXC референтна цена: ~$');
     expect(block).not.toContain('MEXC изпълнима цена:');
   });
   it('MEXC формулировка - SPOT venue явно маркиран като НЕ пряко изпълним за фючърсния контракт', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 17000);
+    const block = workerSrc.slice(idx, idx + 20000);
     expect(block).toContain("referenceVenue === 'mexc_spot'");
     expect(block).toContain('друг инструмент, НЕ пряко изпълнима за фючърсния контракт');
   });
   it('MEXC формулировка - futures venue явно маркиран като потвърден за контракта', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 17000);
+    const block = workerSrc.slice(idx, idx + 20000);
     expect(block).toContain("referenceVenue === 'mexc_futures'");
     expect(block).toContain('потвърдено за фючърсния контракт');
   });
   it('MEXC формулировка - спред/финансиране от стар snapshot изрично обозначени отделно от самата цена', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 17000);
+    const block = workerSrc.slice(idx, idx + 20000);
     expect(block).toContain("spreadFundingSource === 'mr_snapshot'");
     expect(block).toContain('Спред/финансиране: от по-стария MR snapshot');
   });
@@ -2030,29 +2056,29 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
   // ("риск от squeeze" без посока) е премахната изцяло, не само допълнена.
   it('SQUEEZE формулировка - старата посока-неутрална реплика е премахната изцяло', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 17000);
+    const block = workerSrc.slice(idx, idx + 20000);
     expect(block).not.toContain('Финансирането подсказва пренаселена позиция (риск от squeeze)');
   });
   it('SQUEEZE формулировка - SHORT вход сочи изрично SHORT SQUEEZE ↑ риск срещу SHORT ENTRY', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 17000);
+    const block = workerSrc.slice(idx, idx + 20000);
     expect(block).toContain('⚠️ Потенциален SHORT SQUEEZE ↑ · риск срещу SHORT ENTRY');
   });
   it('SQUEEZE формулировка - LONG вход сочи изрично LONG SQUEEZE ↓ риск срещу LONG ENTRY', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 17000);
+    const block = workerSrc.slice(idx, idx + 20000);
     expect(block).toContain('⚠️ Потенциален LONG SQUEEZE ↓ · риск срещу LONG ENTRY');
   });
   it('SQUEEZE формулировка - изрично уточнява, че оценката е по MR snapshot funding, не потвърдено движение (и за двете посоки)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 17000);
+    const block = workerSrc.slice(idx, idx + 20000);
     expect(block).toContain('(по финансиране от MR snapshot, не потвърдено движение)');
     const occurrences = block.split('по финансиране от MR snapshot, не потвърдено движение').length - 1;
     expect(occurrences).toBe(2); // и SHORT, и LONG клона
   });
   it('SQUEEZE формулировка - избира клона по experimental.direction, не по статичен текст (структурна проверка на ternary-а)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 17000);
+    const block = workerSrc.slice(idx, idx + 20000);
     const squeezeIdx = block.indexOf('experimental.reversalRisk.fundingAgainstPosition');
     expect(squeezeIdx).toBeGreaterThan(-1);
     const nearby = block.slice(squeezeIdx, squeezeIdx + 500);
@@ -2258,6 +2284,60 @@ describe('calcPracticalEntryZone (2026-12-04, т.4 от директивата -
     });
     expect(r.low).toBeCloseTo(102.01, 8);
     expect(r.lowExclusive).toBe(false);
+  });
+
+  // MAX CHASE СЪГЛАСУВАНЕ (06.12, реален COMP/ESPORTS казус, донесен от
+  // собственика - виж коментара над calcPracticalEntryZone в worker.js за
+  // пълния технически контекст). Симетрично LONG/SHORT: MAX CHASE е горна
+  // граница за LONG, долна за SHORT.
+  it('РЕАЛНИЯТ COMP СЛУЧАЙ - LONG зона [11.612, 11.828] е ЦЯЛА отвъд MAX CHASE (11.6) -> недопустима, reason=beyond_max_chase (преди фикса се водеше admissible:true)', () => {
+    const r = calcPracticalEntryZone({
+      direction: 'long', entryZone: { low: 11.611958439703288, high: 11.828041560296713 },
+      primarySl: 11.1566, primaryTp: 12.7205, invalidation: 10.8, maxChase: 11.6,
+    });
+    expect(r.admissible).toBe(false);
+    expect(r.reason).toBe('beyond_max_chase');
+    expect(r.low).toBeNull();
+    expect(r.high).toBeNull();
+  });
+  it('РЕАЛНИЯТ ESPORTS СЛУЧАЙ - LONG зона частично отвъд MAX CHASE (0.00908) -> оставащата допустима подзона е ПОД MAX CHASE, НЕ цялата оригинална зона', () => {
+    const r = calcPracticalEntryZone({
+      direction: 'long', entryZone: { low: 0.009016264333378404, high: 0.009243735666621594 },
+      primarySl: 0.00873368, primaryTp: 0.009226970000000001, invalidation: 0.005899, maxChase: 0.00908,
+    });
+    expect(r.admissible).toBe(true);
+    expect(r.high).toBeCloseTo(0.00908, 10); // стегнато от MAX CHASE, НЕ 0.00922697 (старото, неправилно поведение)
+    expect(r.low).toBeCloseTo(0.009016264333378404, 10);
+  });
+  it('LONG - MAX CHASE над зоната (не binding) -> зоната остава непипната', () => {
+    const r = calcPracticalEntryZone({
+      direction: 'long', entryZone: { low: 99, high: 101 }, primarySl: 95, primaryTp: 110, invalidation: null, maxChase: 105,
+    });
+    expect(r.admissible).toBe(true);
+    expect(r.low).toBe(99);
+    expect(r.high).toBe(101);
+  });
+  it('SHORT, огледално - MAX CHASE е долна граница, зоната цялата под него -> недопустима, reason=beyond_max_chase', () => {
+    const r = calcPracticalEntryZone({
+      direction: 'short', entryZone: { low: 90, high: 95 }, primarySl: 100, primaryTp: 80, invalidation: null, maxChase: 96,
+    });
+    expect(r.admissible).toBe(false);
+    expect(r.reason).toBe('beyond_max_chase');
+  });
+  it('без подаден maxChase (null) - непроменено поведение (регресия за всичките предишни тестове в тоя describe)', () => {
+    const r = calcPracticalEntryZone({
+      direction: 'long', entryZone: { low: 99, high: 101 }, primarySl: 95, primaryTp: 110, invalidation: null,
+    });
+    expect(r.admissible).toBe(true);
+    expect(r.low).toBe(99);
+    expect(r.high).toBe(101);
+  });
+  it('MAX CHASE не създава "единична допустима котировка" изключение (за разлика от SL+tick) - колапс до точка е недопустим', () => {
+    const r = calcPracticalEntryZone({
+      direction: 'long', entryZone: { low: 99, high: 101 }, primarySl: null, primaryTp: null, invalidation: null, maxChase: 99,
+    });
+    expect(r.admissible).toBe(false);
+    expect(r.reason).toBe('beyond_max_chase');
   });
 });
 
@@ -2519,6 +2599,50 @@ describe('(G) buildMrExperimentalSignal - Ф3 (SL/TP/invalidation/R:R/validity/c
     expect(buildMrExperimentalSignal({ matureEntry: { direction: 'long' }, result: { price: null }, mrEvent: null, now: NOW })).toBeNull();
   });
 
+  // NOTIFICATION SUPPRESSED (06.12, реални COMP/ESPORTS казуси, донесени от
+  // собственика - "при празна допустима зона или неизгодно R:R да няма
+  // известие, представено като използваем ENTRY"). Чисто pure тестове на
+  // buildMrExperimentalSignal.notificationSuppressed/Reason - wiring-а в
+  // processMrPoolMember (sendTelegram vs REWATCH) само чете тия полета.
+  it('РЕАЛНИЯТ COMP СЛУЧАЙ - цената вече е отвъд MAX CHASE -> notificationSuppressed=true, reason=no_admissible_entry_zone', () => {
+    const matureEntry = { direction: 'long', mode: 'mean_reversion', triggerClose: 100, structRef: 95 };
+    const result = {
+      price: 100, atr1h: 2, support: 90, resistance: 140, vpVal: 85, vpVah: 150,
+      targetDirection: 'long', targetPrice: 130, targetMagnets: [],
+    };
+    const sig = buildMrExperimentalSignal({ matureEntry, result, mrEvent: null, now: NOW });
+    expect(sig.practicalEntryZone.admissible).toBe(false);
+    expect(sig.practicalEntryZone.reason).toBe('beyond_max_chase');
+    expect(sig.notificationSuppressed).toBe(true);
+    expect(sig.notificationSuppressedReason).toBe('no_admissible_entry_zone');
+  });
+  it('РЕАЛНИЯТ ESPORTS СЛУЧАЙ - допустима зона, но нетно R:R под 1 (TP твърде близо спрямо риска) -> notificationSuppressed=true, reason=unfavorable_net_rr', () => {
+    const matureEntry = { direction: 'long', mode: 'mean_reversion', triggerClose: 100, structRef: null };
+    const result = {
+      price: 100, atr1h: 2, support: 95, resistance: 140, vpVal: 94, vpVah: 150,
+      targetDirection: 'long', targetPrice: 101, targetMagnets: [],
+    };
+    const sig = buildMrExperimentalSignal({ matureEntry, result, mrEvent: null, now: NOW });
+    expect(sig.practicalEntryZone.admissible).toBe(true); // зоната сама по себе си е наред
+    expect(sig.costs.netRiskRewardRatio).toBeLessThan(MR_SIGNAL_MIN_NET_RR);
+    expect(sig.notificationSuppressed).toBe(true);
+    expect(sig.notificationSuppressedReason).toBe('unfavorable_net_rr');
+  });
+  it('качествен сигнал - допустима зона И добро нетно R:R -> notificationSuppressed=false', () => {
+    const matureEntry = { direction: 'long', mode: 'mean_reversion', triggerClose: 100, structRef: 130 };
+    const result = {
+      price: 100, atr1h: 2, support: 95, resistance: 140, vpVal: 93, vpVah: 150,
+      targetDirection: 'long', targetPrice: 115,
+      liqGravityDirection: 'long', liqGravityClusterPrice: 120, liqGravityClusterUsd: 500000,
+      targetMagnets: [{ price: 110 }],
+    };
+    const sig = buildMrExperimentalSignal({ matureEntry, result, mrEvent: null, now: NOW });
+    expect(sig.practicalEntryZone.admissible).toBe(true);
+    expect(sig.costs.netRiskRewardRatio).toBeGreaterThan(MR_SIGNAL_MIN_NET_RR);
+    expect(sig.notificationSuppressed).toBe(false);
+    expect(sig.notificationSuppressedReason).toBeNull();
+  });
+
   it('LONG с пълни структурни нива - избира структурен SL/TP (НЕ ATR fallback), R:R положително', () => {
     const matureEntry = { direction: 'long', mode: 'mean_reversion', triggerClose: 100, structRef: 90 };
     const result = {
@@ -2539,8 +2663,9 @@ describe('(G) buildMrExperimentalSignal - Ф3 (SL/TP/invalidation/R:R/validity/c
     expect(sig.maxChase).toBe(90);
     expect(sig.validityHours).toBe(4); // mean_reversion
     expect(sig.dataQuality).toContain('no_mexc_venue_data');
-    // practicalEntryZone (2026-12-04, т.4) - wiring: ползва СЪЩИЯ primaryTp/invalidation, който сигналът вече е избрал.
-    expect(sig.practicalEntryZone).toEqual(calcPracticalEntryZone({ direction: 'long', entryZone: sig.entryZone, primarySl: sig.primarySl, primaryTp: sig.primaryTp, invalidation: sig.invalidation }));
+    // practicalEntryZone (2026-12-04, т.4; maxChase добавен 06.12) - wiring:
+    // ползва СЪЩИЯ primaryTp/invalidation/maxChase, който сигналът вече е избрал.
+    expect(sig.practicalEntryZone).toEqual(calcPracticalEntryZone({ direction: 'long', entryZone: sig.entryZone, primarySl: sig.primarySl, primaryTp: sig.primaryTp, invalidation: sig.invalidation, maxChase: sig.maxChase }));
   });
 
   it('SHORT без никакви структурни нива - пада на ATR fallback за SL/TP, флагира dataQuality', () => {
@@ -2726,14 +2851,14 @@ describe('(G) buildMrExperimentalSignal - Ф3 (SL/TP/invalidation/R:R/validity/c
 
   it('processMrPoolMember извиква buildMrExperimentalSignal и пази резултата в episode.experimental (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 9000);
+    const block = workerSrc.slice(idx, idx + 10700);
     expect(block).toContain('buildMrExperimentalSignal(');
     expect(block).toContain('episode.experimental = experimental;');
   });
 
   it('AKE находка (30.11) - episode.ss.entry.price е СЪЩАТА цена като experimental.entryPriceBinance (matureEntry.triggerClose), не отделен result.price (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 9000);
+    const block = workerSrc.slice(idx, idx + 10700);
     expect(block).toContain('episode.ss.entry = { at: now, price: matureEntry.triggerClose ?? result.price,');
   });
 });
@@ -3377,7 +3502,7 @@ describe('ENTRY SNAPSHOT wiring (2026-12-06) - пише се еднократн�
   it('structural - целият блок (experimental + entrySnapshot) е зад "!episode.ss.entry" - само ЕДНОКРАТНО, при реалния ENTRY момент', () => {
     const idx = workerSrc.indexOf('if (matureEntry && episode && !episode.ss.entry)');
     expect(idx).toBeGreaterThan(-1);
-    const block = workerSrc.slice(idx, idx + 3000);
+    const block = workerSrc.slice(idx, idx + 3700);
     expect(block).toContain('episode.entrySnapshot = buildMrEntrySnapshot');
   });
 });
@@ -3385,7 +3510,7 @@ describe('ENTRY SNAPSHOT wiring (2026-12-06) - пише се еднократн�
 describe('POC lookback разкриване в известието (2026-12-06, т.3 от директивата) - показваме периода, не измисляме възраст на конкретния bucket', () => {
   it('структурно - TP от vp_poc_target/hvn_magnet носи реда с прозореца (MR_VOLUME_PROFILE_LOOKBACK_DAYS=30)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 17000);
+    const block = workerSrc.slice(idx, idx + 20000);
     expect(block).toContain("experimental.primaryTpSource === 'vp_poc_target' || experimental.primaryTpSource === 'hvn_magnet'");
     expect(block).toContain('TP база: исторически обемен профил');
     expect(block).toContain('${MR_VOLUME_PROFILE_LOOKBACK_DAYS}');
