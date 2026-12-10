@@ -10357,6 +10357,9 @@ export {
   ERE_MAX_AGE_MS, ERE_ZONE_ATR_FALLBACK_MULT, ERE_POTENTIAL_TIERS, classifyErePotentialTier,
   computeEreDirectionPrediction, computeExtremeReversalPrediction,
   erePredictionKey, loadErePrediction, saveErePrediction, buildEreRevaluation, runExtremeReversalPrediction,
+  // MR OUTCOME TRACKER (точка 3, 11.12.2026) - изложени само за unit тестове.
+  mrOutcomeKey, loadMrOutcome, saveMrOutcome, buildMrOutcomePending,
+  maybeRecordMrOutcomePending, maybeResolveMrOutcome, buildMrOutcomeSummary,
   // MR REWATCH/RE-ARM - изложени само за unit тестове.
   MR_REWATCH_CAPACITY, MR_REWATCH_CHECK_INTERVAL_MIN, MR_REWATCH_MAX_AGE_MS,
   MR_REWATCH_WEAK_STREAK_COOLDOWN_MS, MR_REWATCH_WEAK_STREAK_MAX_RETRIES,
@@ -12983,6 +12986,13 @@ function resolveMrPriceScale(mrPrice, resultPrice) {
 async function processMrPoolMember(env, member, now) {
   const episode = await loadMrEpisode(env, member.id);
   const result = await scanSymbolSignals(env, member.symbol, 'mrsigstate');
+  // MR OUTCOME TRACKER (виж коментара над maybeResolveMrOutcome по-горе) - на
+  // ВСЕКИ тик за episode с вече записан ENTRY (вкл. много тикове след самия
+  // ENTRY, докато MATURE RUNNER SHADOW продължава да следи), резолвира due
+  // хоризонтите срещу ТОЧНО тая вече изтеглена result.price - нулев нов fetch.
+  if (episode && episode.ss && episode.ss.entry) {
+    await maybeResolveMrOutcome(env, member.id, result.price, now);
+  }
   const updated = { ...member, lastPrice: result.price, lastCheckedAt: now };
   updated.lastScore = Math.max(result.longScore || 0, result.shortScore || 0);
   updated.weakStreak = updated.lastScore < MR_WEAK_SCORE_THRESHOLD ? (member.weakStreak || 0) + 1 : 0;
@@ -13129,6 +13139,15 @@ async function processMrPoolMember(env, member, now) {
     if (!episode.entrySnapshot) {
       episode.entrySnapshot = buildMrEntrySnapshot({ result, mrEvent, mexcLivePrice, now });
     }
+    // MR OUTCOME TRACKER - записва ЕДНОКРАТНО (виж maybeRecordMrOutcomePending
+    // по-горе) в СЪЩИЯ момент като entrySnapshot - собствен, изолиран
+    // mroutcome:{id} запис, нулев нов fetch (reuse на вече смятания result/
+    // notificationSuppressed по-долу).
+    await maybeRecordMrOutcomePending(env, {
+      id: episode.id, symbol: member.symbol, direction: episode.ss.entry.direction, mode: episode.ss.entry.mode,
+      entryAt: episode.ss.entry.at, entryPrice: episode.ss.entry.price,
+      notificationSuppressed, notificationSuppressedReason: experimental ? experimental.notificationSuppressedReason : null,
+    });
     const text = [
       '🧪 MR → SS ЕКСПЕРИМЕНТАЛЕН',
       `${symbolNoUsdt} - ${dirIcon}`,
@@ -13805,6 +13824,98 @@ async function runExtremeReversalPrediction(env, symbol, scanResult, now = Date.
     existing.revaluations.push(buildEreRevaluation(prediction, now));
     await saveErePrediction(env, symbol, existing);
   } catch (e) { console.error(`ERE v0.1 prediction error: ${e.message}`); }
+}
+
+// ---- MR OUTCOME TRACKER (точка 3, 11.12.2026 - "конкретно математическо
+// решение, сравнителна проверка" за R:R/ATR прагове) - реалният пропуск,
+// открит при анализа: нямаме ПОСЛЕДВАЩО (след ENTRY) наблюдение на реалните
+// MR сигнали, затова всяка промяна на MR_SIGNAL_MIN_NET_RR/MR_NO_CHASE_ATR_
+// MULT е необоснована - нямаме доказателство дали по-строг праг РЕАЛНО би
+// подобрил изхода, само колко известия би суспендирал (виж доклада).
+//
+// Реюзва 1:1 СЪЩАТА обща инфраструктура като Tag Outcome Tracker
+// (OUTCOME_HORIZONS_MIN/buildPendingOutcomeHorizons/resolvePendingOutcome
+// Horizons/calcOutcomePct, всички вече съществуващи по-горе) - НЕ ново
+// изобретена логика за резолюция, само нов, изолиран caller.
+//
+// ИЗОЛАЦИЯ (същия принцип като mrfastlook:/erepredict:) - собствен KV
+// namespace (mroutcome:{id}), никога не пипа sigstate:/mrsigstate: (резолюцията
+// тук чете САМО вече изтеглената result.price от processMrPoolMember-овия
+// собствен scanSymbolSignals извикване - нулев нов мрежов fetch, нулево
+// писане в чуждо state). Записва се ЕДНОКРАТНО (immutable pending shape) при
+// самия ENTRY момент; resolvePendingOutcomeHorizons само МУТИРА хоризонтите
+// на СЪЩИЯ запис на място (established прецедент другаде във файла) - не
+// презаписва entryPrice/direction/at.
+function mrOutcomeKey(id) {
+  return `mroutcome:${id}`;
+}
+async function loadMrOutcome(env, id) {
+  if (!env.ALERT_STATE) return null;
+  const raw = await env.ALERT_STATE.get(mrOutcomeKey(id));
+  return raw ? JSON.parse(raw) : null;
+}
+async function saveMrOutcome(env, id, data) {
+  if (!env.ALERT_STATE) return;
+  await env.ALERT_STATE.put(mrOutcomeKey(id), JSON.stringify(data));
+}
+
+// Пише ЕДНОКРАТНО, при самия ENTRY момент (caller-ят гарантира еднократност -
+// виж "!episode.ss.entry" guard-а в processMrPoolMember). notificationSuppressed
+// се пази явно - позволява да сравним изхода на ИЗПРАТЕНИТЕ срещу
+// СУСПЕНДИРАНИТЕ (SOPH-тип) сигнали поотделно, не само обединени.
+function buildMrOutcomePending({ id, symbol, direction, mode, entryAt, entryPrice, notificationSuppressed, notificationSuppressedReason }) {
+  return {
+    id, symbol, direction, mode, entryAt, entryPrice,
+    notificationSuppressed: !!notificationSuppressed, notificationSuppressedReason: notificationSuppressedReason ?? null,
+    horizons: buildPendingOutcomeHorizons(entryAt),
+    results: {},
+  };
+}
+async function maybeRecordMrOutcomePending(env, { id, symbol, direction, mode, entryAt, entryPrice, notificationSuppressed, notificationSuppressedReason }) {
+  if (!env.ALERT_STATE) return;
+  const existing = await loadMrOutcome(env, id);
+  if (existing) return; // immutable - никога не презаписва вече съществуващ pending
+  await saveMrOutcome(env, id, buildMrOutcomePending({ id, symbol, direction, mode, entryAt, entryPrice, notificationSuppressed, notificationSuppressedReason }));
+}
+
+// Извиква се на ВСЕКИ processMrPoolMember тик за episode, който вече има
+// ss.entry (вкл. тикове дълго след самия ENTRY - "MATURE RUNNER SHADOW"
+// members продължават да се проверяват, виж коментара там) - price е вече
+// изтеглена от caller-а (result.price), нулев нов мрежов разход.
+async function maybeResolveMrOutcome(env, id, price, now = Date.now()) {
+  try {
+    if (!env.ALERT_STATE) return;
+    const pending = await loadMrOutcome(env, id);
+    if (!pending) return;
+    const { updates, allResolved } = resolvePendingOutcomeHorizons(pending, price, now);
+    Object.assign(pending.results, updates);
+    if (allResolved) pending.closedAt = now;
+    await saveMrOutcome(env, id, pending);
+  } catch (e) { console.error(`MR OUTCOME TRACKER resolve error: ${e.message}`); }
+}
+
+// Обобщение по хоризонт, разделено sent/suppressed (условие от доклада по
+// т.3 - "сравняваме изхода на изпратените срещу суспендираните поотделно") -
+// именно ТУЙ обобщение е предпоставката да валидираме бъдещо повдигане на
+// MR_SIGNAL_MIN_NET_RR/MR_NO_CHASE_ATR_MULT с реални данни, не само с
+// pre-entry изчисления (виж доклада - до момента нямаше тая видимост).
+function buildMrOutcomeSummary(records) {
+  const bucket = (filterFn) => {
+    const out = {};
+    for (const h of OUTCOME_HORIZONS_MIN) {
+      const vals = records.filter(filterFn).map(r => r.results && r.results[`outcome${h}m`]).filter(v => v != null);
+      out[`m${h}`] = vals.length
+        ? { count: vals.length, avgOutcomePct: vals.reduce((a, b) => a + b, 0) / vals.length, winRatePct: 100 * vals.filter(v => v > 0).length / vals.length }
+        : { count: 0, avgOutcomePct: null, winRatePct: null };
+    }
+    return out;
+  };
+  return {
+    total: records.length,
+    all: bucket(() => true),
+    sent: bucket(r => !r.notificationSuppressed),
+    suppressed: bucket(r => r.notificationSuppressed),
+  };
 }
 
 // ---- MR INTEGRATION - SHADOW TRACKING (директива на собственика, 29.11) ---
@@ -14518,6 +14629,40 @@ export default {
       }
       records.sort((a, b) => (b.initial ? b.initial.at : 0) - (a.initial ? a.initial.at : 0));
       return new Response(JSON.stringify({ count: records.length, records }),
+        { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
+    }
+
+    // MR OUTCOME TRACKER (т.3, 11.12.2026) - диагностичен, read-only ендпойнт.
+    // ?symbol= връща суровите записи за тоя символ; без параметър - обобщение
+    // по хоризонт (sent/suppressed), виж buildMrOutcomeSummary по-горе.
+    if (path === "/mr-outcome-diagnostics" && request.method === "GET") {
+      const corsHeaders = { "Access-Control-Allow-Origin": "*" };
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      if (!expectedToken || suppliedToken !== expectedToken) {
+        return new Response(JSON.stringify({ error: "Unauthorized" }), {
+          status: 401, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      if (!env.ALERT_STATE) {
+        return new Response(JSON.stringify({ error: "ALERT_STATE not configured" }), {
+          status: 500, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      const symbolFilter = url.searchParams.get("symbol");
+      const { keys } = await env.ALERT_STATE.list({ prefix: "mroutcome:", limit: 200 });
+      const raws = await fetchKeysBatched(env, keys.map(k => k.name));
+      const records = [];
+      for (const raw of raws) {
+        if (!raw) continue;
+        try { records.push(JSON.parse(raw)); } catch (e) { continue; }
+      }
+      if (symbolFilter) {
+        const filtered = records.filter(r => r.symbol === symbolFilter);
+        return new Response(JSON.stringify({ count: filtered.length, records: filtered }),
+          { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
+      }
+      return new Response(JSON.stringify({ count: records.length, summary: buildMrOutcomeSummary(records) }),
         { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
     }
 
