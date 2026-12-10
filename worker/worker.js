@@ -10342,6 +10342,10 @@ export {
   mrPoolPendingKey, writeMrPoolPending, drainMrPoolPending, mergeMissingPoolMembers, saveMrPoolSafely,
   planMrPoolOrphanRecovery,
   isDormantMrPoolMember, findSupersedableMrPoolMember,
+  // MR FASTLOOK v0 (Предложение 1, 10.12.2026) - изложени само за unit тестове.
+  MR_FASTLOOK_MAX_BATCH, mrFastLookKey, saveMrFastLook, loadMrFastLook,
+  fetchFastLookKlines, computeMrFastLookSharedMetrics, computeMrFastLookForCandidate,
+  runMrFastLook,
   // MR REWATCH/RE-ARM - изложени само за unit тестове.
   MR_REWATCH_CAPACITY, MR_REWATCH_CHECK_INTERVAL_MIN, MR_REWATCH_MAX_AGE_MS,
   MR_REWATCH_WEAK_STREAK_COOLDOWN_MS, MR_REWATCH_WEAK_STREAK_MAX_RETRIES,
@@ -13399,6 +13403,209 @@ async function admitMrCandidatesAndAnalyze(env, candidates, now = Date.now()) {
   } catch (e) { console.error(`MR INTEGRATION candidate admission error: ${e.message}`); }
 }
 
+// ---- MR INTEGRATION - FASTLOOK v0 (Предложение 1, одобрено от собственика
+// 10.12.2026 "Одобрявам концепцията за FastLook v0... Разрешавам локална
+// реализация и локални тестове") - ЧИСТО диагностична функционалност на тоя
+// етап: отговаря на "колко бързо МОЖЕМ да погледнем нов MR кандидат", НЕ влияе
+// на computeMrPoolUpdate/ранкинга/активните слотове/известията. Условията на
+// собственика (номерирани по писмото му):
+//
+// (1) ИЗОЛАЦИЯ ОТ РЕАЛНИЯ АНАЛИЗ - FastLook НИКОГА не чете и не пише
+// mrepisode:{id}/mrsigstate:{symbol}/sigstate:{symbol}/mrpool. Собствен,
+// напълно отделен KV namespace (mrfastlook:{id}) - структурно невъзможно да
+// се конкурира с processMrPoolMember/admitMrCandidatesAndAnalyze-ия
+// read-modify-write на episode-а, защото никога не докосва същия ключ.
+// (2) MAX_BATCH - кандидати над MR_FASTLOOK_MAX_BATCH изрично се маркират
+// status='skipped_batch_capacity' (не просто се пропускат мълчаливо) - влизат
+// в покритието като позната, преброена причина.
+// (3) РЕАЛЕН РАЗХОД - всяко извикване на fetchFastLookKlines лови точно
+// опитите (Binance -> MEXC futures -> MEXC spot), за да може runMrFastLook да
+// върне истински requestAttempts брой (вкл. неуспешни/fallback), не само
+// "успешни".
+// (4) ЖИВА/ПОТВЪРДЕНА ГРАНИЦА - sharedMetrics.live носи ПОСЛЕДНАТА (евентуално
+// незатворена) 5m/15m свещ (текуща цена, без да чакаме затваряне), докато
+// sharedMetrics.confirmed носи САМО затворени 15m свещи (RSI/ATR/% промяна) -
+// изрично разделени полета, никога смесени.
+// (5) DEDUP ПО СИМВОЛ - kline fetch + sharedMetrics се смятат ЕДНЪЖ на символ
+// в рамките на партидата (пестим мрежов разход при дубли като COMP-кейса), но
+// pctMoveSinceMrDetected се смята ПООТДЕЛНО за всеки episode (всеки има свое
+// mr.price/lastPrice).
+// (6) ИЗОЛАЦИОНЕН ТЕСТ - виж worker-mr-fastlook.test.js: доказва byte-for-byte
+// същия mrpool/известия/KV отпечатък със и без FastLook.
+//
+// FastLook НЕ е заместител на processMrPoolMember/scanSymbolSignals - само
+// 5m/15m (2 заявки/символ, не 5), чисти изчисления (calcSqueezeSignal/
+// calcDumpSqueezeSignal/calcRSI/calcATR/calcPriceChangePct - всички вече
+// съществуващи, преизползвани), БЕЗ sigstate/mrsigstate изобщо.
+const MR_FASTLOOK_MAX_BATCH = 25;
+
+function mrFastLookKey(id) {
+  return `mrfastlook:${id}`;
+}
+async function saveMrFastLook(env, id, data) {
+  if (!env.ALERT_STATE) return;
+  await env.ALERT_STATE.put(mrFastLookKey(id), JSON.stringify(data));
+}
+async function loadMrFastLook(env, id) {
+  if (!env.ALERT_STATE) return null;
+  const raw = await env.ALERT_STATE.get(mrFastLookKey(id));
+  return raw ? JSON.parse(raw) : null;
+}
+
+// fetchFastLookKlines - СЪЩАТА 3-степенна fallback верига като
+// fetchAllKlinesForSymbol (виж по-горе), но САМО 5m/15m (2 заявки на степен,
+// не 5) - всеки опит (успешен или не) се логва в `attempts`, за да можем
+// реално да измерим request/fallback разхода (условие 3), не само крайния
+// резултат.
+async function fetchFastLookKlines(env, symbol, fetchImpl = fetch) {
+  const attempts = [];
+  const tiers = [
+    { source: 'binance', fn: (interval) => fetchKlinesWorker(env, symbol, interval, 200) },
+    { source: 'mexc_futures', fn: (interval) => fetchMexcFuturesKlinesRaw(symbol, interval, 200, fetchImpl) },
+    { source: 'mexc_spot', fn: (interval) => fetchMexcSpotKlinesRaw(symbol, interval, 200, fetchImpl) },
+  ];
+  for (const tier of tiers) {
+    const startedAt = Date.now();
+    try {
+      const [k5, k15] = await Promise.all([tier.fn('5m'), tier.fn('15m')]);
+      attempts.push({ source: tier.source, ok: true, ms: Date.now() - startedAt, requests: 2 });
+      return { k5, k15, priceSource: tier.source, attempts };
+    } catch (e) {
+      attempts.push({ source: tier.source, ok: false, ms: Date.now() - startedAt, requests: 2, error: String(e && e.message || e).slice(0, 200) });
+    }
+  }
+  const err = new Error(`fastlook klines ${symbol} - всички 3 източника провалени`);
+  err.attempts = attempts;
+  err.isFastLookFetchFailure = true;
+  throw err;
+}
+
+// Чисти изчисления - виж условие (4) по-горе за живо/потвърдено разделянето.
+// squeeze/dumpSqueeze на ЖИВИ c5 (конвенция, идентична с scanSymbolSignals -
+// "ранните/live детекторите остават на живите candles"); RSI/ATR/% промяна
+// само на ЗАТВОРЕНИ c15 (стабилност, не "мига" насред незатворена свещ).
+function computeMrFastLookSharedMetrics({ k5, k15, priceSource }) {
+  const c5 = klinesToCandles(k5);
+  const c15 = klinesToCandles(k15);
+  const c15Closed = c15.slice(0, -1);
+  const lastC5 = c5.length ? c5[c5.length - 1] : null;
+  const lastC15 = c15.length ? c15[c15.length - 1] : null;
+  const lastClosed15 = c15Closed.length ? c15Closed[c15Closed.length - 1] : null;
+  return {
+    dataSource: priceSource,
+    price: lastC5 ? lastC5.close : (lastC15 ? lastC15.close : null),
+    live: {
+      c5OpenTime: lastC5 ? lastC5.openTime : null,
+      c5Close: lastC5 ? lastC5.close : null,
+      c15OpenTime: lastC15 ? lastC15.openTime : null,
+      c15Close: lastC15 ? lastC15.close : null,
+      squeeze: c5.length ? calcSqueezeSignal(c5) : false,
+      dumpSqueeze: c5.length ? calcDumpSqueezeSignal(c5) : false,
+    },
+    confirmed: {
+      closedCandleOpenTime: lastClosed15 ? lastClosed15.openTime : null,
+      rsi15: c15Closed.length ? calcRSI(c15Closed.map(c => c.close), 14) : null,
+      atr15: c15Closed.length ? calcATR(c15Closed, 14) : null,
+      priceChangePct15m: c15Closed.length ? calcPriceChangePct(c15Closed, 1) : null,
+    },
+  };
+}
+
+// Условие (5) - споделените пазарни изчисления идват непроменени от
+// sharedMetrics; pctMoveSinceMrDetected е ЕДИНСТВЕНОТО поле, смятано
+// ПООТДЕЛНО за всеки episode (различен mrPrice дори при общ символ).
+function computeMrFastLookForCandidate(sharedMetrics, mrPrice) {
+  const pctMoveSinceMrDetected = (mrPrice != null && mrPrice > 0 && sharedMetrics.price != null)
+    ? ((sharedMetrics.price - mrPrice) / mrPrice) * 100 : null;
+  return { ...sharedMetrics, mrPrice, pctMoveSinceMrDetected };
+}
+
+// Оркестратор - НЕ тръгва от mrpool/episode, а директно от `candidates[]`
+// (точните обекти, връщани от processMrCandidateEvent - вече носят symbol,
+// priority, lastPrice=event.price), затова изобщо не чете episode записа
+// (виж условие 1). Групира по символ за dedup (условие 5), капва партидата
+// на MR_FASTLOOK_MAX_BATCH по приоритет (условие 2 - по-ниско число = по-
+// значим, виж isSignificantMrCandidateForLiqWatch конвенцията), пише ВСЕКИ
+// резултат (вкл. skipped/timeout/error) в собствения mrfastlook:{id} запис.
+// Никога не хвърля навън - виж catch по-долу, mirror на другите ctx.waitUntil
+// background функции в тоя файл.
+async function runMrFastLook(env, candidates, now = Date.now()) {
+  const summary = {
+    processed: candidates ? candidates.length : 0, kept: 0, skippedCapacity: 0,
+    ok: 0, timeout: 0, error: 0, noData: 0,
+    uniqueSymbolsFetched: 0, requestAttempts: 0, kvWrites: 0, durationMs: 0,
+  };
+  if (!env.ALERT_STATE || !candidates || !candidates.length) return summary;
+  const startedAt = Date.now();
+  try {
+    const sorted = candidates.slice().sort((a, b) => (a.priority ?? 99) - (b.priority ?? 99));
+    const kept = sorted.slice(0, MR_FASTLOOK_MAX_BATCH);
+    const skipped = sorted.slice(MR_FASTLOOK_MAX_BATCH);
+    summary.kept = kept.length;
+    summary.skippedCapacity = skipped.length;
+
+    await Promise.all(skipped.map(c => {
+      summary.kvWrites++;
+      return saveMrFastLook(env, c.id, {
+        status: 'skipped_batch_capacity', at: now, symbol: c.symbol,
+        batchSize: candidates.length, maxBatch: MR_FASTLOOK_MAX_BATCH,
+      });
+    }));
+
+    const bySymbol = new Map();
+    for (const c of kept) {
+      if (!bySymbol.has(c.symbol)) bySymbol.set(c.symbol, []);
+      bySymbol.get(c.symbol).push(c);
+    }
+    summary.uniqueSymbolsFetched = bySymbol.size;
+
+    await Promise.all(Array.from(bySymbol.entries()).map(async ([symbol, group]) => {
+      const groupIds = group.map(c => c.id);
+      try {
+        const fetched = await fetchFastLookKlines(env, symbol);
+        summary.requestAttempts += fetched.attempts.reduce((n, a) => n + (a.requests || 0), 0);
+        const shared = computeMrFastLookSharedMetrics(fetched);
+        // NO_DATA (условие "недостъпни данни") - fetch-ът технически успя
+        // (HTTP 200), но върна 0 използваеми свещи (напр. delisted/нов символ
+        // без история) - различно от timeout/error, затова отделен статус/
+        // брояч, не просто "ok" с празни полета.
+        const hasData = shared.price != null;
+        await Promise.all(group.map(c => {
+          if (hasData) summary.ok++; else summary.noData++;
+          summary.kvWrites++;
+          const record = computeMrFastLookForCandidate(shared, c.lastPrice ?? null);
+          return saveMrFastLook(env, c.id, {
+            status: hasData ? 'ok' : 'no_data', at: now, symbol, attempts: fetched.attempts,
+            dedup: groupIds.length > 1 ? { sharedFetchWithIds: groupIds.filter(id => id !== c.id) } : null,
+            ...record,
+          });
+        }));
+      } catch (e) {
+        const attempts = e && e.attempts ? e.attempts : [];
+        summary.requestAttempts += attempts.reduce((n, a) => n + (a.requests || 0), 0);
+        // Класификацията гледа ПОСЛЕДНИЯ (най-меродавния) опит - ако И ТОЙ
+        // е timeout/abort, значи всичката верига е изчерпана по тая причина,
+        // не случайна HTTP грешка (viz fetchFastLookKlines - error.message е
+        // обобщен текст, не носи реалната причина, затова гледаме attempts).
+        const lastAttemptErr = attempts.length ? String(attempts[attempts.length - 1].error || '') : '';
+        const isTimeout = /timeout|aborted/i.test(lastAttemptErr) || /timeout|aborted/i.test(String(e && e.message || ''));
+        await Promise.all(group.map(c => {
+          if (isTimeout) summary.timeout++; else summary.error++;
+          summary.kvWrites++;
+          return saveMrFastLook(env, c.id, {
+            status: isTimeout ? 'timeout' : 'error', at: now, symbol,
+            attempts, error: String(e && e.message || e).slice(0, 300),
+          });
+        }));
+      }
+    }));
+  } catch (e) {
+    console.error(`MR INTEGRATION fastlook error: ${e.message}`);
+  }
+  summary.durationMs = Date.now() - startedAt;
+  return summary;
+}
+
 // ---- MR INTEGRATION - SHADOW TRACKING (директива на собственика, 29.11) ---
 // "Когато MR подаде монета, вече в CORE/DISCOVERY, не дублираме анализа, но
 // не трябва да губим информацията за съвпадението, времето на откриване от
@@ -13689,6 +13896,11 @@ export default {
       queued = admitted.length;
       if (admitted.length && ctx && typeof ctx.waitUntil === "function") {
         ctx.waitUntil(admitMrCandidatesAndAnalyze(env, admitted, now));
+        // FASTLOOK v0 (виж коментара над runMrFastLook по-горе) - отделен
+        // ctx.waitUntil, напълно изолиран от admitMrCandidatesAndAnalyze
+        // (собствен KV namespace, никога не чете/пише episode/mrsigstate/
+        // mrpool) - webhook отговорът по-долу остава незасегнат.
+        ctx.waitUntil(runMrFastLook(env, admitted, now));
       }
       return json({ received, accepted, queued });
     }
