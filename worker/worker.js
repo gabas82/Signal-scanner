@@ -8223,7 +8223,14 @@ function buildMarketBreadthLine(breadth, thresholdPct = MARKET_BREADTH_NOTABLE_P
 }
 async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulationBudget, breadthAccumulator = null, marketBreadthContext = null) {
     try {
-      const { newFired, activeFired, price, support, resistance, direction, longPct, shortPct, longScore, shortScore, majority, ratioOK, enoughScore, cyclePhase, cyclePhaseChanged, cycleLongScore, cycleShortScore, sparkKey, sparkFired, sparkDirection, sparkTier, sparkMaxScore, sparkOiDelta5m, sparkOiDelta15m, sparkOiDelta1h, sparkVolRatio, sparkChg1h, takerDelta5m, takerDelta15m, flowWarmingFired, flowWarmingDirection, flowWarmingTier, flowWarmingMaxScore, trapFired, trapDirection, trapTier, trapMaxScore, oiDeltaPct, reloadFired, reloadDirection, targetFired, targetTier, targetDirection, targetScore, targetDistancePct, targetLevelStrengthPct, targetPrice, targetMagnets, auctionFired, auctionTier, auctionDirection, auctionMaxScore, auctionWidthPct, auctionSkewRatio, migrationFired, migrationTier, migrationDirection, migrationMaxScore, migrationPct, migrationTodayPoc, migrationYesterdayPoc, liqGravityFired, liqGravityTier, liqGravityDirection, liqGravityMaxScore, liqGravityDistancePct, liqGravityClusterPrice, liqGravityClusterUsd, flushFired, baseFired, vahEvent, valEvent, setupFired, setupDirection, setupScore, setupBreakdown, armedFired, armedDirection, armedLowerHigh, armedHigherLow, armedStructureLossDown, armedStructureReclaimUp, entryResult, trendSetupFired, trendSetupDirection, trendSetupScore, trendSetupBreakdown, trendArmedFired, trendArmedDirection, trendEntryResult, liquidationCascade, liquidationHasData, liqLiveEnabled, capitulationExhaustionComposite } = await scanSymbolSignals(env, pos.symbol);
+      const ereScanResult = await scanSymbolSignals(env, pos.symbol);
+      const { newFired, activeFired, price, support, resistance, direction, longPct, shortPct, longScore, shortScore, majority, ratioOK, enoughScore, cyclePhase, cyclePhaseChanged, cycleLongScore, cycleShortScore, sparkKey, sparkFired, sparkDirection, sparkTier, sparkMaxScore, sparkOiDelta5m, sparkOiDelta15m, sparkOiDelta1h, sparkVolRatio, sparkChg1h, takerDelta5m, takerDelta15m, flowWarmingFired, flowWarmingDirection, flowWarmingTier, flowWarmingMaxScore, trapFired, trapDirection, trapTier, trapMaxScore, oiDeltaPct, reloadFired, reloadDirection, targetFired, targetTier, targetDirection, targetScore, targetDistancePct, targetLevelStrengthPct, targetPrice, targetMagnets, auctionFired, auctionTier, auctionDirection, auctionMaxScore, auctionWidthPct, auctionSkewRatio, migrationFired, migrationTier, migrationDirection, migrationMaxScore, migrationPct, migrationTodayPoc, migrationYesterdayPoc, liqGravityFired, liqGravityTier, liqGravityDirection, liqGravityMaxScore, liqGravityDistancePct, liqGravityClusterPrice, liqGravityClusterUsd, flushFired, baseFired, vahEvent, valEvent, setupFired, setupDirection, setupScore, setupBreakdown, armedFired, armedDirection, armedLowerHigh, armedHigherLow, armedStructureLossDown, armedStructureReclaimUp, entryResult, trendSetupFired, trendSetupDirection, trendSetupScore, trendSetupBreakdown, trendArmedFired, trendArmedDirection, trendEntryResult, liquidationCascade, liquidationHasData, liqLiveEnabled, capitulationExhaustionComposite } = ereScanResult;
+      // EXTREME REVERSAL ENGINE v0.1 (виж коментара над runExtremeReversalPrediction
+      // по-горе) - SHADOW, изолирано, нулев нов fetch (ereScanResult вече е
+      // смятан по-горе за тоя тик). Собствен try/catch вече вътре в самата
+      // функция - дефанзивно обвит тук отново, за да е АБСОЛЮТНО невъзможно
+      // ERE да прекъсне съществуващия WATCHLIST поток, дори при неочакван throw.
+      try { await runExtremeReversalPrediction(env, pos.symbol, ereScanResult, Date.now()); } catch (e) { /* виж коментара - никога не пипа останалата логика */ }
       if (pos.symbol === 'BTCUSDT') {
         btcFlowContext = {
           hasHardFactor: sparkTier !== 'none', direction: sparkDirection,
@@ -10346,6 +10353,10 @@ export {
   MR_FASTLOOK_MAX_BATCH, mrFastLookKey, saveMrFastLook, loadMrFastLook,
   fetchFastLookKlines, computeMrFastLookSharedMetrics, computeMrFastLookForCandidate,
   runMrFastLook,
+  // EXTREME REVERSAL ENGINE (ERE) v0.1 (10.12.2026) - изложени само за unit тестове.
+  ERE_MAX_AGE_MS, ERE_ZONE_ATR_FALLBACK_MULT, ERE_POTENTIAL_TIERS, classifyErePotentialTier,
+  computeEreDirectionPrediction, computeExtremeReversalPrediction,
+  erePredictionKey, loadErePrediction, saveErePrediction, buildEreRevaluation, runExtremeReversalPrediction,
   // MR REWATCH/RE-ARM - изложени само за unit тестове.
   MR_REWATCH_CAPACITY, MR_REWATCH_CHECK_INTERVAL_MIN, MR_REWATCH_MAX_AGE_MS,
   MR_REWATCH_WEAK_STREAK_COOLDOWN_MS, MR_REWATCH_WEAK_STREAK_MAX_RETRIES,
@@ -13631,6 +13642,171 @@ async function runMrFastLook(env, candidates, now = Date.now()) {
   return summary;
 }
 
+// ---- EXTREME REVERSAL ENGINE (ERE) v0.1 (одобрено от собственика 10.12.2026
+// "Разрешавам изграждането на първата функционална версия в SHADOW режим") -
+// Двупосочен (bottom/top) математически прогнозен слой, който КОМБИНИРА вече
+// съществуващи, вече смятани за всеки символ резултати (capitulationExhaustion
+// Composite/vpVal/vpVah/liqGravity*/atr1h/armedDirection/trendArmedDirection,
+// виж scanSymbolSignals по-горе) - НУЛЕВ нов мрежов fetch, НУЛЕВО пипане на
+// sigstate/mrsigstate/ENTRY/VETO/рангове/funding прагове/F-F2 shadow.
+//
+// ИЗОЛАЦИЯ (същия принцип като mrfastlook: по-горе) - собствен KV namespace
+// (erepredict:{symbol}), никога не чете/пише sigstate:/mrsigstate:/mrepisode:/
+// mrpool. Извикан САМО от processWatchlistSymbol (CORE WATCHLIST, 34 символа) -
+// v0.1 умишлено НЕ пипа DISCOVERY/MR пътищата, за да е блок-радиусът
+// абсолютно нулев за тях; разширение към тях е бъдещо, отделно решение.
+//
+// ЧЕСТНОСТ ЗА ВЕРОЯТНОСТИТЕ (изрично изискване, 10.12 follow-up - "Не
+// използваме измислени вероятности... при недостатъчни данни - некалибрирано")
+// - v0.1 НИКОГА не връща измислено число за probability/timeHorizon. И двете
+// полета са явно null + статус 'uncalibrated'/'unknown', докато не съществува
+// реален исторически backtest на САМИТЕ ERE прогнози (точно затова record-ва
+// immutable първоначалната прогноза + revaluations - началото на бъдещия
+// calibration pipeline, не самия pipeline). Монотонността "по-далечна цел <=
+// вероятност на по-близка" е спазена тривиално (няма измислени probability
+// числа въобще на тоя етап).
+const ERE_MAX_AGE_MS = MR_POOL_MAX_AGE_MS; // реюз на съществуващия 48ч праг, не нов
+const ERE_ZONE_ATR_FALLBACK_MULT = MR_NO_CHASE_ATR_MULT; // реюз на съществуващия "не гоним" множител (2x), не нов
+const ERE_POTENTIAL_TIERS = [0, 3, 5, 8, 10, 15, 20, 30, 40, 50]; // СЪЩАТА скала, поискана и за MR FastLook
+
+function classifyErePotentialTier(distancePct) {
+  if (distancePct == null) return null;
+  return ERE_POTENTIAL_TIERS.filter(t => distancePct >= t).pop() ?? 0;
+}
+
+// Еднопосочна чиста прогноза (bottom ИЛИ top) - виж computeExtremeReversalPrediction
+// по-долу за двупосочния wrapper. Зоната идва от SЪЩАТА "структурно ниво ->
+// liquidity magnet -> ATR fallback" йерархия, вече установена в
+// buildMrExperimentalSignal-овия SL/TP избор (primarySl/primaryTp) - не ново
+// изобретено правило, само приложено към bottom/top контекста.
+function computeEreDirectionPrediction({ direction, price, atr1h, structuralLevel, liqDirection, liqClusterPrice, exhaustion, trendOpposesDirection }) {
+  if (price == null || (direction !== 'bottom' && direction !== 'top')) return null;
+  const sign = direction === 'bottom' ? -1 : 1; // bottom: зоната е ПОД текущата цена; top: НАД
+  const dataQuality = [];
+  const liqAgrees = liqClusterPrice != null
+    && ((direction === 'bottom' && liqDirection === 'long') || (direction === 'top' && liqDirection === 'short'));
+  // "ahead" - нивото е от ПРАВИЛНАТА страна (все още непреминато); "passed" -
+  // нивото е от ПРОТИВНАТА страна (цената вече го е пробила в посоката на
+  // търсеното обръщане - СТАРОТО ниво е "изгоряло", не просто игнорирано).
+  // Приоритет структурно -> ликвидност -> ATR fallback (СЪЩАТА йерархия
+  // като SL/TP избора в buildMrExperimentalSignal) - НЕ непременно
+  // най-близкото ниво, явен, проверим избор, не "магическо" претегляне.
+  const candidates = [];
+  if (structuralLevel != null) candidates.push({ price: structuralLevel, source: direction === 'bottom' ? 'vp_val' : 'vp_vah' });
+  if (liqAgrees) candidates.push({ price: liqClusterPrice, source: 'liq_gravity' });
+  let zoneAnchor = null, zoneSource = null, passedAnchor = null, passedSource = null;
+  for (const c of candidates) {
+    const ahead = sign * (c.price - price) > 0;
+    if (ahead) { zoneAnchor = c.price; zoneSource = c.source; break; }
+    if (passedAnchor == null) { passedAnchor = c.price; passedSource = c.source; } // запазваме НАЙ-БЛИЗКОТО пробито ниво
+  }
+  let passedByCandidate = false;
+  if (zoneAnchor == null && passedAnchor != null) {
+    zoneAnchor = passedAnchor; zoneSource = passedSource; passedByCandidate = true;
+  } else if (zoneAnchor == null && atr1h > 0) {
+    zoneAnchor = price + sign * ERE_ZONE_ATR_FALLBACK_MULT * atr1h;
+    zoneSource = 'atr_fallback';
+    dataQuality.push('zone_atr_fallback_only');
+  }
+  if (zoneAnchor == null) {
+    dataQuality.push('no_zone_reference');
+    return { direction, zone: null, distancePct: null, potentialTier: null, state: 'unknown', liquidityAgreement: liqAgrees, dataQuality };
+  }
+  const distancePct = Math.abs((zoneAnchor - price) / price) * 100;
+  // ATR fallback-ът (price + sign*mult*atr1h) е МАТЕМАТИЧЕСКИ ГАРАНТИРАНО
+  // винаги "напред" спрямо price (проверено - sign*(price-zoneAnchor) е
+  // винаги отрицателно за atr_fallback), затова "passed" никога не би могло
+  // да дойде от самата ATR формула. "zoneSource !== 'atr_fallback'" тук е
+  // ЧИСТО defensive - пази инварианта изрично и четимо, ако формулата на
+  // fallback-а някога се промени, вместо да разчита мълчаливо на тая
+  // аритметична гаранция.
+  const alreadyPassed = passedByCandidate || (zoneSource !== 'atr_fallback' && sign * (price - zoneAnchor) > 0);
+  const confirmedCount = exhaustion ? exhaustion.confirmedCount : null;
+  const coveredCount = exhaustion ? exhaustion.coveredCount : null;
+  let state;
+  if (alreadyPassed) state = 'passed';
+  else if (confirmedCount != null && coveredCount >= 2 && confirmedCount >= Math.ceil(coveredCount * 0.75)) state = 'approaching';
+  else if (confirmedCount != null && confirmedCount > 0) state = 'forming';
+  else state = 'unknown';
+  if (confirmedCount == null) dataQuality.push('no_exhaustion_signal_coverage');
+  return {
+    direction,
+    zone: { low: Math.min(price, zoneAnchor), high: Math.max(price, zoneAnchor), anchor: zoneAnchor, source: zoneSource },
+    distancePct, potentialTier: classifyErePotentialTier(distancePct), state,
+    liquidityAgreement: liqAgrees,
+    conflictingTrend: !!trendOpposesDirection,
+    maxAdverseMove: (atr1h > 0) ? { estimatePct: (atr1h / price) * 100, basis: 'atr_heuristic' } : null,
+    // ЧЕСТНОСТ (виж коментара над секцията) - НИКОГА измислено число.
+    probability: null, probabilityStatus: 'uncalibrated',
+    timeHorizon: null, timeHorizonStatus: 'unknown',
+    dataQuality,
+  };
+}
+
+// Двупосочен wrapper - приема ДИРЕКТНО вече смятания scanResult (НЕ прави
+// никакъв собствен fetch). trendOpposesDirection реюзва armedDirection/
+// trendArmedDirection (вече смятани за ENTRY ENGINE нуждите) - ако Entry
+// Engine-ът вече вижда ARMED в посока, която противоречи на очакваното
+// обръщане, флагираме го явно (не блокираме, само показваме конфликта).
+function computeExtremeReversalPrediction({ symbol, scanResult, now }) {
+  if (!scanResult || scanResult.price == null) return null;
+  const {
+    price, atr1h, vpVal, vpVah, liqGravityDirection, liqGravityClusterPrice,
+    capitulationExhaustionComposite, armedDirection, trendArmedDirection,
+  } = scanResult;
+  const bottom = computeEreDirectionPrediction({
+    direction: 'bottom', price, atr1h, structuralLevel: vpVal,
+    liqDirection: liqGravityDirection, liqClusterPrice: liqGravityClusterPrice,
+    exhaustion: capitulationExhaustionComposite ? capitulationExhaustionComposite.bullishExhaustion : null,
+    trendOpposesDirection: armedDirection === 'short' || trendArmedDirection === 'short',
+  });
+  const top = computeEreDirectionPrediction({
+    direction: 'top', price, atr1h, structuralLevel: vpVah,
+    liqDirection: liqGravityDirection, liqClusterPrice: liqGravityClusterPrice,
+    exhaustion: capitulationExhaustionComposite ? capitulationExhaustionComposite.bearishExhaustion : null,
+    trendOpposesDirection: armedDirection === 'long' || trendArmedDirection === 'long',
+  });
+  return { symbol, at: now, price, bottom, top };
+}
+
+function erePredictionKey(symbol) {
+  return `erepredict:${symbol}`;
+}
+async function loadErePrediction(env, symbol) {
+  if (!env.ALERT_STATE) return null;
+  const raw = await env.ALERT_STATE.get(erePredictionKey(symbol));
+  return raw ? JSON.parse(raw) : null;
+}
+async function saveErePrediction(env, symbol, data) {
+  if (!env.ALERT_STATE) return;
+  await env.ALERT_STATE.put(erePredictionKey(symbol), JSON.stringify(data));
+}
+
+// Непроменяем "initial" запис + append-only "revaluations[]" (условие на
+// собственика - "непроменяем първоначален прогнозен запис... динамични
+// актуализации... автоматично съпоставяне на прогнозата с действителното
+// развитие"). Записът остава "отворен" (продължава да се ъпдейтва) до
+// ERE_MAX_AGE_MS - след това следващото извикване започва НОВ initial запис
+// (старият остава в KV до естествения TTL/презапис, пази се историята на
+// приключения прогнозен цикъл, виж revaluations[] вътре в него).
+function buildEreRevaluation(prediction, now) {
+  return { at: now, price: prediction.price, bottom: prediction.bottom, top: prediction.top };
+}
+async function runExtremeReversalPrediction(env, symbol, scanResult, now = Date.now()) {
+  try {
+    if (!env.ALERT_STATE) return;
+    const prediction = computeExtremeReversalPrediction({ symbol, scanResult, now });
+    if (!prediction) return;
+    const existing = await loadErePrediction(env, symbol);
+    if (!existing || (now - existing.initial.at) >= ERE_MAX_AGE_MS) {
+      await saveErePrediction(env, symbol, { symbol, startedAt: now, initial: prediction, revaluations: [] });
+      return;
+    }
+    existing.revaluations.push(buildEreRevaluation(prediction, now));
+    await saveErePrediction(env, symbol, existing);
+  } catch (e) { console.error(`ERE v0.1 prediction error: ${e.message}`); }
+}
+
 // ---- MR INTEGRATION - SHADOW TRACKING (директива на собственика, 29.11) ---
 // "Когато MR подаде монета, вече в CORE/DISCOVERY, не дублираме анализа, но
 // не трябва да губим информацията за съвпадението, времето на откриване от
@@ -14307,6 +14483,42 @@ export default {
         // observability, НЕ влияе на ранкинга/приоритизацията.
         recentFlushShadow: buildRecentFlushShadowSummary(pool),
       }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
+    }
+
+    // EXTREME REVERSAL ENGINE (ERE) v0.1 - диагностичен, read-only ендпойнт
+    // (виж коментара над runExtremeReversalPrediction по-горе за пълния
+    // дизайн/изолация). ?symbol=XXXUSDT връща само тоя запис; без параметър -
+    // до 200 най-скорошни (по initial.at), за да не претовари отговора.
+    if (path === "/ere-predictions" && request.method === "GET") {
+      const corsHeaders = { "Access-Control-Allow-Origin": "*" };
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      if (!expectedToken || suppliedToken !== expectedToken) {
+        return new Response(JSON.stringify({ error: "Unauthorized" }), {
+          status: 401, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      if (!env.ALERT_STATE) {
+        return new Response(JSON.stringify({ error: "ALERT_STATE not configured" }), {
+          status: 500, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      const symbolFilter = url.searchParams.get("symbol");
+      if (symbolFilter) {
+        const record = await loadErePrediction(env, symbolFilter);
+        return new Response(JSON.stringify({ count: record ? 1 : 0, records: record ? [record] : [] }),
+          { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
+      }
+      const { keys } = await env.ALERT_STATE.list({ prefix: "erepredict:", limit: 200 });
+      const raws = await fetchKeysBatched(env, keys.map(k => k.name));
+      const records = [];
+      for (const raw of raws) {
+        if (!raw) continue;
+        try { records.push(JSON.parse(raw)); } catch (e) { continue; }
+      }
+      records.sort((a, b) => (b.initial ? b.initial.at : 0) - (a.initial ? a.initial.at : 0));
+      return new Response(JSON.stringify({ count: records.length, records }),
+        { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
     }
 
     // MATURE RUNNER SHADOW BACKFILL (2026-12-04, еднократна поддръжка) -
