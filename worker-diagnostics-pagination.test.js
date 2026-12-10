@@ -99,9 +99,13 @@ describe('Структурна проверка - и 4-те endpoint-а вече
     // САМАТА функция (ЕДНО извикване = пълен drain, за разлика от
     // backfill-ите по-горе), затова пак не пасва на listKvKeysWithTruncation
     // (той е за еднократна, truncation-honest диагностика, не за "изчерпай
-    // ВСИЧКО, после изтрий").
+    // ВСИЧКО, после изтрий"). (11) /ere-predictions (ERE v0.1, 10.12) -
+    // диагностичен ендпойнт, ЕДНА страница с limit:200 (без claim за
+    // truncation-honest пълнота, малък bounded диагностичен изглед,
+    // огледално на /mr-pool) - не пасва на listKvKeysWithTruncation по
+    // същата причина като (1)-(9).
     const bareListMatches = [...workerSrc.matchAll(/\.list\(\{\s*prefix:(?!\s*,\s*cursor)/g)];
-    expect(bareListMatches.length).toBe(10);
+    expect(bareListMatches.length).toBe(11);
   });
   it('MAX_KEYS_SCANNED за всичките 4 е безопасно под Cloudflare subrequest лимита (500, не 10000/5000/2000 както при първия, счупен опит)', () => {
     const matches = [...workerSrc.matchAll(/const MAX_KEYS_SCANNED = (\d+);/g)].map(m => Number(m[1]));
