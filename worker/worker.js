@@ -10357,6 +10357,7 @@ export {
   ERE_MAX_AGE_MS, ERE_ZONE_ATR_FALLBACK_MULT, ERE_POTENTIAL_TIERS, classifyErePotentialTier,
   computeEreDirectionPrediction, computeExtremeReversalPrediction,
   erePredictionKey, loadErePrediction, saveErePrediction, buildEreRevaluation, runExtremeReversalPrediction,
+  buildEreOutcomePending, resolveEreOutcomePending, buildEreOutcomeSummary,
   // MR OUTCOME TRACKER (точка 3, 11.12.2026) - изложени само за unit тестове.
   mrOutcomeKey, loadMrOutcome, saveMrOutcome, buildMrOutcomePending,
   maybeRecordMrOutcomePending, maybeResolveMrOutcome, buildMrOutcomeSummary,
@@ -14085,6 +14086,84 @@ function computeExtremeReversalPrediction({ symbol, scanResult, now }) {
   return { symbol, at: now, price, bottom, top };
 }
 
+// ERE OUTCOME TRACKER (точка 2, 11.12.2026 - "автоматично измерване на
+// прогнозната точност... при недостатъчни данни не използваме измислени
+// вероятности") - ПЪРВАТА необходима стъпка преди каквато и да е реална
+// калибрация на probability/timeHorizon (виж честната 'uncalibrated'/
+// 'unknown' маркировка по-горе) - без РЕАЛНИ, натрупани във времето
+// резултати "стигна ли цената прогнозната зона" няма база за калибрация,
+// само измислено число. Тук се строи ТАЗИ база (измерва реалната честота
+// на достигане на зоната на различни хоризонти), НЕ самата калибрация
+// (следваща, отделна стъпка, след натрупване на достатъчна извадка).
+//
+// Реюзва buildPendingOutcomeHorizons (виж по-горе, OUTCOME_HORIZONS_MIN,
+// споделен с MR/TAG/TREND OBSERVATION tracker-ите) само за timestamp
+// скелета (dueAt) - самата резолюция тук е ERE-специфична (containment в
+// зоната, не директен %), затова не resolvePendingOutcomeHorizons директно.
+//
+// Нулев нов мрежов разход - резолвира се срещу ВЕЧЕ изтеглената
+// scanResult.price (същия тик като самата ERE прогноза/revaluation). Пази
+// се ВЪТРЕ в СЪЩИЯ erepredict:{symbol} запис (ново поле `outcome`) - без
+// нов KV namespace, максимален реюз на immutable-initial/append-only
+// структурата. ERE_MAX_AGE_MS (48ч) >> max OUTCOME_HORIZONS_MIN (360мин=6ч)
+// - всички хоризонти се резолвират далеко преди цикълът да бъде презаписан
+// от нов initial, затова няма риск от недовършена резолюция.
+function buildEreOutcomePending(directionPrediction, now) {
+  if (!directionPrediction || !directionPrediction.zone || directionPrediction.state === 'passed') return null;
+  return {
+    zoneLow: directionPrediction.zone.low, zoneHigh: directionPrediction.zone.high,
+    horizons: buildPendingOutcomeHorizons(now), zoneReachedAt: null,
+  };
+}
+// Мутира `pending` на място (установен прецедент - виж resolvePendingOutcomeHorizons
+// по-горе). "zoneReachedByThen" е STICKY - веднъж достигнала зоната, остава
+// true за всички ПО-КЪСНИ хоризонти (отговаря точно на "вероятност ЦЕНАТА ДА
+// Е СТИГНАЛА зоната ДОТУК", не "цената е В зоната В ТОЧНО тоя момент").
+function resolveEreOutcomePending(pending, price, now = Date.now()) {
+  if (!pending || !pending.horizons) return;
+  if (price != null && pending.zoneReachedAt == null && price >= pending.zoneLow && price <= pending.zoneHigh) {
+    pending.zoneReachedAt = now;
+  }
+  for (const field of Object.keys(pending.horizons)) {
+    const h = pending.horizons[field];
+    if (h.resolved || now < h.dueAt) continue;
+    h.resolved = true;
+    h.zoneReachedByThen = pending.zoneReachedAt != null;
+  }
+}
+// Обобщение по хоризонт - % от ВСИЧКИ прогнози (bottom+top заедно - и двете
+// са симетрични по конструкция, не разделяме освен ако бъдещ анализ покаже
+// реална разлика), за които тоя хоризонт вече е резолвиран И зоната е била
+// достигната дотогава. resolvedCount отделно от tracked - различни
+// хоризонти могат да имат различен брой РЕЗОЛВИРАНИ (не всички) записи.
+function buildEreOutcomeSummary(records) {
+  const byHorizon = {};
+  for (const m of OUTCOME_HORIZONS_MIN) byHorizon[`m${m}`] = { resolvedCount: 0, zoneReachedCount: 0 };
+  let tracked = 0;
+  for (const r of records) {
+    for (const dir of ['bottom', 'top']) {
+      const pending = r.outcome ? r.outcome[dir] : null;
+      if (!pending) continue;
+      tracked++;
+      for (const field of Object.keys(byHorizon)) {
+        const h = pending.horizons ? pending.horizons[field] : null;
+        if (!h || !h.resolved) continue;
+        byHorizon[field].resolvedCount++;
+        if (h.zoneReachedByThen) byHorizon[field].zoneReachedCount++;
+      }
+    }
+  }
+  const byHorizonPct = {};
+  for (const field of Object.keys(byHorizon)) {
+    const { resolvedCount, zoneReachedCount } = byHorizon[field];
+    byHorizonPct[field] = {
+      resolvedCount, zoneReachedCount,
+      zoneReachedPct: resolvedCount > 0 ? (zoneReachedCount / resolvedCount) * 100 : null,
+    };
+  }
+  return { trackedPredictions: tracked, byHorizon: byHorizonPct };
+}
+
 function erePredictionKey(symbol) {
   return `erepredict:${symbol}`;
 }
@@ -14115,9 +14194,14 @@ async function runExtremeReversalPrediction(env, symbol, scanResult, now = Date.
     if (!prediction) return;
     const existing = await loadErePrediction(env, symbol);
     if (!existing || (now - existing.initial.at) >= ERE_MAX_AGE_MS) {
-      await saveErePrediction(env, symbol, { symbol, startedAt: now, initial: prediction, revaluations: [] });
+      await saveErePrediction(env, symbol, {
+        symbol, startedAt: now, initial: prediction, revaluations: [],
+        outcome: { bottom: buildEreOutcomePending(prediction.bottom, now), top: buildEreOutcomePending(prediction.top, now) },
+      });
       return;
     }
+    if (existing.outcome?.bottom) resolveEreOutcomePending(existing.outcome.bottom, scanResult.price, now);
+    if (existing.outcome?.top) resolveEreOutcomePending(existing.outcome.top, scanResult.price, now);
     existing.revaluations.push(buildEreRevaluation(prediction, now));
     await saveErePrediction(env, symbol, existing);
   } catch (e) { console.error(`ERE v0.1 prediction error: ${e.message}`); }
@@ -14925,7 +15009,9 @@ export default {
         try { records.push(JSON.parse(raw)); } catch (e) { continue; }
       }
       records.sort((a, b) => (b.initial ? b.initial.at : 0) - (a.initial ? a.initial.at : 0));
-      return new Response(JSON.stringify({ count: records.length, records }),
+      // outcomeSummary (т.2, 11.12 - виж коментара над buildEreOutcomePending
+      // по-горе) - реюзва СЪЩИЯ вече изтеглен records масив, нулев нов KV read.
+      return new Response(JSON.stringify({ count: records.length, outcomeSummary: buildEreOutcomeSummary(records), records }),
         { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
     }
 
