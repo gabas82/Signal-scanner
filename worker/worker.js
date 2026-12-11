@@ -10364,7 +10364,7 @@ export {
   applyMrShadowRankDiffs, runMrPoolShadowRank,
   MR_STARVE_BONUS_PER_SIGNAL, MR_STARVE_BONUS_MAX, MR_STARVE_BONUS_WINDOW_MS, rankMrShadowG,
   MR_SHADOW_CAPACITY_BONUS, summarizeMrShadowRankMeasurements,
-  MR_SHADOW_RANK_ANALYSIS_CHECK_MAX, countMrShadowGainedNeverAnalyzed,
+  MR_SHADOW_RANK_ANALYSIS_CHECK_MAX, summarizeMrShadowStarveRealOutcomes, compareMrShadowStarveVariants,
   addMrShadowEntry, runMrShadowTracking, buildMrEpisodeSummary, MR_MISSED_OPPORTUNITY_PCT_THRESHOLD,
   extractMrSetupArmed, buildMrExperimentalSignal, fetchMexcLivePrice, calcMexcExecutionConfirmed, formatPrice, calcPracticalEntryZone, calcDynamicMrRiskReward,
   classifyMrDynamicRiskStatus, buildMrEntrySnapshot, MR_VOLUME_PROFILE_LOOKBACK_DAYS, formatPracticalZoneText,
@@ -10868,10 +10868,13 @@ async function runMrPoolShadowRank(env, { currentPool, newCandidates, lockedSymb
 // влияние върху новите силни кандидати"). ЧИСТА read-time агрегация върху
 // вече записания log (НЕ ново persisted състояние) - честно ограничение:
 // log-ът пази ПОСЛЕДНИТЕ MR_SHADOW_RANK_LOG_MAX дифа (споделени между ВСИЧКИ
-// варианти), не пълна история - "waitMin до/над прага" тук е прокси ("колко
-// по-рано БИ получил слот спрямо вече натрупаното чакане в тоя момент"), НЕ
-// гаранция за реален бъдещ first_analysis timestamp (единствения начин да
-// докажем ТОЧНО туй число е натрупване напред във времето, виж отчета).
+// варианти), не пълна история.
+// ПОТЕНЦИАЛНО СРЕЩУ ДЕЙСТВИТЕЛНО (follow-up #2 - собственикът изрично
+// поиска разграничение) - полетата тук (potentialSlot*) са ПРОКСИ ("колко
+// по-рано БИ получил слот спрямо вече натрупаното чакане В ТОЯ МОМЕНТ"), НЕ
+// гаранция за реален, действително извършен first_analysis - за истинската,
+// измерена латентност виж summarizeMrShadowStarveRealOutcomes по-долу
+// (кръстосава РЕАЛНИЯ mrepisode.ss.first_analysis, не diff-а).
 // lostStrongCandidates (priority<=2, "significant"/"coincidence" MR tier) -
 // точно обратния риск от ескалиращия бонус, който собственика поиска да
 // следим: дали G би измествала ПРЕСНИ силни кандидати, не само старите слаби.
@@ -10880,9 +10883,9 @@ function summarizeMrShadowRankMeasurements(log, variantKey) {
   const gained = entries.filter(d => d.direction === 'gained');
   const lost = entries.filter(d => d.direction === 'lost');
   return {
-    gainedCount: gained.length,
-    gainedUnder5Min: gained.filter(d => d.waitMin != null && d.waitMin <= 5).length,
-    gainedUnder20Min: gained.filter(d => d.waitMin != null && d.waitMin <= 20).length,
+    potentialSlotGainCount: gained.length,
+    potentialSlotUnder5Min: gained.filter(d => d.waitMin != null && d.waitMin <= 5).length,
+    potentialSlotUnder20Min: gained.filter(d => d.waitMin != null && d.waitMin <= 20).length,
     lostCount: lost.length,
     lostStrongCandidates: lost.filter(d => d.priority != null && d.priority <= 2).length,
   };
@@ -10896,16 +10899,63 @@ function summarizeMrShadowRankMeasurements(log, variantKey) {
 // (MR_SHADOW_RANK_ANALYSIS_CHECK_MAX) - "контрол на ресурсите", огледално на
 // MR_FASTLOOK_MAX_BATCH/MAX_KEYS_SCANNED прецедентите другаде във файла.
 const MR_SHADOW_RANK_ANALYSIS_CHECK_MAX = 50;
-async function countMrShadowGainedNeverAnalyzed(env, everGainedIds) {
+// РАЗШИРЕНО (12.12 follow-up #2, собственика поиска изрично разграничение):
+// (1) "ПОТЕНЦИАЛНО получаване на слот до 5/20 мин" (summarizeMrShadowRankMeasurements
+// по-горе, waitMin от diff-а) СРЕЩУ "ДЕЙСТВИТЕЛНО извършен първи пълен
+// анализ" - тук, реалната ss.first_analysis-ss.received латентност, за
+// кандидати, които НА ПРАКТИКА все пак са получили анализ (независимо кога).
+// (2) "ЧАКАЩИ" (status!=='exited' - все още може да получи анализ) СРЕЩУ
+// "ИЗТЕКЛИ" (status==='exited' БЕЗ first_analysis - окончателно изгубени,
+// виж max_age/rewatch_expired находката от диагностиката). Смесването им в
+// едно число ("neverAnalyzed") скриваше коя част от загубата е ОКОНЧАТЕЛНА.
+async function summarizeMrShadowStarveRealOutcomes(env, everGainedIds) {
   const ids = (everGainedIds || []).slice(-MR_SHADOW_RANK_ANALYSIS_CHECK_MAX);
-  let checked = 0, neverAnalyzed = 0;
+  let checked = 0, stillWaiting = 0, expiredWithoutAnalysis = 0;
+  let actualAnalyzedCount = 0, actualAnalysisUnder5Min = 0, actualAnalysisUnder20Min = 0;
   for (const id of ids) {
     const ep = await loadMrEpisode(env, id);
     if (!ep) continue;
     checked++;
-    if (ep.ss?.first_analysis == null) neverAnalyzed++;
+    const analyzedAt = ep.ss?.first_analysis;
+    if (analyzedAt == null) {
+      if (ep.status === 'exited') expiredWithoutAnalysis++; else stillWaiting++;
+      continue;
+    }
+    actualAnalyzedCount++;
+    const receivedAt = ep.ss?.received;
+    if (receivedAt != null) {
+      const latencyMin = (analyzedAt - receivedAt) / 60000;
+      if (latencyMin <= 5) actualAnalysisUnder5Min++;
+      if (latencyMin <= 20) actualAnalysisUnder20Min++;
+    }
   }
-  return { checked, neverAnalyzed };
+  return {
+    checked, stillWaiting, expiredWithoutAnalysis, neverAnalyzed: stillWaiting + expiredWithoutAnalysis,
+    actualAnalyzedCount, actualAnalysisUnder5Min, actualAnalysisUnder20Min,
+  };
+}
+
+// #101 - "СРАВНЯВАЙ G, CAP20 И G_CAP20 ... ПО УНИКАЛНИ КАНДИДАТИ, БЕЗ
+// ДУБЛИРАНЕ" (собственика, 12.12 follow-up #2). Трите варианта споделят
+// ПОЧТИ изцяло популацията си (G_CAP20 комбинира И двата лоста - почти
+// всичко, което G или CAP20 сами биха хванали, G_CAP20 ГО хваща ПЛЮС още),
+// затова просто СЪБИРАНЕ на uniqueGained по вариант би преброило СЪЩИЯ
+// кандидат 2-3 пъти, надувайки изкуствено "общия ефект". Тук - чисто
+// множествено смятане (Set union/diff), НЕ ново KV четене - "уникален брой
+// кандидати, на които поне ЕДИН от трите лоста би помогнал" + разбивка кой
+// лост е ЕДИНСТВЕНАТА причина за всеки (помага да се види дали CAP20 носи
+// нещо, което G самостоятелно НЕ покрива, или е изцяло подмножество).
+function compareMrShadowStarveVariants(variants) {
+  const g = new Set((variants?.G?.everGainedIds) || []);
+  const cap = new Set((variants?.CAP20?.everGainedIds) || []);
+  const combo = new Set((variants?.G_CAP20?.everGainedIds) || []);
+  const union = new Set([...g, ...cap, ...combo]);
+  return {
+    uniqueCandidatesHelpedByAny: union.size,
+    helpedByGOnly: [...g].filter(id => !cap.has(id) && !combo.has(id)).length,
+    helpedByCap20Only: [...cap].filter(id => !g.has(id) && !combo.has(id)).length,
+    helpedByComboOnly: [...combo].filter(id => !g.has(id) && !cap.has(id)).length,
+  };
 }
 
 // kind==='early' (най-слабия MR tier, под прага) - ВИНАГИ лек режим (15 мин),
@@ -11782,15 +11832,25 @@ async function processMrCandidateEvent(env, event, now) {
             // ПОВТОРЕН СИГНАЛ ЗА ВСЕКИ член (активен ИЛИ опашка) - 12.12
             // follow-up, т.2/#101 диагностика ("свежо потвърдено движение" за
             // все още неанализирани членове). Чисто observability поле
-            // (repeatSignalCount/lastRepeatSignalAt/lastPrice refresh) -
-            // computeMrRank (РЕАЛНИЯТ ранг) никога не го чете, само
+            // (repeatSignalCount/lastRepeatSignalAt/lastRepeatSignalPrice) -
+            // computeMrRank (РЕАЛНИЯТ ранг) никога не ги чете, само
             // rankMrShadowG по-долу (SHADOW вариант). Нулев нов мрежов
             // разход - реюзва СЪЩИЯ event, който вече пристига тук.
+            // ВАЖНО (собственика, 12.12 follow-up #2) - цената от MR event-а
+            // се пази в ОТДЕЛНО поле (lastRepeatSignalPrice), НИКОГА в
+            // member.lastPrice - lastPrice се чете от shouldMrMemberExit
+            // (no_chase) И от shouldForceMrPoolRecheck (базовата сравнителна
+            // цена за СЛЕДВАЩОТО повторно ускорение) - MR-овата собствена
+            // цена може да е в друг мащаб/източник от Binance/MEXC
+            // result.price (виж resolveMrPriceScale другаде във файла);
+            // смесването им би изкривило и двете вече съществуващи проверки
+            // с чужд източник на данни. lastPrice продължава да се пипа
+            // САМО от processMrPoolMember (резултат от scanSymbolSignals).
             let updatedMember = {
               ...member,
               repeatSignalCount: (member.repeatSignalCount || 0) + 1,
               lastRepeatSignalAt: now,
-              lastPrice: event.price ?? member.lastPrice,
+              lastRepeatSignalPrice: event.price ?? member.lastRepeatSignalPrice,
             };
             if (member.active && shouldForceMrPoolRecheck(member, event.price ?? null, now)) {
               updatedMember = { ...updatedMember, nextCheckAt: now, forcedRecheckAt: now };
@@ -16506,7 +16566,7 @@ export default {
       if (!expectedToken || suppliedToken !== expectedToken) return json({ error: "Unauthorized" }, 401);
       const state = await loadMrShadowRank(env);
       // ИЗМЕРВАНИЯ ЗА #101 (12.12.2026 follow-up) - опционално, зад
-      // ?measure=1 (бюджетирани KV четения, виж countMrShadowGainedNeverAnalyzed
+      // ?measure=1 (бюджетирани KV четения, виж summarizeMrShadowStarveRealOutcomes
       // по-горе - не правим ги на всяка обикновена справка).
       const wantMeasure = url.searchParams.get("measure") === "1";
       const summary = {};
@@ -16516,10 +16576,14 @@ export default {
           ...summarizeMrShadowRankMeasurements(state.log, key),
         };
         if (wantMeasure) {
-          summary[key].neverAnalyzedInReality = await countMrShadowGainedNeverAnalyzed(env, v.everGainedIds);
+          summary[key].realOutcomes = await summarizeMrShadowStarveRealOutcomes(env, v.everGainedIds);
         }
       }
-      return json({ at: Date.now(), summary, variants: state.variants, log: state.log });
+      // #101 - G/CAP20/G_CAP20 сравнение ПО УНИКАЛНИ кандидати, без
+      // дублиране (виж compareMrShadowStarveVariants по-горе) - чисто
+      // смятане върху вече заредения state, нулево допълнително KV четене.
+      const starveVariantsComparison = compareMrShadowStarveVariants(state.variants);
+      return json({ at: Date.now(), summary, starveVariantsComparison, variants: state.variants, log: state.log });
     }
     // CHRONOLOGICAL INDEX BACKFILL-И (2026-12-03, еднократна поддръжка) -
     // аналогично на /mr-episode-index-backfill и /tag-outcome-type-index-
