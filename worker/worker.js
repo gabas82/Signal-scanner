@@ -13729,7 +13729,15 @@ async function processMrPoolMember(env, member, now) {
                   ? `Източник: MEXC СПОТ, свещ ${new Date(experimental.mexc.referenceCandleAt).toISOString().slice(11, 16)} UTC - ⚠️ друг инструмент, НЕ пряко изпълнима за фючърсния контракт`
                   : `Източник: по-стар MR snapshot (премия от момента на детекция, не жива котировка)`,
               experimental.mexc.executablePriceReliable === false ? '⚠️ Остаряла снимка - актуалността непотвърдена' : null,
-              experimental.mexc.spreadFundingSource === 'mr_snapshot' ? 'Спред/финансиране: от по-стария MR snapshot (не обновени живо заедно с цената)' : null,
+              // ВЪЗРАСТ НА ДАННИТЕ (12.12.2026, т.5 follow-up - "когато данните
+              // са остарели, показвай възрастта им, никога не представяй
+              // остарели данни като свежи") - преди само булев флаг
+              // (executablePriceReliable=false), сега изричен брой часове,
+              // винаги когато имаме mexcVenueAgeMs (не само при stale) - честна
+              // видимост, не само "да/не".
+              experimental.mexc.dataAgeMs != null
+                ? `Спред/финансиране: отпреди ${(experimental.mexc.dataAgeMs / 3600000).toFixed(1)}ч (от MR snapshot-а, не обновени живо заедно с цената)${experimental.mexc.dataAgeMs > experimental.validityHours * 3600000 ? ' ⚠️ ПО-СТАРИ ОТ ВАЛИДНОСТТА НА СИГНАЛА - НЕ се приемат за свежи' : ''}`
+                : null,
             ].filter(Boolean).join('\n')
           : 'MEXC цена: няма данни',
         experimental.dataQuality.length ? `🔎 ${experimental.dataQuality.join(', ')}` : null,
