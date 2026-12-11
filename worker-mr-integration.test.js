@@ -1633,7 +1633,7 @@ describe('(F) processMrPoolMember - sigstate изолация (mrsigstate:, НИ
 
   it('episode.status никога не регресира от "mature" (GRVT регресия, поправка 29.11 - структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 6000);
+    const block = workerSrc.slice(idx, idx + 7000); // 11.12 MR INTERVAL SHADOW B wiring изтласка разстоянието (реално ~6024) - margin
     expect(block).toContain("if (!episode.ss.setup && ssSetup && episode.status !== 'mature') {");
     expect(block).toContain("if (!episode.ss.armed && ssArmed && episode.status !== 'mature') {");
     const idxShadow = workerSrc.indexOf('async function runMrShadowTracking(');
