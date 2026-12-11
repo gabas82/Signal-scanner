@@ -39,6 +39,7 @@ import {
   mrPoolPendingKey, writeMrPoolPending, drainMrPoolPending, mergeMissingPoolMembers, saveMrPoolSafely,
   planMrPoolOrphanRecovery,
   isDormantMrPoolMember, findSupersedableMrPoolMember,
+  MR_REACCEL_ATR_MULT, shouldForceMrPoolRecheck,
 } from './worker/worker.js';
 import worker from './worker/worker.js';
 import fs from 'fs';
@@ -515,6 +516,83 @@ describe('(D) processMrCandidateEvent - дедуп/no_binance_contract/already_i
     const kv = makeKv({ mrpool: JSON.stringify([{ id: 'other-evt', symbol: 'THEUSDT', everHadEntry: true }]) });
     const result = await processMrCandidateEvent({ ALERT_STATE: kv }, sampleEvent(), 1795900000000);
     expect(result.status).toBe('accepted');
+  });
+});
+
+// ПОВТОРНО УСКОРЕНИЕ (12.12.2026 follow-up, т.1 - реален AT казус, виж
+// shouldForceMrPoolRecheck/wiring в processMrCandidateEvent по-горе).
+describe('shouldForceMrPoolRecheck / ПОВТОРНО УСКОРЕНИЕ wiring в processMrCandidateEvent', () => {
+  function activeMember(overrides = {}) {
+    return {
+      id: 'at-evt', symbol: 'ATUSDT', priority: 2, kind: 'anomaly', enteredAt: 1000, active: true,
+      lastScore: 1, lastPrice: 1.0, weakStreak: 2, everHadSetup: false, everHadEntry: false,
+      setupInvalidatedCount: 0, firstAnalysisPrice: 1.0, firstAnalysisAtr1h: 0.02, lastCheckedAt: 2000,
+      nextCheckAt: 1796000000000 + 15 * 60000, ...overrides,
+    };
+  }
+  it('движение >= MR_REACCEL_ATR_MULT*ATR, nextCheckAt все още не due -> true', () => {
+    const now = 1796000000000;
+    const m = activeMember({ nextCheckAt: now + 10 * 60000 });
+    expect(shouldForceMrPoolRecheck(m, m.lastPrice + MR_REACCEL_ATR_MULT * m.firstAnalysisAtr1h, now)).toBe(true);
+  });
+  it('СИМЕТРИЧНО - движение в ОБРАТНА посока (надолу) също задейства - честна детекция, не само в посоката на тезата', () => {
+    const now = 1796000000000;
+    const m = activeMember({ nextCheckAt: now + 10 * 60000 });
+    expect(shouldForceMrPoolRecheck(m, m.lastPrice - MR_REACCEL_ATR_MULT * m.firstAnalysisAtr1h, now)).toBe(true);
+  });
+  it('движение под прага -> false', () => {
+    const now = 1796000000000;
+    const m = activeMember({ nextCheckAt: now + 10 * 60000 });
+    expect(shouldForceMrPoolRecheck(m, m.lastPrice + 0.5 * m.firstAnalysisAtr1h, now)).toBe(false);
+  });
+  it('nextCheckAt вече due (<=now) -> false (форсиране не носи нищо)', () => {
+    const now = 1796000000000;
+    const m = activeMember({ nextCheckAt: now - 1 });
+    expect(shouldForceMrPoolRecheck(m, m.lastPrice + 10 * m.firstAnalysisAtr1h, now)).toBe(false);
+  });
+  it('member.active=false (все още в опашката, без слот) -> false - капацитетното опашкуване е отделен въпрос', () => {
+    const now = 1796000000000;
+    const m = activeMember({ active: false, nextCheckAt: now + 10 * 60000 });
+    expect(shouldForceMrPoolRecheck(m, m.lastPrice + 10 * m.firstAnalysisAtr1h, now)).toBe(false);
+  });
+  it('липсващ firstAnalysisAtr1h/lastPrice -> false, никога не хвърля', () => {
+    const now = 1796000000000;
+    expect(shouldForceMrPoolRecheck(activeMember({ firstAnalysisAtr1h: null, nextCheckAt: now + 1 }), 2, now)).toBe(false);
+    expect(shouldForceMrPoolRecheck(activeMember({ lastPrice: null, nextCheckAt: now + 1 }), 2, now)).toBe(false);
+    expect(shouldForceMrPoolRecheck(null, 2, now)).toBe(false);
+  });
+
+  it('WIRING - processMrCandidateEvent за already_in_mrpool с достатъчно движение -> форсира nextCheckAt=now на живия pool член (AT казуса)', async () => {
+    const now = 1796000000000;
+    const member = activeMember({ nextCheckAt: now + 10 * 60000 });
+    const kv = makeKv({ mrpool: JSON.stringify([member]) });
+    const event = sampleEvent({ id: 'at-second-impulse', symbols: { binance_usdm: 'ATUSDT' }, price: member.lastPrice + MR_REACCEL_ATR_MULT * member.firstAnalysisAtr1h });
+    const result = await processMrCandidateEvent({ ALERT_STATE: kv }, event, now);
+    expect(result.status).toBe('already_in_mrpool');
+    const pool = JSON.parse(kv.m.get('mrpool'));
+    const updated = pool.find(m => m.id === 'at-evt');
+    expect(updated.nextCheckAt).toBe(now);
+    expect(updated.forcedRecheckAt).toBe(now);
+  });
+
+  it('WIRING - недостатъчно движение -> nextCheckAt остава непроменен', async () => {
+    const now = 1796000000000;
+    const member = activeMember({ nextCheckAt: now + 10 * 60000 });
+    const kv = makeKv({ mrpool: JSON.stringify([member]) });
+    const event = sampleEvent({ id: 'at-tiny-move', symbols: { binance_usdm: 'ATUSDT' }, price: member.lastPrice + 0.1 * member.firstAnalysisAtr1h });
+    await processMrCandidateEvent({ ALERT_STATE: kv }, event, now);
+    const pool = JSON.parse(kv.m.get('mrpool'));
+    expect(pool.find(m => m.id === 'at-evt').nextCheckAt).toBe(member.nextCheckAt);
+  });
+
+  it('WIRING - queued (active:false) член с голямо движение -> nextCheckAt остава непроменен (капацитетен въпрос, не тук)', async () => {
+    const now = 1796000000000;
+    const member = activeMember({ active: false, nextCheckAt: now + 10 * 60000 });
+    const kv = makeKv({ mrpool: JSON.stringify([member]) });
+    const event = sampleEvent({ id: 'at-queued-move', symbols: { binance_usdm: 'ATUSDT' }, price: member.lastPrice + 10 * member.firstAnalysisAtr1h });
+    await processMrCandidateEvent({ ALERT_STATE: kv }, event, now);
+    const pool = JSON.parse(kv.m.get('mrpool'));
+    expect(pool.find(m => m.id === 'at-evt').nextCheckAt).toBe(member.nextCheckAt);
   });
 });
 

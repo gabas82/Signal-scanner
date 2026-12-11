@@ -10351,6 +10351,7 @@ export {
   TAG_OUTCOME_FLUSH_SHADOW_LOOKBACK_MS, buildRecentFlushBySymbol, buildRecentFlushShadowSummary,
   verifyMrSignature, isValidMrEvent, mrBinanceUsdmSymbol, findMrAlreadyActive,
   computeMrRank, MR_MATURE_RANK_PENALTY, MR_FLUSH_RANK_BONUS, computeMrCheckIntervalMin, shouldMrMemberExit, computeMrPoolUpdate,
+  MR_REACCEL_ATR_MULT, shouldForceMrPoolRecheck,
   loadMrPool, saveMrPool, buildMrEpisodeFromEvent, saveMrEpisode, loadMrEpisode,
   MR_EPISODE_SYMBOL_INDEX_MAX, mrEpisodeSymbolIndexKey, appendMrEpisodeSymbolIndex, loadMrEpisodesBySymbol,
   MR_EPISODE_DAY_INDEX_PREFIX, MR_EPISODE_DAY_INDEX_MAX_PER_DAY, MR_EPISODE_DAY_RANGE_READ_MAX,
@@ -10813,6 +10814,33 @@ async function runMrPoolShadowRank(env, { currentPool, newCandidates, lockedSymb
 function computeMrCheckIntervalMin(member, now) {
   if (member.kind === 'early') return MR_CHECK_INTERVAL_LATE_MIN;
   return (now - member.enteredAt) < MR_EARLY_PHASE_MS ? MR_CHECK_INTERVAL_EARLY_MIN : MR_CHECK_INTERVAL_LATE_MIN;
+}
+
+// ПОВТОРНО УСКОРЕНИЕ (12.12.2026 follow-up, т.1 - реален AT казус: втори
+// импулс +17.7% между 08:28-08:33, следващото видимо известие чак в 09:41,
+// защото членът вече е бил "already_in_mrpool" - нормалният планов цикъл
+// просто го изпревари). /mr-candidate вече получава ПОВТОРЕН Migration
+// Radar event за СЪЩИЯ символ в тия случаи (MR си прати нов сигнал) -
+// нулева нова мрежова заявка да реагираме на него, само преценка дали да
+// форсираме по-ранна проверка на вече активния член, вместо тихо да го
+// пуснем само в shadow tracking-а (виж processMrCandidateEvent по-долу).
+// ATR-производен праг (не фиксиран %, симетричен за посока - значимо
+// движение И в двете посоки заслужава по-бърз поглед, дори обратно
+// движение само по себе си е полезна информация по-рано) - реюзва вече
+// познатите member.lastPrice/firstAnalysisAtr1h, нулево ново изчисление.
+// НЕ байпасва Entry Engine-а/защитите - само пренарежда КОГА следващата
+// редовна (напълно обичайна) проверка ще се случи; "без преследване на
+// цената" - никакво ENTRY решение не се взима тук.
+// Обхваща само АКТИВНИ членове (вече имащи слот) - капацитетно опашкуване
+// (queued кандидати) е отделен, все още нерешен въпрос (виж задача за
+// динамична capacity/priority преоценка), не се пипа тук.
+const MR_REACCEL_ATR_MULT = 2;
+function shouldForceMrPoolRecheck(member, newPrice, now) {
+  if (!member || !member.active || newPrice == null || member.lastPrice == null) return false;
+  if (!(member.firstAnalysisAtr1h > 0)) return false;
+  if (member.nextCheckAt != null && member.nextCheckAt <= now) return false; // вече due - форсиране не носи нищо
+  const movedAtr = Math.abs(newPrice - member.lastPrice) / member.firstAnalysisAtr1h;
+  return movedAtr >= MR_REACCEL_ATR_MULT;
 }
 
 // ---- INTERVAL SHADOW (ВАРИАНТ B, 11.12.2026 - "Variant B продължава към
@@ -11641,6 +11669,21 @@ async function processMrCandidateEvent(env, event, now) {
       // sigstate:{symbol} (CORE/DISCOVERY-ното, НЕ mrsigstate:) - нулев нов
       // анализ, нулева нова мрежова заявка.
       await addMrShadowEntry(env, event.id, binanceSymbol, now);
+      // ПОВТОРНО УСКОРЕНИЕ (виж shouldForceMrPoolRecheck по-горе) - само за
+      // alreadyIn==='mrpool' (CORE/DISCOVERY-ните имат собствен, вече
+      // по-бърз 5-мин cron цикъл - извън обхвата тук). Defensive try/catch -
+      // грешка тук никога не бива да пречи на вече записания mrevent/episode.
+      if (alreadyIn === 'mrpool') {
+        try {
+          const poolBeforeReaccel = await loadMrPool(env);
+          const idx = poolBeforeReaccel.findIndex(m => m.symbol === binanceSymbol && m.active);
+          if (idx !== -1 && shouldForceMrPoolRecheck(poolBeforeReaccel[idx], event.price ?? null, now)) {
+            const poolWithReaccel = [...poolBeforeReaccel];
+            poolWithReaccel[idx] = { ...poolBeforeReaccel[idx], nextCheckAt: now, forcedRecheckAt: now };
+            await saveMrPoolSafely(env, poolBeforeReaccel, poolWithReaccel);
+          }
+        } catch (e) { console.error(`MR REACCEL error: ${e.message}`); }
+      }
       return { status: `already_in_${alreadyIn}` };
     }
   }
