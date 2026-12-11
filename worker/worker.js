@@ -3164,11 +3164,18 @@ function updateExcursion(pending, candles, now = Date.now()) {
       pending.mfePct = favorablePct;
       pending.mfeAt = at;
       pending.maeBeforeMfePct = pending.maePct;
+      // bestPrice (2026-12-11, т.5 follow-up) - АБСОЛЮТНАТА цена зад mfePct,
+      // чисто добавъчно поле (нулева промяна за никой съществуващ caller,
+      // които не го четат) - позволява caller-и (виж classifyMrPathStatus)
+      // да сравнят директно срещу абсолютни SL/TP/invalidation нива, без да
+      // обръщат calcOutcomePct формулата.
+      pending.bestPrice = favorablePrice;
     }
     if (adversePct != null && adversePct < pending.maePct) {
       pending.maePct = adversePct;
       pending.maeAt = at;
       pending.mfeBeforeMaePct = pending.mfePct;
+      pending.worstPrice = adversePrice;
     }
     if (candle.openTime != null) pending.lastExcursionCandleTime = candle.openTime;
   }
@@ -8175,6 +8182,12 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
     // по-горе. Чисто observability контекст, симетрично LONG/SHORT, НЕ
     // veto/гейт - никой съществуващ caller не го чете.
     capitulationExhaustionComposite,
+    // c5Closed (2026-12-11, т.5 follow-up - "провери цялото ценово развитие
+    // между ENTRY и преоценката, MFE/MAE") - вече изтеглените 5м затворени
+    // свещи (~200, 16.7ч назад) - нулево ново мрежово извикване, само
+    // видимост навън за MR СИГНАЛНА ПРЕОЦЕНКА-та (виж classifyMrPathStatus
+    // по-долу), която иначе няма достъп до нищо отвъд последната close цена.
+    c5Closed,
   };
 }
 
@@ -10368,6 +10381,7 @@ export {
   runMrIntervalShadowDiff, maybeRecordMrIntervalShadowCatch, buildMrIntervalShadowSummary,
   // MR СИГНАЛНА ПРЕОЦЕНКА (точка 9, 11.12.2026) - изложени само за unit тестове.
   classifyMrRevaluationVerdict, MR_REVALUATION_MOVE_FRACTION_THRESHOLD, buildMrRevaluationRationale,
+  calcMrRevaluationRiskReward, classifyMrPathStatus, resolveMrRevaluationEffectiveStatus,
   buildMrRevaluationRecord, mrRevaluationKey, loadMrRevaluation, saveMrRevaluation,
   buildMrRevaluationMessage, maybeRunMrRevaluation, buildMrRevaluationSummary,
   // MR REWATCH/RE-ARM - изложени само за unit тестове.
@@ -13097,10 +13111,67 @@ function calcDynamicMrRiskReward(episode, result) {
 // суспендиран (REWATCH-pending) сигнал никога не е бил "издаден" на
 // собственика, затова не получава преоценка на вече несъществуващо
 // известие.
-function classifyMrRevaluationVerdict(dynamicRR, exp) {
-  if (!dynamicRR) return null;
-  if (dynamicRR.status === 'tp_reached') return 'strengthened';
-  if (dynamicRR.status === 'invalidation_breached' || dynamicRR.status === 'sl_breached_needs_reassessment') return 'invalidated';
+// КОРЕКЦИЯ (11.12.2026, реални SOPH/AVAAI/ESPORTS преоценки сутринта - "липсват
+// числови стойности за риск и потенциал, при непроменени SL/TP") - коренът:
+// calcDynamicMrRiskReward (установена функция, виж по-горе) умишлено връща
+// null за riskPct/rewardPct при ВСЯКО non-'active' състояние, вкл.
+// max_chase_breached (WLFI казус, PR #263). Проблемът: MAX CHASE (pre-entry
+// "не гоним" праг) обикновено седи МНОГО близо до самата входна цена (виж
+// calcPracticalEntryZone) - потвърдено с реалните числа на собственика
+// (AVAAI: MAX CHASE 0.007788 срещу вход 0.007815; ESPORTS: MAX CHASE
+// 0.007898 срещу вход 0.007889) - затова ПОЧТИ ВСЯКА позиция, която не е
+// веднага стопирана, технически го "пробива" само след минимално
+// благоприятно движение. max_chase_breached СЛЕД ENTRY не е провал на
+// тезата (за разлика от invalidation/SL) - просто "вече не е свеж вход".
+// Поправката е ЛОКАЛНА за преоценката (нов helper по-долу) -
+// calcDynamicMrRiskReward/WLFI поведението другаде (/mr-dynamic-rr) остава
+// изрично непипнато.
+function calcMrRevaluationRiskReward({ direction, currentPrice, primarySl, primaryTp, totalCostPct }) {
+  if (currentPrice == null || primarySl == null || primaryTp == null) return null;
+  const riskPct = direction === 'long' ? (currentPrice - primarySl) / currentPrice * 100 : (primarySl - currentPrice) / currentPrice * 100;
+  const rewardPct = direction === 'long' ? (primaryTp - currentPrice) / currentPrice * 100 : (currentPrice - primaryTp) / currentPrice * 100;
+  const riskRewardRatio = riskPct > 0 ? rewardPct / riskPct : null;
+  const netRewardPct = totalCostPct != null ? rewardPct - totalCostPct : null;
+  const netRiskPct = totalCostPct != null ? riskPct + totalCostPct : null;
+  const netRiskRewardRatio = (netRiskPct != null && netRiskPct > 0) ? netRewardPct / netRiskPct : null;
+  return { riskPct, rewardPct, riskRewardRatio, netRiskPct, netRewardPct, netRiskRewardRatio };
+}
+
+// "ЦЯЛОТО ЦЕНОВО РАЗВИТИЕ МЕЖДУ ENTRY И ПРЕОЦЕНКАТА, вкл. MFE/MAE" (изрично
+// поискано, 11.12 follow-up) - bestPrice/worstPrice (виж разширението на
+// updateExcursion по-горе) идват от ЦЕЛИЯ изминал ценов път (c5Closed, до
+// 200 свещи/~16.7ч назад - честно ограничение отвъд тоя хоризонт, far
+// above 4ч/2ч валидността, виж discussion-а), не само текущата цена -
+// "обезсилване, достигнато междувременно, после върнато" вече се хваща.
+//
+// СТИКИ ПРИОРИТЕТ (изрично поискано - "последващото връщане на цената не
+// трябва автоматично да възстановява валидността"): ако НЯКОГА по пътя е
+// пробито SL/invalidation, резултатът е ТРАЙНО invalidation/sl - дори ако
+// по-късно (или дори TP) е бил достигнат - обратно на обичайния
+// "най-тежкото СЕГА" приоритет при самия Entry Engine.
+function classifyMrPathStatus({ direction, bestPrice, worstPrice, primarySl, invalidation, primaryTp }) {
+  const bestCheck = classifyMrDynamicRiskStatus({ direction, currentPrice: bestPrice, primarySl, invalidation, primaryTp, maxChase: null });
+  const worstCheck = classifyMrDynamicRiskStatus({ direction, currentPrice: worstPrice, primarySl, invalidation, primaryTp, maxChase: null });
+  if (worstCheck.invalidationBreached) return 'invalidation_breached';
+  if (worstCheck.slBreached) return 'sl_breached_needs_reassessment';
+  if (bestCheck.tpReached) return 'tp_reached';
+  return 'active';
+}
+// Съчетава ЖИВИЯ статус (спрямо текущата цена) с пътя (спрямо целия
+// изминат диапазон) - sticky invalidation/SL печели безусловно; иначе
+// tp_reached (от който и да е от двата); иначе живия статус (active/
+// max_chase_breached) - виж calcMrRevaluationRiskReward по-горе защо
+// max_chase_breached вече получава реални числа, не null.
+function resolveMrRevaluationEffectiveStatus(liveStatus, pathStatus) {
+  if (pathStatus === 'invalidation_breached' || pathStatus === 'sl_breached_needs_reassessment') return pathStatus;
+  if (liveStatus === 'tp_reached' || pathStatus === 'tp_reached') return 'tp_reached';
+  return liveStatus;
+}
+
+function classifyMrRevaluationVerdict(effectiveStatus, priceMovedSinceEntryPct, exp) {
+  if (effectiveStatus == null) return null;
+  if (effectiveStatus === 'tp_reached') return 'strengthened';
+  if (effectiveStatus === 'invalidation_breached' || effectiveStatus === 'sl_breached_needs_reassessment') return 'invalidated';
   // active ИЛИ max_chase_breached (позицията вече е отворена - MAX CHASE
   // важи само за НОВИ входове, не постфактум) - сравняваме спрямо
   // ОРИГИНАЛНИЯ риск разстояние (exp.riskPct, вече избран при ENTRY), а не
@@ -13111,8 +13182,8 @@ function classifyMrRevaluationVerdict(dynamicRR, exp) {
   // "Недостатъчни данни" НИКОГА не твърди подобрение/влошаване (виж
   // establишения принцип "null никога не блокира/потвърждава" другаде в
   // тоя файл) - пада на 'valid' (неутрално), не на произволна страна.
-  if (dynamicRR.priceMovedSinceEntryPct == null || !(originalRiskPct > 0)) return 'valid';
-  const moveFraction = (sign * dynamicRR.priceMovedSinceEntryPct) / originalRiskPct;
+  if (priceMovedSinceEntryPct == null || !(originalRiskPct > 0)) return 'valid';
+  const moveFraction = (sign * priceMovedSinceEntryPct) / originalRiskPct;
   if (moveFraction >= MR_REVALUATION_MOVE_FRACTION_THRESHOLD) return 'strengthened';
   if (moveFraction <= -MR_REVALUATION_MOVE_FRACTION_THRESHOLD) return 'weakened';
   return 'valid';
@@ -13122,22 +13193,33 @@ function classifyMrRevaluationVerdict(dynamicRR, exp) {
 // неговия собствен риск), не фиксиран % еднакъв за всички монети.
 const MR_REVALUATION_MOVE_FRACTION_THRESHOLD = 0.25;
 
-function buildMrRevaluationRationale(dynamicRR, verdict) {
-  if (dynamicRR.status === 'tp_reached') return 'Целта (TP) е достигната или надвишена.';
-  if (dynamicRR.status === 'invalidation_breached') return 'Цената е достигнала/преминала нивото на структурно обезсилване на тезата.';
-  if (dynamicRR.status === 'sl_breached_needs_reassessment') return 'Цената е достигнала/преминала оригиналния SL - позицията изисква преоценка.';
+function buildMrRevaluationRationale(effectiveStatus, verdict, pathOverrode) {
+  if (effectiveStatus === 'tp_reached') return 'Целта (TP) е достигната или надвишена.';
+  if (effectiveStatus === 'invalidation_breached') {
+    return pathOverrode
+      ? 'Цената е достигнала/преминала нивото на обезсилване МЕЖДУВРЕМЕННО (между ENTRY и преоценката) - обезсилването остава в сила, независимо от последващо връщане на цената.'
+      : 'Цената е достигнала/преминала нивото на структурно обезсилване на тезата.';
+  }
+  if (effectiveStatus === 'sl_breached_needs_reassessment') {
+    return pathOverrode
+      ? 'Цената е достигнала/преминала оригиналния SL МЕЖДУВРЕМЕННО - позицията изисква преоценка, независимо от последващо връщане.'
+      : 'Цената е достигнала/преминала оригиналния SL - позицията изисква преоценка.';
+  }
   if (verdict === 'strengthened') return 'Цената се движи в полза на позицията спрямо входа - подобрен оставащ R:R.';
   if (verdict === 'weakened') return 'Цената се движи срещу позицията спрямо входа - намален оставащ R:R.';
   return 'Цената е в рамките на нормалните граници спрямо входа - без съществена промяна в тезата.';
 }
 
-function buildMrRevaluationRecord({ dynamicRR, verdict, now, trigger }) {
+function buildMrRevaluationRecord({ effectiveStatus, currentPrice, priceMovedSinceEntryPct, riskReward, originalNetRiskRewardRatio, mfePct, maePct, pathOverrode, verdict, now, trigger }) {
   return {
-    at: now, trigger, verdict, status: dynamicRR.status,
-    currentPrice: dynamicRR.currentPrice, priceMovedSinceEntryPct: dynamicRR.priceMovedSinceEntryPct,
-    remainingRiskPct: dynamicRR.riskPct, remainingRewardPct: dynamicRR.rewardPct,
-    netRiskRewardRatio: dynamicRR.netRiskRewardRatio, originalNetRiskRewardRatio: dynamicRR.originalNetRiskRewardRatio,
-    rationale: buildMrRevaluationRationale(dynamicRR, verdict),
+    at: now, trigger, verdict, status: effectiveStatus,
+    currentPrice, priceMovedSinceEntryPct,
+    remainingRiskPct: riskReward ? riskReward.riskPct : null,
+    remainingRewardPct: riskReward ? riskReward.rewardPct : null,
+    netRiskRewardRatio: riskReward ? riskReward.netRiskRewardRatio : null,
+    originalNetRiskRewardRatio,
+    mfePct: mfePct ?? null, maePct: maePct ?? null, pathOverrode: !!pathOverrode,
+    rationale: buildMrRevaluationRationale(effectiveStatus, verdict, pathOverrode),
   };
 }
 
@@ -13172,6 +13254,9 @@ function buildMrRevaluationMessage({ symbol, direction, mode, record }) {
     record.netRiskRewardRatio != null
       ? `Текущо нето R:R: ${record.netRiskRewardRatio.toFixed(2)} (при вход: ${record.originalNetRiskRewardRatio != null ? record.originalNetRiskRewardRatio.toFixed(2) : '—'})`
       : null,
+    (record.mfePct != null || record.maePct != null)
+      ? `Междинно развитие (от ENTRY до сега): max благоприятно ${record.mfePct != null ? (record.mfePct >= 0 ? '+' : '') + record.mfePct.toFixed(2) + '%' : '—'} · max неблагоприятно ${record.maePct != null ? (record.maePct >= 0 ? '+' : '') + record.maePct.toFixed(2) + '%' : '—'} (до ~16.7ч назад)`
+      : null,
     `ℹ️ ${record.rationale}`,
     'Първоначалният ENTRY не се променя - това е допълнителна преоценка, не нов сигнал.',
   ].filter(Boolean);
@@ -13180,28 +13265,57 @@ function buildMrRevaluationMessage({ symbol, direction, mode, record }) {
 
 // Орестратор - извиква се от processMrPoolMember, ВЪТРЕ в СЪЩИЯ guard и със
 // СЪЩИЯ вече изтеглен `result` като maybeResolveMrOutcome (виж по-долу) -
-// нулев нов мрежов разход. Defensive try/catch - грешка тук никога не бива
-// да пречи на останалата ENTRY/OUTCOME логика.
+// нулев нов мрежов разход (вкл. result.c5Closed за path анализа по-горе).
+// Defensive try/catch - грешка тук никога не бива да пречи на останалата
+// ENTRY/OUTCOME логика.
 async function maybeRunMrRevaluation(env, episode, result, now) {
   if (!episode || !episode.ss?.entry || !episode.experimental || episode.ss.signal_sent == null) return;
   try {
     const dynamicRR = calcDynamicMrRiskReward(episode, result);
     if (!dynamicRR) return;
     const exp = episode.experimental;
+    const entry = episode.ss.entry;
+
+    // ЦЕЛИЯТ ПЪТ ОТ ENTRY ДОСЕГА (виж classifyMrPathStatus по-горе) - прясно
+    // пресметнат всеки път от c5Closed (НЕ персистиран между тикове - 200
+    // свещи далеко надхвърлят 4ч/2ч валидността, виж discussion-а за
+    // честното ограничение извън тоя хоризонт).
+    const pathPending = { direction: exp.direction, entryPrice: entry.price, entryAt: entry.at, mfePct: 0, maePct: 0 };
+    updateExcursion(pathPending, result.c5Closed, now);
+    const pathStatus = classifyMrPathStatus({
+      direction: exp.direction, bestPrice: pathPending.bestPrice, worstPrice: pathPending.worstPrice,
+      primarySl: exp.primarySl, invalidation: exp.invalidation, primaryTp: exp.primaryTp,
+    });
+    const effectiveStatus = resolveMrRevaluationEffectiveStatus(dynamicRR.status, pathStatus);
+    const pathOverrode = effectiveStatus !== dynamicRR.status
+      && (effectiveStatus === 'invalidation_breached' || effectiveStatus === 'sl_breached_needs_reassessment');
+
     const state = await loadMrRevaluation(env, episode.id);
     const revaluations = state.revaluations || [];
     const hasEarlyResolution = revaluations.some(r => r.trigger === 'early_resolution');
     const hasDeadline = revaluations.some(r => r.trigger === 'deadline');
-    const isResolvedStatus = dynamicRR.status === 'tp_reached' || dynamicRR.status === 'invalidation_breached' || dynamicRR.status === 'sl_breached_needs_reassessment';
+    const isResolvedStatus = effectiveStatus === 'tp_reached' || effectiveStatus === 'invalidation_breached' || effectiveStatus === 'sl_breached_needs_reassessment';
     let trigger = null;
     if (isResolvedStatus && !hasEarlyResolution) trigger = 'early_resolution';
     else if (!isResolvedStatus && !hasDeadline && !hasEarlyResolution && exp.validUntil != null && now >= exp.validUntil) trigger = 'deadline';
     if (!trigger) return;
-    const verdict = classifyMrRevaluationVerdict(dynamicRR, exp);
-    const record = buildMrRevaluationRecord({ dynamicRR, verdict, now, trigger });
+
+    // riskReward - реални числа за active/max_chase_breached (виж
+    // calcMrRevaluationRiskReward по-горе за коя поправка е), null за
+    // резолвирани състояния (tp/invalidation/sl - вече няма "оставащ"
+    // потенциал/риск да се показва).
+    const riskReward = (effectiveStatus === 'active' || effectiveStatus === 'max_chase_breached')
+      ? calcMrRevaluationRiskReward({ direction: exp.direction, currentPrice: dynamicRR.currentPrice, primarySl: exp.primarySl, primaryTp: exp.primaryTp, totalCostPct: exp.costs?.totalCostPct ?? null })
+      : null;
+    const verdict = classifyMrRevaluationVerdict(effectiveStatus, dynamicRR.priceMovedSinceEntryPct, exp);
+    const record = buildMrRevaluationRecord({
+      effectiveStatus, currentPrice: dynamicRR.currentPrice, priceMovedSinceEntryPct: dynamicRR.priceMovedSinceEntryPct,
+      riskReward, originalNetRiskRewardRatio: dynamicRR.originalNetRiskRewardRatio,
+      mfePct: pathPending.mfePct, maePct: pathPending.maePct, pathOverrode, verdict, now, trigger,
+    });
     const next = {
       id: episode.id, symbol: episode.symbol, direction: exp.direction, mode: exp.mode,
-      startedAt: state.startedAt ?? episode.ss.entry.at, revaluations: [...revaluations, record],
+      startedAt: state.startedAt ?? entry.at, revaluations: [...revaluations, record],
     };
     await saveMrRevaluation(env, episode.id, next);
     await sendTelegram(env, buildMrRevaluationMessage({ symbol: episode.symbol, direction: exp.direction, mode: exp.mode, record }));

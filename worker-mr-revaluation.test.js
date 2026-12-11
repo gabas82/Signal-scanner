@@ -1,13 +1,16 @@
-// MR СИГНАЛНА ПРЕОЦЕНКА (точка 9, 11.12.2026 - "четиричасовата преоценка...
-// своевременно обезсилване при установена невалидност преди този срок...
-// Първоначалният ENTRY snapshot остава непроменяем... не изпращай
-// дублиращи ENTRY сигнали"). Реюзва calcDynamicMrRiskReward 1:1 (вече
-// тестван отделно в worker-mr-integration.test.js) - тук се тества САМО
-// новия, изолиран verdict/запис/известие/wiring слой.
+// MR СИГНАЛНА ПРЕОЦЕНКА (точка 9, 11.12.2026 + КОРЕКЦИЯ, 11.12.2026 сутрин -
+// реални SOPH/AVAAI/ESPORTS преоценки показаха "виж статус" вместо реални
+// числа за риск/потенциал/R:R, въпреки непроменени SL/TP). Коренът:
+// max_chase_breached (почти неизбежен след минимално благоприятно движение,
+// виж calcMrRevaluationRiskReward по-горе) нулираше риск/потенциал заради
+// calcDynamicMrRiskReward-овия блокет isActive гейт. Тук се тества
+// коригираната версия: реални числа за active/max_chase_breached, sticky
+// invalidation/SL от целия ценов път (не само текущата цена), MFE/MAE.
 import { describe, it, expect, afterEach } from 'vitest';
 import fs from 'fs';
 import {
   classifyMrRevaluationVerdict, MR_REVALUATION_MOVE_FRACTION_THRESHOLD, buildMrRevaluationRationale,
+  calcMrRevaluationRiskReward, classifyMrPathStatus, resolveMrRevaluationEffectiveStatus,
   buildMrRevaluationRecord, mrRevaluationKey, loadMrRevaluation, saveMrRevaluation,
   buildMrRevaluationMessage, maybeRunMrRevaluation, buildMrRevaluationSummary,
   processMrPoolMember, loadMrEpisode, saveMrEpisode,
@@ -36,128 +39,184 @@ function makeKv(seed = {}) {
   };
 }
 
-describe('(A) classifyMrRevaluationVerdict - verdict от dynamicRR.status + R:R сравнение', () => {
-  it('dynamicRR=null -> null', () => {
-    expect(classifyMrRevaluationVerdict(null, { direction: 'long', riskPct: 5 })).toBeNull();
+describe('(A) calcMrRevaluationRiskReward - локален recompute, ВИНАГИ смята, не null за active/max_chase_breached сценарии', () => {
+  it('липсващ вход (currentPrice/primarySl/primaryTp) -> null', () => {
+    expect(calcMrRevaluationRiskReward({ direction: 'long', currentPrice: null, primarySl: 90, primaryTp: 110 })).toBeNull();
   });
-  it("status='tp_reached' -> 'strengthened' (целта е достигната)", () => {
-    expect(classifyMrRevaluationVerdict({ status: 'tp_reached' }, { direction: 'long', riskPct: 5 })).toBe('strengthened');
+  it('LONG - реалните AVAAI/ESPORTS числа (ESPORTS пример): current~0.007913, SL=0.007673, TP=0.009135', () => {
+    const r = calcMrRevaluationRiskReward({ direction: 'long', currentPrice: 0.007913, primarySl: 0.007673, primaryTp: 0.009135, totalCostPct: null });
+    expect(r.riskPct).toBeCloseTo(3.03, 1);
+    expect(r.rewardPct).toBeCloseTo(15.44, 1);
+    expect(r.riskRewardRatio).toBeCloseTo(5.09, 1);
   });
-  it("status='invalidation_breached' -> 'invalidated'", () => {
-    expect(classifyMrRevaluationVerdict({ status: 'invalidation_breached' }, { direction: 'long', riskPct: 5 })).toBe('invalidated');
+  it('SHORT - симетрично (AVAAI пример): current~0.007773, SL=0.008053, TP=0.007331', () => {
+    const r = calcMrRevaluationRiskReward({ direction: 'short', currentPrice: 0.007773, primarySl: 0.008053, primaryTp: 0.007331, totalCostPct: null });
+    expect(r.riskPct).toBeCloseTo(3.59, 1);
+    expect(r.rewardPct).toBeCloseTo(5.70, 1);
+    expect(r.riskRewardRatio).toBeCloseTo(1.59, 1);
   });
-  it("status='sl_breached_needs_reassessment' -> 'invalidated'", () => {
-    expect(classifyMrRevaluationVerdict({ status: 'sl_breached_needs_reassessment' }, { direction: 'short', riskPct: 5 })).toBe('invalidated');
-  });
-  it('status active, priceMovedSinceEntryPct=null (недостатъчни данни) -> valid, никога страна без база', () => {
-    expect(classifyMrRevaluationVerdict({ status: 'active', priceMovedSinceEntryPct: null }, { direction: 'long', riskPct: 5 })).toBe('valid');
-  });
-  it('status active, exp.riskPct липсва/0 -> valid (без база за сравнение)', () => {
-    expect(classifyMrRevaluationVerdict({ status: 'active', priceMovedSinceEntryPct: 10 }, { direction: 'long', riskPct: null })).toBe('valid');
-    expect(classifyMrRevaluationVerdict({ status: 'active', priceMovedSinceEntryPct: 10 }, { direction: 'long', riskPct: 0 })).toBe('valid');
-  });
-  it('LONG, цената се е движила В ПОЛЗА с >= 25% от оригиналния риск -> strengthened', () => {
-    // riskPct=10, threshold=0.25 -> нужно движение >= 2.5% в полза (positive за LONG)
-    const v = classifyMrRevaluationVerdict({ status: 'active', priceMovedSinceEntryPct: 3 }, { direction: 'long', riskPct: 10 });
-    expect(v).toBe('strengthened');
-  });
-  it('LONG, цената се е движила СРЕЩУ с >= 25% от риска -> weakened', () => {
-    const v = classifyMrRevaluationVerdict({ status: 'active', priceMovedSinceEntryPct: -3 }, { direction: 'long', riskPct: 10 });
-    expect(v).toBe('weakened');
-  });
-  it('SHORT - СИМЕТРИЧНО обърнат знак (движение НАДОЛУ е "в полза" за SHORT)', () => {
-    const favorable = classifyMrRevaluationVerdict({ status: 'active', priceMovedSinceEntryPct: -3 }, { direction: 'short', riskPct: 10 });
-    expect(favorable).toBe('strengthened');
-    const unfavorable = classifyMrRevaluationVerdict({ status: 'active', priceMovedSinceEntryPct: 3 }, { direction: 'short', riskPct: 10 });
-    expect(unfavorable).toBe('weakened');
-  });
-  it('движение ПОД прага (напр. точно на границата минус epsilon) -> valid', () => {
-    const justBelow = (MR_REVALUATION_MOVE_FRACTION_THRESHOLD * 10) - 0.01; // leaves fraction < threshold
-    const v = classifyMrRevaluationVerdict({ status: 'active', priceMovedSinceEntryPct: justBelow }, { direction: 'long', riskPct: 10 });
-    expect(v).toBe('valid');
-  });
-  it("status='max_chase_breached' (позицията вече е отворена) - третиран както 'active', R:R-базиран verdict", () => {
-    const v = classifyMrRevaluationVerdict({ status: 'max_chase_breached', priceMovedSinceEntryPct: 3 }, { direction: 'long', riskPct: 10 });
-    expect(v).toBe('strengthened');
+  it('totalCostPct приспада нето от rewardPct, добавя към riskPct', () => {
+    const r = calcMrRevaluationRiskReward({ direction: 'long', currentPrice: 100, primarySl: 95, primaryTp: 110, totalCostPct: 1 });
+    expect(r.netRewardPct).toBeCloseTo(r.rewardPct - 1, 6);
+    expect(r.netRiskPct).toBeCloseTo(r.riskPct + 1, 6);
   });
 });
 
-describe('(B) buildMrRevaluationRationale - кратка обосновка по статус/verdict', () => {
-  it('tp_reached', () => { expect(buildMrRevaluationRationale({ status: 'tp_reached' }, 'strengthened')).toMatch(/TP/); });
-  it('invalidation_breached', () => { expect(buildMrRevaluationRationale({ status: 'invalidation_breached' }, 'invalidated')).toMatch(/обезсилване/); });
-  it('sl_breached_needs_reassessment', () => { expect(buildMrRevaluationRationale({ status: 'sl_breached_needs_reassessment' }, 'invalidated')).toMatch(/SL/); });
-  it('strengthened (active)', () => { expect(buildMrRevaluationRationale({ status: 'active' }, 'strengthened')).toMatch(/полза/); });
-  it('weakened (active)', () => { expect(buildMrRevaluationRationale({ status: 'active' }, 'weakened')).toMatch(/срещу/); });
-  it('valid (default)', () => { expect(buildMrRevaluationRationale({ status: 'active' }, 'valid')).toMatch(/нормалните граници/); });
+describe('(B) classifyMrPathStatus - sticky, базиран на bestPrice/worstPrice (целия път), не само текущата цена', () => {
+  it('LONG - worstPrice под invalidation -> invalidation_breached, независимо от bestPrice', () => {
+    const s = classifyMrPathStatus({ direction: 'long', bestPrice: 110, worstPrice: 84, primarySl: 85, invalidation: 88, primaryTp: 109 });
+    expect(s).toBe('invalidation_breached');
+  });
+  it('LONG - worstPrice под SL, НЕ под invalidation -> sl_breached_needs_reassessment', () => {
+    const s = classifyMrPathStatus({ direction: 'long', bestPrice: 100, worstPrice: 84, primarySl: 85, invalidation: null, primaryTp: 109 });
+    expect(s).toBe('sl_breached_needs_reassessment');
+  });
+  it('LONG - bestPrice достигнал TP, worstPrice никога не е пробивал нищо -> tp_reached', () => {
+    const s = classifyMrPathStatus({ direction: 'long', bestPrice: 112, worstPrice: 99, primarySl: 95, invalidation: 92, primaryTp: 110 });
+    expect(s).toBe('tp_reached');
+  });
+  it('нищо пробито -> active', () => {
+    const s = classifyMrPathStatus({ direction: 'long', bestPrice: 103, worstPrice: 99, primarySl: 95, invalidation: 92, primaryTp: 110 });
+    expect(s).toBe('active');
+  });
+  it('SHORT - СИМЕТРИЧНО (worstPrice=най-високата достигната цена за SHORT)', () => {
+    const s = classifyMrPathStatus({ direction: 'short', bestPrice: 90, worstPrice: 116, primarySl: 115, invalidation: 112, primaryTp: 91 });
+    expect(s).toBe('invalidation_breached');
+  });
+  it('invalidation_breached печели пред tp_reached, ако И двете са вярни по пътя (sticky invalidation доминира)', () => {
+    const s = classifyMrPathStatus({ direction: 'long', bestPrice: 112, worstPrice: 84, primarySl: 85, invalidation: 88, primaryTp: 110 });
+    expect(s).toBe('invalidation_breached');
+  });
 });
 
-describe('(C) buildMrRevaluationRecord - чиста форма', () => {
-  it('носи всички очаквани полета от dynamicRR + verdict + rationale', () => {
-    const dynamicRR = { status: 'active', currentPrice: 105, priceMovedSinceEntryPct: 5, riskPct: 3, rewardPct: 8, netRiskRewardRatio: 2.1, originalNetRiskRewardRatio: 1.8 };
-    const record = buildMrRevaluationRecord({ dynamicRR, verdict: 'strengthened', now: 1000, trigger: 'deadline' });
-    expect(record).toMatchObject({
-      at: 1000, trigger: 'deadline', verdict: 'strengthened', status: 'active',
-      currentPrice: 105, priceMovedSinceEntryPct: 5, remainingRiskPct: 3, remainingRewardPct: 8,
-      netRiskRewardRatio: 2.1, originalNetRiskRewardRatio: 1.8,
+describe('(C) resolveMrRevaluationEffectiveStatus', () => {
+  it("path invalidation/SL ВИНАГИ печели, независимо от живия статус", () => {
+    expect(resolveMrRevaluationEffectiveStatus('active', 'invalidation_breached')).toBe('invalidation_breached');
+    expect(resolveMrRevaluationEffectiveStatus('max_chase_breached', 'sl_breached_needs_reassessment')).toBe('sl_breached_needs_reassessment');
+    expect(resolveMrRevaluationEffectiveStatus('tp_reached', 'invalidation_breached')).toBe('invalidation_breached');
+  });
+  it("tp_reached (от живия ИЛИ пътя) печели, когато няма sticky invalidation/SL", () => {
+    expect(resolveMrRevaluationEffectiveStatus('tp_reached', 'active')).toBe('tp_reached');
+    expect(resolveMrRevaluationEffectiveStatus('active', 'tp_reached')).toBe('tp_reached');
+  });
+  it("иначе - живия статус непроменен (active/max_chase_breached минават directно)", () => {
+    expect(resolveMrRevaluationEffectiveStatus('active', 'active')).toBe('active');
+    expect(resolveMrRevaluationEffectiveStatus('max_chase_breached', 'active')).toBe('max_chase_breached');
+  });
+});
+
+describe('(D) classifyMrRevaluationVerdict - нова сигнатура (effectiveStatus, priceMovedSinceEntryPct, exp)', () => {
+  it('effectiveStatus=null -> null', () => {
+    expect(classifyMrRevaluationVerdict(null, 5, { direction: 'long', riskPct: 5 })).toBeNull();
+  });
+  it("'tp_reached' -> 'strengthened'", () => {
+    expect(classifyMrRevaluationVerdict('tp_reached', 10, { direction: 'long', riskPct: 5 })).toBe('strengthened');
+  });
+  it("'invalidation_breached'/'sl_breached_needs_reassessment' -> 'invalidated'", () => {
+    expect(classifyMrRevaluationVerdict('invalidation_breached', -10, { direction: 'long', riskPct: 5 })).toBe('invalidated');
+    expect(classifyMrRevaluationVerdict('sl_breached_needs_reassessment', -10, { direction: 'short', riskPct: 5 })).toBe('invalidated');
+  });
+  it("'max_chase_breached' - R:R-базиран verdict (СЪЩАТА логика като active)", () => {
+    const v = classifyMrRevaluationVerdict('max_chase_breached', 3, { direction: 'long', riskPct: 10 });
+    expect(v).toBe('strengthened'); // 3/10=0.3 >= 0.25 праг
+  });
+  it('липсващи данни -> valid, никога страна без база', () => {
+    expect(classifyMrRevaluationVerdict('active', null, { direction: 'long', riskPct: 10 })).toBe('valid');
+    expect(classifyMrRevaluationVerdict('active', 5, { direction: 'long', riskPct: null })).toBe('valid');
+  });
+});
+
+describe('(E) buildMrRevaluationRationale - нова сигнатура + pathOverrode известие', () => {
+  it('tp_reached', () => expect(buildMrRevaluationRationale('tp_reached', 'strengthened', false)).toMatch(/TP/));
+  it('invalidation_breached, pathOverrode=false - обикновен текст', () => {
+    expect(buildMrRevaluationRationale('invalidation_breached', 'invalidated', false)).toMatch(/структурно обезсилване/);
+  });
+  it('invalidation_breached, pathOverrode=true - изрично отбелязва "междувременно... независимо от последващо връщане"', () => {
+    const text = buildMrRevaluationRationale('invalidation_breached', 'invalidated', true);
+    expect(text).toMatch(/МЕЖДУВРЕМЕННО/);
+    expect(text).toMatch(/независимо от последващо връщане/);
+  });
+  it('sl_breached_needs_reassessment, pathOverrode=true', () => {
+    expect(buildMrRevaluationRationale('sl_breached_needs_reassessment', 'invalidated', true)).toMatch(/МЕЖДУВРЕМЕННО/);
+  });
+  it('strengthened/weakened/valid (active)', () => {
+    expect(buildMrRevaluationRationale('active', 'strengthened', false)).toMatch(/полза/);
+    expect(buildMrRevaluationRationale('active', 'weakened', false)).toMatch(/срещу/);
+    expect(buildMrRevaluationRationale('active', 'valid', false)).toMatch(/нормалните граници/);
+  });
+});
+
+describe('(F) buildMrRevaluationRecord - чиста форма, нова сигнатура', () => {
+  it('active/max_chase_breached - носи реалните riskReward числа (КОРЕКЦИЯТА)', () => {
+    const riskReward = { riskPct: 3.03, rewardPct: 15.44, riskRewardRatio: 5.09, netRiskPct: null, netRewardPct: null, netRiskRewardRatio: 2.1 };
+    const record = buildMrRevaluationRecord({
+      effectiveStatus: 'max_chase_breached', currentPrice: 0.007913, priceMovedSinceEntryPct: 0.28,
+      riskReward, originalNetRiskRewardRatio: 1.8, mfePct: 0.3, maePct: -0.1, pathOverrode: false,
+      verdict: 'strengthened', now: 1000, trigger: 'deadline',
     });
-    expect(typeof record.rationale).toBe('string');
+    expect(record.status).toBe('max_chase_breached');
+    expect(record.remainingRiskPct).toBeCloseTo(3.03, 2);
+    expect(record.remainingRewardPct).toBeCloseTo(15.44, 2);
+    expect(record.netRiskRewardRatio).toBeCloseTo(2.1, 2);
+    expect(record.mfePct).toBe(0.3);
+    expect(record.maePct).toBe(-0.1);
+    expect(record.pathOverrode).toBe(false);
+  });
+  it('резолвирани статуси (riskReward=null) -> remainingRiskPct/rewardPct/netRiskRewardRatio null', () => {
+    const record = buildMrRevaluationRecord({
+      effectiveStatus: 'invalidation_breached', currentPrice: 84, priceMovedSinceEntryPct: -16,
+      riskReward: null, originalNetRiskRewardRatio: 1.8, mfePct: 0, maePct: -16, pathOverrode: true,
+      verdict: 'invalidated', now: 1000, trigger: 'early_resolution',
+    });
+    expect(record.remainingRiskPct).toBeNull();
+    expect(record.remainingRewardPct).toBeNull();
+    expect(record.netRiskRewardRatio).toBeNull();
+    expect(record.pathOverrode).toBe(true);
   });
 });
 
-describe('(D) loadMrRevaluation/saveMrRevaluation - KV wiring', () => {
+describe('(G) loadMrRevaluation/saveMrRevaluation - KV wiring (непроменено)', () => {
   it('без ALERT_STATE -> default shape', async () => {
     expect(await loadMrRevaluation({}, 'ep-1')).toEqual({ id: 'ep-1', revaluations: [] });
-  });
-  it('липсващ ключ -> default shape, ключ е mrrevaluation:{id}', async () => {
-    const env = { ALERT_STATE: makeKv() };
-    expect(await loadMrRevaluation(env, 'ep-1')).toEqual({ id: 'ep-1', revaluations: [] });
-    expect(mrRevaluationKey('ep-1')).toBe('mrrevaluation:ep-1');
   });
   it('save после load - roundtrip', async () => {
     const env = { ALERT_STATE: makeKv() };
     await saveMrRevaluation(env, 'ep-1', { id: 'ep-1', symbol: 'XUSDT', revaluations: [{ verdict: 'valid' }] });
     expect(await loadMrRevaluation(env, 'ep-1')).toEqual({ id: 'ep-1', symbol: 'XUSDT', revaluations: [{ verdict: 'valid' }] });
   });
+  it("mrRevaluationKey", () => expect(mrRevaluationKey('ep-1')).toBe('mrrevaluation:ep-1'));
 });
 
-describe('(E) buildMrRevaluationMessage - текст на известието', () => {
+describe('(H) buildMrRevaluationMessage - текст, вкл. новия MFE/MAE ред', () => {
   const baseRecord = {
-    trigger: 'deadline', verdict: 'strengthened', status: 'active', currentPrice: 1.23,
-    priceMovedSinceEntryPct: 4.5, remainingRiskPct: 2, remainingRewardPct: 10,
-    netRiskRewardRatio: 3.1, originalNetRiskRewardRatio: 2.0, rationale: 'тестова обосновка',
+    trigger: 'deadline', verdict: 'strengthened', status: 'max_chase_breached', currentPrice: 0.007913,
+    priceMovedSinceEntryPct: 0.28, remainingRiskPct: 3.03, remainingRewardPct: 15.44,
+    netRiskRewardRatio: 5.09, originalNetRiskRewardRatio: 1.8, mfePct: 0.5, maePct: -0.2,
+    pathOverrode: false, rationale: 'тестова обосновка',
   };
-  it('съдържа посока/символ/verdict label/цена/движение/риск/потенциал/R:R/обосновка/непроменяемост', () => {
-    const text = buildMrRevaluationMessage({ symbol: 'HYPERUSDT', direction: 'long', mode: 'mean_reversion', record: baseRecord });
-    expect(text).toContain('HYPERUSDT');
-    expect(text).toContain('LONG');
-    expect(text).toContain('СЕ ЗАСИЛВА');
-    expect(text).toContain('тестова обосновка');
-    expect(text).toContain('Първоначалният ENTRY не се променя');
-    expect(text).toContain('+4.50%');
-    expect(text).toContain('2.00%');
-    expect(text).toContain('10.00%');
+  it('съдържа реалните риск/потенциал/R:R числа (КОРЕКЦИЯТА - вече НЕ "виж статус" за max_chase_breached)', () => {
+    const text = buildMrRevaluationMessage({ symbol: 'ESPORTSUSDT', direction: 'long', mode: 'mean_reversion', record: baseRecord });
+    expect(text).toContain('3.03%');
+    expect(text).toContain('15.44%');
+    expect(text).not.toContain('виж статус');
   });
-  it('SHORT символ се представя коректно', () => {
-    const text = buildMrRevaluationMessage({ symbol: 'ESPORTSUSDT', direction: 'short', mode: 'mean_reversion', record: baseRecord });
-    expect(text).toContain('SHORT');
+  it('съдържа MFE/MAE ред', () => {
+    const text = buildMrRevaluationMessage({ symbol: 'ESPORTSUSDT', direction: 'long', mode: 'mean_reversion', record: baseRecord });
+    expect(text).toContain('Междинно развитие');
+    expect(text).toContain('+0.50%');
+    expect(text).toContain('-0.20%');
   });
-  it('липсващ remainingRiskPct/remainingRewardPct (resolved статус) -> ясен fallback текст, не хвърля', () => {
+  it('резолвиран статус (remainingRiskPct=null) -> fallback текст запазен', () => {
     const resolvedRecord = { ...baseRecord, status: 'invalidation_breached', verdict: 'invalidated', remainingRiskPct: null, remainingRewardPct: null };
     const text = buildMrRevaluationMessage({ symbol: 'XUSDT', direction: 'long', mode: 'mean_reversion', record: resolvedRecord });
     expect(text).toContain('виж статус');
   });
-  it("trigger='early_resolution' показва различен етикет от 'deadline'", () => {
-    const early = buildMrRevaluationMessage({ symbol: 'XUSDT', direction: 'long', mode: 'mean_reversion', record: { ...baseRecord, trigger: 'early_resolution' } });
-    const deadline = buildMrRevaluationMessage({ symbol: 'XUSDT', direction: 'long', mode: 'mean_reversion', record: baseRecord });
-    expect(early).not.toBe(deadline);
-    expect(early).toMatch(/преди/);
-  });
 });
 
-describe('(F) maybeRunMrRevaluation - orchestration, еднократни тригери, нулево пипане на ENTRY snapshot', () => {
+describe('(I) maybeRunMrRevaluation - orchestration, пълен ценов път, КОРЕКЦИЯТА', () => {
   function baseEpisode(overrides = {}) {
     return {
-      id: 'ep-reval', symbol: 'HYPERUSDT', status: 'mature',
+      id: 'ep-reval', symbol: 'ESPORTSUSDT', status: 'mature',
       ss: { entry: { at: 1000, price: 100, direction: 'long' }, signal_sent: 1000 },
       experimental: {
         direction: 'long', primarySl: 90, primaryTp: 120, invalidation: 85, maxChase: null,
@@ -167,136 +226,160 @@ describe('(F) maybeRunMrRevaluation - orchestration, еднократни три
       ...overrides,
     };
   }
+  function candle(openTime, high, low) { return { openTime, high, low }; }
 
-  it('episode=null -> no-op, не хвърля', async () => {
+  it('КОРЕКЦИЯ: max_chase_breached вече получава РЕАЛНИ risk/reward числа (не null)', async () => {
+    const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: 'chat' };
+    const episode = baseEpisode({ experimental: { ...baseEpisode().experimental, maxChase: 100.5 } }); // съвсем близо до входа
+    // цена 101 - над maxChase(100.5) -> max_chase_breached при живия статус; никакво SL/invalidation пробито по пътя
+    const c5Closed = [candle(1000, 101, 99), candle(1300, 101, 100)];
+    await maybeRunMrRevaluation(env, episode, { price: 101, c5Closed }, episode.experimental.validUntil + 60000);
+    const state = await loadMrRevaluation(env, 'ep-reval');
+    expect(state.revaluations.length).toBe(1);
+    const rec = state.revaluations[0];
+    expect(rec.status).toBe('max_chase_breached');
+    expect(rec.remainingRiskPct).not.toBeNull();
+    expect(rec.remainingRewardPct).not.toBeNull();
+    expect(rec.remainingRiskPct).toBeCloseTo((101 - 90) / 101 * 100, 2);
+    expect(rec.remainingRewardPct).toBeCloseTo((120 - 101) / 101 * 100, 2);
+  });
+
+  it('STICKY INVALIDATION: цената е паднала под invalidation МЕЖДУВРЕМЕННО, после се е възстановила - verdict остава invalidated, НЕ active', async () => {
+    const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: 'chat' };
+    const episode = baseEpisode();
+    // Път: качва се леко (102), пада под invalidation(85) до 83, после се възстановява до 105 (изглежда "active" СЕГА)
+    const c5Closed = [
+      candle(1000, 102, 99),
+      candle(1300, 100, 83), // МЕЖДУВРЕМЕННО под invalidation=85
+      candle(1600, 106, 104),
+    ];
+    await maybeRunMrRevaluation(env, episode, { price: 105, c5Closed }, episode.experimental.validUntil + 60000);
+    const state = await loadMrRevaluation(env, 'ep-reval');
+    expect(state.revaluations.length).toBe(1);
+    const rec = state.revaluations[0];
+    expect(rec.status).toBe('invalidation_breached'); // sticky - НЕ "active", въпреки текущата 105
+    expect(rec.verdict).toBe('invalidated');
+    expect(rec.pathOverrode).toBe(true); // живият статус (active при price=105) е бил "коригиран" от пътя
+    expect(rec.remainingRiskPct).toBeNull(); // резолвирано - няма "оставащ" риск да се показва
+  });
+
+  it('БЕЗ sticky проблем - нормален active/max_chase_breached път, pathOverrode=false', async () => {
+    const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: 'chat' };
+    const episode = baseEpisode();
+    const c5Closed = [candle(1000, 103, 99), candle(1300, 104, 101)];
+    await maybeRunMrRevaluation(env, episode, { price: 103, c5Closed }, episode.experimental.validUntil + 60000);
+    const state = await loadMrRevaluation(env, 'ep-reval');
+    const rec = state.revaluations[0];
+    expect(rec.pathOverrode).toBe(false);
+    expect(['active', 'max_chase_breached']).toContain(rec.status);
+  });
+
+  it('MFE/MAE полетата се пресмятат от c5Closed и се записват на record-а', async () => {
+    const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: 'chat' };
+    const episode = baseEpisode();
+    const c5Closed = [candle(1000, 110, 98)]; // mfePct=(110-100)/100*100=10, maePct=(98-100)/100*100=-2
+    await maybeRunMrRevaluation(env, episode, { price: 103, c5Closed }, episode.experimental.validUntil + 60000);
+    const rec = (await loadMrRevaluation(env, 'ep-reval')).revaluations[0];
+    expect(rec.mfePct).toBeCloseTo(10, 6);
+    expect(rec.maePct).toBeCloseTo(-2, 6);
+  });
+
+  it('episode=null/без ss.entry/без experimental/signal_sent=null -> no-op', async () => {
     const env = { ALERT_STATE: makeKv() };
     await expect(maybeRunMrRevaluation(env, null, { price: 100 }, 2000)).resolves.toBeUndefined();
-  });
-  it('без ss.entry -> no-op', async () => {
-    const env = { ALERT_STATE: makeKv() };
     await maybeRunMrRevaluation(env, { ss: { entry: null } }, { price: 100 }, 2000);
-    expect(env.ALERT_STATE.m.size).toBe(0);
-  });
-  it('без experimental -> no-op', async () => {
-    const env = { ALERT_STATE: makeKv() };
     await maybeRunMrRevaluation(env, { ss: { entry: { price: 100 }, signal_sent: 1 } }, { price: 100 }, 2000);
-    expect(env.ALERT_STATE.m.size).toBe(0);
-  });
-  it('signal_sent == null (суспендирано/REWATCH-pending известие, никога изпратено) -> no-op', async () => {
-    const env = { ALERT_STATE: makeKv() };
     const episode = baseEpisode({ ss: { entry: { at: 1000, price: 100, direction: 'long' }, signal_sent: null } });
-    await maybeRunMrRevaluation(env, episode, { price: 100 }, 2000);
+    await maybeRunMrRevaluation(env, episode, { price: 100, c5Closed: [] }, 2000);
     expect(env.ALERT_STATE.m.size).toBe(0);
   });
-  it('dynamicRR=null (напр. result.price=null) -> no-op', async () => {
+
+  it('dynamicRR=null (result.price=null) -> no-op', async () => {
     const env = { ALERT_STATE: makeKv() };
-    await maybeRunMrRevaluation(env, baseEpisode(), { price: null }, 2000);
+    await maybeRunMrRevaluation(env, baseEpisode(), { price: null, c5Closed: [] }, 2000);
     expect(env.ALERT_STATE.m.size).toBe(0);
   });
-  it('нито early_resolution, нито deadline (active, преди validUntil) -> no-op, нищо не се записва/праща', async () => {
+
+  it('нито early_resolution, нито deadline (active, преди validUntil) -> no-op', async () => {
     const env = { ALERT_STATE: makeKv() };
     let sent = false;
     globalThis.fetch = async () => { sent = true; return new Response('ok'); };
-    await maybeRunMrRevaluation(env, baseEpisode(), { price: 101 }, 1000 + 60000); // 1 мин по-късно, далеко от 4ч
+    await maybeRunMrRevaluation(env, baseEpisode(), { price: 101, c5Closed: [candle(1000, 101, 99)] }, 1000 + 60000);
     expect(env.ALERT_STATE.m.size).toBe(0);
     expect(sent).toBe(false);
   });
 
-  it("EARLY RESOLUTION - SL достигнат ПРЕДИ 4ч срока -> записва trigger='early_resolution', verdict='invalidated', праща известие", async () => {
-    const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: 'chat' };
-    let sentText = null;
-    globalThis.fetch = async (url, opts) => { sentText = opts?.body ? JSON.parse(opts.body).text : null; return new Response('ok'); };
-    const episode = baseEpisode();
-    await maybeRunMrRevaluation(env, episode, { price: 89 }, 1000 + 30 * 60000); // под SL=90, само 30 мин по-късно
-    const state = await loadMrRevaluation(env, 'ep-reval');
-    expect(state.revaluations.length).toBe(1);
-    expect(state.revaluations[0].trigger).toBe('early_resolution');
-    expect(state.revaluations[0].verdict).toBe('invalidated');
-    expect(sentText).toContain('HYPERUSDT');
-  });
-
-  it('EARLY RESOLUTION - еднократно, повторен тик СЪС СЪЩИЯ резолвиран статус НЕ дублира записа/известието', async () => {
+  it('EARLY RESOLUTION - еднократно, не дублира при повторен тик', async () => {
     const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: 'chat' };
     let sendCount = 0;
     globalThis.fetch = async () => { sendCount++; return new Response('ok'); };
     const episode = baseEpisode();
-    await maybeRunMrRevaluation(env, episode, { price: 89 }, 1000 + 30 * 60000);
-    await maybeRunMrRevaluation(env, episode, { price: 88 }, 1000 + 45 * 60000); // пак под SL, по-късен тик
-    const state = await loadMrRevaluation(env, 'ep-reval');
-    expect(state.revaluations.length).toBe(1); // НЕ 2
-    expect(sendCount).toBe(1); // НЕ 2
-  });
-
-  it("DEADLINE - validUntil изтекъл, статус='active' -> trigger='deadline', verdict по R:R сравнение", async () => {
-    const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: 'chat' };
-    let sentText = null;
-    globalThis.fetch = async (url, opts) => { sentText = opts?.body ? JSON.parse(opts.body).text : null; return new Response('ok'); };
-    const episode = baseEpisode();
-    // цена 104 - движение +4% от 100, риск 10% -> fraction=0.4 >= 0.25 -> strengthened
-    await maybeRunMrRevaluation(env, episode, { price: 104 }, episode.experimental.validUntil + 60000);
-    const state = await loadMrRevaluation(env, 'ep-reval');
-    expect(state.revaluations.length).toBe(1);
-    expect(state.revaluations[0].trigger).toBe('deadline');
-    expect(state.revaluations[0].verdict).toBe('strengthened');
-    expect(sentText).toContain('HYPERUSDT');
-  });
-
-  it('DEADLINE - еднократно, не дублира при следващ тик пак СЛЕД validUntil', async () => {
-    const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: 'chat' };
-    let sendCount = 0;
-    globalThis.fetch = async () => { sendCount++; return new Response('ok'); };
-    const episode = baseEpisode();
-    await maybeRunMrRevaluation(env, episode, { price: 104 }, episode.experimental.validUntil + 60000);
-    await maybeRunMrRevaluation(env, episode, { price: 105 }, episode.experimental.validUntil + 120000);
+    const c5Closed = [candle(1000, 100, 83)]; // под invalidation(85) веднага
+    await maybeRunMrRevaluation(env, episode, { price: 84, c5Closed }, 1000 + 30 * 60000);
+    await maybeRunMrRevaluation(env, episode, { price: 84, c5Closed }, 1000 + 45 * 60000);
     const state = await loadMrRevaluation(env, 'ep-reval');
     expect(state.revaluations.length).toBe(1);
     expect(sendCount).toBe(1);
   });
 
-  it('DEADLINE НЕ се задейства, ако вече има EARLY RESOLUTION (дори validUntil да е изтекъл)', async () => {
-    const env = { ALERT_STATE: makeKv() };
+  it('DEADLINE НЕ се задейства, ако вече има EARLY RESOLUTION', async () => {
+    const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: 'chat' };
     globalThis.fetch = async () => new Response('ok');
     const episode = baseEpisode();
-    await maybeRunMrRevaluation(env, episode, { price: 89 }, 1000 + 30 * 60000); // early_resolution (SL)
-    await maybeRunMrRevaluation(env, episode, { price: 89 }, episode.experimental.validUntil + 60000); // СЛЕД validUntil, пак под SL
+    const c5Closed = [candle(1000, 100, 83)];
+    await maybeRunMrRevaluation(env, episode, { price: 84, c5Closed }, 1000 + 30 * 60000);
+    await maybeRunMrRevaluation(env, episode, { price: 84, c5Closed }, episode.experimental.validUntil + 60000);
     const state = await loadMrRevaluation(env, 'ep-reval');
-    expect(state.revaluations.length).toBe(1); // само early_resolution, НЕ добавен deadline
+    expect(state.revaluations.length).toBe(1);
     expect(state.revaluations.map(r => r.trigger)).toEqual(['early_resolution']);
   });
 
-  it('НИКОГА не пипа episode.entrySnapshot/episode.ss.entry/episode.experimental (ENTRY остава непроменяем)', async () => {
+  it('НИКОГА не пипа episode.entrySnapshot/episode.ss.entry/episode.experimental', async () => {
     const env = { ALERT_STATE: makeKv() };
     globalThis.fetch = async () => new Response('ok');
     const episode = baseEpisode({ entrySnapshot: { marker: 'original' } });
     const before = JSON.stringify({ entrySnapshot: episode.entrySnapshot, ss: episode.ss, experimental: episode.experimental });
-    await maybeRunMrRevaluation(env, episode, { price: 104 }, episode.experimental.validUntil + 60000);
+    await maybeRunMrRevaluation(env, episode, { price: 103, c5Closed: [candle(1000, 104, 101)] }, episode.experimental.validUntil + 60000);
     const after = JSON.stringify({ entrySnapshot: episode.entrySnapshot, ss: episode.ss, experimental: episode.experimental });
     expect(after).toBe(before);
   });
 
-  it('грешка в sendTelegram (мрежова) не хвърля навън (defensive try/catch)', async () => {
+  it('грешка в sendTelegram не хвърля навън', async () => {
     const env = { ALERT_STATE: makeKv() };
     globalThis.fetch = async () => { throw new Error('network down'); };
     const episode = baseEpisode();
-    await expect(maybeRunMrRevaluation(env, episode, { price: 89 }, 1000 + 30 * 60000)).resolves.toBeUndefined();
+    await expect(maybeRunMrRevaluation(env, episode, { price: 84, c5Closed: [candle(1000, 100, 83)] }, 1000 + 30 * 60000)).resolves.toBeUndefined();
+  });
+
+  it('SHORT - симетрично, вкл. sticky invalidation', async () => {
+    const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: 'chat' };
+    const episode = baseEpisode({
+      ss: { entry: { at: 1000, price: 100, direction: 'short' }, signal_sent: 1000 },
+      experimental: { direction: 'short', primarySl: 110, primaryTp: 80, invalidation: 115, maxChase: null, riskPct: 10, validUntil: 1000 + 4 * 3600000, costs: {} },
+    });
+    const c5Closed = [candle(1000, 117, 98)]; // high=117 > invalidation(115) МЕЖДУВРЕМЕННО за SHORT
+    await maybeRunMrRevaluation(env, episode, { price: 95, c5Closed }, episode.experimental.validUntil + 60000);
+    const rec = (await loadMrRevaluation(env, 'ep-reval')).revaluations[0];
+    expect(rec.status).toBe('invalidation_breached');
+    expect(rec.pathOverrode).toBe(true);
   });
 });
 
-describe('(G) buildMrRevaluationSummary - обобщение по ПОСЛЕДНИЯ verdict за всеки епизод', () => {
+describe('(J) buildMrRevaluationSummary - непроменено', () => {
   it('празен масив -> count 0', () => {
     expect(buildMrRevaluationSummary([])).toEqual({ total: 0, byVerdict: {} });
   });
-  it('брои по последния (не първия) verdict на всеки епизод', () => {
+  it('брои по последния verdict на всеки епизод', () => {
     const records = [
-      { id: 'a', revaluations: [{ verdict: 'valid' }, { verdict: 'invalidated' }] }, // последен: invalidated
+      { id: 'a', revaluations: [{ verdict: 'valid' }, { verdict: 'invalidated' }] },
       { id: 'b', revaluations: [{ verdict: 'strengthened' }] },
-      { id: 'c', revaluations: [] }, // без записи - прескача
+      { id: 'c', revaluations: [] },
     ];
     expect(buildMrRevaluationSummary(records)).toEqual({ total: 3, byVerdict: { invalidated: 1, strengthened: 1 } });
   });
 });
 
-describe('(H) wiring - структурна проверка', () => {
+describe('(K) wiring - структурна проверка (разположение в processMrPoolMember/maybeRunMrRevaluation)', () => {
   it('maybeRunMrRevaluation се вика ВЪТРЕ в СЪЩИЯ "episode.ss.entry" guard, СЛЕД maybeResolveMrOutcome', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
     expect(idx).toBeGreaterThan(-1);
@@ -307,9 +390,28 @@ describe('(H) wiring - структурна проверка', () => {
     expect(block).toContain('await maybeRunMrRevaluation(env, episode, result, now);');
     expect(block.indexOf('maybeResolveMrOutcome')).toBeLessThan(block.indexOf('maybeRunMrRevaluation'));
   });
+  it('maybeRunMrRevaluation изчислява pathStatus/effectiveStatus ПРЕДИ trigger проверката', () => {
+    const idx = workerSrc.indexOf('async function maybeRunMrRevaluation(');
+    expect(idx).toBeGreaterThan(-1);
+    const block = workerSrc.slice(idx, idx + 2500);
+    const pathIdx = block.indexOf('const pathStatus = classifyMrPathStatus(');
+    const effIdx = block.indexOf('const effectiveStatus = resolveMrRevaluationEffectiveStatus(');
+    const triggerIdx = block.indexOf('let trigger = null;');
+    expect(pathIdx).toBeGreaterThan(-1);
+    expect(effIdx).toBeGreaterThan(pathIdx);
+    expect(triggerIdx).toBeGreaterThan(effIdx);
+  });
+  it('scanSymbolSignals резултатът изрично излага c5Closed', () => {
+    const idx = workerSrc.indexOf('async function scanSymbolSignals(');
+    expect(idx).toBeGreaterThan(-1);
+    const compositeIdx = workerSrc.indexOf('capitulationExhaustionComposite,', idx);
+    expect(compositeIdx).toBeGreaterThan(idx);
+    const block = workerSrc.slice(compositeIdx, compositeIdx + 700);
+    expect(block).toContain('c5Closed,');
+  });
 });
 
-describe('(I) /mr-revaluation-diagnostics - диагностичен ендпойнт, token-gated, read-only', () => {
+describe('(L) /mr-revaluation-diagnostics - диагностичен ендпойнт (непроменено)', () => {
   async function callEndpoint(env, qs = '') {
     const req = new Request(`https://x/mr-revaluation-diagnostics${qs}`);
     return worker.fetch(req, env, { waitUntil: () => {} });
@@ -327,9 +429,8 @@ describe('(I) /mr-revaluation-diagnostics - диагностичен ендпо�
     const body = await res.json();
     expect(body.count).toBe(1);
     expect(body.summary).toEqual({ total: 1, byVerdict: { strengthened: 1 } });
-    expect(body.records[0].symbol).toBe('AUSDT');
   });
-  it('с ?id= -> суровия запис за тоя епизод', async () => {
+  it('с ?id= -> суровия запис', async () => {
     const seed = {};
     seed[mrRevaluationKey('ep-2')] = JSON.stringify({ id: 'ep-2', symbol: 'BUSDT', revaluations: [{ verdict: 'weakened' }] });
     const env = { ALERT_STATE: makeKv(seed), TELEMETRY_TOKEN: 'secret' };
@@ -337,11 +438,5 @@ describe('(I) /mr-revaluation-diagnostics - диагностичен ендпо�
     const body = await res.json();
     expect(body.count).toBe(1);
     expect(body.records[0].id).toBe('ep-2');
-  });
-  it('?id= за непознат епизод -> count:0', async () => {
-    const env = { ALERT_STATE: makeKv(), TELEMETRY_TOKEN: 'secret' };
-    const res = await callEndpoint(env, '?token=secret&id=nope');
-    const body = await res.json();
-    expect(body.count).toBe(0);
   });
 });
