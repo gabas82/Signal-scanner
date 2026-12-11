@@ -40,6 +40,7 @@ import {
   planMrPoolOrphanRecovery,
   isDormantMrPoolMember, findSupersedableMrPoolMember,
   MR_REACCEL_ATR_MULT, shouldForceMrPoolRecheck,
+  calcMrDirectionConfirmation, classifyMrMovePhase,
 } from './worker/worker.js';
 import worker from './worker/worker.js';
 import fs from 'fs';
@@ -1370,6 +1371,138 @@ describe('OI/PRICE CROSS SHADOW (2026-12-04, т.2 от директивата - 
   });
 });
 
+describe('ДИНАМИЧЕН ПРОЦЕНТЕН ШАБЛОН ЗА ПОТВЪРЖДЕНИЕ НА ПОСОКАТА - SHADOW (12.12.2026, т.1 от окончателния списък - одобрен подход: SHADOW, историческа калибрация и сравнителна оценка ПРЕДИ активно приложение)', () => {
+  it('calcMrDirectionConfirmation - direction !== long/short -> null (не блокира/потвърждава нищо без ясна посока за проверка)', () => {
+    expect(calcMrDirectionConfirmation({ direction: null })).toBeNull();
+    expect(calcMrDirectionConfirmation({ direction: 'flat' })).toBeNull();
+  });
+
+  it('calcMrDirectionConfirmation - липсващи данни (null) НИКОГА не гласуват нито "за", нито "против" - изключват се от appliedCount', () => {
+    const r = calcMrDirectionConfirmation({ direction: 'long' });
+    expect(r.appliedCount).toBe(0);
+    expect(r.confirmingCount).toBe(0);
+    expect(r.coveragePct).toBeNull();
+    expect(r.calibrated).toBe(false);
+  });
+
+  it('calcMrDirectionConfirmation - RIVER-стил контролен случай (SHORT SETUP срещу LONG Momentum) -> momentum сигналът гласува "против" (momentumAgreement=diverging)', () => {
+    const r = calcMrDirectionConfirmation({
+      direction: 'long', setupDirection: 'short', momentumAgreement: 'diverging',
+    });
+    expect(r.signals.momentum).toBe(false);
+    expect(r.signals.setup).toBe(false); // setupDirection ('short') != direction ('long')
+    expect(r.appliedCount).toBe(2);
+    expect(r.confirmingCount).toBe(0);
+    expect(r.coveragePct).toBe(0);
+  });
+
+  it('calcMrDirectionConfirmation - INJ-стил контролен случай (LONG SETUP срещу SHORT Momentum), огледално на RIVER', () => {
+    const r = calcMrDirectionConfirmation({
+      direction: 'short', setupDirection: 'long', momentumAgreement: 'diverging',
+    });
+    expect(r.signals.momentum).toBe(false);
+    expect(r.signals.setup).toBe(false);
+    expect(r.coveragePct).toBe(0);
+  });
+
+  it('calcMrDirectionConfirmation - пълно съгласие по всички приложими сигнали -> coveragePct=100, равнотежестно (не фабрикувана "статистическа" тежест)', () => {
+    const r = calcMrDirectionConfirmation({
+      direction: 'long', setupDirection: 'long', trendSetupDirection: 'long', momentumAgreement: 'aligned',
+      oiDeltaPct: 5, takerDelta5m: 10, sparkVolRatio: 2,
+      armedDirection: 'long', liqGravityDirection: 'long', liqGravityTier: 'strong',
+      targetDirection: 'long', targetTier: 'watch',
+    });
+    expect(r.appliedCount).toBe(7);
+    expect(r.confirmingCount).toBe(7);
+    expect(r.coveragePct).toBe(100);
+    expect(r.calibrated).toBe(false);
+  });
+
+  it('calcMrDirectionConfirmation - structure сигналът потвърждава и през armedStructureReclaimUp/LossDown, не само през armedDirection', () => {
+    const rUp = calcMrDirectionConfirmation({ direction: 'long', armedStructureReclaimUp: true });
+    expect(rUp.signals.structure).toBe(true);
+    const rDown = calcMrDirectionConfirmation({ direction: 'short', armedStructureLossDown: true });
+    expect(rDown.signals.structure).toBe(true);
+  });
+
+  it('calcMrDirectionConfirmation - liquidity сигналът потвърждава от liqGravity ИЛИ target (none/липсваща посока не броят)', () => {
+    const r1 = calcMrDirectionConfirmation({ direction: 'long', liqGravityTier: 'none', liqGravityDirection: 'long' });
+    expect(r1.signals.liquidity).toBe(false); // tier='none' -> не брои
+    const r2 = calcMrDirectionConfirmation({ direction: 'long', targetTier: 'strong', targetDirection: 'long' });
+    expect(r2.signals.liquidity).toBe(true);
+  });
+
+  it('calcMrDirectionConfirmation - funding умишлено НЕ участва (вече отделен squeeze-risk слой, виж classifyMrSqueezeRisk) - подаден fundingPct не влияе на appliedCount', () => {
+    const r = calcMrDirectionConfirmation({ direction: 'long', fundingPct: -0.5 });
+    expect(r.appliedCount).toBe(0);
+    expect(r.signals.funding).toBeUndefined();
+  });
+
+  it('classifyMrMovePhase - без confirmation (null/без coveragePct) -> "unknown"', () => {
+    expect(classifyMrMovePhase({ confirmation: null })).toBe('unknown');
+    expect(classifyMrMovePhase({ confirmation: { coveragePct: null } })).toBe('unknown');
+  });
+
+  it('classifyMrMovePhase - coveragePct<50 -> "reversal" (посоката вече не се потвърждава от повечето сигнали)', () => {
+    expect(classifyMrMovePhase({ confirmation: { coveragePct: 40 } })).toBe('reversal');
+  });
+
+  it('classifyMrMovePhase - weakStreak>0 + everHadSetup -> "pullback"; weakStreak>0 + !everHadSetup -> "exhaustion"', () => {
+    expect(classifyMrMovePhase({ confirmation: { coveragePct: 80 }, weakStreak: 1, everHadSetup: true })).toBe('pullback');
+    expect(classifyMrMovePhase({ confirmation: { coveragePct: 80 }, weakStreak: 1, everHadSetup: false })).toBe('exhaustion');
+  });
+
+  it('classifyMrMovePhase - без weakStreak: coveragePct>=75 -> "initial_acceleration", иначе "continuation"', () => {
+    expect(classifyMrMovePhase({ confirmation: { coveragePct: 80 }, weakStreak: 0 })).toBe('initial_acceleration');
+    expect(classifyMrMovePhase({ confirmation: { coveragePct: 60 }, weakStreak: 0 })).toBe('continuation');
+  });
+
+  it('structural - новата SHADOW логика живее ВЪТРЕ в if (episode) блока на processMrPoolMember, огледално/веднага СЛЕД oiPriceCrossShadow, ПРЕДИ ARMED/SETUP guard-а', () => {
+    const idx = workerSrc.indexOf('async function processMrPoolMember(');
+    const oiIdx = workerSrc.indexOf('episode.oiPriceCrossShadow = { value: result.oiCross, at: now };', idx);
+    expect(oiIdx).toBeGreaterThan(idx);
+    const block = workerSrc.slice(oiIdx, oiIdx + 2000);
+    expect(block).toContain('const dcConfirmDirection = result.direction ?? result.setupDirection ?? result.trendSetupDirection ?? null;');
+    expect(block).toContain('episode.directionConfirmationShadow = { ...confirmation, phase, at: now };');
+  });
+
+  it('processMrPoolMember - без определена посока (direction/setupDirection/trendSetupDirection всички null в теста) - полето directionConfirmationShadow СИМЕТРИЧНО не се пише (липсваща посока никога не се фабрикува)', async () => {
+    const FIXED_NOW = 1800500000000;
+    Date.now = () => FIXED_NOW;
+    const IV = { '5m': 300000, '15m': 900000, '1h': 3600000, '4h': 14400000, '1d': 86400000 };
+    function klines(interval, limit) {
+      const step = IV[interval] || 60000;
+      const out = [];
+      for (let i = limit - 1; i >= 0; i--) {
+        const t = FIXED_NOW - (i + 1) * step;
+        const base = 100; // напълно равна/флет серия - НЕ дава преимущество на нито една посока
+        out.push([t, String(base), String(base * 1.001), String(base * 0.999), String(base), '1234.5', t + step - 1, '123450000', 1000, '600', '60000000', '0']);
+      }
+      return out;
+    }
+    globalThis.fetch = async (url) => {
+      const s = String(url);
+      if (s.includes('/klines')) {
+        const u = new URL(s);
+        return new Response(JSON.stringify(klines(u.searchParams.get('interval'), Number(u.searchParams.get('limit')))), { status: 200 });
+      }
+      return new Response(JSON.stringify({ code: -1, msg: 'mock unavailable' }), { status: 503 });
+    };
+    const kv = makeKv();
+    const env = { ALERT_STATE: kv, RELAY_URL: 'https://relay.mock', RELAY_TOKEN: 'secret' };
+    const member = {
+      id: 'evt-dcflat', symbol: 'FLATUSDT', priority: 2, kind: 'anomaly', enteredAt: FIXED_NOW,
+      active: true, lastScore: null, lastPrice: null, weakStreak: 0,
+      everHadSetup: false, everHadEntry: false, setupInvalidatedCount: 0,
+      firstAnalysisPrice: null, firstAnalysisAtr1h: null, lastCheckedAt: null, nextCheckAt: FIXED_NOW,
+    };
+    await kv.put('mrepisode:evt-dcflat', JSON.stringify(buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-dcflat' }), 'FLATUSDT', FIXED_NOW)));
+    await processMrPoolMember(env, member, FIXED_NOW);
+    const episode = JSON.parse(kv.m.get('mrepisode:evt-dcflat'));
+    expect(episode.directionConfirmationShadow).toBeUndefined();
+  });
+});
+
 describe('(D4) MR EPISODE DAY INDEX (2026-12-04, находка на MR→SS ретроспективния fork) - /mr-episodes?since=&until= без symbol никога не получи хронологичен индекс', () => {
   it('mrEpisodeDayBucketKey/mrEpisodeDayBucketKeysInRange - UTC ден бъкетиране, идентично на telemetrydayidx:', () => {
     expect(mrEpisodeDayBucketKey(Date.parse('2026-12-04T10:00:00Z'))).toBe('mrepdayidx:2026-12-04');
@@ -1704,14 +1837,14 @@ describe('(F) processMrPoolMember - sigstate изолация (mrsigstate:, НИ
 
   it('улавя VETO (ss.vetoCount/lastVeto) от entryResult/trendEntryResult, НЕ презаписва episode.status (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 8000);
+    const block = workerSrc.slice(idx, idx + 9800);
     expect(block).toContain("episode.ss.vetoCount = (episode.ss.vetoCount || 0) + 1;");
     expect(block).toContain("episode.ss.lastVeto = {");
   });
 
   it('episode.status никога не регресира от "mature" (GRVT регресия, поправка 29.11 - структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 7000); // 11.12 MR INTERVAL SHADOW B wiring изтласка разстоянието (реално ~6024) - margin
+    const block = workerSrc.slice(idx, idx + 9000); // 12.12 direction-confirmation shadow wiring изтласка разстоянието допълнително - margin
     expect(block).toContain("if (!episode.ss.setup && ssSetup && episode.status !== 'mature') {");
     expect(block).toContain("if (!episode.ss.armed && ssArmed && episode.status !== 'mature') {");
     const idxShadow = workerSrc.indexOf('async function runMrShadowTracking(');
@@ -2029,7 +2162,7 @@ describe('(F) extractMrSetupArmed - улавя setup/armed и от mean_reversio
 
   it('processMrPoolMember/runMrShadowTracking извикват extractMrSetupArmed (структурна проверка - пази от регресия към директно четене на sigstate.setup/armed)', () => {
     const idxA = workerSrc.indexOf('async function processMrPoolMember(');
-    const blockA = workerSrc.slice(idxA, idxA + 5000);
+    const blockA = workerSrc.slice(idxA, idxA + 7200);
     expect(blockA).toContain('extractMrSetupArmed(sigstate)');
     const idxB = workerSrc.indexOf('async function runMrShadowTracking(');
     const blockB = workerSrc.slice(idxB, idxB + 1600);
@@ -2072,7 +2205,7 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
   // в обратния случай, вместо просто да показва флага).
   it('sendTelegram е зад "if (!notificationSuppressed)" guard (структурна проверка - гейтването реално блокира известието, не само го флагира)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 23000);
+    const block = workerSrc.slice(idx, idx + 24500);
     const guardIdx = block.indexOf('if (!notificationSuppressed) {');
     const sendIdx = block.indexOf('await sendTelegram(env, text);');
     expect(guardIdx).toBeGreaterThan(-1);
@@ -2080,7 +2213,7 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
   });
   it('notificationSuppressed=true отваря REWATCH (buildRewatchEpisode/buildRewatchListEntry/addRewatchEntry) с origin "mr_signal_not_usable", зад "!episode.rewatchChildId" guard', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 23000);
+    const block = workerSrc.slice(idx, idx + 24500);
     const elseIdx = block.indexOf('} else if (!episode.rewatchChildId) {');
     expect(elseIdx).toBeGreaterThan(-1);
     const rewatchBlock = block.slice(elseIdx, elseIdx + 1800);
@@ -2092,7 +2225,7 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
   });
   it('processMrPoolMember вика sendTelegram (НЕ sendWhatsApp) за Ф3 известието (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 23000);
+    const block = workerSrc.slice(idx, idx + 24500);
     expect(block).toContain('await sendTelegram(env, text);');
     expect(block).not.toContain('await sendWhatsApp(env, text);');
   });
@@ -2105,25 +2238,25 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
   // изпълнимост безусловно щом имаше ЧИСЛО, независимо от venue.
   it('MEXC формулировка - винаги "референтна цена", НИКЪДЕ безусловно "изпълнима" (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 23000);
+    const block = workerSrc.slice(idx, idx + 24500);
     expect(block).toContain('MEXC референтна цена: ~$');
     expect(block).not.toContain('MEXC изпълнима цена:');
   });
   it('MEXC формулировка - SPOT venue явно маркиран като НЕ пряко изпълним за фючърсния контракт', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 23000);
+    const block = workerSrc.slice(idx, idx + 24500);
     expect(block).toContain("referenceVenue === 'mexc_spot'");
     expect(block).toContain('друг инструмент, НЕ пряко изпълнима за фючърсния контракт');
   });
   it('MEXC формулировка - futures venue явно маркиран като потвърден за контракта', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 23000);
+    const block = workerSrc.slice(idx, idx + 24500);
     expect(block).toContain("referenceVenue === 'mexc_futures'");
     expect(block).toContain('потвърдено за фючърсния контракт');
   });
   it('MEXC формулировка - спред/финансиране от стар snapshot изрично обозначени отделно от самата цена, с явна възраст в часове (12.12 т.5 follow-up)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 23000);
+    const block = workerSrc.slice(idx, idx + 24500);
     expect(block).toContain('experimental.mexc.dataAgeMs != null');
     expect(block).toContain('Спред/финансиране: отпреди');
     expect(block).toContain('ПО-СТАРИ ОТ ВАЛИДНОСТТА НА СИГНАЛА');
@@ -2135,29 +2268,29 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
   // ("риск от squeeze" без посока) е премахната изцяло, не само допълнена.
   it('SQUEEZE формулировка - старата посока-неутрална реплика е премахната изцяло', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 23000);
+    const block = workerSrc.slice(idx, idx + 24500);
     expect(block).not.toContain('Финансирането подсказва пренаселена позиция (риск от squeeze)');
   });
   it('SQUEEZE формулировка - SHORT вход сочи изрично SHORT SQUEEZE ↑ риск срещу SHORT ENTRY', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 23000);
+    const block = workerSrc.slice(idx, idx + 24500);
     expect(block).toContain('⚠️ Потенциален SHORT SQUEEZE ↑ · риск срещу SHORT ENTRY');
   });
   it('SQUEEZE формулировка - LONG вход сочи изрично LONG SQUEEZE ↓ риск срещу LONG ENTRY', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 23000);
+    const block = workerSrc.slice(idx, idx + 24500);
     expect(block).toContain('⚠️ Потенциален LONG SQUEEZE ↓ · риск срещу LONG ENTRY');
   });
   it('SQUEEZE формулировка - изрично уточнява, че оценката е по MR snapshot funding, не потвърдено движение (и за двете посоки)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 23000);
+    const block = workerSrc.slice(idx, idx + 24500);
     expect(block).toContain('(по финансиране от MR snapshot, не потвърдено движение)');
     const occurrences = block.split('по финансиране от MR snapshot, не потвърдено движение').length - 1;
     expect(occurrences).toBe(2); // и SHORT, и LONG клона
   });
   it('SQUEEZE формулировка - избира клона по experimental.direction, не по статичен текст (структурна проверка на ternary-а)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 23000);
+    const block = workerSrc.slice(idx, idx + 24500);
     // '⚠️ Потенциален' е уникален за самия message-array ternary (за разлика
     // от 'experimental.reversalRisk.fundingAgainstPosition', което СЪЩО се
     // среща по-рано в squeezeRisk изчислението, виж classifyMrSqueezeRisk
@@ -3040,14 +3173,14 @@ describe('(G) buildMrExperimentalSignal - Ф3 (SL/TP/invalidation/R:R/validity/c
 
   it('processMrPoolMember извиква buildMrExperimentalSignal и пази резултата в episode.experimental (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 10700);
+    const block = workerSrc.slice(idx, idx + 12700);
     expect(block).toContain('buildMrExperimentalSignal(');
     expect(block).toContain('episode.experimental = experimental;');
   });
 
   it('AKE находка (30.11) - episode.ss.entry.price е СЪЩАТА цена като experimental.entryPriceBinance (matureEntry.triggerClose), не отделен result.price (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 10700);
+    const block = workerSrc.slice(idx, idx + 12700);
     expect(block).toContain('episode.ss.entry = { at: now, price: matureEntry.triggerClose ?? result.price,');
   });
 });
@@ -3699,7 +3832,7 @@ describe('ENTRY SNAPSHOT wiring (2026-12-06) - пише се еднократн�
 describe('POC lookback разкриване в известието (2026-12-06, т.3 от директивата) - показваме периода, не измисляме възраст на конкретния bucket', () => {
   it('структурно - TP от vp_poc_target/hvn_magnet носи реда с прозореца (MR_VOLUME_PROFILE_LOOKBACK_DAYS=30)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 23000);
+    const block = workerSrc.slice(idx, idx + 24500);
     expect(block).toContain("experimental.primaryTpSource === 'vp_poc_target' || experimental.primaryTpSource === 'hvn_magnet'");
     expect(block).toContain('TP база: исторически обемен профил');
     expect(block).toContain('${MR_VOLUME_PROFILE_LOOKBACK_DAYS}');

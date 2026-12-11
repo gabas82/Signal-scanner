@@ -10352,6 +10352,7 @@ export {
   verifyMrSignature, isValidMrEvent, mrBinanceUsdmSymbol, findMrAlreadyActive,
   computeMrRank, MR_MATURE_RANK_PENALTY, MR_FLUSH_RANK_BONUS, computeMrCheckIntervalMin, shouldMrMemberExit, computeMrPoolUpdate,
   MR_REACCEL_ATR_MULT, shouldForceMrPoolRecheck,
+  calcMrDirectionConfirmation, classifyMrMovePhase,
   loadMrPool, saveMrPool, buildMrEpisodeFromEvent, saveMrEpisode, loadMrEpisode,
   MR_EPISODE_SYMBOL_INDEX_MAX, mrEpisodeSymbolIndexKey, appendMrEpisodeSymbolIndex, loadMrEpisodesBySymbol,
   MR_EPISODE_DAY_INDEX_PREFIX, MR_EPISODE_DAY_INDEX_MAX_PER_DAY, MR_EPISODE_DAY_RANGE_READ_MAX,
@@ -13690,6 +13691,32 @@ async function processMrPoolMember(env, member, now) {
     if (result.oiCross != null) {
       episode.oiPriceCrossShadow = { value: result.oiCross, at: now };
     }
+    // ДИНАМИЧЕН ПРОЦЕНТЕН ШАБЛОН ЗА ПОТВЪРЖДЕНИЕ НА ПОСОКАТА - SHADOW (виж
+    // calcMrDirectionConfirmation/classifyMrMovePhase по-горе, т.1 от
+    // окончателния списък, SHADOW фаза преди историческата калибрация).
+    // Посоката за проверка е result.direction (Momentum - достъпна от
+    // ПЪРВИЯ тик, преди всякакъв SETUP, точно къде е нужно "ранно
+    // разпознаване още при 5-10% от движението"), с fallback към
+    // setupDirection/trendSetupDirection, ако Momentum още няма определена
+    // посока. Пресмята се ПРИ ВСЕКИ тик, огледално на oiPriceCrossShadow
+    // точно по-горе - нулев нов fetch/изчисление (всички входове вече са
+    // част от result от СЪЩИЯ scanSymbolSignals извикване по-горе). Чисто
+    // observability - НЕ пипа weakStreak/exit/ранкинг логиката.
+    const dcConfirmDirection = result.direction ?? result.setupDirection ?? result.trendSetupDirection ?? null;
+    if (dcConfirmDirection) {
+      const confirmation = calcMrDirectionConfirmation({
+        direction: dcConfirmDirection,
+        setupDirection: result.setupDirection, trendSetupDirection: result.trendSetupDirection,
+        momentumAgreement: result.momentumAgreement,
+        oiDeltaPct: result.oiDeltaPct, takerDelta5m: result.takerDelta5m, sparkVolRatio: result.sparkVolRatio,
+        armedDirection: result.armedDirection, armedStructureLossDown: result.armedStructureLossDown,
+        armedStructureReclaimUp: result.armedStructureReclaimUp,
+        liqGravityDirection: result.liqGravityDirection, liqGravityTier: result.liqGravityTier,
+        targetDirection: result.targetDirection, targetTier: result.targetTier,
+      });
+      const phase = classifyMrMovePhase({ confirmation, weakStreak: updated.weakStreak, everHadSetup: updated.everHadSetup });
+      episode.directionConfirmationShadow = { ...confirmation, phase, at: now };
+    }
     const { mode: ssMode, setup: ssSetup, armed: ssArmed } = extractMrSetupArmed(sigstate);
     // МОНОТОННОСТ НА СТАТУСА (поправка 29.11, открита при GRVT - "проследяваме
     // цялото му развитие" по директива на собственика) - episode.status НЕ
@@ -14610,6 +14637,77 @@ async function runExtremeReversalPrediction(env, symbol, scanResult, now = Date.
 // самия ENTRY момент; resolvePendingOutcomeHorizons само МУТИРА хоризонтите
 // на СЪЩИЯ запис на място (established прецедент другаде във файла) - не
 // презаписва entryPrice/direction/at.
+// ---- ДИНАМИЧЕН ПРОЦЕНТЕН ШАБЛОН ЗА ПОТВЪРЖДЕНИЕ НА ПОСОКАТА (12.12.2026,
+// т.1 от окончателния списък - одобрен подход: SHADOW, историческа
+// калибрация, сравнителна оценка преди активно приложение). Реюзва ИЗЦЯЛО
+// вече смятани в scanSymbolSignals показатели (SETUP, Momentum, OI, обем,
+// CVD taker flow, пазарна структура, ликвидност) - нулев нов fetch/
+// изчисление. Funding умишлено НЕ участва тук - вече е отделен, по-рано
+// одобрен риск/предупредителен слой (виж classifyMrSqueezeRisk по-долу,
+// точка 6) - смесването на "движението се потвърждава" с "риск от обрат"
+// би било същата грешка, която вече коригирахме за revaluation verdict
+// срещу thesisCheck (12.12 follow-up).
+// РАВНОТЕЖЕСТЕН БАЗОВ МОДЕЛ (Phase 1, SHADOW) - ВСЕКИ приложим сигнал тежи
+// еднакво (confirmingCount/appliedCount), изрично `calibrated: false` -
+// тежестите предстои да се определят статистически от натрупаната история
+// (Tag/MR Outcome Tracker, ERE) плюс контролните случаи (AT/RIVER/INJ/BTW/
+// BULLA/EVAA/BABY), ПРЕДИ активно приложение - честно, непретендиращо за
+// "доказана прогнозна стойност" число, докато калибрацията не е направена.
+// `null` (липсващи данни) НИКОГА не гласува нито "за", нито "против" -
+// изключва се от appliedCount, установения принцип навсякъде другаде във
+// файла ("null никога не блокира/потвърждава").
+function calcMrDirectionConfirmation({
+  direction, setupDirection, trendSetupDirection, momentumAgreement,
+  oiDeltaPct, takerDelta5m, sparkVolRatio,
+  armedDirection, armedStructureLossDown, armedStructureReclaimUp,
+  liqGravityDirection, liqGravityTier, targetDirection, targetTier,
+}) {
+  if (direction !== 'long' && direction !== 'short') return null;
+  // "Нямаме данни" (всички подлежащи полета липсват) -> null, НЕ false -
+  // огледално на oi/flow/volume/momentum по-долу. "Имаме данни, но те казват
+  // 'none'/не сочат тая посока" (напр. liqGravityTier='none') Е валиден
+  // "против" резултат, не празнота - затова проверката е по НАЛИЧНОСТ на
+  // подлежащите полета, не по тяхната конкретна стойност.
+  const hasStructureData = armedDirection != null || armedStructureLossDown != null || armedStructureReclaimUp != null;
+  const structureConfirms = !hasStructureData ? null : (armedDirection === direction
+    || (direction === 'long' ? armedStructureReclaimUp === true : armedStructureLossDown === true));
+  const hasLiquidityData = liqGravityTier != null || targetTier != null;
+  const liquidityConfirms = !hasLiquidityData ? null : ((liqGravityTier != null && liqGravityTier !== 'none' && liqGravityDirection === direction)
+    || (targetTier != null && targetTier !== 'none' && targetDirection === direction));
+  const hasSetupData = setupDirection != null || trendSetupDirection != null;
+  const signals = {
+    setup: !hasSetupData ? null : (setupDirection === direction || trendSetupDirection === direction),
+    momentum: momentumAgreement === 'aligned' ? true : (momentumAgreement === 'diverging' ? false : null),
+    oi: oiDeltaPct == null ? null : (direction === 'long' ? oiDeltaPct > 0 : oiDeltaPct < 0),
+    flow: takerDelta5m == null ? null : (direction === 'long' ? takerDelta5m > 0 : takerDelta5m < 0),
+    volume: sparkVolRatio == null ? null : sparkVolRatio >= 1.3,
+    structure: structureConfirms,
+    liquidity: liquidityConfirms,
+  };
+  const applied = Object.values(signals).filter(v => v != null);
+  const confirming = applied.filter(v => v === true);
+  const coveragePct = applied.length ? (confirming.length / applied.length) * 100 : null;
+  return {
+    direction, signals, appliedCount: applied.length, confirmingCount: confirming.length,
+    coveragePct, calibrated: false,
+  };
+}
+
+// ФАЗА НА ДВИЖЕНИЕТО (т.1 - "ускорение/продължение/корекция/изчерпване/
+// обръщане") - реюзва вече пазеното на pool члена weakStreak/everHadSetup
+// (НЕ изисква experimental/extensionTier, достъпни само СЛЕД ENTRY) -
+// работи от самото начало, включително докато кандидатът е още queued/
+// pre-setup, точно къде е нужно "ранно разпознаване" (AT/BULLA/EVAA/BABY
+// стил случаи). Първа, непретендираща за прецизност версия (виж calibrated
+// флага по-горе) - предстои уточняване след натрупване на сравнителни данни.
+function classifyMrMovePhase({ confirmation, weakStreak, everHadSetup }) {
+  if (!confirmation || confirmation.coveragePct == null) return 'unknown';
+  const pct = confirmation.coveragePct;
+  if (pct < 50) return 'reversal';
+  if (weakStreak != null && weakStreak > 0) return everHadSetup ? 'pullback' : 'exhaustion';
+  return pct >= 75 ? 'initial_acceleration' : 'continuation';
+}
+
 // ---- MR SQUEEZE СРЕЩУ ENTRY (точка 6, 11.12.2026 - ESPORTS LONG казус,
 // "LONG ENTRY срещу предупреждение за LONG SQUEEZE... предупреждението не
 // трябва да остава само информативно... крайният резултат трябва да бъде
