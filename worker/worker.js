@@ -10362,6 +10362,9 @@ export {
   rankMrShadowF, rankMrShadowFBounded, MR_SHADOW_RANK_VARIANTS, computeMrPoolShadowDiff,
   MR_SHADOW_RANK_KV_KEY, MR_SHADOW_RANK_LOG_MAX, loadMrShadowRank, saveMrShadowRank,
   applyMrShadowRankDiffs, runMrPoolShadowRank,
+  MR_STARVE_BONUS_PER_SIGNAL, MR_STARVE_BONUS_MAX, MR_STARVE_BONUS_WINDOW_MS, rankMrShadowG,
+  MR_SHADOW_CAPACITY_BONUS, summarizeMrShadowRankMeasurements,
+  MR_SHADOW_RANK_ANALYSIS_CHECK_MAX, countMrShadowGainedNeverAnalyzed,
   addMrShadowEntry, runMrShadowTracking, buildMrEpisodeSummary, MR_MISSED_OPPORTUNITY_PCT_THRESHOLD,
   extractMrSetupArmed, buildMrExperimentalSignal, fetchMexcLivePrice, calcMexcExecutionConfirmed, formatPrice, calcPracticalEntryZone, calcDynamicMrRiskReward,
   classifyMrDynamicRiskStatus, buildMrEntrySnapshot, MR_VOLUME_PROFILE_LOOKBACK_DAYS, formatPracticalZoneText,
@@ -10737,9 +10740,55 @@ function rankMrShadowFBounded(member, now) {
   return member.priority * 1e7 - ageMin;
 }
 
+// ЕСКАЛИРАЩ ПРИОРИТЕТ ПРИ ПОВТОРНО ЧАКАНЕ БЕЗ АНАЛИЗ (12.12.2026 follow-up,
+// т.2/#101 - собственикът поиска "ограничен ескалиращ приоритет при
+// повторно чакане без анализ и свежо потвърдено движение... бонусът да има
+// таван и срок, без да измества заключените слотове"). За разлика от F/F2
+// (чист възрастов бонус - помага на ВСЕКИ чакащ член, включително отдавна
+// мъртъв, без ново доказателство за живот), G изисква ДВЕ неща заедно:
+// (1) членът НИКОГА не е получавал анализ (firstAnalysisPrice == null) -
+// точно условието "чакане БЕЗ анализ" от директивата, НЕ просто възраст;
+// (2) "свежо потвърдено движение" - реален повторен MR сигнал за същия
+// символ (виж repeatSignalCount/lastRepeatSignalAt, записани в
+// processMrCandidateEvent по-горе) ВЪТРЕ в MR_STARVE_BONUS_WINDOW_MS - MR
+// вече е приложил собствената си detection логика и решил да го маркира
+// отново, ние не преизмисляме отделна проверка (същия принцип като
+// shouldForceMrPoolRecheck по-горе). Член без скорошен повторен сигнал
+// получава бонус 0 - "срокът" от директивата (бонусът изтича, не е вечен).
+// Бонусът расте с repeatSignalCount, но е ТАВАНИРАН (MR_STARVE_BONUS_MAX) и
+// УМИШЛЕНО МНОГО под priority*1000 диапазона (огледално на
+// MR_FLUSH_RANK_BONUS) - може да изпревари друг член само В РАМКИТЕ на
+// същия priority tier, НИКОГА по-силен (по-нисък priority номер) кандидат.
+// "Заключените слотове" защитата идва БЕЗУСЛОВНО от computeMrPoolUpdate
+// (locked членовете са извън unlockedMembers.sort(rankFn) изобщо - виж
+// коментара там) - rankFn никога не ги вижда, независимо от G.
+const MR_STARVE_BONUS_PER_SIGNAL = 150;
+const MR_STARVE_BONUS_MAX = 600;
+const MR_STARVE_BONUS_WINDOW_MS = 6 * 3600000;
+function rankMrShadowG(member, now) {
+  const base = computeMrRank(member, now);
+  if (member.firstAnalysisPrice != null) return base; // вече е получил поне един поглед - извън обхвата на тая поправка
+  const freshSignal = member.lastRepeatSignalAt != null && (now - member.lastRepeatSignalAt) <= MR_STARVE_BONUS_WINDOW_MS;
+  if (!freshSignal) return base;
+  const bonus = Math.min((member.repeatSignalCount || 0) * MR_STARVE_BONUS_PER_SIGNAL, MR_STARVE_BONUS_MAX);
+  return base - bonus;
+}
+
+// ДИНАМИЧНО РАЗПРЕДЕЛЕНИЕ НА КАПАЦИТЕТА (същия follow-up) - отделен, ЧИСТО
+// ортогонален лост спрямо G по-горе (computeMrPoolShadowDiff по-долу вече
+// приема `capacity` параметър - просто го правим per-variant override, за
+// да изолираме "повече слотове" от "по-умно подреждане" при сравнението).
+// +5 (15->20) - умерен, не произволен скок; реалната капацитетна поддръжка
+// (т.3/#101, "технически капацитет 8->15") вече показа, че скок от същия
+// порядък е технически безпроблемен.
+const MR_SHADOW_CAPACITY_BONUS = 5;
+
 const MR_SHADOW_RANK_VARIANTS = [
   { key: 'F', rankFn: rankMrShadowF },
   { key: 'F2', rankFn: rankMrShadowFBounded },
+  { key: 'G', rankFn: rankMrShadowG },
+  { key: 'CAP20', rankFn: computeMrRank, capacity: MR_POOL_CAPACITY + MR_SHADOW_CAPACITY_BONUS },
+  { key: 'G_CAP20', rankFn: rankMrShadowG, capacity: MR_POOL_CAPACITY + MR_SHADOW_CAPACITY_BONUS },
 ];
 
 // Диф МЕЖДУ реалното решение (computeMrPoolUpdate с computeMrRank, вече
@@ -10747,14 +10796,18 @@ const MR_SHADOW_RANK_VARIANTS = [
 // (кой печели/губи слот), НЕ пълното пренаписване на пула. "locked" защитата
 // (активен SETUP/ARMED) е безусловна И в реалността, И във shadow варианта
 // (computeMrPoolUpdate я прилага ПРЕДИ rankFn сортирането) - затова locked
-// членове НИКОГА не се появяват в diff-а, независимо от rankFn.
+// членове НИКОГА не се появяват в diff-а, независимо от rankFn. Вариант може
+// по избор да носи собствен `capacity` (виж CAP20/G_CAP20 по-горе) - за
+// изолиране на "динамично разпределение на капацитета" като отделен лост от
+// "по-умно подреждане" (rankFn) при сравнението; без `capacity` вариантът
+// използва СЪЩИЯ капацитет като реалния пул (непроменено поведение за F/F2/G).
 function computeMrPoolShadowDiff({ currentPool, newCandidates, lockedSymbols, now, capacity = MR_POOL_CAPACITY }) {
   const real = computeMrPoolUpdate({ currentPool, newCandidates, lockedSymbols, now, capacity });
   const realActiveIds = new Set(real.newPool.filter(m => m.active).map(m => m.id));
   const byId = new Map(real.newPool.map(m => [m.id, m]));
   const diffs = [];
   for (const variant of MR_SHADOW_RANK_VARIANTS) {
-    const shadow = computeMrPoolUpdate({ currentPool, newCandidates, lockedSymbols, now, capacity, rankFn: variant.rankFn });
+    const shadow = computeMrPoolUpdate({ currentPool, newCandidates, lockedSymbols, now, capacity: variant.capacity ?? capacity, rankFn: variant.rankFn });
     const shadowActiveIds = new Set(shadow.newPool.filter(m => m.active).map(m => m.id));
     const shadowById = new Map(shadow.newPool.map(m => [m.id, m]));
     for (const id of shadowActiveIds) {
@@ -10774,7 +10827,7 @@ function computeMrPoolShadowDiff({ currentPool, newCandidates, lockedSymbols, no
 }
 
 const MR_SHADOW_RANK_KV_KEY = 'mrShadowRank';
-const MR_SHADOW_RANK_LOG_MAX = 200; // ограничен лог за инспекция - уникалните печели/губи сетове растат отделно, без таван
+const MR_SHADOW_RANK_LOG_MAX = 400; // ограничен лог за инспекция (вдигнат от 200 - 12.12 follow-up добави G/CAP20/G_CAP20, 5 варианта вместо 2 деля СЪЩИЯ лог) - уникалните печели/губи сетове растат отделно, без таван
 async function loadMrShadowRank(env) {
   if (!env.ALERT_STATE) return { variants: {}, log: [] };
   const raw = await env.ALERT_STATE.get(MR_SHADOW_RANK_KV_KEY);
@@ -10808,6 +10861,51 @@ async function runMrPoolShadowRank(env, { currentPool, newCandidates, lockedSymb
     const state = await loadMrShadowRank(env);
     await saveMrShadowRank(env, applyMrShadowRankDiffs(state, diffs));
   } catch (e) { console.error(`MR SHADOW RANK error: ${e.message}`); }
+}
+
+// ИЗМЕРВАНИЯ ЗА #101 ПРЕДЛОЖЕНИЕТО (12.12.2026 follow-up - собственикът
+// поиска "първи пълен анализ до 5 и 20 мин / процент кандидати без анализ /
+// влияние върху новите силни кандидати"). ЧИСТА read-time агрегация върху
+// вече записания log (НЕ ново persisted състояние) - честно ограничение:
+// log-ът пази ПОСЛЕДНИТЕ MR_SHADOW_RANK_LOG_MAX дифа (споделени между ВСИЧКИ
+// варианти), не пълна история - "waitMin до/над прага" тук е прокси ("колко
+// по-рано БИ получил слот спрямо вече натрупаното чакане в тоя момент"), НЕ
+// гаранция за реален бъдещ first_analysis timestamp (единствения начин да
+// докажем ТОЧНО туй число е натрупване напред във времето, виж отчета).
+// lostStrongCandidates (priority<=2, "significant"/"coincidence" MR tier) -
+// точно обратния риск от ескалиращия бонус, който собственика поиска да
+// следим: дали G би измествала ПРЕСНИ силни кандидати, не само старите слаби.
+function summarizeMrShadowRankMeasurements(log, variantKey) {
+  const entries = (log || []).filter(d => d.variant === variantKey);
+  const gained = entries.filter(d => d.direction === 'gained');
+  const lost = entries.filter(d => d.direction === 'lost');
+  return {
+    gainedCount: gained.length,
+    gainedUnder5Min: gained.filter(d => d.waitMin != null && d.waitMin <= 5).length,
+    gainedUnder20Min: gained.filter(d => d.waitMin != null && d.waitMin <= 20).length,
+    lostCount: lost.length,
+    lostStrongCandidates: lost.filter(d => d.priority != null && d.priority <= 2).length,
+  };
+}
+
+// "ПРОЦЕНТ КАНДИДАТИ БЕЗ АНАЛИЗ" (същия follow-up) - за N-те най-скорошни
+// уникални ID, спечелили слот В SHADOW-а, но НЕ в реалността
+// (variant.everGainedIds), проверява РЕАЛНИЯ mrepisode - колко от тях на
+// практика НИКОГА не са получили first_analysis (т.е. shadow вариантът би
+// им дал поглед, който реалността не им е дала). Бюджетиран брой KV четения
+// (MR_SHADOW_RANK_ANALYSIS_CHECK_MAX) - "контрол на ресурсите", огледално на
+// MR_FASTLOOK_MAX_BATCH/MAX_KEYS_SCANNED прецедентите другаде във файла.
+const MR_SHADOW_RANK_ANALYSIS_CHECK_MAX = 50;
+async function countMrShadowGainedNeverAnalyzed(env, everGainedIds) {
+  const ids = (everGainedIds || []).slice(-MR_SHADOW_RANK_ANALYSIS_CHECK_MAX);
+  let checked = 0, neverAnalyzed = 0;
+  for (const id of ids) {
+    const ep = await loadMrEpisode(env, id);
+    if (!ep) continue;
+    checked++;
+    if (ep.ss?.first_analysis == null) neverAnalyzed++;
+  }
+  return { checked, neverAnalyzed };
 }
 
 // kind==='early' (най-слабия MR tier, под прага) - ВИНАГИ лек режим (15 мин),
@@ -11677,10 +11775,27 @@ async function processMrCandidateEvent(env, event, now) {
       if (alreadyIn === 'mrpool') {
         try {
           const poolBeforeReaccel = await loadMrPool(env);
-          const idx = poolBeforeReaccel.findIndex(m => m.symbol === binanceSymbol && m.active);
-          if (idx !== -1 && shouldForceMrPoolRecheck(poolBeforeReaccel[idx], event.price ?? null, now)) {
+          const idx = poolBeforeReaccel.findIndex(m => m.symbol === binanceSymbol);
+          if (idx !== -1) {
+            const member = poolBeforeReaccel[idx];
             const poolWithReaccel = [...poolBeforeReaccel];
-            poolWithReaccel[idx] = { ...poolBeforeReaccel[idx], nextCheckAt: now, forcedRecheckAt: now };
+            // ПОВТОРЕН СИГНАЛ ЗА ВСЕКИ член (активен ИЛИ опашка) - 12.12
+            // follow-up, т.2/#101 диагностика ("свежо потвърдено движение" за
+            // все още неанализирани членове). Чисто observability поле
+            // (repeatSignalCount/lastRepeatSignalAt/lastPrice refresh) -
+            // computeMrRank (РЕАЛНИЯТ ранг) никога не го чете, само
+            // rankMrShadowG по-долу (SHADOW вариант). Нулев нов мрежов
+            // разход - реюзва СЪЩИЯ event, който вече пристига тук.
+            let updatedMember = {
+              ...member,
+              repeatSignalCount: (member.repeatSignalCount || 0) + 1,
+              lastRepeatSignalAt: now,
+              lastPrice: event.price ?? member.lastPrice,
+            };
+            if (member.active && shouldForceMrPoolRecheck(member, event.price ?? null, now)) {
+              updatedMember = { ...updatedMember, nextCheckAt: now, forcedRecheckAt: now };
+            }
+            poolWithReaccel[idx] = updatedMember;
             await saveMrPoolSafely(env, poolBeforeReaccel, poolWithReaccel);
           }
         } catch (e) { console.error(`MR REACCEL error: ${e.message}`); }
@@ -16390,9 +16505,19 @@ export default {
       const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
       if (!expectedToken || suppliedToken !== expectedToken) return json({ error: "Unauthorized" }, 401);
       const state = await loadMrShadowRank(env);
+      // ИЗМЕРВАНИЯ ЗА #101 (12.12.2026 follow-up) - опционално, зад
+      // ?measure=1 (бюджетирани KV четения, виж countMrShadowGainedNeverAnalyzed
+      // по-горе - не правим ги на всяка обикновена справка).
+      const wantMeasure = url.searchParams.get("measure") === "1";
       const summary = {};
       for (const [key, v] of Object.entries(state.variants || {})) {
-        summary[key] = { uniqueGained: (v.everGainedIds || []).length, uniqueLost: (v.everLostIds || []).length };
+        summary[key] = {
+          uniqueGained: (v.everGainedIds || []).length, uniqueLost: (v.everLostIds || []).length,
+          ...summarizeMrShadowRankMeasurements(state.log, key),
+        };
+        if (wantMeasure) {
+          summary[key].neverAnalyzedInReality = await countMrShadowGainedNeverAnalyzed(env, v.everGainedIds);
+        }
       }
       return json({ at: Date.now(), summary, variants: state.variants, log: state.log });
     }
