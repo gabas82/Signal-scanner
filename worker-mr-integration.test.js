@@ -2216,7 +2216,7 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
   });
   it('notificationSuppressed=true отваря REWATCH (buildRewatchEpisode/buildRewatchListEntry/addRewatchEntry) с origin "mr_signal_not_usable", зад "!episode.rewatchChildId" guard', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 24500);
+    const block = workerSrc.slice(idx, idx + 26500);
     const elseIdx = block.indexOf('} else if (!episode.rewatchChildId) {');
     expect(elseIdx).toBeGreaterThan(-1);
     const rewatchBlock = block.slice(elseIdx, elseIdx + 1800);
@@ -4100,6 +4100,26 @@ describe('ENTRY SNAPSHOT wiring (2026-12-06) - пише се еднократн�
     expect(idx).toBeGreaterThan(-1);
     const block = workerSrc.slice(idx, idx + 3700);
     expect(block).toContain('episode.entrySnapshot = buildMrEntrySnapshot');
+  });
+
+  // 12.12 follow-up #4, т.1 - directionConfirmationAtEntry: еднократен
+  // snapshot на directionConfirmationShadow В МОМЕНТА на ENTRY - липсващото
+  // звено за бъдещата калибрация (без него, стойността продължава да се
+  // презаписва на всеки следващ тик, включително след ENTRY).
+  it('structural - episode.directionConfirmationAtEntry се пише ЕДНОКРАТНО, веднага след entrySnapshot, копирайки ВЕЧЕ изчисления тоя тик directionConfirmationShadow', () => {
+    const idx = workerSrc.indexOf('episode.entrySnapshot = buildMrEntrySnapshot({ result, mrEvent, mexcLivePrice, now });');
+    expect(idx).toBeGreaterThan(-1);
+    const block = workerSrc.slice(idx, idx + 1300);
+    expect(block).toContain('if (!episode.directionConfirmationAtEntry && episode.directionConfirmationShadow) {');
+    expect(block).toContain('episode.directionConfirmationAtEntry = episode.directionConfirmationShadow;');
+  });
+
+  it('structural - directionConfirmationShadow блокът (viz. oiPriceCrossShadow съседа) предхожда ENTRY блока в СЪЩАТА processMrPoolMember функция - "вече преизчислен тоя тик" предположението е вярно', () => {
+    const fnIdx = workerSrc.indexOf('async function processMrPoolMember(');
+    const shadowIdx = workerSrc.indexOf('episode.directionConfirmationShadow = { ...confirmation, phase, at: now };', fnIdx);
+    const entryIdx = workerSrc.indexOf('episode.directionConfirmationAtEntry = episode.directionConfirmationShadow;', fnIdx);
+    expect(shadowIdx).toBeGreaterThan(fnIdx);
+    expect(entryIdx).toBeGreaterThan(shadowIdx);
   });
 });
 

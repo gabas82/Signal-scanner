@@ -13997,6 +13997,20 @@ async function processMrPoolMember(env, member, now) {
     if (!episode.entrySnapshot) {
       episode.entrySnapshot = buildMrEntrySnapshot({ result, mrEvent, mexcLivePrice, now });
     }
+    // ЕДНОКРАТЕН SNAPSHOT НА directionConfirmationShadow ПРИ САМИЯ ENTRY
+    // (12.12 follow-up #4, т.1 - собственика поиска измерими резултати за
+    // калибрацията, не неопределено изчакване) - episode.directionConfirmationShadow
+    // ВЕЧЕ е преизчислен по-горе В ТОЯ СЪЩ тик (виж блока непосредствено след
+    // oiPriceCrossShadow) - тук само копираме готовата стойност, нулево ново
+    // изчисление. КРИТИЧНО за бъдещата калибрация: directionConfirmationShadow
+    // продължава да се ПРЕЗАПИСВА на всеки следващ тик (вкл. след ENTRY, по
+    // време на MATURE RUNNER SHADOW) - без тоя еднократен snapshot (същия
+    // "!episode.entrySnapshot" guard принцип), не би имало начин да се
+    // свърже "каква беше силата на потвърждението В МОМЕНТА на входа" с
+    // крайния изход (mroutcome) - точно липсващото звено за калибрацията.
+    if (!episode.directionConfirmationAtEntry && episode.directionConfirmationShadow) {
+      episode.directionConfirmationAtEntry = episode.directionConfirmationShadow;
+    }
     // MR SQUEEZE СРЕЩУ ENTRY (точка 6, виж коментара над classifyMrSqueezeRisk
     // по-горе) - ЧИСТО SHADOW verdict, нулев нов fetch (reuse на result/
     // experimental, вече смятани тоя тик) - записва се в MR Outcome Tracker-а

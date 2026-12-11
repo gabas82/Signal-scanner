@@ -163,7 +163,7 @@ describe('(E) processMrPoolMember wiring - записва/резолвира б�
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
     const snapshotIdx = workerSrc.indexOf('episode.entrySnapshot = buildMrEntrySnapshot(', idx);
     expect(snapshotIdx).toBeGreaterThan(idx);
-    const block = workerSrc.slice(snapshotIdx, snapshotIdx + 1900); // 12.12 т.1/9 follow-up fix-коментарите изтласкаха разстоянието (реално ~1515) - margin
+    const block = workerSrc.slice(snapshotIdx, snapshotIdx + 2900); // 12.12 follow-up #4 directionConfirmationAtEntry коментарите изтласкаха разстоянието допълнително - margin
     expect(block).toContain('await maybeRecordMrOutcomePending(env, {');
     expect(block).toContain('entryAt: episode.ss.entry.at, entryPrice: episode.ss.entry.price,');
   });

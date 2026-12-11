@@ -128,7 +128,7 @@ describe('(D) wiring - структурна проверка (разположе
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
     const entrySnapIdx = workerSrc.indexOf('episode.entrySnapshot = buildMrEntrySnapshot(', idx);
     expect(entrySnapIdx).toBeGreaterThan(idx);
-    const block = workerSrc.slice(entrySnapIdx, entrySnapIdx + 2200);
+    const block = workerSrc.slice(entrySnapIdx, entrySnapIdx + 3200);
     const squeezeIdx = block.indexOf('const squeezeRisk = experimental ? classifyMrSqueezeRisk(');
     const recordIdx = block.indexOf('await maybeRecordMrOutcomePending(env, {');
     expect(squeezeIdx).toBeGreaterThan(-1);
