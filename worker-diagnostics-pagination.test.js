@@ -105,8 +105,10 @@ describe('Структурна проверка - и 4-те endpoint-а вече
     // огледално на /mr-pool) - не пасва на listKvKeysWithTruncation по
     // същата причина като (1)-(9). (12) /mr-outcome-diagnostics (MR OUTCOME
     // TRACKER, т.3, 11.12) - същия модел като (11), ЕДНА страница, limit:200.
+    // (13) /mr-revaluation-diagnostics (MR СИГНАЛНА ПРЕОЦЕНКА, т.9, 11.12) -
+    // същия модел като (11)/(12), ЕДНА страница, limit:200.
     const bareListMatches = [...workerSrc.matchAll(/\.list\(\{\s*prefix:(?!\s*,\s*cursor)/g)];
-    expect(bareListMatches.length).toBe(12);
+    expect(bareListMatches.length).toBe(13);
   });
   it('MAX_KEYS_SCANNED за всичките 4 е безопасно под Cloudflare subrequest лимита (500, не 10000/5000/2000 както при първия, счупен опит)', () => {
     const matches = [...workerSrc.matchAll(/const MAX_KEYS_SCANNED = (\d+);/g)].map(m => Number(m[1]));

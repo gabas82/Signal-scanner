@@ -10364,6 +10364,10 @@ export {
   computeMrShadowCheckIntervalB, computeMrIntervalShadowDiff, applyMrIntervalShadowAdvance,
   MR_INTERVAL_SHADOW_B_KV_KEY, MR_INTERVAL_SHADOW_B_LOG_MAX, loadMrIntervalShadowB, saveMrIntervalShadowB,
   runMrIntervalShadowDiff, maybeRecordMrIntervalShadowCatch, buildMrIntervalShadowSummary,
+  // MR СИГНАЛНА ПРЕОЦЕНКА (точка 9, 11.12.2026) - изложени само за unit тестове.
+  classifyMrRevaluationVerdict, MR_REVALUATION_MOVE_FRACTION_THRESHOLD, buildMrRevaluationRationale,
+  buildMrRevaluationRecord, mrRevaluationKey, loadMrRevaluation, saveMrRevaluation,
+  buildMrRevaluationMessage, maybeRunMrRevaluation, buildMrRevaluationSummary,
   // MR REWATCH/RE-ARM - изложени само за unit тестове.
   MR_REWATCH_CAPACITY, MR_REWATCH_CHECK_INTERVAL_MIN, MR_REWATCH_MAX_AGE_MS,
   MR_REWATCH_WEAK_STREAK_COOLDOWN_MS, MR_REWATCH_WEAK_STREAK_MAX_RETRIES,
@@ -13064,6 +13068,158 @@ function calcDynamicMrRiskReward(episode, result) {
   };
 }
 
+// ---- MR СИГНАЛНА ПРЕОЦЕНКА (т.9, 11.12.2026 - "четиричасовата преоценка...
+// своевременно обезсилване при установена невалидност преди този срок...
+// Първоначалният ENTRY snapshot остава непроменяем... не изпращай
+// дублиращи ENTRY сигнали") - реюзва calcDynamicMrRiskReward 1:1 (виж
+// по-горе, вече смята status/riskPct/rewardPct/netRiskRewardRatio спрямо
+// ЖИВАТА цена и ВЕЧЕ избраните SL/TP нива) - тук само ДОБАВЯ верждикт
+// (strengthened/valid/weakened/invalidated), еднократни известия и
+// append-only история, в ИЗОЛИРАН KV namespace (mrrevaluation:{id}) -
+// НИКОГА не пипа mrepisode:/episode.ss.entry/episode.entrySnapshot/
+// episode.experimental - "непроменяем" по конструкция, не по конвенция.
+//
+// Два независими тригера, огледално на изричната заявка ("преоценка СЛЕД
+// 4ч" + "своевременно обезсилване... ПРЕДИ този срок"):
+// (1) 'early_resolution' - статусът ВЕЧЕ е tp_reached/invalidation_breached/
+//     sl_breached_needs_reassessment (виж classifyMrDynamicRiskStatus) -
+//     проверява се на ВСЕКИ тик (нулево чакане до 4ч), еднократно.
+// (2) 'deadline' - validUntil (ВЕЧЕ съществуващото поле от experimental,
+//     4ч за mean_reversion/2ч за trend_continuation - виж MR_SIGNAL_VALID_
+//     HOURS - реюзва СЪЩИЯ праг, не нов "твърдо 4ч" магически номер) е
+//     изтекъл, БЕЗ да е имало early_resolution - еднократно.
+// И двата guard-нати "не повтаряй" чрез вече съществуващите записи в
+// revaluations[] (same convention като ERE's immutable-initial/append).
+//
+// САМО за ДЕЙСТВИТЕЛНО ИЗПРАТЕНИ сигнали (episode.ss.signal_sent != null) -
+// суспендиран (REWATCH-pending) сигнал никога не е бил "издаден" на
+// собственика, затова не получава преоценка на вече несъществуващо
+// известие.
+function classifyMrRevaluationVerdict(dynamicRR, exp) {
+  if (!dynamicRR) return null;
+  if (dynamicRR.status === 'tp_reached') return 'strengthened';
+  if (dynamicRR.status === 'invalidation_breached' || dynamicRR.status === 'sl_breached_needs_reassessment') return 'invalidated';
+  // active ИЛИ max_chase_breached (позицията вече е отворена - MAX CHASE
+  // важи само за НОВИ входове, не постфактум) - сравняваме спрямо
+  // ОРИГИНАЛНИЯ риск разстояние (exp.riskPct, вече избран при ENTRY), а не
+  // спрямо фиксиран % магически номер - различен за всеки символ по
+  // конструкция (ATR-производна скала, не плосък праг).
+  const sign = exp.direction === 'long' ? 1 : -1;
+  const originalRiskPct = exp.riskPct;
+  // "Недостатъчни данни" НИКОГА не твърди подобрение/влошаване (виж
+  // establишения принцип "null никога не блокира/потвърждава" другаде в
+  // тоя файл) - пада на 'valid' (неутрално), не на произволна страна.
+  if (dynamicRR.priceMovedSinceEntryPct == null || !(originalRiskPct > 0)) return 'valid';
+  const moveFraction = (sign * dynamicRR.priceMovedSinceEntryPct) / originalRiskPct;
+  if (moveFraction >= MR_REVALUATION_MOVE_FRACTION_THRESHOLD) return 'strengthened';
+  if (moveFraction <= -MR_REVALUATION_MOVE_FRACTION_THRESHOLD) return 'weakened';
+  return 'valid';
+}
+// Четвърт от ОРИГИНАЛНИЯ SL риск разстояние, изминат В ПОЛЗА/СРЕЩУ посоката
+// на входа - структурно производна скала (различна за всеки сигнал по
+// неговия собствен риск), не фиксиран % еднакъв за всички монети.
+const MR_REVALUATION_MOVE_FRACTION_THRESHOLD = 0.25;
+
+function buildMrRevaluationRationale(dynamicRR, verdict) {
+  if (dynamicRR.status === 'tp_reached') return 'Целта (TP) е достигната или надвишена.';
+  if (dynamicRR.status === 'invalidation_breached') return 'Цената е достигнала/преминала нивото на структурно обезсилване на тезата.';
+  if (dynamicRR.status === 'sl_breached_needs_reassessment') return 'Цената е достигнала/преминала оригиналния SL - позицията изисква преоценка.';
+  if (verdict === 'strengthened') return 'Цената се движи в полза на позицията спрямо входа - подобрен оставащ R:R.';
+  if (verdict === 'weakened') return 'Цената се движи срещу позицията спрямо входа - намален оставащ R:R.';
+  return 'Цената е в рамките на нормалните граници спрямо входа - без съществена промяна в тезата.';
+}
+
+function buildMrRevaluationRecord({ dynamicRR, verdict, now, trigger }) {
+  return {
+    at: now, trigger, verdict, status: dynamicRR.status,
+    currentPrice: dynamicRR.currentPrice, priceMovedSinceEntryPct: dynamicRR.priceMovedSinceEntryPct,
+    remainingRiskPct: dynamicRR.riskPct, remainingRewardPct: dynamicRR.rewardPct,
+    netRiskRewardRatio: dynamicRR.netRiskRewardRatio, originalNetRiskRewardRatio: dynamicRR.originalNetRiskRewardRatio,
+    rationale: buildMrRevaluationRationale(dynamicRR, verdict),
+  };
+}
+
+function mrRevaluationKey(id) { return `mrrevaluation:${id}`; }
+async function loadMrRevaluation(env, id) {
+  if (!env.ALERT_STATE) return { id, revaluations: [] };
+  const raw = await env.ALERT_STATE.get(mrRevaluationKey(id));
+  return raw ? JSON.parse(raw) : { id, revaluations: [] };
+}
+async function saveMrRevaluation(env, id, state) {
+  if (!env.ALERT_STATE) return;
+  await env.ALERT_STATE.put(mrRevaluationKey(id), JSON.stringify(state));
+}
+
+const MR_REVALUATION_VERDICT_LABEL = {
+  strengthened: '💪 СИГНАЛЪТ СЕ ЗАСИЛВА',
+  valid: '✅ СИГНАЛЪТ ОСТАВА ВАЛИДЕН',
+  weakened: '📉 СИГНАЛЪТ ОТСЛАБВА',
+  invalidated: '❌ СИГНАЛЪТ Е ОБЕЗСИЛЕН',
+};
+function buildMrRevaluationMessage({ symbol, direction, mode, record }) {
+  const dirLabel = direction === 'long' ? 'LONG' : 'SHORT';
+  const triggerLabel = record.trigger === 'early_resolution' ? '(установено преди 4ч/2ч срока)' : '(планова преоценка на валидността)';
+  const lines = [
+    `🔄 ПРЕОЦЕНКА НА MR СИГНАЛ ${triggerLabel}`,
+    `${symbol} ${dirLabel} (${mode === 'mean_reversion' ? 'mean reversion' : 'trend continuation'})`,
+    MR_REVALUATION_VERDICT_LABEL[record.verdict] || record.verdict,
+    `Текуща цена: $${formatPrice(record.currentPrice)}`,
+    record.priceMovedSinceEntryPct != null ? `Движение от ENTRY: ${record.priceMovedSinceEntryPct >= 0 ? '+' : ''}${record.priceMovedSinceEntryPct.toFixed(2)}%` : null,
+    record.remainingRiskPct != null ? `Оставащ риск до SL: ${record.remainingRiskPct.toFixed(2)}%` : '⚠️ Риск: виж статус (ниво вече достигнато/преминато)',
+    record.remainingRewardPct != null ? `Оставащ потенциал до TP: ${record.remainingRewardPct.toFixed(2)}%` : '⚠️ Потенциал: виж статус',
+    record.netRiskRewardRatio != null
+      ? `Текущо нето R:R: ${record.netRiskRewardRatio.toFixed(2)} (при вход: ${record.originalNetRiskRewardRatio != null ? record.originalNetRiskRewardRatio.toFixed(2) : '—'})`
+      : null,
+    `ℹ️ ${record.rationale}`,
+    'Първоначалният ENTRY не се променя - това е допълнителна преоценка, не нов сигнал.',
+  ].filter(Boolean);
+  return lines.join('\n');
+}
+
+// Орестратор - извиква се от processMrPoolMember, ВЪТРЕ в СЪЩИЯ guard и със
+// СЪЩИЯ вече изтеглен `result` като maybeResolveMrOutcome (виж по-долу) -
+// нулев нов мрежов разход. Defensive try/catch - грешка тук никога не бива
+// да пречи на останалата ENTRY/OUTCOME логика.
+async function maybeRunMrRevaluation(env, episode, result, now) {
+  if (!episode || !episode.ss?.entry || !episode.experimental || episode.ss.signal_sent == null) return;
+  try {
+    const dynamicRR = calcDynamicMrRiskReward(episode, result);
+    if (!dynamicRR) return;
+    const exp = episode.experimental;
+    const state = await loadMrRevaluation(env, episode.id);
+    const revaluations = state.revaluations || [];
+    const hasEarlyResolution = revaluations.some(r => r.trigger === 'early_resolution');
+    const hasDeadline = revaluations.some(r => r.trigger === 'deadline');
+    const isResolvedStatus = dynamicRR.status === 'tp_reached' || dynamicRR.status === 'invalidation_breached' || dynamicRR.status === 'sl_breached_needs_reassessment';
+    let trigger = null;
+    if (isResolvedStatus && !hasEarlyResolution) trigger = 'early_resolution';
+    else if (!isResolvedStatus && !hasDeadline && !hasEarlyResolution && exp.validUntil != null && now >= exp.validUntil) trigger = 'deadline';
+    if (!trigger) return;
+    const verdict = classifyMrRevaluationVerdict(dynamicRR, exp);
+    const record = buildMrRevaluationRecord({ dynamicRR, verdict, now, trigger });
+    const next = {
+      id: episode.id, symbol: episode.symbol, direction: exp.direction, mode: exp.mode,
+      startedAt: state.startedAt ?? episode.ss.entry.at, revaluations: [...revaluations, record],
+    };
+    await saveMrRevaluation(env, episode.id, next);
+    await sendTelegram(env, buildMrRevaluationMessage({ symbol: episode.symbol, direction: exp.direction, mode: exp.mode, record }));
+  } catch (e) { console.error(`MR REVALUATION error: ${e.message}`); }
+}
+
+// Обобщение по ПОСЛЕДНИЯ верждикт за всеки епизод (не по брой записи - един
+// епизод може да има и 'deadline', и по-късно 'early_resolution') - за
+// /mr-revaluation-diagnostics по-долу.
+function buildMrRevaluationSummary(records) {
+  const byVerdict = {};
+  for (const r of records) {
+    const revals = r.revaluations || [];
+    if (!revals.length) continue;
+    const latest = revals[revals.length - 1];
+    byVerdict[latest.verdict] = (byVerdict[latest.verdict] || 0) + 1;
+  }
+  return { total: records.length, byVerdict };
+}
+
 // PRICE SCALE NORMALIZATION (2026-12-05, т.5 от собственика - "1000LUNC/
 // 1000CHEEMS" казус) - откри се в реални /mr-episodes данни: pctMoveWhileQueued
 // показваше ~99900%/~98600% за тия два символа. Причина - Binance търгува
@@ -13115,6 +13271,9 @@ async function processMrPoolMember(env, member, now) {
   // хоризонтите срещу ТОЧНО тая вече изтеглена result.price - нулев нов fetch.
   if (episode && episode.ss && episode.ss.entry) {
     await maybeResolveMrOutcome(env, member.id, result.price, now);
+    // MR СИГНАЛНА ПРЕОЦЕНКА (т.9, виж коментара над maybeRunMrRevaluation
+    // по-горе) - СЪЩИЯТ guard, СЪЩИЯТ вече изтеглен `result` - нулев нов fetch.
+    await maybeRunMrRevaluation(env, episode, result, now);
   }
   const updated = { ...member, lastPrice: result.price, lastCheckedAt: now };
   updated.lastScore = Math.max(result.longScore || 0, result.shortScore || 0);
@@ -14829,6 +14988,42 @@ export default {
           { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
       }
       return new Response(JSON.stringify(buildMrIntervalShadowSummary(state)),
+        { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
+    }
+
+    // MR СИГНАЛНА ПРЕОЦЕНКА (точка 9, 11.12.2026) - диагностичен, read-only
+    // ендпойнт. Виж коментара над maybeRunMrRevaluation по-горе за пълния
+    // дизайн. ?id= връща суровия запис за тоя епизод; без параметър - до 200
+    // най-скорошни (по startedAt) + обобщение по последен верджикт.
+    if (path === "/mr-revaluation-diagnostics" && request.method === "GET") {
+      const corsHeaders = { "Access-Control-Allow-Origin": "*" };
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      if (!expectedToken || suppliedToken !== expectedToken) {
+        return new Response(JSON.stringify({ error: "Unauthorized" }), {
+          status: 401, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      if (!env.ALERT_STATE) {
+        return new Response(JSON.stringify({ error: "ALERT_STATE not configured" }), {
+          status: 500, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      const idFilter = url.searchParams.get("id");
+      if (idFilter) {
+        const record = await loadMrRevaluation(env, idFilter);
+        return new Response(JSON.stringify({ count: record.revaluations?.length ? 1 : 0, records: record.revaluations?.length ? [record] : [] }),
+          { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
+      }
+      const { keys } = await env.ALERT_STATE.list({ prefix: "mrrevaluation:", limit: 200 });
+      const raws = await fetchKeysBatched(env, keys.map(k => k.name));
+      const records = [];
+      for (const raw of raws) {
+        if (!raw) continue;
+        try { records.push(JSON.parse(raw)); } catch (e) { continue; }
+      }
+      records.sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0));
+      return new Response(JSON.stringify({ count: records.length, summary: buildMrRevaluationSummary(records), records }),
         { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
     }
 
