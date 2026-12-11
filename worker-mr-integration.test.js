@@ -34,6 +34,9 @@ import {
   rankMrShadowF, rankMrShadowFBounded, MR_SHADOW_RANK_VARIANTS, computeMrPoolShadowDiff,
   MR_SHADOW_RANK_KV_KEY, MR_SHADOW_RANK_LOG_MAX, loadMrShadowRank, saveMrShadowRank,
   applyMrShadowRankDiffs, runMrPoolShadowRank,
+  MR_STARVE_BONUS_PER_SIGNAL, MR_STARVE_BONUS_MAX, MR_STARVE_BONUS_WINDOW_MS, rankMrShadowG,
+  MR_SHADOW_CAPACITY_BONUS, summarizeMrShadowRankMeasurements,
+  MR_SHADOW_RANK_ANALYSIS_CHECK_MAX, countMrShadowGainedNeverAnalyzed,
   classifyMrDynamicRiskStatus, buildMrEntrySnapshot, MR_VOLUME_PROFILE_LOOKBACK_DAYS, MR_PRACTICAL_ZONE_SL_EPSILON_REL,
   MR_SIGNAL_MIN_NET_RR,
   mrPoolPendingKey, writeMrPoolPending, drainMrPoolPending, mergeMissingPoolMembers, saveMrPoolSafely,
@@ -3757,6 +3760,206 @@ describe('MR SHADOW RANK (т.1-2 от директивата, 2026-12-05) - shad
     const resultDefault = computeMrPoolUpdate({ currentPool: [a], newCandidates: [], lockedSymbols: new Set(), now, capacity: 15 });
     const resultExplicit = computeMrPoolUpdate({ currentPool: [a], newCandidates: [], lockedSymbols: new Set(), now, capacity: 15, rankFn: computeMrRank });
     expect(resultDefault.newPool).toEqual(resultExplicit.newPool);
+  });
+
+  // #101 ПРЕДЛОЖЕНИЕ (12.12.2026 follow-up) - ескалиращ приоритет (G) +
+  // динамичен капацитет (CAP20/G_CAP20), ВСИЧКИ shadow-only, виж коментара
+  // над rankMrShadowG по-горе. Диагностика (AT/BTW/BREV): 19/26 реални
+  // епизода никога не получиха first_analysis - exitReason показа ясно
+  // priority-доминирана (не locked-доминирана) причина, затова G изисква
+  // И "никога анализиран", И "свежо потвърдено движение" (repeat MR сигнал),
+  // не просто възраст (за разлика от F/F2).
+  describe('#101 ПРЕДЛОЖЕНИЕ - rankMrShadowG (ескалиращ приоритет при повторно чакане БЕЗ анализ + свежо движение, таван+срок)', () => {
+    it('без repeat сигнал (lastRepeatSignalAt=null) - бонус 0, равно на computeMrRank', () => {
+      const now = 1700000000000;
+      const m = baseMember({ priority: 3, enteredAt: now - 600 * 60000, repeatSignalCount: 5, lastRepeatSignalAt: null });
+      expect(rankMrShadowG(m, now)).toBe(computeMrRank(m, now));
+    });
+
+    it('вече анализиран (firstAnalysisPrice != null) - бонус 0, независимо от repeat сигнала ("чакане БЕЗ анализ" условие)', () => {
+      const now = 1700000000000;
+      const m = baseMember({ priority: 3, enteredAt: now - 600 * 60000, firstAnalysisPrice: 1.23, repeatSignalCount: 5, lastRepeatSignalAt: now - 1000 });
+      expect(rankMrShadowG(m, now)).toBe(computeMrRank(m, now));
+    });
+
+    it('свеж repeat сигнал (в прозореца) + никога анализиран - бонус приложен, по-нисък (по-добър) ранг от computeMrRank', () => {
+      const now = 1700000000000;
+      const m = baseMember({ priority: 3, enteredAt: now - 600 * 60000, repeatSignalCount: 2, lastRepeatSignalAt: now - 1000 });
+      expect(rankMrShadowG(m, now)).toBe(computeMrRank(m, now) - 2 * MR_STARVE_BONUS_PER_SIGNAL);
+    });
+
+    it('repeat сигнал ИЗВЪН MR_STARVE_BONUS_WINDOW_MS - бонусът е изтекъл ("срок" изискването), връща се към базовия ранг', () => {
+      const now = 1700000000000;
+      const m = baseMember({ priority: 3, enteredAt: now - 600 * 60000, repeatSignalCount: 3, lastRepeatSignalAt: now - MR_STARVE_BONUS_WINDOW_MS - 1 });
+      expect(rankMrShadowG(m, now)).toBe(computeMrRank(m, now));
+    });
+
+    it('бонусът е ТАВАНИРАН (MR_STARVE_BONUS_MAX) - неограничен repeatSignalCount не дава неограничен бонус', () => {
+      const now = 1700000000000;
+      const m = baseMember({ priority: 3, enteredAt: now - 600 * 60000, repeatSignalCount: 1000, lastRepeatSignalAt: now - 1000 });
+      expect(rankMrShadowG(m, now)).toBe(computeMrRank(m, now) - MR_STARVE_BONUS_MAX);
+    });
+
+    it('бонусът остава В РАМКИТЕ на priority tier-а (огледално на FLUSH_BONUS) - никога не изпреварва по-силен (по-нисък priority номер) кандидат', () => {
+      const now = 1700000000000;
+      const starvedP4 = baseMember({ priority: 4, enteredAt: now - 600 * 60000, repeatSignalCount: 1000, lastRepeatSignalAt: now - 1000 });
+      const freshP3 = baseMember({ priority: 3, enteredAt: now });
+      expect(rankMrShadowG(starvedP4, now)).toBeGreaterThan(rankMrShadowG(freshP3, now));
+    });
+
+    it('computeMrPoolShadowDiff - variant G дава слот на никога анализиран, свежо-сигнализиран кандидат вместо на по-нов, никога-сигнализиран от СЪЩИЯ priority tier', () => {
+      const now = 1700000000000;
+      const starved = baseMember({ id: 'starved', symbol: 'STARVEDUSDT', priority: 3, kind: 'anomaly', enteredAt: now - 600 * 60000, repeatSignalCount: 2, lastRepeatSignalAt: now - 1000 });
+      const fresh = baseMember({ id: 'fresh', symbol: 'FRESHUSDT', priority: 3, kind: 'anomaly', enteredAt: now - 500 * 60000 });
+      const diffs = computeMrPoolShadowDiff({ currentPool: [starved, fresh], newCandidates: [], lockedSymbols: new Set(), now, capacity: 1 });
+      const gDiffs = diffs.filter(d => d.variant === 'G');
+      expect(gDiffs.find(d => d.id === 'starved' && d.direction === 'gained')).toBeTruthy();
+      expect(gDiffs.find(d => d.id === 'fresh' && d.direction === 'lost')).toBeTruthy();
+    });
+  });
+
+  describe('#101 ПРЕДЛОЖЕНИЕ - динамичен капацитет (CAP20/G_CAP20) като ОТДЕЛЕН лост от rankFn', () => {
+    it('computeMrPoolShadowDiff - вариант с capacity override (CAP20) използва СВОЯ капацитет, не подаденото на реалния пул', () => {
+      const now = 1700000000000;
+      const members = Array.from({ length: 25 }, (_, i) => baseMember({ id: `m${i}`, symbol: `M${i}USDT`, priority: 2, kind: 'anomaly', enteredAt: now - i * 60000 }));
+      const diffs = computeMrPoolShadowDiff({ currentPool: members, newCandidates: [], lockedSymbols: new Set(), now, capacity: 15 });
+      // CAP20 реюзва СЪЩИЯ computeMrRank като реалния пул (само capacity се
+      // различава) - при еднакъв priority/ранкинг ред, 15->20 отваря ТОЧНО 5
+      // допълнителни слота за следващите 5-те по ред кандидата (чист,
+      // изолиран капацитетен ефект, без намеса на rankFn преподреждане).
+      const cap20Gained = diffs.filter(d => d.variant === 'CAP20' && d.direction === 'gained');
+      expect(cap20Gained.length).toBe(MR_SHADOW_CAPACITY_BONUS);
+      const cap20Lost = diffs.filter(d => d.variant === 'CAP20' && d.direction === 'lost');
+      expect(cap20Lost.length).toBe(0); // чист капацитетен бонус - никой не ГУБИ слот спрямо реалността, само печелят допълнителни
+    });
+
+    it('MR_SHADOW_RANK_VARIANTS - G_CAP20 комбинира И двата лоста (capacity override присъства, rankFn е rankMrShadowG)', () => {
+      const variant = MR_SHADOW_RANK_VARIANTS.find(v => v.key === 'G_CAP20');
+      expect(variant.capacity).toBe(15 + MR_SHADOW_CAPACITY_BONUS);
+      expect(variant.rankFn).toBe(rankMrShadowG);
+    });
+  });
+
+  describe('#101 ПРЕДЛОЖЕНИЕ - "свежо потвърдено движение" данни (processMrCandidateEvent, вече-в-mrpool клон)', () => {
+    it('опашков (active:false) член ПОЛУЧАВА repeatSignalCount/lastRepeatSignalAt/lastPrice refresh при повторен MR сигнал (ново - преди само активните получаваха внимание)', async () => {
+      const now = 1700000000000;
+      const queued = { id: 'q1', symbol: 'QUEUEDUSDT', priority: 3, kind: 'anomaly', enteredAt: now - 100000,
+        active: false, lastScore: null, lastPrice: 1.0, weakStreak: 0, everHadSetup: false, everHadEntry: false,
+        setupInvalidatedCount: 0, firstAnalysisPrice: null, firstAnalysisAtr1h: null, lastCheckedAt: null, nextCheckAt: now + 999999 };
+      const kv = makeKv({ mrpool: JSON.stringify([queued]) });
+      // priority:3 (СЪЩО като queued-а) - нарочно НЕ по-силен, за да НЕ влезе в
+      // SUPERSEDE DORMANT DUPLICATE пътя (виж findSupersedableMrPoolMember) -
+      // тук тестваме repeat-signal stamping-а, не supersede-а (отделен,
+      // вече съществуващ механизъм).
+      const event = sampleEvent({ id: 'evt-repeat', symbols: { binance_usdm: 'QUEUEDUSDT' }, price: 1.05, priority: 3 });
+      const result = await processMrCandidateEvent({ ALERT_STATE: kv }, event, now);
+      expect(result.status).toBe('already_in_mrpool');
+      const pool = JSON.parse(kv.m.get('mrpool'));
+      const saved = pool.find(m => m.id === 'q1');
+      expect(saved.repeatSignalCount).toBe(1);
+      expect(saved.lastRepeatSignalAt).toBe(now);
+      expect(saved.lastPrice).toBe(1.05);
+      expect(saved.active).toBe(false); // НЕ пипа реалния admission статус - чисто observability
+      expect(saved.nextCheckAt).toBe(now + 999999); // queued член няма forced recheck (само active получава тая проверка)
+    });
+
+    it('активен член продължава да получава И repeatSignalCount, И (при достатъчно движение) forcedRecheckAt - непроменено + ново заедно', async () => {
+      const now = 1700000000000;
+      const active = { id: 'a1', symbol: 'ACTIVEUSDT', priority: 2, kind: 'anomaly', enteredAt: now - 100000,
+        active: true, lastScore: 1, lastPrice: 100, weakStreak: 0, everHadSetup: false, everHadEntry: false,
+        setupInvalidatedCount: 0, firstAnalysisPrice: 100, firstAnalysisAtr1h: 1, lastCheckedAt: now - 50000, nextCheckAt: now + 999999 };
+      const kv = makeKv({ mrpool: JSON.stringify([active]) });
+      const event = sampleEvent({ id: 'evt-repeat2', symbols: { binance_usdm: 'ACTIVEUSDT' }, price: 103 }); // >= 2*ATR движение
+      await processMrCandidateEvent({ ALERT_STATE: kv }, event, now);
+      const pool = JSON.parse(kv.m.get('mrpool'));
+      const saved = pool.find(m => m.id === 'a1');
+      expect(saved.repeatSignalCount).toBe(1);
+      expect(saved.lastRepeatSignalAt).toBe(now);
+      expect(saved.nextCheckAt).toBe(now); // forced recheck - непроменено поведение от v356
+      expect(saved.forcedRecheckAt).toBe(now);
+    });
+
+    it('символ, който НЕ е в mrpool - нулево писане (regression guard - findIndex===-1, try/catch поглъща тихо)', async () => {
+      const now = 1700000000000;
+      const kv = makeKv(); // mrpool НЕ е seed-нат изобщо - core проверката трябва да отсече ПРЕДИ дори да го погледне
+      const event = sampleEvent({ id: 'evt-repeat3', symbols: { binance_usdm: 'BTCUSDT' } }); // BTCUSDT е в WATCHLIST (core) - already_in_core
+      const result = await processMrCandidateEvent({ ALERT_STATE: kv }, event, now);
+      expect(result.status).toBe('already_in_core');
+      expect(kv.m.has('mrpool')).toBe(false); // mrpool never даже прочетено/записано за core-дублиран символ
+    });
+  });
+
+  describe('#101 ПРЕДЛОЖЕНИЕ - измервания (summarizeMrShadowRankMeasurements/countMrShadowGainedNeverAnalyzed)', () => {
+    it('summarizeMrShadowRankMeasurements - брои gained/lost по waitMin прагове и priority<=2 (силни кандидати) сред lost', () => {
+      const log = [
+        { variant: 'G', id: 'a', priority: 4, waitMin: 3, direction: 'gained' },
+        { variant: 'G', id: 'b', priority: 4, waitMin: 15, direction: 'gained' },
+        { variant: 'G', id: 'c', priority: 4, waitMin: 45, direction: 'gained' },
+        { variant: 'G', id: 'd', priority: 1, waitMin: 2, direction: 'lost' },
+        { variant: 'G', id: 'e', priority: 4, waitMin: 2, direction: 'lost' },
+        { variant: 'F', id: 'x', priority: 4, waitMin: 1, direction: 'gained' }, // друг вариант - не броим тук
+      ];
+      const s = summarizeMrShadowRankMeasurements(log, 'G');
+      expect(s.gainedCount).toBe(3);
+      expect(s.gainedUnder5Min).toBe(1);
+      expect(s.gainedUnder20Min).toBe(2);
+      expect(s.lostCount).toBe(2);
+      expect(s.lostStrongCandidates).toBe(1); // само 'd' (priority=1)
+    });
+
+    it('summarizeMrShadowRankMeasurements - празен/липсващ log за дадения вариант -> всички нули, не хвърля', () => {
+      expect(summarizeMrShadowRankMeasurements([], 'G')).toEqual({ gainedCount: 0, gainedUnder5Min: 0, gainedUnder20Min: 0, lostCount: 0, lostStrongCandidates: 0 });
+      expect(summarizeMrShadowRankMeasurements(null, 'G')).toEqual({ gainedCount: 0, gainedUnder5Min: 0, gainedUnder20Min: 0, lostCount: 0, lostStrongCandidates: 0 });
+    });
+
+    it('countMrShadowGainedNeverAnalyzed - брои колко от подадените ids НИКОГА не са получили first_analysis в реалния mrepisode', async () => {
+      const kv = makeKv({
+        'mrepisode:a': JSON.stringify({ ss: { first_analysis: null } }),
+        'mrepisode:b': JSON.stringify({ ss: { first_analysis: 123 } }),
+        'mrepisode:c': JSON.stringify({ ss: { first_analysis: null } }),
+      });
+      const result = await countMrShadowGainedNeverAnalyzed({ ALERT_STATE: kv }, ['a', 'b', 'c']);
+      expect(result).toEqual({ checked: 3, neverAnalyzed: 2 });
+    });
+
+    it('countMrShadowGainedNeverAnalyzed - бюджетиран до MR_SHADOW_RANK_ANALYSIS_CHECK_MAX най-скорошни ids (контрол на ресурсите)', async () => {
+      const seed = {};
+      const ids = [];
+      for (let i = 0; i < MR_SHADOW_RANK_ANALYSIS_CHECK_MAX + 10; i++) {
+        ids.push(`id${i}`);
+        seed[`mrepisode:id${i}`] = JSON.stringify({ ss: { first_analysis: null } });
+      }
+      const kv = makeKv(seed);
+      const result = await countMrShadowGainedNeverAnalyzed({ ALERT_STATE: kv }, ids);
+      expect(result.checked).toBe(MR_SHADOW_RANK_ANALYSIS_CHECK_MAX);
+    });
+
+    it('/mr-shadow-rank - без ?measure=1 връща summarizeMrShadowRankMeasurements полетата, но НЕ прави допълнителни mrepisode четения (бюджет)', async () => {
+      const kv = makeKv({
+        mrShadowRank: JSON.stringify({
+          variants: { G: { everGainedIds: ['g1'], everLostIds: [] } },
+          log: [{ variant: 'G', id: 'g1', priority: 4, waitMin: 3, direction: 'gained' }],
+        }),
+      });
+      const res = await worker.fetch(new Request('https://w.mock/mr-shadow-rank?token=secret'), { ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, { waitUntil() {} });
+      const body = await res.json();
+      expect(body.summary.G.gainedUnder5Min).toBe(1);
+      expect(body.summary.G.neverAnalyzedInReality).toBeUndefined();
+      expect(kv.m.has('mrepisode:g1')).toBe(false); // не го прочетохме изобщо
+    });
+
+    it('/mr-shadow-rank?measure=1 - допълнително включва neverAnalyzedInReality за всеки вариант', async () => {
+      const kv = makeKv({
+        mrShadowRank: JSON.stringify({
+          variants: { G: { everGainedIds: ['g1'], everLostIds: [] } },
+          log: [],
+        }),
+        'mrepisode:g1': JSON.stringify({ ss: { first_analysis: null } }),
+      });
+      const res = await worker.fetch(new Request('https://w.mock/mr-shadow-rank?token=secret&measure=1'), { ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, { waitUntil() {} });
+      const body = await res.json();
+      expect(body.summary.G.neverAnalyzedInReality).toEqual({ checked: 1, neverAnalyzed: 1 });
+    });
   });
 });
 
