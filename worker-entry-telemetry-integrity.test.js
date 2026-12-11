@@ -825,6 +825,39 @@ describe('updateExcursion - backfill при прекъснат/забавен sc
     const matches = [...workerSrc.matchAll(/updateExcursion\(p, c5Closed\)/g)];
     expect(matches.length).toBe(3); // pendingOutcomes, pendingTagOutcomes, pendingTrendObservations
   });
+
+  // bestPrice/worstPrice (2026-12-11, т.5 follow-up - "провери цялото ценово
+  // развитие между ENTRY и преоценката, MFE/MAE") - чисто добавъчно
+  // разширение (нулева промяна за mfePct/maePct/mfeAt/maeAt, виж тестовете
+  // по-горе), дава АБСОЛЮТНАТА цена зад екстремума - нужно на MR СИГНАЛНА
+  // ПРЕОЦЕНКА-та (classifyMrPathStatus), за да сравни директно срещу
+  // абсолютни SL/TP/invalidation нива, без да обръща calcOutcomePct формулата.
+  describe('updateExcursion - bestPrice/worstPrice (добавъчно разширение)', () => {
+    it('LONG - bestPrice=candle.high при нов mfe екстремум, worstPrice=candle.low при нов mae екстремум', () => {
+      const pending = { direction: 'long', entryPrice: 100 };
+      updateExcursion(pending, { openTime: 1000, high: 112, low: 94 });
+      expect(pending.bestPrice).toBe(112);
+      expect(pending.worstPrice).toBe(94);
+    });
+    it('SHORT - огледално (favorable=low, adverse=high)', () => {
+      const pending = { direction: 'short', entryPrice: 100 };
+      updateExcursion(pending, { openTime: 1000, high: 112, low: 94 });
+      expect(pending.bestPrice).toBe(94);
+      expect(pending.worstPrice).toBe(112);
+    });
+    it('не нов екстремум -> bestPrice/worstPrice не се презаписват', () => {
+      const pending = { direction: 'long', entryPrice: 100 };
+      updateExcursion(pending, [{ openTime: 1000, high: 120, low: 90 }, { openTime: 1300, high: 105, low: 98 }]);
+      expect(pending.bestPrice).toBe(120); // не 105
+      expect(pending.worstPrice).toBe(90); // не 98
+    });
+    it('без нов caller, който не чете полетата - мутацията е чисто адитивна (съществуващите полета непроменени)', () => {
+      const pending = { direction: 'long', entryPrice: 100 };
+      updateExcursion(pending, { openTime: 1000, high: 105, low: 99 });
+      expect(pending.mfePct).toBeCloseTo(5, 6);
+      expect(pending.maePct).toBeCloseTo(-1, 6);
+    });
+  });
 });
 
 // MR LIFECYCLE TELEMETRY (2026-11-26) - mrlifecycle:, огледално на
