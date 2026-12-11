@@ -2844,6 +2844,44 @@ describe('(G) buildMrExperimentalSignal - Ф3 (SL/TP/invalidation/R:R/validity/c
     expect(sig.mexc.contractExecutableConfirmed).toBe(true); // futures = верния инструмент
     expect(sig.mexc.spreadFundingSource).toBe('mr_snapshot'); // spread/funding НЕ идват от живия fetch
   });
+  it('КОРЕКЦИЯ (12.12 т.8 follow-up): жива futures котировка с bid/ask/fundingRate -> spread/funding от ЖИВИЯ fetch (spreadFundingSource="live_fetch", age=0), НЕ от mrEvent snapshot', () => {
+    const matureEntry = { direction: 'long', mode: 'trend_continuation', triggerClose: 100, structRef: 95 };
+    const result = { price: 100, atr1h: 2, support: 95, resistance: null, vpVal: 90, vpVah: null, targetDirection: 'long', targetPrice: 110, liqGravityDirection: null, liqGravityClusterPrice: null, targetMagnets: [] };
+    const sentAtSec = Math.floor((NOW - 10 * 60000) / 1000);
+    const mrEvent = { times: { sent: sentAtSec }, venues: { mexc: { contract: true, premium: 0.1, spread: 0.002, funding: 0.01 } } };
+    const sig = buildMrExperimentalSignal({
+      matureEntry, result, mrEvent, now: NOW,
+      mexcLivePrice: { price: 101.5, venue: 'mexc_futures', candleAt: NOW - 1000, bid: 101.4, ask: 101.6, fundingPct: 0.0056, amount24: 500000 },
+    });
+    expect(sig.mexc.spreadFundingSource).toBe('live_fetch');
+    expect(sig.mexc.dataAgeMs).toBe(0); // жив - не старата snapshot-базирана възраст
+    expect(sig.costs.fundingPct).toBeCloseTo(0.0056, 6); // от живата котировка, НЕ 0.01 от mrEvent
+    expect(sig.mexc.spreadPct).toBeCloseTo((101.6 - 101.4) / 101.5 * 100, 6); // от bid/ask, НЕ 0.2 от mrEvent
+  });
+  it('жива futures котировка БЕЗ bid/ask/funding (ticker ги е върнал null) -> пада към mrEvent snapshot, непроменено', () => {
+    const matureEntry = { direction: 'long', mode: 'trend_continuation', triggerClose: 100, structRef: 95 };
+    const result = { price: 100, atr1h: 2, support: 95, resistance: null, vpVal: 90, vpVah: null, targetDirection: 'long', targetPrice: 110, liqGravityDirection: null, liqGravityClusterPrice: null, targetMagnets: [] };
+    const sentAtSec = Math.floor((NOW - 10 * 60000) / 1000);
+    const mrEvent = { times: { sent: sentAtSec }, venues: { mexc: { contract: true, premium: 0.1, spread: 0.002, funding: 0.01 } } };
+    const sig = buildMrExperimentalSignal({
+      matureEntry, result, mrEvent, now: NOW,
+      mexcLivePrice: { price: 101.5, venue: 'mexc_futures', candleAt: NOW - 1000, bid: null, ask: null, fundingPct: null, amount24: null },
+    });
+    expect(sig.mexc.spreadFundingSource).toBe('mr_snapshot');
+    expect(sig.costs.fundingPct).toBeCloseTo(0.01, 6);
+  });
+  it('жива SPOT котировка (с bid/ask) -> spread/funding НЕ се ползват от нея (друг инструмент) - пада към snapshot', () => {
+    const matureEntry = { direction: 'long', mode: 'trend_continuation', triggerClose: 100, structRef: 95 };
+    const result = { price: 100, atr1h: 2, support: 95, resistance: null, vpVal: 90, vpVah: null, targetDirection: 'long', targetPrice: 110, liqGravityDirection: null, liqGravityClusterPrice: null, targetMagnets: [] };
+    const sentAtSec = Math.floor((NOW - 10 * 60000) / 1000);
+    const mrEvent = { times: { sent: sentAtSec }, venues: { mexc: { contract: true, premium: 0.1, spread: 0.002, funding: 0.01 } } };
+    const sig = buildMrExperimentalSignal({
+      matureEntry, result, mrEvent, now: NOW,
+      mexcLivePrice: { price: 100.3, venue: 'mexc_spot', candleAt: NOW - 1000, bid: 100.2, ask: 100.4, fundingPct: null, amount24: null },
+    });
+    expect(sig.mexc.spreadFundingSource).toBe('mr_snapshot');
+    expect(sig.costs.fundingPct).toBeCloseTo(0.01, 6);
+  });
   it('mexcLivePrice от SPOT -> reliable=true (свежо число), НО contractExecutableConfirmed=false (друг инструмент, НЕ фючърсния контракт)', () => {
     const matureEntry = { direction: 'long', mode: 'trend_continuation', triggerClose: 100, structRef: 95 };
     const result = { price: 100, atr1h: 2, support: 95, resistance: null, vpVal: 90, vpVah: null, targetDirection: 'long', targetPrice: 110, liqGravityDirection: null, liqGravityClusterPrice: null, targetMagnets: [] };
