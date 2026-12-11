@@ -323,6 +323,11 @@ describe('(I) maybeRunMrRevaluation - orchestration, пълен ценов пъ�
 
   it('КОРЕКЦИЯ: max_chase_breached вече получава РЕАЛНИ risk/reward числа (не null)', async () => {
     const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: 'chat' };
+    // ДЕТЕРМИНИЗЪМ (12.12 CI находка) - без явен мок, fetchMexcLivePrice би
+    // ударил РЕАЛНАТА мрежа (CI runner-ите имат пълен интернет достъп, за
+    // разлика от локалната sandbox среда, където провалът е тих) - реална
+    // пазарна котировка за произволен тест-символ прави теста недетерминиран.
+    globalThis.fetch = async () => new Response('error', { status: 500 });
     const episode = baseEpisode({ experimental: { ...baseEpisode().experimental, maxChase: 100.5 } }); // съвсем близо до входа
     // цена 101 - над maxChase(100.5) -> max_chase_breached при живия статус; никакво SL/invalidation пробито по пътя
     const c5Closed = [candle(1000, 101, 99), candle(1300, 101, 100)];
@@ -358,6 +363,7 @@ describe('(I) maybeRunMrRevaluation - orchestration, пълен ценов пъ�
 
   it('БЕЗ sticky проблем - нормален active/max_chase_breached път, pathOverrode=false', async () => {
     const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: 'chat' };
+    globalThis.fetch = async () => new Response('error', { status: 500 }); // детерминизъм - виж коментара по-горе
     const episode = baseEpisode();
     const c5Closed = [candle(1000, 103, 99), candle(1300, 104, 101)];
     await maybeRunMrRevaluation(env, episode, { price: 103, c5Closed }, episode.experimental.validUntil + 60000);
@@ -369,6 +375,7 @@ describe('(I) maybeRunMrRevaluation - orchestration, пълен ценов пъ�
 
   it('MFE/MAE полетата се пресмятат от c5Closed и се записват на record-а', async () => {
     const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: 'chat' };
+    globalThis.fetch = async () => new Response('error', { status: 500 }); // детерминизъм - виж коментара по-горе
     const episode = baseEpisode();
     const c5Closed = [candle(1000, 110, 98)]; // mfePct=(110-100)/100*100=10, maePct=(98-100)/100*100=-2
     await maybeRunMrRevaluation(env, episode, { price: 103, c5Closed }, episode.experimental.validUntil + 60000);
@@ -484,6 +491,7 @@ describe('(I) maybeRunMrRevaluation - orchestration, пълен ценов пъ�
 
   it('thesisCheck (т.1, 12.12 follow-up) - re-check с ЖИВИ данни от текущия тик, ОТДЕЛНО от ценовото движение', async () => {
     const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: 'chat' };
+    globalThis.fetch = async () => new Response('error', { status: 500 }); // детерминизъм - виж коментара по-горе
     const episode = baseEpisode(); // direction: 'long'
     const c5Closed = [candle(1000, 103, 99)];
     // живи данни, силно "против" LONG (funding положителен, OI расте, shortScore>longScore, liq gravity срещу)
