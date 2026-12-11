@@ -10360,6 +10360,10 @@ export {
   // MR OUTCOME TRACKER (точка 3, 11.12.2026) - изложени само за unit тестове.
   mrOutcomeKey, loadMrOutcome, saveMrOutcome, buildMrOutcomePending,
   maybeRecordMrOutcomePending, maybeResolveMrOutcome, buildMrOutcomeSummary,
+  // MR INTERVAL SHADOW B (точка 1, 11.12.2026) - изложени само за unit тестове.
+  computeMrShadowCheckIntervalB, computeMrIntervalShadowDiff, applyMrIntervalShadowAdvance,
+  MR_INTERVAL_SHADOW_B_KV_KEY, MR_INTERVAL_SHADOW_B_LOG_MAX, loadMrIntervalShadowB, saveMrIntervalShadowB,
+  runMrIntervalShadowDiff, maybeRecordMrIntervalShadowCatch, buildMrIntervalShadowSummary,
   // MR REWATCH/RE-ARM - изложени само за unit тестове.
   MR_REWATCH_CAPACITY, MR_REWATCH_CHECK_INTERVAL_MIN, MR_REWATCH_MAX_AGE_MS,
   MR_REWATCH_WEAK_STREAK_COOLDOWN_MS, MR_REWATCH_WEAK_STREAK_MAX_RETRIES,
@@ -10782,6 +10786,125 @@ async function runMrPoolShadowRank(env, { currentPool, newCandidates, lockedSymb
 function computeMrCheckIntervalMin(member, now) {
   if (member.kind === 'early') return MR_CHECK_INTERVAL_LATE_MIN;
   return (now - member.enteredAt) < MR_EARLY_PHASE_MS ? MR_CHECK_INTERVAL_EARLY_MIN : MR_CHECK_INTERVAL_LATE_MIN;
+}
+
+// ---- INTERVAL SHADOW (ВАРИАНТ B, 11.12.2026 - "Variant B продължава към
+// практическа SHADOW проверка при реалния аналитичен капацитет", собственика)
+// - офлайн симулацията (quality_compare.js, Dec 2-11 исторически dataset)
+// вече потвърди 90.1%/2.2%/7.7% caught-in-time/late/never срещу BASELINE
+// 85.7%/3.3%/11.0% (+4.2% анализ извиквания). Тук - СЪЩАТА интервална
+// функция, но срещу ЖИВИЯ, текущ пул, на всеки реален тик, вместо срещу
+// историческа реконструкция.
+//
+// ЗАЩО НЕ извикваме допълнителен scanSymbolSignals тук - scanSymbolSignals
+// пише в СПОДЕЛЕНИ ключове, НЕ изолирани по kvPrefix (tagoutcome:/telemetry:/
+// mrlifecycle:/entryenginestagecounts, виж reviewed-ия код по-горе) - "shadow"
+// тик на друг kvPrefix би ЗАПИСАЛ дублирани събития в Tag Outcome Tracker/MR
+// Outcome Tracker изворите (собственика изрично иска "запазваме натрупаните
+// данни", без изкривяване на вече валидираните извадки, напр. flush n=120).
+// Затова тук е ЧИСТО observational върху САМОТО pool/schedule книговодство -
+// НИКОГА не пипа scanSymbolSignals/известия/истинския nextCheckAt/ранкинга.
+//
+// Две допълващи се, живи мерки:
+// 1. "extra" (computeMrIntervalShadowDiff/runMrIntervalShadowDiff) - реалният
+//    ДОПЪЛНИТЕЛЕН capacity разход, който Variant B би консумирал НА ТОЯ ЖИВ
+//    ТИК (членове, за които Variant B би поискал анализ, а реалният график -
+//    не) - действителна бройка на ЖИВАТА пул композиция, не офлайн оценка.
+// 2. "catch delay" (maybeRecordMrIntervalShadowCatch, извикано от
+//    processMrPoolMember) - при РЕАЛНОТО първо хващане на setup/armed за
+//    kind='early' член, бележи закъснението (now - firstActiveAt) спрямо
+//    firstActiveAt - >5 мин значи Variant B е ИМАЛ технически шанс (виж
+//    ограничението по-долу) да провери по-рано.
+//
+// ОГРАНИЧЕНИЕ (изрично, за честност пред собственика): "технически шанс", НЕ
+// доказано по-рано хващане - без реален по-ранен scan не знаем дали
+// структурното условие е било видимо и в по-ранния shadow момент. Само
+// натрупването във времето на 2-те мерки по-горе дава практическа преценка.
+function computeMrShadowCheckIntervalB(member, now) {
+  if (member.kind === 'early') {
+    const sinceActive = now - (member.firstActiveAt ?? now);
+    return sinceActive < 15 * 60000 ? MR_CHECK_INTERVAL_EARLY_MIN : MR_CHECK_INTERVAL_LATE_MIN;
+  }
+  return (now - member.enteredAt) < MR_EARLY_PHASE_MS ? MR_CHECK_INTERVAL_EARLY_MIN : MR_CHECK_INTERVAL_LATE_MIN;
+}
+
+// ЧИСТА diff функция - връща shadowDueIds (ВСИЧКИ active членове, за които
+// Variant B би поискал анализ тоя тик, независимо дали реалният график СЪЩО
+// го иска) и extra (ПОДМНОЖЕСТВОТО, за които РЕАЛНИЯТ график НЕ го иска -
+// точната "извънредна" консумация, която Variant B добавя). dueActiveIds е
+// точно множеството, което runMrPoolAnalysis вече смята за реалния due тик -
+// подадено отвън, за да няма разминаване по кой `now`/pool снимка се ползва.
+function computeMrIntervalShadowDiff(pool, dueActiveIds, now) {
+  const shadowDueIds = new Set();
+  const extra = [];
+  for (const m of pool) {
+    if (!m.active) continue;
+    const shadowNextCheckAt = m.shadowNextCheckAtB ?? m.firstActiveAt ?? m.enteredAt;
+    if (now < shadowNextCheckAt) continue;
+    shadowDueIds.add(m.id);
+    if (!dueActiveIds.has(m.id)) extra.push({ id: m.id, symbol: m.symbol, kind: m.kind, at: now });
+  }
+  return { shadowDueIds, extra };
+}
+
+// Напредва shadowNextCheckAtB САМО за членовете от shadowDueIds (огледално на
+// как реалният nextCheckAt се напредва само за dueActive по-долу в
+// runMrPoolAnalysis) - за останалите полета връща члена НЕПРОМЕНЕН (same
+// reference), за да не разваля ненужно shallow-equality проверки другаде.
+function applyMrIntervalShadowAdvance(pool, shadowDueIds, now) {
+  if (!shadowDueIds.size) return pool;
+  return pool.map(m => shadowDueIds.has(m.id)
+    ? { ...m, shadowNextCheckAtB: now + computeMrShadowCheckIntervalB(m, now) * 60000 }
+    : m);
+}
+
+const MR_INTERVAL_SHADOW_B_KV_KEY = 'mrIntervalShadowB';
+const MR_INTERVAL_SHADOW_B_LOG_MAX = 300; // ограничен лог за инспекция - кумулативните брояч/catches растат отделно
+async function loadMrIntervalShadowB(env) {
+  if (!env.ALERT_STATE) return { extraAnalysisCount: 0, catches: [], log: [] };
+  const raw = await env.ALERT_STATE.get(MR_INTERVAL_SHADOW_B_KV_KEY);
+  return raw ? JSON.parse(raw) : { extraAnalysisCount: 0, catches: [], log: [] };
+}
+async function saveMrIntervalShadowB(env, state) {
+  if (!env.ALERT_STATE) return;
+  await env.ALERT_STATE.put(MR_INTERVAL_SHADOW_B_KV_KEY, JSON.stringify(state));
+}
+// Орестратор (виж runMrPoolShadowRank по-горе за огледалния прецедент) -
+// ЧИСТО книговодно, НИКОГА не хвърля навън (defensive try/catch), НИКОГА не
+// вика scanSymbolSignals/processMrPoolMember.
+async function runMrIntervalShadowDiff(env, extra) {
+  if (!extra.length) return;
+  try {
+    const state = await loadMrIntervalShadowB(env);
+    state.extraAnalysisCount = (state.extraAnalysisCount || 0) + extra.length;
+    state.log = [...(state.log || []), ...extra].slice(-MR_INTERVAL_SHADOW_B_LOG_MAX);
+    await saveMrIntervalShadowB(env, state);
+  } catch (e) { console.error(`MR INTERVAL SHADOW B diff error: ${e.message}`); }
+}
+// Извикано от processMrPoolMember ПРИ ПЪРВОТО реално хващане на setup/armed
+// за kind='early' член (виж hasSetupOrArmed/!member.everHadSetup guard там) -
+// бележи закъснението СПРЯМО firstActiveAt, за да видим живо колко от
+// реалните EARLY хващания падат В прозореца (5-15 мин), който Variant B
+// допълнително покрива, а реалната 15-мин честота НЕ.
+async function maybeRecordMrIntervalShadowCatch(env, member, now) {
+  if (member.kind !== 'early' || member.firstActiveAt == null) return;
+  try {
+    const delayMin = Math.round((now - member.firstActiveAt) / 60000);
+    const state = await loadMrIntervalShadowB(env);
+    state.catches = [...(state.catches || []), { id: member.id, symbol: member.symbol, delayMin, at: now }].slice(-MR_INTERVAL_SHADOW_B_LOG_MAX);
+    await saveMrIntervalShadowB(env, state);
+  } catch (e) { console.error(`MR INTERVAL SHADOW B catch error: ${e.message}`); }
+}
+function buildMrIntervalShadowSummary(state) {
+  const catches = state.catches || [];
+  const caughtWithin5min = catches.filter(c => c.delayMin <= 5).length;
+  const caughtInVariantBWindow6to15min = catches.filter(c => c.delayMin > 5 && c.delayMin <= 15).length;
+  const caughtBeyond15min = catches.filter(c => c.delayMin > 15).length;
+  return {
+    extraAnalysisCount: state.extraAnalysisCount || 0,
+    catchCount: catches.length,
+    caughtWithin5min, caughtInVariantBWindow6to15min, caughtBeyond15min,
+  };
 }
 
 // Три early-exit причини от спецификацията т.6: "не гоним" (>2xATR без НИКОГА
@@ -13030,6 +13153,13 @@ async function processMrPoolMember(env, member, now) {
   // за да видим ТОЧНО състоянието, което тоя тик произведе (setup/armed/null).
   const sigstate = await loadSymbolState(env, member.symbol, 'mrsigstate');
   const hasSetupOrArmed = !!(sigstate.setup || sigstate.armed || sigstate.trendSetup || sigstate.trendArmed);
+  // INTERVAL SHADOW B (виж коментара над computeMrShadowCheckIntervalB по-горе)
+  // - ПЪРВОТО реално хващане (member.everHadSetup е ОЩЕ false ТУК, преди реда
+  // отдолу го сложи true) - честит момент да бележим закъснението спрямо
+  // firstActiveAt, преди да изгубим тая разлика.
+  if (hasSetupOrArmed && !member.everHadSetup) {
+    await maybeRecordMrIntervalShadowCatch(env, member, now);
+  }
   if (hasSetupOrArmed) updated.everHadSetup = true;
   // invalidation detection - SETUP/ARMED е имало предишен тик (everHadSetup),
   // но сега пак е null, БЕЗ entry да се е случил между двете - Entry Engine
@@ -13306,13 +13436,21 @@ async function runMrPoolAnalysis(env, now = Date.now()) {
     }
 
     const dueActive = pool.filter(m => m.active && now >= (m.nextCheckAt ?? 0));
+    // INTERVAL SHADOW B (виж коментара над computeMrShadowCheckIntervalB
+    // по-горе) - смята се СРЕЩУ ТОЧНО dueActive-множеството на РЕАЛНИЯ график
+    // (преди то да бъде консумирано от processMrPoolMember по-долу), за
+    // коректно "на един и същ тик" сравнение, огледално на SHADOW RANK-а.
+    const dueActiveIds = new Set(dueActive.map(m => m.id));
+    const { shadowDueIds, extra: intervalShadowExtra } = computeMrIntervalShadowDiff(pool, dueActiveIds, now);
+    await runMrIntervalShadowDiff(env, intervalShadowExtra);
     const processed = new Map();
     for (const member of dueActive) {
       const updated = await processMrPoolMember(env, member, now);
       updated.nextCheckAt = now + computeMrCheckIntervalMin(updated, now) * 60000;
       processed.set(member.id, updated);
     }
-    const mergedPool = pool.map(m => processed.get(m.id) || m);
+    const mergedPoolRaw = pool.map(m => processed.get(m.id) || m);
+    const mergedPool = applyMrIntervalShadowAdvance(mergedPoolRaw, shadowDueIds, now);
 
     // RECENT FLUSH SHADOW (2026-12-04, т. "повтарящи се модели" - находка на
     // pattern-mining fork-а: tag 'flush' е ЕДИНСТВЕНИЯТ validated силен
@@ -14663,6 +14801,34 @@ export default {
           { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
       }
       return new Response(JSON.stringify({ count: records.length, summary: buildMrOutcomeSummary(records) }),
+        { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
+    }
+
+    // MR INTERVAL SHADOW B (Вариант B, 11.12.2026) - диагностичен, read-only
+    // ендпойнт. Виж коментара над computeMrShadowCheckIntervalB по-горе за
+    // пълния дизайн/ограничения. ЕДИН KV ключ (нулева пагинация, виж /mr-pool/
+    // /mr-shadow-rank-diagnostics за огледалния прецедент) - summary по
+    // подразбиране, ?raw=1 за пълния лог+catches масив.
+    if (path === "/mr-interval-shadow-diagnostics" && request.method === "GET") {
+      const corsHeaders = { "Access-Control-Allow-Origin": "*" };
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      if (!expectedToken || suppliedToken !== expectedToken) {
+        return new Response(JSON.stringify({ error: "Unauthorized" }), {
+          status: 401, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      if (!env.ALERT_STATE) {
+        return new Response(JSON.stringify({ error: "ALERT_STATE not configured" }), {
+          status: 500, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      const state = await loadMrIntervalShadowB(env);
+      if (url.searchParams.get("raw") === "1") {
+        return new Response(JSON.stringify(state),
+          { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
+      }
+      return new Response(JSON.stringify(buildMrIntervalShadowSummary(state)),
         { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
     }
 
