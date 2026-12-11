@@ -3769,74 +3769,64 @@ describe('MR SHADOW RANK (т.1-2 от директивата, 2026-12-05) - shad
   // priority-доминирана (не locked-доминирана) причина, затова G изисква
   // И "никога анализиран", И "свежо потвърдено движение" (repeat MR сигнал),
   // не просто възраст (за разлика от F/F2).
-  describe('#101 ПРЕДЛОЖЕНИЕ - rankMrShadowG (ескалиращ приоритет при повторно чакане БЕЗ анализ + свежо движение, таван+срок)', () => {
-    it('без repeat сигнал (lastRepeatSignalAt=null) - бонус 0, равно на computeMrRank', () => {
+  describe('#101 ПРЕДЛОЖЕНИЕ - rankMrShadowG (ескалиращ приоритет при повторно чакане БЕЗ анализ + свежо движение, таван+срок, ГАРАНТИРАНО по конструкция приоритетно водене - виж коментара над функцията за поправката след откритата дупка)', () => {
+    it('без repeat сигнал (lastRepeatSignalAt=null) - бонус 0, равно на priority*1e7+ageMin (без score/flush/mature)', () => {
       const now = 1700000000000;
       const m = baseMember({ priority: 3, enteredAt: now - 600 * 60000, repeatSignalCount: 5, lastRepeatSignalAt: null });
-      expect(rankMrShadowG(m, now)).toBe(computeMrRank(m, now));
+      expect(rankMrShadowG(m, now)).toBe(3 * 1e7 + 600);
     });
 
     it('вече анализиран (firstAnalysisPrice != null) - бонус 0, независимо от repeat сигнала ("чакане БЕЗ анализ" условие)', () => {
       const now = 1700000000000;
       const m = baseMember({ priority: 3, enteredAt: now - 600 * 60000, firstAnalysisPrice: 1.23, repeatSignalCount: 5, lastRepeatSignalAt: now - 1000 });
-      expect(rankMrShadowG(m, now)).toBe(computeMrRank(m, now));
+      expect(rankMrShadowG(m, now)).toBe(3 * 1e7 + 600);
     });
 
-    it('свеж repeat сигнал (в прозореца) + никога анализиран - бонус приложен, по-нисък (по-добър) ранг от computeMrRank', () => {
+    it('свеж repeat сигнал (в прозореца) + никога анализиран - бонус приложен (repeatSignalCount*MR_STARVE_BONUS_PER_SIGNAL)', () => {
       const now = 1700000000000;
       const m = baseMember({ priority: 3, enteredAt: now - 600 * 60000, repeatSignalCount: 2, lastRepeatSignalAt: now - 1000 });
-      expect(rankMrShadowG(m, now)).toBe(computeMrRank(m, now) - 2 * MR_STARVE_BONUS_PER_SIGNAL);
+      expect(rankMrShadowG(m, now)).toBe(3 * 1e7 + 600 - 2 * MR_STARVE_BONUS_PER_SIGNAL);
     });
 
     it('repeat сигнал ИЗВЪН MR_STARVE_BONUS_WINDOW_MS - бонусът е изтекъл ("срок" изискването), връща се към базовия ранг', () => {
       const now = 1700000000000;
       const m = baseMember({ priority: 3, enteredAt: now - 600 * 60000, repeatSignalCount: 3, lastRepeatSignalAt: now - MR_STARVE_BONUS_WINDOW_MS - 1 });
-      expect(rankMrShadowG(m, now)).toBe(computeMrRank(m, now));
+      expect(rankMrShadowG(m, now)).toBe(3 * 1e7 + 600);
     });
 
     it('бонусът е ТАВАНИРАН (MR_STARVE_BONUS_MAX) - неограничен repeatSignalCount не дава неограничен бонус', () => {
       const now = 1700000000000;
       const m = baseMember({ priority: 3, enteredAt: now - 600 * 60000, repeatSignalCount: 1000, lastRepeatSignalAt: now - 1000 });
-      expect(rankMrShadowG(m, now)).toBe(computeMrRank(m, now) - MR_STARVE_BONUS_MAX);
+      expect(rankMrShadowG(m, now)).toBe(3 * 1e7 + 600 - MR_STARVE_BONUS_MAX);
     });
 
-    it('бонусът остава В РАМКИТЕ на priority tier-а (огледално на FLUSH_BONUS) - никога не изпреварва по-силен (по-нисък priority номер) кандидат', () => {
+    it('бонусът остава В РАМКИТЕ на priority tier-а - никога не изпреварва по-силен (по-нисък priority номер) кандидат', () => {
       const now = 1700000000000;
       const starvedP4 = baseMember({ priority: 4, enteredAt: now - 600 * 60000, repeatSignalCount: 1000, lastRepeatSignalAt: now - 1000 });
       const freshP3 = baseMember({ priority: 3, enteredAt: now });
       expect(rankMrShadowG(starvedP4, now)).toBeGreaterThan(rankMrShadowG(freshP3, now));
     });
 
-    // "ОСНОВНИЯТ ПРИОРИТЕТ ДА Е ВОДЕЩ" (собственика, 12.12 follow-up #2) -
-    // НЕ просто емпирично "обикновено достатъчно", а ДОКАЗУЕМО по
-    // конструкция ЗА ЦЕЛЕВАТА популация на G (никога анализирани членове -
-    // lastScore е ВИНАГИ null/0 за тях по дефиниция на candidate shape-а в
-    // processMrCandidateEvent, затова computeMrRank-овия scoreBonus член е
-    // ВИНАГИ 0 в тая група). Най-лошият (максимално изгоден) случай за по-
-    // слабия priority=P кандидат: ageMin=720 (12ч таван) + пълен
-    // MR_STARVE_BONUS_MAX бонус. Най-добрият (максимално печеливш) случай за
-    // по-силния priority=P-1 кандидат: ageMin=0 + пълен FLUSH_BONUS(200) +
-    // (евентуално) пълен реалистичен scoreBonus (ако Е вече анализиран,
-    // theoretical max ~11 точки сигнал * 5 = 55, виж SIGNAL_WEIGHTS/
-    // SIGNAL_FAMILY_MAX сумата по-горе). Дори в тая комбинация, priority=P-1
-    // печели с комфортен марж (>400 точки) - проверяваме го изрично тук, не
-    // само "обикновено се случва".
-    it('"приоритетът води" - ДОКАЗУЕМО по конструкция за G: най-лошият (боустнат) priority=P случай никога не бие най-добрия priority=P-1, дори с реалистичен максимален scoreBonus/flushBonus отсреща', () => {
+    // "ОСНОВНИЯТ ПРИОРИТЕТ ДА Е ВОДЕЩ" (12.12 follow-up #3) - собственика
+    // донесе ТОЧНО тая двойка стойности като контратест срещу СТАРАТА
+    // (счупена) формула: P3 на 4ч (ageMin=240) с ПЪЛЕН бонус даваше 2640,
+    // P2 на 12ч (ageMin=720, таван, без бонус) даваше 2720 - 2640 < 2720,
+    // т.е. СТАРАТА формула позволяваше P3 (по-слаб) да изпревари P2
+    // (по-силен), защото ageMin(720)+bonus(600)=1320 > priority gap(1000).
+    // НОВАТА (1e7 лексикографска) формула прави тая комбинация СТРУКТУРНО
+    // невъзможна - проверяваме изрично точно тая двойка, не обобщен марж.
+    it('"приоритетът води" - точният контратест на собственика: P3@4ч с пълен бонус СРЕЩУ P2@12ч без бонус - P2 печели (НОВАТА формула коригира дупката, която СТАРАТА (priority*1000 base) имаше: 2640<2720)', () => {
       const now = 1700000000000;
-      const worstCaseBoostedP = baseMember({
-        priority: 3, enteredAt: now - 720 * 60000, // максимален ageMin (720, таван)
-        repeatSignalCount: 1000, lastRepeatSignalAt: now - 1000, // максимален, таваниран G бонус
+      const p3at4hFullyBoosted = baseMember({
+        priority: 3, enteredAt: now - 4 * 60 * 60000, // 4ч -> ageMin=240
+        repeatSignalCount: 10, lastRepeatSignalAt: now - 1000, // repeatSignalCount*150=1500 -> таваниран на 600
       });
-      const bestCaseStrongerPMinus1 = baseMember({
-        priority: 2, enteredAt: now, // ageMin=0
-        firstAnalysisPrice: 1, firstAnalysisAtr1h: 1, // вече анализиран - G не му пипа ранга (връща чист computeMrRank)
-        lastScore: 11, // theoretical max реален сигнален резултат (виж SIGNAL_WEIGHTS/SIGNAL_FAMILY_MAX сумата)
-        recentFlushShadow: { at: now }, // максимален FLUSH_BONUS
+      const p2at12hNoBoost = baseMember({
+        priority: 2, enteredAt: now - 12 * 60 * 60000, // 12ч -> ageMin=720 (таван), без repeat сигнал
       });
-      const gWorst = rankMrShadowG(worstCaseBoostedP, now);
-      const gBest = rankMrShadowG(bestCaseStrongerPMinus1, now); // = computeMrRank (вече анализиран)
-      expect(gBest).toBeLessThan(gWorst); // priority=2 печели слота дори в най-неизгодната комбинация
-      expect(gWorst - gBest).toBeGreaterThan(400); // комфортен марж, не граничен случай
+      const gP3 = rankMrShadowG(p3at4hFullyBoosted, now);
+      const gP2 = rankMrShadowG(p2at12hNoBoost, now);
+      expect(gP2).toBeLessThan(gP3); // P2 (по-силен приоритет) печели слота, независимо от бонуса на P3
     });
 
     it('computeMrPoolShadowDiff - variant G дава слот на никога анализиран, свежо-сигнализиран кандидат вместо на по-нов, никога-сигнализиран от СЪЩИЯ priority tier', () => {

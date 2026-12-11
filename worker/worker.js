@@ -10755,10 +10755,24 @@ function rankMrShadowFBounded(member, now) {
 // отново, ние не преизмисляме отделна проверка (същия принцип като
 // shouldForceMrPoolRecheck по-горе). Член без скорошен повторен сигнал
 // получава бонус 0 - "срокът" от директивата (бонусът изтича, не е вечен).
-// Бонусът расте с repeatSignalCount, но е ТАВАНИРАН (MR_STARVE_BONUS_MAX) и
-// УМИШЛЕНО МНОГО под priority*1000 диапазона (огледално на
-// MR_FLUSH_RANK_BONUS) - може да изпревари друг член само В РАМКИТЕ на
-// същия priority tier, НИКОГА по-силен (по-нисък priority номер) кандидат.
+// Бонусът расте с repeatSignalCount, но е ТАВАНИРАН (MR_STARVE_BONUS_MAX).
+//
+// ПОПРАВКА (12.12 follow-up #3, собственика донесе конкретен контрапример -
+// P3 на 4ч с пълен бонус (2640 по старата формула) срещу P2 на 12ч (2720) -
+// ПЪРВОНАЧАЛНАТА версия СМЕСВАШЕ бонуса директно в computeMrRank-овия
+// priority*1000 диапазон (огледално на MR_FLUSH_RANK_BONUS), разчитайки
+// само на "бонус(600) < priority gap(1000)" - но ТОВА пропусна, че
+// ageMin(до 720) вече сам заема голяма част от същия диапазон, и
+// ageMin(720)+bonus(600)=1320 > 1000 gap-а. Резултат: достатъчно стар
+// (ageMin=720), НЕбустнат по-силен кандидат МОЖЕШЕ да бъде изпреварен от
+// по-млад, но бустнат по-слаб кандидат - точно обратното на "приоритетът
+// води". FLUSH_BONUS(200) НЕ страдаше от тая дупка само защото 720+200=920
+// все пак остава под 1000 - чист late margin, не защита по конструкция.
+// Поправката реюзва ТОЧНО прецедента F->F2 (виж коментара там) - лексикографско
+// подреждане (priority*1e7, после всичко останало) прави "приоритетът
+// води" вярно по КОНСТРУКЦИЯ, независимо от бъдещи промени в константите -
+// G вече НЕ връща computeMrRank-овата стойност directно (различен мащаб),
+// само СЪЩИЯ релативен ред в рамките на един priority tier.
 // "Заключените слотове" защитата идва БЕЗУСЛОВНО от computeMrPoolUpdate
 // (locked членовете са извън unlockedMembers.sort(rankFn) изобщо - виж
 // коментара там) - rankFn никога не ги вижда, независимо от G.
@@ -10766,12 +10780,16 @@ const MR_STARVE_BONUS_PER_SIGNAL = 150;
 const MR_STARVE_BONUS_MAX = 600;
 const MR_STARVE_BONUS_WINDOW_MS = 6 * 3600000;
 function rankMrShadowG(member, now) {
-  const base = computeMrRank(member, now);
-  if (member.firstAnalysisPrice != null) return base; // вече е получил поне един поглед - извън обхвата на тая поправка
-  const freshSignal = member.lastRepeatSignalAt != null && (now - member.lastRepeatSignalAt) <= MR_STARVE_BONUS_WINDOW_MS;
-  if (!freshSignal) return base;
-  const bonus = Math.min((member.repeatSignalCount || 0) * MR_STARVE_BONUS_PER_SIGNAL, MR_STARVE_BONUS_MAX);
-  return base - bonus;
+  const ageMin = Math.min((now - member.enteredAt) / 60000, 720);
+  const scoreBonus = (member.lastScore ?? 0) * 5;
+  const maturePenalty = member.everHadEntry ? MR_MATURE_RANK_PENALTY : 0;
+  const flushBonus = member.recentFlushShadow ? MR_FLUSH_RANK_BONUS : 0;
+  let starveBonus = 0;
+  if (member.firstAnalysisPrice == null) { // "чакане БЕЗ анализ" - точното условие от директивата
+    const freshSignal = member.lastRepeatSignalAt != null && (now - member.lastRepeatSignalAt) <= MR_STARVE_BONUS_WINDOW_MS;
+    if (freshSignal) starveBonus = Math.min((member.repeatSignalCount || 0) * MR_STARVE_BONUS_PER_SIGNAL, MR_STARVE_BONUS_MAX);
+  }
+  return member.priority * 1e7 + ageMin - scoreBonus + maturePenalty - flushBonus - starveBonus;
 }
 
 // ДИНАМИЧНО РАЗПРЕДЕЛЕНИЕ НА КАПАЦИТЕТА (същия follow-up) - отделен, ЧИСТО
