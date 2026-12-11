@@ -10359,6 +10359,7 @@ export {
   erePredictionKey, loadErePrediction, saveErePrediction, buildEreRevaluation, runExtremeReversalPrediction,
   buildEreOutcomePending, resolveEreOutcomePending, buildEreOutcomeSummary,
   // MR OUTCOME TRACKER (точка 3, 11.12.2026) - изложени само за unit тестове.
+  classifyMrSqueezeRisk, buildMrSqueezeRiskRationale,
   mrOutcomeKey, loadMrOutcome, saveMrOutcome, buildMrOutcomePending,
   maybeRecordMrOutcomePending, maybeResolveMrOutcome, buildMrOutcomeSummary,
   // MR INTERVAL SHADOW B (точка 1, 11.12.2026) - изложени само за unit тестове.
@@ -13429,6 +13430,15 @@ async function processMrPoolMember(env, member, now) {
     if (!episode.entrySnapshot) {
       episode.entrySnapshot = buildMrEntrySnapshot({ result, mrEvent, mexcLivePrice, now });
     }
+    // MR SQUEEZE СРЕЩУ ENTRY (точка 6, виж коментара над classifyMrSqueezeRisk
+    // по-горе) - ЧИСТО SHADOW verdict, нулев нов fetch (reuse на result/
+    // experimental, вече смятани тоя тик) - записва се в MR Outcome Tracker-а
+    // по-долу за бъдещо сравнение, НЕ гейтва notificationSuppressed/VETO.
+    const squeezeRisk = experimental ? classifyMrSqueezeRisk({
+      direction: experimental.direction, fundingAgainstPosition: experimental.reversalRisk.fundingAgainstPosition,
+      oiDeltaPct: result.oiDeltaPct, longScore: result.longScore, shortScore: result.shortScore,
+      liqGravityDirection: result.liqGravityDirection, liqGravityTier: result.liqGravityTier,
+    }) : null;
     // MR OUTCOME TRACKER - записва ЕДНОКРАТНО (виж maybeRecordMrOutcomePending
     // по-горе) в СЪЩИЯ момент като entrySnapshot - собствен, изолиран
     // mroutcome:{id} запис, нулев нов fetch (reuse на вече смятания result/
@@ -13437,6 +13447,7 @@ async function processMrPoolMember(env, member, now) {
       id: episode.id, symbol: member.symbol, direction: episode.ss.entry.direction, mode: episode.ss.entry.mode,
       entryAt: episode.ss.entry.at, entryPrice: episode.ss.entry.price,
       notificationSuppressed, notificationSuppressedReason: experimental ? experimental.notificationSuppressedReason : null,
+      squeezeVerdict: squeezeRisk ? squeezeRisk.verdict : null,
     });
     const text = [
       '🧪 MR → SS ЕКСПЕРИМЕНТАЛЕН',
@@ -13496,6 +13507,14 @@ async function processMrPoolMember(env, member, now) {
           ? (experimental.direction === 'short'
               ? '⚠️ Потенциален SHORT SQUEEZE ↑ · риск срещу SHORT ENTRY (по финансиране от MR snapshot, не потвърдено движение)'
               : '⚠️ Потенциален LONG SQUEEZE ↓ · риск срещу LONG ENTRY (по финансиране от MR snapshot, не потвърдено движение)')
+          : null,
+        // SQUEEZE VERDICT (точка 6, 11.12 - виж коментара над
+        // classifyMrSqueezeRisk по-горе) - обоснован, многофакторен verdict
+        // (funding+OI+liq gravity+momentum), ВСЕ ОЩЕ SHADOW - не блокира
+        // известието, явно отбелязано като такова, докато не се натрупа
+        // достатъчна реална сравнителна извадка в /mr-outcome-diagnostics.
+        (squeezeRisk && squeezeRisk.verdict !== squeezeRisk.direction)
+          ? `🧭 SQUEEZE VERDICT (SHADOW, все още не блокира): ${squeezeRisk.verdict.toUpperCase()} (${squeezeRisk.score}/4) - ${buildMrSqueezeRiskRationale(squeezeRisk)}`
           : null,
         // MEXC ФОРМУЛИРОВКА (2026-12-04 BILL SHORT, 2026-12-05 собственикът -
         // "референтна цена с час на свещта и източник", "спот да не се
@@ -14227,6 +14246,56 @@ async function runExtremeReversalPrediction(env, symbol, scanResult, now = Date.
 // самия ENTRY момент; resolvePendingOutcomeHorizons само МУТИРА хоризонтите
 // на СЪЩИЯ запис на място (established прецедент другаде във файла) - не
 // презаписва entryPrice/direction/at.
+// ---- MR SQUEEZE СРЕЩУ ENTRY (точка 6, 11.12.2026 - ESPORTS LONG казус,
+// "LONG ENTRY срещу предупреждение за LONG SQUEEZE... предупреждението не
+// трябва да остава само информативно... крайният резултат трябва да бъде
+// обоснован: LONG/SHORT/WAIT/VETO... симетрично в двете посоки... сравни
+// исторически случаите") - ЧИСТО SHADOW на тоя етап (НЕ гейтва известия/
+// VETO реално - виж discussion-а защо: нулева реална историческа проверка
+// още, а собственикът изрично иска "сравни... преди блокиране"). Записва
+// verdict-а ВЪТРЕ в СЪЩИЯ MR Outcome Tracker запис (точка 3, вече жив) -
+// щом реалните резултати се натрупат, buildMrOutcomeSummary по-долу вече
+// разделя win rate по verdict, точно сравнението, което собственика поиска,
+// без да чака нова инфраструктура.
+//
+// ЧЕТИРИ НЕЗАВИСИМИ (reused, нулев нов мрежов разход) предупредителни
+// сигнала, всеки струва 1 точка - ескалация по БРОЙ съгласни сигнали
+// (същия идиом като calcAltRadarScore - виж по-горе - 0-4 condition count,
+// не изфабрикуван единен праг):
+// - fundingAgainstPosition (вече смятан в buildMrExperimentalSignal) -
+//   "тълпата" вече плаща в посока срещу входа.
+// - crowdGrowingAgainst - горното, ПЛЮС oiDeltaPct>0 (отворения интерес
+//   РАСТЕ, не просто стар/отслабващ "тълпа" - по-лош признак от самия факт
+//   на funding сам по себе си).
+// - liqGravityAgainst - калибрираният ликвидационен магнит (вече смятан) е
+//   в ПРОТИВОПОЛОЖНА посока.
+// - momentumAgainst - живият longScore/shortScore (вече смятан) вече
+//   фаворизира противоположната посока В ТОЗИ ТИК.
+// score>=3 -> 'veto' (3-4 независими сигнала едновременно); score===2 ->
+// 'wait'; score<=1 -> самата посока на входа (явно "продължава"), НИКОГА
+// не обръща посоката - само ескалира предпазливост към СЪЩЕСТВУВАЩИЯ сигнал.
+function classifyMrSqueezeRisk({ direction, fundingAgainstPosition, oiDeltaPct, longScore, shortScore, liqGravityDirection, liqGravityTier }) {
+  if (direction !== 'long' && direction !== 'short') return null;
+  const momentumAgainst = direction === 'long' ? (shortScore ?? 0) > (longScore ?? 0) : (longScore ?? 0) > (shortScore ?? 0);
+  const liqGravityAgainst = liqGravityTier != null && liqGravityTier !== 'none' && liqGravityDirection != null && liqGravityDirection !== direction;
+  const crowdGrowingAgainst = fundingAgainstPosition === true && oiDeltaPct != null && oiDeltaPct > 0;
+  const signals = { fundingAgainstPosition: fundingAgainstPosition === true, crowdGrowingAgainst, liqGravityAgainst, momentumAgainst };
+  const score = Object.values(signals).filter(Boolean).length;
+  const verdict = score >= 3 ? 'veto' : score >= 2 ? 'wait' : direction;
+  return { direction, score, verdict, signals };
+}
+function buildMrSqueezeRiskRationale(risk) {
+  if (!risk) return null;
+  if (risk.verdict === risk.direction) return 'Без значителен squeeze риск срещу посоката на входа.';
+  const parts = [];
+  if (risk.signals.fundingAgainstPosition) parts.push('финансиране срещу посоката');
+  if (risk.signals.crowdGrowingAgainst) parts.push('нараства OI в противоположна посока');
+  if (risk.signals.liqGravityAgainst) parts.push('ликвидационен магнит срещу посоката');
+  if (risk.signals.momentumAgainst) parts.push('моментумът вече е срещу посоката');
+  const label = risk.verdict === 'veto' ? 'VETO' : 'WAIT';
+  return `${label} - ${parts.join(', ')}.`;
+}
+
 function mrOutcomeKey(id) {
   return `mroutcome:${id}`;
 }
@@ -14244,19 +14313,20 @@ async function saveMrOutcome(env, id, data) {
 // виж "!episode.ss.entry" guard-а в processMrPoolMember). notificationSuppressed
 // се пази явно - позволява да сравним изхода на ИЗПРАТЕНИТЕ срещу
 // СУСПЕНДИРАНИТЕ (SOPH-тип) сигнали поотделно, не само обединени.
-function buildMrOutcomePending({ id, symbol, direction, mode, entryAt, entryPrice, notificationSuppressed, notificationSuppressedReason }) {
+function buildMrOutcomePending({ id, symbol, direction, mode, entryAt, entryPrice, notificationSuppressed, notificationSuppressedReason, squeezeVerdict }) {
   return {
     id, symbol, direction, mode, entryAt, entryPrice,
     notificationSuppressed: !!notificationSuppressed, notificationSuppressedReason: notificationSuppressedReason ?? null,
+    squeezeVerdict: squeezeVerdict ?? null,
     horizons: buildPendingOutcomeHorizons(entryAt),
     results: {},
   };
 }
-async function maybeRecordMrOutcomePending(env, { id, symbol, direction, mode, entryAt, entryPrice, notificationSuppressed, notificationSuppressedReason }) {
+async function maybeRecordMrOutcomePending(env, { id, symbol, direction, mode, entryAt, entryPrice, notificationSuppressed, notificationSuppressedReason, squeezeVerdict }) {
   if (!env.ALERT_STATE) return;
   const existing = await loadMrOutcome(env, id);
   if (existing) return; // immutable - никога не презаписва вече съществуващ pending
-  await saveMrOutcome(env, id, buildMrOutcomePending({ id, symbol, direction, mode, entryAt, entryPrice, notificationSuppressed, notificationSuppressedReason }));
+  await saveMrOutcome(env, id, buildMrOutcomePending({ id, symbol, direction, mode, entryAt, entryPrice, notificationSuppressed, notificationSuppressedReason, squeezeVerdict }));
 }
 
 // Извиква се на ВСЕКИ processMrPoolMember тик за episode, който вече има
@@ -14291,11 +14361,23 @@ function buildMrOutcomeSummary(records) {
     }
     return out;
   };
+  // bySqueezeVerdict (точка 6, 11.12 - "сравни исторически случаите... преди
+  // блокиране") - 'clear' нормализира verdict===direction (изрично "без
+  // squeeze риск") в ЕДНА кофа, независимо дали посоката е long/short - тук
+  // ни интересува рисковия клас, не самата посока. Записите отпреди тая
+  // промяна (squeezeVerdict===null) не попадат в НИКОЯ кофа - честно "няма
+  // данни", не грешно класифицирани като 'clear'.
+  const squeezeBucket = (verdictFilter) => bucket(r => {
+    if (r.squeezeVerdict == null) return false;
+    const normalized = r.squeezeVerdict === r.direction ? 'clear' : r.squeezeVerdict;
+    return normalized === verdictFilter;
+  });
   return {
     total: records.length,
     all: bucket(() => true),
     sent: bucket(r => !r.notificationSuppressed),
     suppressed: bucket(r => r.notificationSuppressed),
+    bySqueezeVerdict: { clear: squeezeBucket('clear'), wait: squeezeBucket('wait'), veto: squeezeBucket('veto') },
   };
 }
 
