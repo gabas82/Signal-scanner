@@ -62,30 +62,66 @@ describe('(A) calcMrRevaluationRiskReward - локален recompute, ВИНАГ
   });
 });
 
-describe('(B) classifyMrPathStatus - sticky, базиран на bestPrice/worstPrice (целия път), не само текущата цена', () => {
-  it('LONG - worstPrice под invalidation -> invalidation_breached, независимо от bestPrice', () => {
-    const s = classifyMrPathStatus({ direction: 'long', bestPrice: 110, worstPrice: 84, primarySl: 85, invalidation: 88, primaryTp: 109 });
-    expect(s).toBe('invalidation_breached');
+describe('(B) classifyMrPathStatus - РЕД-ов осъзнат обход на свещите (12.12 follow-up - "кое е достигнато първо")', () => {
+  function candle(openTime, high, low) { return { openTime, high, low }; }
+  it('LONG - само adverse (под invalidation) -> invalidation_breached', () => {
+    const s = classifyMrPathStatus({ direction: 'long', candles: [candle(100, 95, 84)], entryAt: 100, primarySl: 85, invalidation: 88, primaryTp: 109 });
+    expect(s.status).toBe('invalidation_breached');
   });
-  it('LONG - worstPrice под SL, НЕ под invalidation -> sl_breached_needs_reassessment', () => {
-    const s = classifyMrPathStatus({ direction: 'long', bestPrice: 100, worstPrice: 84, primarySl: 85, invalidation: null, primaryTp: 109 });
-    expect(s).toBe('sl_breached_needs_reassessment');
+  it('LONG - под SL, НЕ под invalidation -> sl_breached_needs_reassessment', () => {
+    const s = classifyMrPathStatus({ direction: 'long', candles: [candle(100, 100, 84)], entryAt: 100, primarySl: 85, invalidation: null, primaryTp: 109 });
+    expect(s.status).toBe('sl_breached_needs_reassessment');
   });
-  it('LONG - bestPrice достигнал TP, worstPrice никога не е пробивал нищо -> tp_reached', () => {
-    const s = classifyMrPathStatus({ direction: 'long', bestPrice: 112, worstPrice: 99, primarySl: 95, invalidation: 92, primaryTp: 110 });
-    expect(s).toBe('tp_reached');
+  it('LONG - достигнат TP, нищо друго пробито -> tp_reached', () => {
+    const s = classifyMrPathStatus({ direction: 'long', candles: [candle(100, 112, 99)], entryAt: 100, primarySl: 95, invalidation: 92, primaryTp: 110 });
+    expect(s.status).toBe('tp_reached');
   });
   it('нищо пробито -> active', () => {
-    const s = classifyMrPathStatus({ direction: 'long', bestPrice: 103, worstPrice: 99, primarySl: 95, invalidation: 92, primaryTp: 110 });
-    expect(s).toBe('active');
+    const s = classifyMrPathStatus({ direction: 'long', candles: [candle(100, 103, 99)], entryAt: 100, primarySl: 95, invalidation: 92, primaryTp: 110 });
+    expect(s.status).toBe('active');
   });
-  it('SHORT - СИМЕТРИЧНО (worstPrice=най-високата достигната цена за SHORT)', () => {
-    const s = classifyMrPathStatus({ direction: 'short', bestPrice: 90, worstPrice: 116, primarySl: 115, invalidation: 112, primaryTp: 91 });
-    expect(s).toBe('invalidation_breached');
+  it('SHORT - СИМЕТРИЧНО (adverse=high, favorable=low)', () => {
+    const s = classifyMrPathStatus({ direction: 'short', candles: [candle(100, 116, 95)], entryAt: 100, primarySl: 115, invalidation: 112, primaryTp: 91 });
+    expect(s.status).toBe('invalidation_breached');
   });
-  it('invalidation_breached печели пред tp_reached, ако И двете са вярни по пътя (sticky invalidation доминира)', () => {
-    const s = classifyMrPathStatus({ direction: 'long', bestPrice: 112, worstPrice: 84, primarySl: 85, invalidation: 88, primaryTp: 110 });
-    expect(s).toBe('invalidation_breached');
+  // РЕД (НОВО, 12.12 follow-up) - ЗАМЕНЯ старото "worst-ever печели безусловно"
+  it('TP достигнат ПЪРВО (по-рано във времето), SL пробит ПО-КЪСНО -> tp_reached остава, по-късният SL се игнорира', () => {
+    const s = classifyMrPathStatus({
+      direction: 'long', entryAt: 100, primarySl: 85, invalidation: 82, primaryTp: 110,
+      candles: [candle(100, 112, 99), candle(400, 101, 80)], // свещ 1: TP(110) достигнат; свещ 2 (по-късно): под SL(85)/invalidation(82)
+    });
+    expect(s.status).toBe('tp_reached');
+    expect(s.firstHitAt).toBe(100);
+  });
+  it('SL/invalidation пробит ПЪРВО, TP достигнат ПО-КЪСНО (възстановяване) -> sticky invalidation, по-късният TP се игнорира', () => {
+    const s = classifyMrPathStatus({
+      direction: 'long', entryAt: 100, primarySl: 85, invalidation: 82, primaryTp: 110,
+      candles: [candle(100, 101, 80), candle(400, 112, 108)], // свещ 1: под invalidation(82); свещ 2 (по-късно): над TP(110)
+    });
+    expect(s.status).toBe('invalidation_breached');
+    expect(s.firstHitAt).toBe(100);
+  });
+  it('TP и SL/invalidation достигнати в ЕДНА И СЪЩА свещ -> unconfirmed_sequence (честно "не знаем кое е първо")', () => {
+    const s = classifyMrPathStatus({
+      direction: 'long', entryAt: 100, primarySl: 85, invalidation: 82, primaryTp: 110,
+      candles: [candle(100, 112, 80)], // ЕДНА свещ, high над TP И low под invalidation
+    });
+    expect(s.status).toBe('unconfirmed_sequence');
+    expect(s.firstHitAt).toBe(100);
+  });
+  it('SHORT - СИМЕТРИЧНО unconfirmed_sequence (high над SL/invalidation И low под TP в една свещ)', () => {
+    const s = classifyMrPathStatus({
+      direction: 'short', entryAt: 100, primarySl: 115, invalidation: 118, primaryTp: 90,
+      candles: [candle(100, 120, 89)],
+    });
+    expect(s.status).toBe('unconfirmed_sequence');
+  });
+  it('свещи ПРЕДИ entryAt се игнорират изцяло (същата конвенция като resolveTargetHits)', () => {
+    const s = classifyMrPathStatus({
+      direction: 'long', entryAt: 500, primarySl: 85, invalidation: 82, primaryTp: 110,
+      candles: [candle(100, 200, 50)], // далеко извън нива, но ПРЕДИ entryAt - трябва да се пропусне
+    });
+    expect(s.status).toBe('active');
   });
 });
 
@@ -124,6 +160,9 @@ describe('(D) classifyMrRevaluationVerdict - нова сигнатура (effect
     expect(classifyMrRevaluationVerdict('active', null, { direction: 'long', riskPct: 10 })).toBe('valid');
     expect(classifyMrRevaluationVerdict('active', 5, { direction: 'long', riskPct: null })).toBe('valid');
   });
+  it("'unconfirmed_sequence' -> 'unconfirmed_sequence' (не отгатва страна)", () => {
+    expect(classifyMrRevaluationVerdict('unconfirmed_sequence', 5, { direction: 'long', riskPct: 5 })).toBe('unconfirmed_sequence');
+  });
 });
 
 describe('(E) buildMrRevaluationRationale - нова сигнатура + pathOverrode известие', () => {
@@ -143,6 +182,15 @@ describe('(E) buildMrRevaluationRationale - нова сигнатура + pathOv
     expect(buildMrRevaluationRationale('active', 'strengthened', false)).toMatch(/полза/);
     expect(buildMrRevaluationRationale('active', 'weakened', false)).toMatch(/срещу/);
     expect(buildMrRevaluationRationale('active', 'valid', false)).toMatch(/нормалните граници/);
+  });
+  it('unconfirmed_sequence - честно "не знаем кое е първо", без да отгатва', () => {
+    const text = buildMrRevaluationRationale('unconfirmed_sequence', 'unconfirmed_sequence', false);
+    expect(text).toMatch(/една и съща/i);
+    expect(text).toMatch(/непотвърдена последователност/i);
+  });
+  it('tp_reached, pathOverrode=true - отбелязва "достигната ПЪРВА", по-късен SL игнориран', () => {
+    const text = buildMrRevaluationRationale('tp_reached', 'strengthened', true);
+    expect(text).toMatch(/ПЪРВА/);
   });
 });
 
@@ -210,6 +258,19 @@ describe('(H) buildMrRevaluationMessage - текст, вкл. новия MFE/MAE
     const resolvedRecord = { ...baseRecord, status: 'invalidation_breached', verdict: 'invalidated', remainingRiskPct: null, remainingRewardPct: null };
     const text = buildMrRevaluationMessage({ symbol: 'XUSDT', direction: 'long', mode: 'mean_reversion', record: resolvedRecord });
     expect(text).toContain('виж статус');
+  });
+  it('thesisCheck (12.12 follow-up, т.1) - ОТДЕЛЕН ред, независим от verdict-а за ценовото движение', () => {
+    const recordClear = { ...baseRecord, thesisCheck: { direction: 'long', verdict: 'long', score: 0, signals: { fundingAgainstPosition: false, crowdGrowingAgainst: false, liqGravityAgainst: false, momentumAgainst: false } } };
+    const textClear = buildMrRevaluationMessage({ symbol: 'ESPORTSUSDT', direction: 'long', mode: 'mean_reversion', record: recordClear });
+    expect(textClear).toContain('Актуална сила на тезата');
+    expect(textClear).toMatch(/Без значителен squeeze риск/);
+    const recordVeto = { ...baseRecord, thesisCheck: { direction: 'long', verdict: 'veto', score: 3, signals: { fundingAgainstPosition: true, crowdGrowingAgainst: true, liqGravityAgainst: true, momentumAgainst: false } } };
+    const textVeto = buildMrRevaluationMessage({ symbol: 'ESPORTSUSDT', direction: 'long', mode: 'mean_reversion', record: recordVeto });
+    expect(textVeto).toMatch(/VETO/);
+  });
+  it('без thesisCheck (null) - без грешка, без тоя ред', () => {
+    const text = buildMrRevaluationMessage({ symbol: 'XUSDT', direction: 'long', mode: 'mean_reversion', record: { ...baseRecord, thesisCheck: null } });
+    expect(text).not.toContain('Актуална сила на тезата');
   });
 });
 
@@ -363,6 +424,50 @@ describe('(I) maybeRunMrRevaluation - orchestration, пълен ценов пъ�
     expect(rec.status).toBe('invalidation_breached');
     expect(rec.pathOverrode).toBe(true);
   });
+
+  it('РЕД (12.12 follow-up): TP достигнат ПЪРВО, SL пробит ПО-КЪСНО -> остава tp_reached/strengthened, НЕ invalidated', async () => {
+    const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: 'chat' };
+    const episode = baseEpisode(); // primarySl=90, primaryTp=120, invalidation=85, entry.at=1000
+    const c5Closed = [
+      candle(1000, 121, 99), // TP(120) достигнат ПЪРВО
+      candle(1300, 100, 80), // SL(90)/invalidation(85) пробити ПО-КЪСНО - вече не се гледа
+    ];
+    await maybeRunMrRevaluation(env, episode, { price: 95, c5Closed }, episode.experimental.validUntil + 60000);
+    const rec = (await loadMrRevaluation(env, 'ep-reval')).revaluations[0];
+    expect(rec.status).toBe('tp_reached');
+    expect(rec.verdict).toBe('strengthened');
+    expect(rec.remainingRiskPct).toBeNull(); // резолвирано
+  });
+
+  it('НЕПОТВЪРДЕНА ПОСЛЕДОВАТЕЛНОСТ: TP и SL/invalidation в ЕДНА И СЪЩА свещ -> unconfirmed_sequence, не отгатва страна', async () => {
+    const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: 'chat' };
+    const episode = baseEpisode(); // primarySl=90, primaryTp=120, invalidation=85
+    const c5Closed = [candle(1000, 121, 80)]; // ЕДНА свещ - high над TP И low под invalidation
+    await maybeRunMrRevaluation(env, episode, { price: 100, c5Closed }, episode.experimental.validUntil + 60000);
+    const rec = (await loadMrRevaluation(env, 'ep-reval')).revaluations[0];
+    expect(rec.status).toBe('unconfirmed_sequence');
+    expect(rec.verdict).toBe('unconfirmed_sequence');
+    expect(rec.remainingRiskPct).toBeNull();
+  });
+
+  it('thesisCheck (т.1, 12.12 follow-up) - re-check с ЖИВИ данни от текущия тик, ОТДЕЛНО от ценовото движение', async () => {
+    const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: 'chat' };
+    const episode = baseEpisode(); // direction: 'long'
+    const c5Closed = [candle(1000, 103, 99)];
+    // живи данни, силно "против" LONG (funding положителен, OI расте, shortScore>longScore, liq gravity срещу)
+    const result = {
+      price: 103, c5Closed, fundingPct: 0.05, oiDeltaPct: 2,
+      cycleLongScore: 1, cycleShortScore: 5, liqGravityDirection: 'short', liqGravityTier: 'confirmed',
+    };
+    await maybeRunMrRevaluation(env, episode, result, episode.experimental.validUntil + 60000);
+    const rec = (await loadMrRevaluation(env, 'ep-reval')).revaluations[0];
+    expect(rec.thesisCheck).not.toBeNull();
+    expect(rec.thesisCheck.verdict).toBe('veto'); // всичките 4 сигнала против LONG
+    // ценовото движение си остава ОТДЕЛНО - verdict-ът за R:R (движение спрямо
+    // фиксирани SL/TP, тук благоприятно - 103 срещу вход 100) НЕ се подменя
+    // от thesisCheck, въпреки VETO риска от тезата.
+    expect(rec.verdict).toBe('strengthened');
+  });
 });
 
 describe('(J) buildMrRevaluationSummary - непроменено', () => {
@@ -394,7 +499,7 @@ describe('(K) wiring - структурна проверка (разположе
     const idx = workerSrc.indexOf('async function maybeRunMrRevaluation(');
     expect(idx).toBeGreaterThan(-1);
     const block = workerSrc.slice(idx, idx + 2500);
-    const pathIdx = block.indexOf('const pathStatus = classifyMrPathStatus(');
+    const pathIdx = block.indexOf('const pathResult = classifyMrPathStatus(');
     const effIdx = block.indexOf('const effectiveStatus = resolveMrRevaluationEffectiveStatus(');
     const triggerIdx = block.indexOf('let trigger = null;');
     expect(pathIdx).toBeGreaterThan(-1);

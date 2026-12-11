@@ -219,10 +219,12 @@ describe('(E) END-TO-END scanSymbolSignals - LIQ_LIVE_ENABLED', () => {
       // само изложен навън, плюс capitulationExhaustionComposite - 2026-12-06,
       // собственикът одобри - вече смятани показатели, само изложени навън,
       // плюс c5Closed - 2026-12-11, т.5 follow-up, вече изтеглените свещи,
-      // само изложени навън за MR СИГНАЛНА ПРЕОЦЕНКА-та) са добавка към
-      // resultа - премахваме ги преди сравнение, останалото трябва да е
-      // 100% същото като старата production логика.
-      const { liquidationCascade, liquidationHasData, liqLiveEnabled, flushFired, baseFired, atr1h, oiCross, capitulationExhaustionComposite, momentumAgreement, c5Closed, ...newResultOldShape } = newResult;
+      // само изложени навън за MR СИГНАЛНА ПРЕОЦЕНКА-та, плюс fundingPct -
+      // 12.12.2026, т.9/т.1 follow-up, вече изтегления fundingCycle, само
+      // изложен навън за "актуална сила на тезата" re-check при преоценка)
+      // са добавка към resultа - премахваме ги преди сравнение, останалото
+      // трябва да е 100% същото като старата production логика.
+      const { liquidationCascade, liquidationHasData, liqLiveEnabled, flushFired, baseFired, atr1h, oiCross, capitulationExhaustionComposite, momentumAgreement, c5Closed, fundingPct, ...newResultOldShape } = newResult;
       expect(JSON.stringify(newResultOldShape)).toBe(JSON.stringify(oldResult));
       expect(liqLiveEnabled).toBe(false);
       // legacy пътят (CoinGlass, без CG_API_KEY) си остава мъртъв - потвърждение,
