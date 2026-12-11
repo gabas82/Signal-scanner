@@ -136,6 +136,9 @@ describe('/mexc-symbol-check endpoint - произволен символ, futur
       if (String(u).includes('/contract/kline/')) {
         return new Response(JSON.stringify({ success: true, code: 0, data: { time: [1700000000], realOpen: [1], realHigh: [1], realLow: [1], realClose: [1.0000071], vol: [1] } }), { status: 200 });
       }
+      if (String(u).includes('/contract/ticker')) {
+        return new Response(JSON.stringify({ success: true, code: 0, data: { lastPrice: 1.0000071, bid1: 1.0000070, ask1: 1.0000072, fundingRate: 0.0001, amount24: 500000, timestamp: 1700000000000 } }), { status: 200 });
+      }
       return new Response(JSON.stringify([[1700000000000, '1', '1', '1', '1.0000072', '1']]), { status: 200 });
     };
     const res = await call('/mexc-symbol-check?token=tok&symbol=1000SATSUSDT', { TELEMETRY_TOKEN: 'tok' });
@@ -150,7 +153,8 @@ describe('/mexc-symbol-check endpoint - произволен символ, futur
 
   it('futures контракт не намерен (HTTP грешка) -> ok:false, error, пада към spot резултат отделно', async () => {
     globalThis.fetch = async (u) => {
-      if (String(u).includes('/contract/kline/')) return new Response('not found', { status: 404 });
+      if (String(u).includes('/contract/kline/') || String(u).includes('/contract/ticker')) return new Response('not found', { status: 404 });
+      if (String(u).includes('/ticker/bookTicker')) return new Response(JSON.stringify({ bidPrice: '0.49', askPrice: '0.51' }), { status: 200 });
       return new Response(JSON.stringify([[1700000000000, '1', '1', '1', '0.5', '1']]), { status: 200 });
     };
     const res = await call('/mexc-symbol-check?token=tok&symbol=UNKNOWNUSDT', { TELEMETRY_TOKEN: 'tok' });

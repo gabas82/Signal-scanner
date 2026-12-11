@@ -60,6 +60,38 @@ describe('(A) calcMrRevaluationRiskReward - локален recompute, ВИНАГ
     expect(r.netRewardPct).toBeCloseTo(r.rewardPct - 1, 6);
     expect(r.netRiskPct).toBeCloseTo(r.riskPct + 1, 6);
   });
+  it('без executionConfirmed -> executionConfirmed:false, priceBasis:"binance_analytical", непроменено поведение (Binance цена)', () => {
+    const r = calcMrRevaluationRiskReward({ direction: 'long', currentPrice: 100, primarySl: 95, primaryTp: 110 });
+    expect(r.executionConfirmed).toBe(false);
+    expect(r.priceBasis).toBe('binance_analytical');
+    expect(r.riskPct).toBeCloseTo(5, 6); // (100-95)/100*100
+  });
+  it('КОРЕКЦИЯ (12.12 т.8 follow-up) - executionConfirmed+executableRefPrice -> R:R спрямо MEXC ask/bid, НЕ спрямо currentPrice (Binance)', () => {
+    // LONG: executableRefPrice (ask) е по-висок от currentPrice (Binance) - AVAAI-тип ситуация, "референтната свещ подвежда".
+    const r = calcMrRevaluationRiskReward({ direction: 'long', currentPrice: 100, primarySl: 95, primaryTp: 110, executableRefPrice: 101, executionConfirmed: true });
+    expect(r.executionConfirmed).toBe(true);
+    expect(r.priceBasis).toBe('mexc_executable');
+    expect(r.riskPct).toBeCloseTo((101 - 95) / 101 * 100, 6); // спрямо 101 (ask), НЕ 100 (Binance)
+    expect(r.rewardPct).toBeCloseTo((110 - 101) / 101 * 100, 6);
+  });
+  it('executableRefPrice подаден, но executionConfirmed=false -> пада обратно към currentPrice (не доверяваме непотвърдена котировка)', () => {
+    const r = calcMrRevaluationRiskReward({ direction: 'short', currentPrice: 100, primarySl: 105, primaryTp: 90, executableRefPrice: 99, executionConfirmed: false });
+    expect(r.executionConfirmed).toBe(false);
+    expect(r.riskPct).toBeCloseTo((105 - 100) / 100 * 100, 6); // спрямо 100, НЕ 99
+  });
+  it('SHORT симетрично - executionConfirmed+executableRefPrice (bid) -> R:R спрямо bid', () => {
+    const r = calcMrRevaluationRiskReward({ direction: 'short', currentPrice: 100, primarySl: 105, primaryTp: 90, executableRefPrice: 98, executionConfirmed: true });
+    expect(r.riskPct).toBeCloseTo((105 - 98) / 98 * 100, 6);
+    expect(r.rewardPct).toBeCloseTo((98 - 90) / 98 * 100, 6);
+  });
+});
+
+describe('(A2) calcMexcExecutionConfirmed - вече тестван директно в worker-mexc-fallback.test.js; тук само wiring-а на calcMrRevaluationRiskReward', () => {
+  it('null executableRefPrice дори с executionConfirmed:true -> пада към currentPrice (защитно, никога NaN)', () => {
+    const r = calcMrRevaluationRiskReward({ direction: 'long', currentPrice: 100, primarySl: 95, primaryTp: 110, executableRefPrice: null, executionConfirmed: true });
+    expect(r.executionConfirmed).toBe(false);
+    expect(r.riskPct).toBeCloseTo(5, 6);
+  });
 });
 
 describe('(B) classifyMrPathStatus - РЕД-ов осъзнат обход на свещите (12.12 follow-up - "кое е достигнато първо")', () => {
@@ -467,6 +499,67 @@ describe('(I) maybeRunMrRevaluation - orchestration, пълен ценов пъ�
     // фиксирани SL/TP, тук благоприятно - 103 срещу вход 100) НЕ се подменя
     // от thesisCheck, въпреки VETO риска от тезата.
     expect(rec.verdict).toBe('strengthened');
+  });
+
+  it('КОРЕКЦИЯ (12.12 т.8 follow-up): потвърдена MEXC изпълнимост -> R:R спрямо ask (LONG), executionConfirmed:true в записа', async () => {
+    const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: 'chat' };
+    const episode = baseEpisode(); // direction:'long', primarySl:90, primaryTp:120
+    const c5Closed = [candle(1000, 103, 99)];
+    globalThis.fetch = async (u) => {
+      if (String(u).includes('/contract/ticker')) {
+        return new Response(JSON.stringify({ success: true, code: 0, data: { lastPrice: 103, bid1: 102.9, ask1: 103.1, fundingRate: 0.0001, amount24: 500000, timestamp: Date.now() } }), { status: 200 });
+      }
+      return new Response('ok', { status: 200 }); // Telegram
+    };
+    await maybeRunMrRevaluation(env, episode, { price: 103, c5Closed }, episode.experimental.validUntil + 60000);
+    const rec = (await loadMrRevaluation(env, 'ep-reval')).revaluations[0];
+    expect(rec.executionConfirmed).toBe(true);
+    expect(rec.priceBasis).toBe('mexc_executable');
+    expect(rec.remainingRiskPct).toBeCloseTo((103.1 - 90) / 103.1 * 100, 2); // спрямо ask (103.1), НЕ currentPrice (103)
+  });
+
+  it('SHORT симетрично - потвърдена изпълнимост -> R:R спрямо bid', async () => {
+    const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: 'chat' };
+    const episode = baseEpisode({
+      ss: { entry: { at: 1000, price: 100, direction: 'short' }, signal_sent: 1000 },
+      experimental: { direction: 'short', primarySl: 110, primaryTp: 80, invalidation: 115, maxChase: null, riskPct: 10, validUntil: 1000 + 4 * 3600000, costs: {} },
+    });
+    const c5Closed = [candle(1000, 101, 98)];
+    globalThis.fetch = async (u) => {
+      if (String(u).includes('/contract/ticker')) {
+        return new Response(JSON.stringify({ success: true, code: 0, data: { lastPrice: 99, bid1: 98.9, ask1: 99.1, fundingRate: 0.0001, amount24: 500000, timestamp: Date.now() } }), { status: 200 });
+      }
+      return new Response('ok', { status: 200 });
+    };
+    await maybeRunMrRevaluation(env, episode, { price: 99, c5Closed }, episode.experimental.validUntil + 60000);
+    const rec = (await loadMrRevaluation(env, 'ep-reval')).revaluations[0];
+    expect(rec.executionConfirmed).toBe(true);
+    expect(rec.remainingRiskPct).toBeCloseTo((110 - 98.9) / 98.9 * 100, 2); // спрямо bid (98.9), НЕ currentPrice (99)
+  });
+
+  it('MEXC недостъпен/невалиден -> executionConfirmed:false, R:R пада към Binance аналитичната цена (непроменено поведение)', async () => {
+    const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: 'chat' };
+    const episode = baseEpisode();
+    const c5Closed = [candle(1000, 103, 99)];
+    globalThis.fetch = async () => new Response('error', { status: 500 });
+    await maybeRunMrRevaluation(env, episode, { price: 103, c5Closed }, episode.experimental.validUntil + 60000);
+    const rec = (await loadMrRevaluation(env, 'ep-reval')).revaluations[0];
+    expect(rec.executionConfirmed).toBe(false);
+    expect(rec.priceBasis).toBe('binance_analytical');
+    expect(rec.remainingRiskPct).toBeCloseTo((103 - 90) / 103 * 100, 2); // currentPrice (Binance), непроменено
+  });
+
+  it('резолвирани статуси (tp/invalidation/sl) -> НЕ вика fetchMexcLivePrice изобщо (riskReward е null, няма нужда от цена)', async () => {
+    const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: 'chat' };
+    const episode = baseEpisode();
+    let mexcTickerCalled = false;
+    globalThis.fetch = async (u) => {
+      if (String(u).includes('/contract/ticker') || String(u).includes('/ticker/bookTicker')) mexcTickerCalled = true;
+      return new Response('ok', { status: 200 });
+    };
+    const c5Closed = [candle(1000, 100, 83)]; // под invalidation(85) веднага -> tp/invalidation статус
+    await maybeRunMrRevaluation(env, episode, { price: 84, c5Closed }, 1000 + 30 * 60000);
+    expect(mexcTickerCalled).toBe(false);
   });
 });
 

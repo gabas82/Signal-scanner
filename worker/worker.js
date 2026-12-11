@@ -10361,7 +10361,7 @@ export {
   MR_SHADOW_RANK_KV_KEY, MR_SHADOW_RANK_LOG_MAX, loadMrShadowRank, saveMrShadowRank,
   applyMrShadowRankDiffs, runMrPoolShadowRank,
   addMrShadowEntry, runMrShadowTracking, buildMrEpisodeSummary, MR_MISSED_OPPORTUNITY_PCT_THRESHOLD,
-  extractMrSetupArmed, buildMrExperimentalSignal, fetchMexcLivePrice, formatPrice, calcPracticalEntryZone, calcDynamicMrRiskReward,
+  extractMrSetupArmed, buildMrExperimentalSignal, fetchMexcLivePrice, calcMexcExecutionConfirmed, formatPrice, calcPracticalEntryZone, calcDynamicMrRiskReward,
   classifyMrDynamicRiskStatus, buildMrEntrySnapshot, MR_VOLUME_PROFILE_LOOKBACK_DAYS, formatPracticalZoneText,
   MR_SIGNAL_SL_ATR_MULT, MR_SIGNAL_TP_ATR_MULT, MR_SIGNAL_ENTRY_ZONE_ATR_MULT,
   MR_SIGNAL_VALID_HOURS, MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE, MR_SIGNAL_MIN_NET_RR,
@@ -12667,29 +12667,76 @@ function formatPracticalZoneText(zone) {
 // стария mrEvent snapshot при null).
 // ПОДОБРЕНО ПРЕДСТАВЯНЕ (2026-12-05, собственикът - "показваната информация
 // да отговаря точно на наличните данни", БЕЗ нова заявка/входна логика) -
-// връщаме и venue ('mexc_futures'/'mexc_spot') И candleAt (отворянето на
-// самата 5м свещ, от която идва close-ът) - СЪЩИТЕ две заявки по-долу вече ги
-// носят в отговора си, просто ги чели по-горе само частично (само close).
-// Позволява съобщението да покаже "референтна цена (фючърси/спот, свещ в
-// HH:MM)" вместо имплицитно да претендира фючърсна изпълнимост за спот цена.
+// връщаме и venue ('mexc_futures'/'mexc_spot') И candleAt - СЪЩИТЕ две
+// заявки по-долу вече ги носят в отговора си, просто ги чели по-горе само
+// частично (само close). Позволява съобщението да покаже "референтна цена
+// (фючърси/спот, час)" вместо имплицитно да претендира фючърсна изпълнимост
+// за спот цена.
+// КОРЕКЦИЯ (12.12.2026, AVAAI follow-up - "5m свещта на MEXC е референтна,
+// не гарантира изпълнимост") - ЗАМЕНЕНИ kline заявките с ticker ендпойнти
+// (futures: /api/v1/contract/ticker, spot: /api/v3/ticker/bookTicker) -
+// СЪЩИЯ брой заявки (1 futures опит + 1 spot fallback), но вместо само
+// close цена от затворена свещ, тикерът носи bid1/ask1 (реално топ-на-книгата
+// купува/продава ниво), живо fundingRate и 24ч обем (amount24) в ЕДНА
+// заявка - нулев допълнителен мрежов разход, строго повече данни. candleAt
+// вече е РЕАЛНИЯТ timestamp на самата котировка (ticker.timestamp за
+// futures, Date.now() за spot - bookTicker няма собствен timestamp поле),
+// не началото на 5-мин bucket - по-точно, не по-малко точно.
+// Проверени реални полета (api.mexc.com, 11.12.2026): futures ticker връща
+// {data:{lastPrice,bid1,ask1,fundingRate,amount24,timestamp,...}}; spot
+// bookTicker връща {bidPrice,askPrice,bidQty,askQty} (само топ ниво, без
+// timestamp/обем - затова amount24/fundingPct остават null за spot venue).
 async function fetchMexcLivePrice(symbol, fetchImpl = fetch) {
   try {
-    const futuresKlines = await fetchMexcFuturesKlinesRaw(symbol, '5m', 1, fetchImpl);
-    if (Array.isArray(futuresKlines) && futuresKlines.length) {
-      const last = futuresKlines[futuresKlines.length - 1];
-      const close = parseFloat(last[4]);
-      if (Number.isFinite(close) && close > 0) return { price: close, venue: 'mexc_futures', candleAt: last[0] };
+    const mexcSymbol = toMexcFuturesSymbol(symbol);
+    const res = await fetchImpl(`https://api.mexc.com/api/v1/contract/ticker?symbol=${mexcSymbol}`, { signal: AbortSignal.timeout(MEXC_FETCH_TIMEOUT_MS) });
+    if (res.ok) {
+      const json = await res.json();
+      const d = json && json.success === true ? json.data : null;
+      const last = d ? parseFloat(d.lastPrice) : NaN;
+      if (d && Number.isFinite(last) && last > 0) {
+        const bid = parseFloat(d.bid1), ask = parseFloat(d.ask1);
+        const funding = parseFloat(d.fundingRate);
+        const amount24 = parseFloat(d.amount24);
+        return {
+          price: last, venue: 'mexc_futures', candleAt: Number.isFinite(d.timestamp) ? d.timestamp : Date.now(),
+          bid: (Number.isFinite(bid) && bid > 0) ? bid : null,
+          ask: (Number.isFinite(ask) && ask > 0) ? ask : null,
+          fundingPct: Number.isFinite(funding) ? funding * 100 : null,
+          amount24: Number.isFinite(amount24) ? amount24 : null,
+        };
+      }
     }
   } catch (e) { /* пада към spot по-долу */ }
   try {
-    const spotKlines = await fetchMexcSpotKlinesRaw(symbol, '5m', 1, fetchImpl);
-    if (Array.isArray(spotKlines) && spotKlines.length) {
-      const last = spotKlines[spotKlines.length - 1];
-      const close = parseFloat(last[4]);
-      if (Number.isFinite(close) && close > 0) return { price: close, venue: 'mexc_spot', candleAt: last[0] };
+    const res = await fetchImpl(`https://api.mexc.com/api/v3/ticker/bookTicker?symbol=${symbol}`, { signal: AbortSignal.timeout(MEXC_FETCH_TIMEOUT_MS) });
+    if (res.ok) {
+      const d = await res.json();
+      const bid = d ? parseFloat(d.bidPrice) : NaN, ask = d ? parseFloat(d.askPrice) : NaN;
+      if (Number.isFinite(bid) && Number.isFinite(ask) && bid > 0 && ask > 0) {
+        return { price: (bid + ask) / 2, venue: 'mexc_spot', candleAt: Date.now(), bid, ask, fundingPct: null, amount24: null };
+      }
     }
   } catch (e) { /* няма MEXC данни - fallback към stale snapshot в buildMrExperimentalSignal */ }
   return null;
+}
+
+// ИЗПЪЛНИМОСТ НА MEXC КОТИРОВКАТА (12.12.2026, AVAAI follow-up) - потвърдена
+// САМО когато: (1) futures venue (спот е друг инструмент - basis риск, виж
+// mexcContractExecutableConfirmed другаде); (2) имаме И bid, И ask, с
+// разумен ред (bid<ask - защита срещу повредени/обърнати данни);
+// (3) достатъчен 24ч обем (amount24, USDT) - MEXC futures ticker-ът НЕ носи
+// обем на самото bid1/ask1 ниво (без order book depth заявка, която не
+// правим - допълнителен разход), затова 24ч агрегатният обем е честен,
+// макар и груб проксен-показател за ликвидност. Прагът е умишлено скромен
+// при липса на калибрирани исторически данни - first-pass хевристика, не
+// изфабрикуван "точен" номер.
+const MR_MEXC_MIN_AMOUNT24_USDT = 100000;
+function calcMexcExecutionConfirmed(quote) {
+  if (!quote || quote.venue !== 'mexc_futures') return false;
+  if (quote.bid == null || quote.ask == null || !(quote.bid > 0) || !(quote.ask > quote.bid)) return false;
+  if (quote.amount24 == null || quote.amount24 < MR_MEXC_MIN_AMOUNT24_USDT) return false;
+  return true;
 }
 
 // ENTRY SNAPSHOT (2026-12-06, т.4 от директивата) - еднократен запис на
@@ -12843,11 +12890,25 @@ function buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelay
   // различен инструмент (basis риск), а стария snapshot е реконструкция -
   // никое от двете не е "потвърдена изпълнимост", дори ако е свежо/налично.
   let mexcReferenceVenue = null, mexcReferenceCandleAt = null, mexcContractExecutableConfirmed = false;
+  // ЖИВО funding/спред (12.12.2026, AVAAI follow-up - "възрастта на funding/
+  // спреда да бъде коректно обозначена според наличния източник") - новият
+  // ticker-базиран fetchMexcLivePrice (виж по-горе) вече носи собствен
+  // bid/ask/fundingRate, когато venue е ФЮЧЪРСИ (НЕ за spot - друг
+  // инструмент, funding/spread там не е приложим за контракта). Когато ги
+  // имаме, ПРЕДПОЧИТАМЕ тях пред стария MR snapshot - възрастта им е ЖИВА
+  // (измерена точно сега), не часове стара. Падаме към snapshot-а само
+  // когато живата котировка липсва или е SPOT.
+  const mexcLiveFundingAvailable = mexcLiveAvailable && mexcLivePrice.venue === 'mexc_futures' && mexcLivePrice.fundingPct != null;
+  const mexcLiveSpreadAvailable = mexcLiveAvailable && mexcLivePrice.venue === 'mexc_futures' && mexcLivePrice.bid != null && mexcLivePrice.ask != null;
   if (mexcLiveAvailable) {
     mexcExecutablePrice = mexcLivePrice.price;
     mexcPremiumPct = ((mexcLivePrice.price - entryPrice) / entryPrice) * 100;
-    mexcSpreadPct = (mexcVenue && mexcVenue.spread != null) ? mexcVenue.spread * 100 : null;
-    mexcFundingPct = (mexcVenue && mexcVenue.funding != null) ? mexcVenue.funding : null;
+    mexcSpreadPct = mexcLiveSpreadAvailable
+      ? (mexcLivePrice.ask - mexcLivePrice.bid) / mexcLivePrice.price * 100
+      : ((mexcVenue && mexcVenue.spread != null) ? mexcVenue.spread * 100 : null);
+    mexcFundingPct = mexcLiveFundingAvailable
+      ? mexcLivePrice.fundingPct
+      : ((mexcVenue && mexcVenue.funding != null) ? mexcVenue.funding : null);
     mexcDataSource = 'live_fetch';
     mexcReferenceVenue = mexcLivePrice.venue; // 'mexc_futures' | 'mexc_spot'
     mexcReferenceCandleAt = mexcLivePrice.candleAt ?? null;
@@ -12862,17 +12923,23 @@ function buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelay
   } else {
     dataQuality.push('no_mexc_venue_data');
   }
-  // spread/funding НИКОГА не идват от живия kline fetch (той носи само close) -
-  // ВИНАГИ от mrEvent (ако го има), дори когато самата ЦЕНА е жива - честно
-  // обозначаваме тая разлика, вместо да изглежда all-or-nothing свежо.
-  const mexcSpreadFundingSource = (mexcSpreadPct != null || mexcFundingPct != null) ? 'mr_snapshot' : 'unavailable';
+  // ИЗТОЧНИК НА SPREAD/FUNDING (КОРЕКЦИЯ 12.12.2026 - преди ВИНАГИ
+  // 'mr_snapshot', независимо дали самата цена е жива; сега коректно
+  // 'live_fetch', когато живата ФЮЧЪРСНА котировка реално ги носи, иначе
+  // 'mr_snapshot' fallback, 'unavailable' при пълна липса).
+  const mexcSpreadFundingSource = (mexcLiveFundingAvailable || mexcLiveSpreadAvailable)
+    ? 'live_fetch'
+    : ((mexcSpreadPct != null || mexcFundingPct != null) ? 'mr_snapshot' : 'unavailable');
   // СВЕЖЕСТ на MEXC venue данните (находка от AKE случая, 30.11 - собственикът
   // отбеляза, че premium/spread идват от mrEvent.venues.mexc, снимка от МОМЕНТА
   // НА ДЕТЕКЦИЯ - mrEvent.times.sent, секунди), а не от момента на реалния
   // ENTRY (`now`), който може да дойде часове по-късно (AKE: ~3.8ч). Честен
   // observability флаг, реюзва СЪЩИЯ validityHours праг, вече дефиниран за
-  // самия сигнал - НЕ нов изфабрикуван праг.
-  const mexcVenueAgeMs = mrEvent?.times?.sent != null ? now - mrEvent.times.sent * 1000 : null;
+  // самия сигнал - НЕ нов изфабрикуван праг. ЖИВ източник (mexcSpreadFundingSource
+  // === 'live_fetch') -> възраст 0 (измерена В МОМЕНТА), не snapshot-базирана.
+  const mexcVenueAgeMs = mexcSpreadFundingSource === 'live_fetch'
+    ? 0
+    : (mrEvent?.times?.sent != null ? now - mrEvent.times.sent * 1000 : null);
   const mexcVenueStale = mexcVenueAgeMs != null && mexcVenueAgeMs > validityHours * 3600000;
   if (mexcVenueStale) dataQuality.push('mexc_venue_data_stale');
   // ПО-СИЛНО от observability флага по-горе (30.11, изрична директива -
@@ -13133,15 +13200,30 @@ function calcDynamicMrRiskReward(episode, result) {
 // Поправката е ЛОКАЛНА за преоценката (нов helper по-долу) -
 // calcDynamicMrRiskReward/WLFI поведението другаде (/mr-dynamic-rr) остава
 // изрично непипнато.
-function calcMrRevaluationRiskReward({ direction, currentPrice, primarySl, primaryTp, totalCostPct }) {
+// ИЗПЪЛНИМА MEXC ЦЕНА (12.12.2026, AVAAI follow-up - "5m свещта на MEXC е
+// референтна, но не гарантира изпълнимост") - executableRefPrice (ask при
+// LONG/bid при SHORT, подаден от caller-а - виж maybeRunMrRevaluation
+// по-долу) замества Binance аналитичната currentPrice в самата R:R
+// математика, САМО когато executionConfirmed е true (виж
+// calcMexcExecutionConfirmed по-горе - futures venue, валиден bid<ask,
+// достатъчен 24ч обем). Иначе - непроменено поведение (Binance цена), И
+// explicitно маркираме executionConfirmed:false на върнатия обект, за да
+// message builder-ът честно каже "изпълнимост непотвърдена", вместо тихо
+// да представи аналитичната цена като изпълнима.
+function calcMrRevaluationRiskReward({ direction, currentPrice, primarySl, primaryTp, totalCostPct, executableRefPrice = null, executionConfirmed = false }) {
   if (currentPrice == null || primarySl == null || primaryTp == null) return null;
-  const riskPct = direction === 'long' ? (currentPrice - primarySl) / currentPrice * 100 : (primarySl - currentPrice) / currentPrice * 100;
-  const rewardPct = direction === 'long' ? (primaryTp - currentPrice) / currentPrice * 100 : (currentPrice - primaryTp) / currentPrice * 100;
+  const confirmed = !!(executionConfirmed && executableRefPrice != null);
+  const rrPrice = confirmed ? executableRefPrice : currentPrice;
+  const riskPct = direction === 'long' ? (rrPrice - primarySl) / rrPrice * 100 : (primarySl - rrPrice) / rrPrice * 100;
+  const rewardPct = direction === 'long' ? (primaryTp - rrPrice) / rrPrice * 100 : (rrPrice - primaryTp) / rrPrice * 100;
   const riskRewardRatio = riskPct > 0 ? rewardPct / riskPct : null;
   const netRewardPct = totalCostPct != null ? rewardPct - totalCostPct : null;
   const netRiskPct = totalCostPct != null ? riskPct + totalCostPct : null;
   const netRiskRewardRatio = (netRiskPct != null && netRiskPct > 0) ? netRewardPct / netRiskPct : null;
-  return { riskPct, rewardPct, riskRewardRatio, netRiskPct, netRewardPct, netRiskRewardRatio };
+  return {
+    riskPct, rewardPct, riskRewardRatio, netRiskPct, netRewardPct, netRiskRewardRatio,
+    executionConfirmed: confirmed, priceBasis: confirmed ? 'mexc_executable' : 'binance_analytical',
+  };
 }
 
 // РЕД НА ДОСТИГАНЕ (12.12.2026 follow-up - "кое е достигнато първо, TP или
@@ -13262,6 +13344,12 @@ function buildMrRevaluationRecord({ effectiveStatus, currentPrice, priceMovedSin
     remainingRewardPct: riskReward ? riskReward.rewardPct : null,
     netRiskRewardRatio: riskReward ? riskReward.netRiskRewardRatio : null,
     originalNetRiskRewardRatio,
+    // ИЗПЪЛНИМОСТ НА R:R ЦЕНАТА (12.12.2026, AVAAI follow-up, т.8) - вижда
+    // ли се R:R-ът спрямо потвърдена MEXC ask/bid котировка, или спрямо
+    // Binance аналитичната цена, защото изпълнимостта не е потвърдена - виж
+    // calcMrRevaluationRiskReward/calcMexcExecutionConfirmed по-горе.
+    executionConfirmed: riskReward ? !!riskReward.executionConfirmed : false,
+    priceBasis: riskReward ? riskReward.priceBasis : null,
     mfePct: mfePct ?? null, maePct: maePct ?? null, pathOverrode: !!pathOverrode,
     // thesisCheck (12.12.2026 follow-up, т.1 - "актуална сила на
     // аналитичната теза" ОТДЕЛНО от самото ценово движение) - fresh re-run
@@ -13310,6 +13398,15 @@ function buildMrRevaluationMessage({ symbol, direction, mode, record }) {
     record.remainingRewardPct != null ? `Оставащ потенциал до TP: ${record.remainingRewardPct.toFixed(2)}%` : '⚠️ Потенциал: виж статус',
     record.netRiskRewardRatio != null
       ? `Текущо нето R:R: ${record.netRiskRewardRatio.toFixed(2)} (при вход: ${record.originalNetRiskRewardRatio != null ? record.originalNetRiskRewardRatio.toFixed(2) : '—'})`
+      : null,
+    // ИЗПЪЛНИМОСТ НА R:R ЦЕНАТА (12.12.2026, AVAAI follow-up, т.8 - "5m
+    // свещта е референтна, не гарантира изпълнимост") - явно казваме дали
+    // горното R:R е спрямо потвърдена MEXC ask/bid котировка, или спрямо
+    // Binance аналитичната цена, защото изпълнимостта не е потвърдена.
+    (record.remainingRiskPct != null || record.remainingRewardPct != null)
+      ? (record.executionConfirmed
+          ? '✅ R:R спрямо потвърдена изпълнима MEXC цена (ask/bid, достатъчен обем)'
+          : '⚠️ Изпълнимостта на MEXC цената не е потвърдена - R:R спрямо аналитичната (Binance) цена')
       : null,
     (record.mfePct != null || record.maePct != null)
       ? `Междинно развитие (от ENTRY до сега): max благоприятно ${record.mfePct != null ? (record.mfePct >= 0 ? '+' : '') + record.mfePct.toFixed(2) + '%' : '—'} · max неблагоприятно ${record.maePct != null ? (record.maePct >= 0 ? '+' : '') + record.maePct.toFixed(2) + '%' : '—'} (до ~16.7ч назад)`
@@ -13363,12 +13460,27 @@ async function maybeRunMrRevaluation(env, episode, result, now) {
     else if (!isResolvedStatus && !hasDeadline && !hasEarlyResolution && exp.validUntil != null && now >= exp.validUntil) trigger = 'deadline';
     if (!trigger) return;
 
+    // ИЗПЪЛНИМА MEXC ЦЕНА ЗА ДИНАМИЧНОТО R:R (12.12.2026, AVAAI follow-up,
+    // т.8 - "5m свещта на MEXC е референтна, не гарантира изпълнимост;
+    // използвай ask при LONG и bid при SHORT, с достатъчен обем") - СЛЕД
+    // trigger-а (не на всеки тик - viж guard-а по-горе), затова ограничен
+    // добавъчен мрежов разход (най-много 1-2 пъти на сигнал, не всеки cron
+    // тик). При липса/непотвърдена изпълнимост - calcMrRevaluationRiskReward
+    // честно пада обратно към Binance аналитичната цена, executionConfirmed:false.
+    const needsRrPrice = effectiveStatus === 'active' || effectiveStatus === 'max_chase_breached';
+    const mexcQuote = needsRrPrice ? await fetchMexcLivePrice(episode.symbol) : null;
+    const mexcExecConfirmed = calcMexcExecutionConfirmed(mexcQuote);
+    const executableRefPrice = mexcExecConfirmed ? (exp.direction === 'long' ? mexcQuote.ask : mexcQuote.bid) : null;
+
     // riskReward - реални числа за active/max_chase_breached (виж
     // calcMrRevaluationRiskReward по-горе за коя поправка е), null за
     // резолвирани състояния (tp/invalidation/sl/unconfirmed_sequence - вече
     // няма "оставащ" потенциал/риск да се показва).
-    const riskReward = (effectiveStatus === 'active' || effectiveStatus === 'max_chase_breached')
-      ? calcMrRevaluationRiskReward({ direction: exp.direction, currentPrice: dynamicRR.currentPrice, primarySl: exp.primarySl, primaryTp: exp.primaryTp, totalCostPct: exp.costs?.totalCostPct ?? null })
+    const riskReward = needsRrPrice
+      ? calcMrRevaluationRiskReward({
+          direction: exp.direction, currentPrice: dynamicRR.currentPrice, primarySl: exp.primarySl, primaryTp: exp.primaryTp,
+          totalCostPct: exp.costs?.totalCostPct ?? null, executableRefPrice, executionConfirmed: mexcExecConfirmed,
+        })
       : null;
     const verdict = classifyMrRevaluationVerdict(effectiveStatus, dynamicRR.priceMovedSinceEntryPct, exp);
     // АКТУАЛНА СИЛА НА ТЕЗАТА (12.12.2026 follow-up, т.1) - ОТДЕЛНО от
@@ -13731,12 +13843,15 @@ async function processMrPoolMember(env, member, now) {
               experimental.mexc.executablePriceReliable === false ? '⚠️ Остаряла снимка - актуалността непотвърдена' : null,
               // ВЪЗРАСТ НА ДАННИТЕ (12.12.2026, т.5 follow-up - "когато данните
               // са остарели, показвай възрастта им, никога не представяй
-              // остарели данни като свежи") - преди само булев флаг
-              // (executablePriceReliable=false), сега изричен брой часове,
-              // винаги когато имаме mexcVenueAgeMs (не само при stale) - честна
-              // видимост, не само "да/не".
+              // остарели данни като свежи"; КОРЕКЦИЯ, т.8 follow-up - "възрастта
+              // на funding/спреда да бъде коректно обозначена според наличния
+              // източник") - преди ВИНАГИ "от MR snapshot-а", сега разграничава
+              // ЖИВ източник (spreadFundingSource==='live_fetch', age=0) от
+              // стария snapshot fallback (реална, невинаги нулева възраст).
               experimental.mexc.dataAgeMs != null
-                ? `Спред/финансиране: отпреди ${(experimental.mexc.dataAgeMs / 3600000).toFixed(1)}ч (от MR snapshot-а, не обновени живо заедно с цената)${experimental.mexc.dataAgeMs > experimental.validityHours * 3600000 ? ' ⚠️ ПО-СТАРИ ОТ ВАЛИДНОСТТА НА СИГНАЛА - НЕ се приемат за свежи' : ''}`
+                ? (experimental.mexc.spreadFundingSource === 'live_fetch'
+                    ? 'Спред/финансиране: ЖИВИ (от текущата MEXC котировка, не от стар snapshot)'
+                    : `Спред/финансиране: отпреди ${(experimental.mexc.dataAgeMs / 3600000).toFixed(1)}ч (от MR snapshot-а, не обновени живо заедно с цената)${experimental.mexc.dataAgeMs > experimental.validityHours * 3600000 ? ' ⚠️ ПО-СТАРИ ОТ ВАЛИДНОСТТА НА СИГНАЛА - НЕ се приемат за свежи' : ''}`)
                 : null,
             ].filter(Boolean).join('\n')
           : 'MEXC цена: няма данни',

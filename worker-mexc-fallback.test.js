@@ -8,6 +8,7 @@ import fs from 'fs';
 import worker, {
   toMexcFuturesSymbol, fetchMexcSpotKlinesRaw, fetchMexcFuturesKlinesRaw, fetchAllKlinesForSymbol,
   MEXC_SPOT_INTERVAL_MAP, MEXC_FUTURES_INTERVAL_MAP, buildTelemetryRecord, fetchMexcLivePrice,
+  calcMexcExecutionConfirmed,
 } from './worker/worker.js';
 
 const workerSrc = fs.readFileSync('./worker/worker.js', 'utf8');
@@ -206,49 +207,85 @@ describe('scanSymbolSignals wiring - структурна проверка (fixt
   });
 });
 
-describe('fetchMexcLivePrice (2026-12-04, т.4 от директивата; 2026-12-05 - venue/candleAt за "референтна цена с час и източник") - futures първо, после spot fallback, никога не хвърля', () => {
-  function parallelResponse(realClose) {
-    return { success: true, code: 0, data: { time: [1700000000], realOpen: [realClose], realHigh: [realClose], realLow: [realClose], realClose: [realClose], vol: [1] } };
+describe('fetchMexcLivePrice (2026-12-04, т.4; 2026-12-05 venue/candleAt; КОРЕКЦИЯ 12.12.2026 - ticker вместо kline, живи bid/ask/funding/обем) - futures първо, после spot fallback, никога не хвърля', () => {
+  function futuresTicker({ lastPrice = 100, bid1 = 99.9, ask1 = 100.1, fundingRate = 0.0001, amount24 = 500000, timestamp = 1700000000000 } = {}) {
+    return { success: true, code: 0, data: { contractId: 1, symbol: 'BTC_USDT', lastPrice, bid1, ask1, fundingRate, amount24, timestamp } };
   }
-  it('futures успешен -> {price, venue:"mexc_futures", candleAt}, НЕ пада към spot', async () => {
+  it('futures успешен -> price/venue/candleAt + bid/ask/fundingPct/amount24, НЕ пада към spot', async () => {
     let spotCalled = false;
     const fakeFetch = async (u) => {
-      if (String(u).includes('/contract/kline/')) return new Response(JSON.stringify(parallelResponse(123.45)), { status: 200 });
+      if (String(u).includes('/contract/ticker')) return new Response(JSON.stringify(futuresTicker()), { status: 200 });
       spotCalled = true;
-      return new Response(JSON.stringify([]), { status: 200 });
+      return new Response(JSON.stringify({}), { status: 200 });
     };
     const result = await fetchMexcLivePrice('BTCUSDT', fakeFetch);
-    expect(result).toEqual({ price: 123.45, venue: 'mexc_futures', candleAt: 1700000000000 });
+    expect(result).toEqual({ price: 100, venue: 'mexc_futures', candleAt: 1700000000000, bid: 99.9, ask: 100.1, fundingPct: 0.01, amount24: 500000 });
     expect(spotCalled).toBe(false);
   });
-  it('futures грешка -> пада към spot, връща {price, venue:"mexc_spot", candleAt}', async () => {
+  it('futures грешка -> пада към spot bookTicker, връща {price:(bid+ask)/2, venue:"mexc_spot", candleAt:ЖИВ Date.now(), bid, ask, fundingPct:null, amount24:null}', async () => {
     const fakeFetch = async (u) => {
-      if (String(u).includes('/contract/kline/')) return new Response('error', { status: 500 });
-      return new Response(JSON.stringify([[1700000000000, '100', '101', '99', '100.75', '10']]), { status: 200 });
+      if (String(u).includes('/contract/ticker')) return new Response('error', { status: 500 });
+      return new Response(JSON.stringify({ symbol: 'BTCUSDT', bidPrice: '99.5', askPrice: '100.5', bidQty: '0.1', askQty: '0.2' }), { status: 200 });
     };
+    const before = Date.now();
     const result = await fetchMexcLivePrice('BTCUSDT', fakeFetch);
-    expect(result).toEqual({ price: 100.75, venue: 'mexc_spot', candleAt: 1700000000000 });
+    expect(result.price).toBeCloseTo(100, 6);
+    expect(result.venue).toBe('mexc_spot');
+    expect(result.bid).toBe(99.5);
+    expect(result.ask).toBe(100.5);
+    expect(result.fundingPct).toBeNull();
+    expect(result.amount24).toBeNull();
+    expect(result.candleAt).toBeGreaterThanOrEqual(before);
   });
   it('и futures, и spot недостъпни -> null, НИКОГА не хвърля', async () => {
     const fakeFetch = async () => new Response('error', { status: 500 });
     const result = await fetchMexcLivePrice('BTCUSDT', fakeFetch);
     expect(result).toBeNull();
   });
-  it('futures връща празен масив (валидна форма, но без свещи) -> пада към spot', async () => {
+  it('futures success:false (валиден JSON, но неуспешен отговор) -> пада към spot', async () => {
     const fakeFetch = async (u) => {
-      if (String(u).includes('/contract/kline/')) return new Response(JSON.stringify({ success: true, code: 0, data: { time: [], realOpen: [], realHigh: [], realLow: [], realClose: [], vol: [] } }), { status: 200 });
-      return new Response(JSON.stringify([[1700000000000, '1', '1', '1', '0.5', '1']]), { status: 200 });
+      if (String(u).includes('/contract/ticker')) return new Response(JSON.stringify({ success: false, code: 1 }), { status: 200 });
+      return new Response(JSON.stringify({ bidPrice: '50', askPrice: '50.2' }), { status: 200 });
     };
     const result = await fetchMexcLivePrice('BTCUSDT', fakeFetch);
-    expect(result).toEqual({ price: 0.5, venue: 'mexc_spot', candleAt: 1700000000000 });
+    expect(result.venue).toBe('mexc_spot');
+    expect(result.price).toBeCloseTo(50.1, 6);
   });
-  it('spot връща невалидна/нечислова close цена -> null (не хвърля, не връща NaN)', async () => {
+  it('spot връща невалидни/нечислови bid/ask -> null (не хвърля, не връща NaN)', async () => {
     const fakeFetch = async (u) => {
-      if (String(u).includes('/contract/kline/')) return new Response('error', { status: 500 });
-      return new Response(JSON.stringify([[1700000000000, '1', '1', '1', 'not-a-number', '1']]), { status: 200 });
+      if (String(u).includes('/contract/ticker')) return new Response('error', { status: 500 });
+      return new Response(JSON.stringify({ bidPrice: 'not-a-number', askPrice: 'also-not' }), { status: 200 });
     };
     const result = await fetchMexcLivePrice('BTCUSDT', fakeFetch);
     expect(result).toBeNull();
+  });
+  it('futures без bid1/ask1 (невалидни) -> price/venue/candleAt остават, bid/ask null (честно "нямаме" вместо грешно число)', async () => {
+    const fakeFetch = async (u) => new Response(JSON.stringify(futuresTicker({ bid1: null, ask1: NaN })), { status: 200 });
+    const result = await fetchMexcLivePrice('BTCUSDT', fakeFetch);
+    expect(result.price).toBe(100);
+    expect(result.bid).toBeNull();
+    expect(result.ask).toBeNull();
+  });
+});
+
+describe('calcMexcExecutionConfirmed (12.12.2026, AVAAI follow-up - "5m свещта е референтна, не гарантира изпълнимост")', () => {
+  it('futures venue, валиден bid<ask, достатъчен обем -> true', () => {
+    expect(calcMexcExecutionConfirmed({ venue: 'mexc_futures', bid: 99.9, ask: 100.1, amount24: 500000 })).toBe(true);
+  });
+  it('spot venue (друг инструмент, basis риск) -> false, независимо от останалото', () => {
+    expect(calcMexcExecutionConfirmed({ venue: 'mexc_spot', bid: 99.9, ask: 100.1, amount24: 500000 })).toBe(false);
+  });
+  it('липсващ bid/ask -> false', () => {
+    expect(calcMexcExecutionConfirmed({ venue: 'mexc_futures', bid: null, ask: 100.1, amount24: 500000 })).toBe(false);
+  });
+  it('обърнат bid>=ask (повредени данни) -> false', () => {
+    expect(calcMexcExecutionConfirmed({ venue: 'mexc_futures', bid: 100.2, ask: 100.1, amount24: 500000 })).toBe(false);
+  });
+  it('недостатъчен 24ч обем -> false', () => {
+    expect(calcMexcExecutionConfirmed({ venue: 'mexc_futures', bid: 99.9, ask: 100.1, amount24: 1000 })).toBe(false);
+  });
+  it('null quote -> false, никога не хвърля', () => {
+    expect(calcMexcExecutionConfirmed(null)).toBe(false);
   });
 });
 
