@@ -163,7 +163,7 @@ describe('(E) processMrPoolMember wiring - записва/резолвира б�
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
     const snapshotIdx = workerSrc.indexOf('episode.entrySnapshot = buildMrEntrySnapshot(', idx);
     expect(snapshotIdx).toBeGreaterThan(idx);
-    const block = workerSrc.slice(snapshotIdx, snapshotIdx + 700);
+    const block = workerSrc.slice(snapshotIdx, snapshotIdx + 1500); // 11.12 т.6 squeezeRisk wiring изтласка разстоянието (реално ~1217) - margin
     expect(block).toContain('await maybeRecordMrOutcomePending(env, {');
     expect(block).toContain('entryAt: episode.ss.entry.at, entryPrice: episode.ss.entry.price,');
   });
