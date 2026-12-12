@@ -794,3 +794,40 @@ describe('MARKET BREADTH wiring в checkMarketSignals/processWatchlistSymbol - �
     expect(flushIdx).toBeGreaterThan(putIdx);
   });
 });
+
+// АКТУАЛНА ИЗПЪЛНИМА MEXC ЦЕНА В "ENTRY NOW" WHATSAPP ИЗВЕСТИЕТО (12.12.2026,
+// спешен списък т.4 - "актуален изпълним вход на MEXC" за ДВАТА канала, не
+// само MR/Telegram). Structural проверки (установен прецедент - виж MARKET
+// BREADTH wiring по-горе) - processWatchlistSymbol е твърде мрежово-свързана
+// за пряко функционално извикване в тест без обширен mock на целия
+// scanSymbolSignals pipeline (установена практика в тоя файл).
+describe('MEXC ИЗПЪЛНИМА ЦЕНА в ENTRY NOW CONFIRMED (12.12.2026, т.4)', () => {
+  it("fetchMexcLivePrice(pos.symbol) се вика ЕДНОКРАТНО, ПРЕДИ entryLines, вътре в entryResult.status==='entry' branch-а", () => {
+    const idx = workerSrc.indexOf("if (entryResult.status === 'entry') {");
+    expect(idx).toBeGreaterThan(-1);
+    const block = workerSrc.slice(idx, idx + 1250);
+    expect(block).toContain('const mexcLivePrice = await fetchMexcLivePrice(pos.symbol);');
+    const mexcIdx = block.indexOf('const mexcLivePrice');
+    const entryLinesIdx = block.indexOf('const entryLines = [');
+    expect(mexcIdx).toBeGreaterThan(-1);
+    expect(entryLinesIdx).toBeGreaterThan(mexcIdx); // fetch-ът ПРЕДИ построяването на съобщението
+  });
+
+  it('entryLines условно включва MEXC реда (null-safe - липсваща цена не чупи известието)', () => {
+    const idx = workerSrc.indexOf('const entryLines = [');
+    expect(idx).toBeGreaterThan(-1);
+    const block = workerSrc.slice(idx, idx + 700);
+    expect(block).toContain("...(mexcLivePrice ? [`📍 MEXC ИЗПЪЛНИМА: ${formatPrice(mexcLivePrice.price)} USD");
+  });
+
+  it('ENTRY MISSED branch-ът (entryResult.status==="missed") НЕ вика fetchMexcLivePrice - само CONFIRMED input claims изпълнима цена', () => {
+    const missedIdx = workerSrc.indexOf('const missedLines = [');
+    expect(missedIdx).toBeGreaterThan(-1);
+    const entryIdx = workerSrc.indexOf("if (entryResult.status === 'entry') {");
+    const elseIdx = workerSrc.indexOf('} else {', entryIdx);
+    expect(elseIdx).toBeGreaterThan(-1);
+    expect(missedIdx).toBeGreaterThan(elseIdx); // missedLines е В else branch-а, след fetchMexcLivePrice-овия entry branch
+    const elseBlock = workerSrc.slice(elseIdx, missedIdx + 300);
+    expect(elseBlock).not.toContain('fetchMexcLivePrice');
+  });
+});

@@ -8519,6 +8519,14 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
           // единственият момент с конкретна входна цена за forward тестване.
           // Данните вътре са same - само визуалният layout е нов.
           const entryLiqLine = buildLiqConfirmLine(liqLiveEnabled, liquidationCascade, liquidationHasData, entryResult.direction);
+          // АКТУАЛНА ИЗПЪЛНИМА MEXC ЦЕНА (12.12.2026, спешен списък т.4 -
+          // "актуален изпълним вход на MEXC" за ДВАТА канала, не само MR/
+          // Telegram - buildMrExperimentalSignal вече я показва там чрез
+          // fetchMexcLivePrice, СЪЩАТА функция, реюзната тук без промяна).
+          // Еднократен fetch ПРИ самия ENTRY момент (не на всеки тик) -
+          // огледално на MR-овото собствено извикване. null при провал (пада
+          // честно - линия просто липсва, никога fabrikуван номер).
+          const mexcLivePrice = await fetchMexcLivePrice(pos.symbol);
           const entryLines = [
             `🚨🚨🚨 ENTRY NOW — CONFIRMED 🚨🚨🚨`,
             ``,
@@ -8528,6 +8536,7 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
             `🔄 MODE: MEAN REVERSION`,
             ``,
             `💰 ENTRY: ${formatPrice(entryResult.triggerClose)} USD`,
+            ...(mexcLivePrice ? [`📍 MEXC ИЗПЪЛНИМА: ${formatPrice(mexcLivePrice.price)} USD (${mexcLivePrice.venue === 'mexc_futures' ? 'futures' : 'spot'})`] : []),
             `⭐ ENTRY SCORE: ${entryResult.score}/5`,
             ``,
             `5M TRIGGER: ✓`,
