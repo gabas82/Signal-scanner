@@ -44,6 +44,7 @@ import {
   isDormantMrPoolMember, findSupersedableMrPoolMember,
   MR_REACCEL_ATR_MULT, shouldForceMrPoolRecheck,
   calcMrDirectionConfirmation, classifyMrMovePhase, deriveMrMatureEntry,
+  buildMrLifecycleTrace, buildDiscoveryLifecycleTrace,
 } from './worker/worker.js';
 import worker from './worker/worker.js';
 import fs from 'fs';
@@ -4553,5 +4554,134 @@ describe('POC lookback разкриване в известието (2026-12-06,
   it('MR_VOLUME_PROFILE_LOOKBACK_DAYS=30, реюзва СЪЩИЯ прозорец, който вече захранва buildVolumeProfile', () => {
     expect(MR_VOLUME_PROFILE_LOOKBACK_DAYS).toBe(30);
     expect(workerSrc).toContain('buildVolumeProfile(c1dClosed.slice(-MR_VOLUME_PROFILE_LOOKBACK_DAYS))');
+  });
+});
+
+// ПЪЛНА ПРОСЛЕДИМОСТ, И ДВАТА КАНАЛА (12.12.2026, т.3 от спешния списък -
+// "начало на импулса, засичане, анализ, потвърждение или конкретна причина
+// за отпадане") - buildMrLifecycleTrace/buildDiscoveryLifecycleTrace са
+// ЧИСТИ проекционни функции (нулево ново изчисление/fetch), виж /lifecycle-trace
+// ендпойнта по-долу.
+describe('buildMrLifecycleTrace (12.12.2026, т.3 - "пълна проследимост")', () => {
+  it('хронологично подредени събития от mr.*/ss.*/localImpulseDetected/duplicateSymbolEntrySuppressed/exitedAt', () => {
+    const episode = {
+      id: 'ev-1', symbol: 'THEUSDT', status: 'mature',
+      mr: { first_sign: 100, detected: 101, sent: 102, price: 1, score: 5 },
+      ss: {
+        received: 102500, first_analysis: 103000,
+        setup: { at: 104000, direction: 'long', mode: 'mean_reversion' },
+        armed: { at: 105000, direction: 'long', mode: 'mean_reversion' },
+        entry: { at: 106000, direction: 'long', price: 1.05, mode: 'mean_reversion' },
+        signal_sent: 106100,
+      },
+      localImpulseDetected: { direction: 'long', movePct: 6.1, impulseStartAt: 101500, detectedAt: 102900, lastPrice: 1.04 },
+      exitedAt: null, exitReason: null,
+    };
+    const trace = buildMrLifecycleTrace(episode);
+    expect(trace).toEqual({
+      id: 'ev-1', symbol: 'THEUSDT', channel: 'mr', status: 'mature',
+      events: [
+        { stage: 'mr_first_sign', at: 100000 },
+        { stage: 'mr_detected', at: 101000 },
+        { stage: 'mr_sent', at: 102000 },
+        { stage: 'ss_received', at: 102500 },
+        { stage: 'local_impulse_detected', at: 102900, impulseStartAt: 101500, direction: 'long', movePct: 6.1 },
+        { stage: 'ss_first_analysis', at: 103000 },
+        { stage: 'ss_setup', at: 104000, direction: 'long', mode: 'mean_reversion' },
+        { stage: 'ss_armed', at: 105000, direction: 'long', mode: 'mean_reversion' },
+        { stage: 'ss_entry', at: 106000, direction: 'long', price: 1.05, mode: 'mean_reversion' },
+        { stage: 'signal_sent', at: 106100 },
+      ],
+    });
+  });
+  it('липсващи полета (все още queued, преди SETUP) - само ss_received присъства, НЕ се фабрикуват липсващи етапи', () => {
+    const episode = { id: 'ev-2', symbol: 'QUEUEDUSDT', status: 'queued', mr: {}, ss: { received: 1000 } };
+    const trace = buildMrLifecycleTrace(episode);
+    expect(trace.events).toEqual([{ stage: 'ss_received', at: 1000 }]);
+  });
+  it('duplicateSymbolEntrySuppressed/exitedAt-exitReason се включват, когато присъстват', () => {
+    const episode = {
+      id: 'ev-3', symbol: 'STRKUSDT', status: 'mature', mr: {}, ss: { received: 1000 },
+      duplicateSymbolEntrySuppressed: { at: 2000, duplicateOfId: 'ev-other' },
+      exitedAt: 3000, exitReason: 'weak_streak',
+    };
+    const trace = buildMrLifecycleTrace(episode);
+    expect(trace.events).toContainEqual({ stage: 'duplicate_symbol_suppressed', at: 2000, duplicateOfId: 'ev-other' });
+    expect(trace.events).toContainEqual({ stage: 'exited', at: 3000, exitReason: 'weak_streak' });
+  });
+});
+
+describe('buildDiscoveryLifecycleTrace (12.12.2026, т.3 - "пълна проследимост", Discovery канал)', () => {
+  it('хронологично подредени събития от wakeup/discovery/setup/armed/entry/exitedAt', () => {
+    const episode = {
+      symbol: 'EIGENUSDT', status: 'entry_pending_outcome', enteredAt: 1000,
+      wakeup: { at: 900, direction: 'short', score: 7 },
+      discovery: { at: 1000, direction: 'short', activityScore: 8 },
+      setup: { at: 1100, direction: 'short' },
+      armed: { at: 1200, direction: 'short' },
+      entry: { at: 1300, direction: 'short', price: 2.5 },
+    };
+    const trace = buildDiscoveryLifecycleTrace(episode);
+    expect(trace).toEqual({
+      symbol: 'EIGENUSDT', channel: 'discovery', enteredAt: 1000, status: 'entry_pending_outcome',
+      events: [
+        { stage: 'wakeup', at: 900, direction: 'short', score: 7 },
+        { stage: 'discovery', at: 1000, direction: 'short', activityScore: 8 },
+        { stage: 'setup', at: 1100, direction: 'short' },
+        { stage: 'armed', at: 1200, direction: 'short' },
+        { stage: 'entry', at: 1300, direction: 'short', price: 2.5 },
+      ],
+    });
+  });
+  it('член без wakeup (влязъл директно в pool-а) - липсва wakeup стъпка, без фабрикуване', () => {
+    const episode = { symbol: 'NOWAKEUSDT', status: 'discovery', enteredAt: 500, discovery: { at: 500, direction: 'long', activityScore: 3 } };
+    const trace = buildDiscoveryLifecycleTrace(episode);
+    expect(trace.events).toEqual([{ stage: 'discovery', at: 500, direction: 'long', activityScore: 3 }]);
+  });
+});
+
+describe('GET /lifecycle-trace (12.12.2026, т.3 - диагностичен ендпойнт, и двата канала)', () => {
+  async function req(url) { return new Request(url); }
+  it('липсващ/грешен token -> 401', async () => {
+    const kv = makeKv();
+    const res = await worker.fetch(await req('https://w.mock/lifecycle-trace?symbol=THEUSDT&token=wrong'), { ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, { waitUntil() {} });
+    expect(res.status).toBe(401);
+  });
+  it('липсващ ?symbol -> 400', async () => {
+    const kv = makeKv();
+    const res = await worker.fetch(await req('https://w.mock/lifecycle-trace?token=secret'), { ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, { waitUntil() {} });
+    expect(res.status).toBe(400);
+  });
+  it('валиден token+symbol - връща {symbol, mr:[...], discovery:[...]}, комбинирайки mrepisode: (по symbol index) и discoveryepisode: (по prefix)', async () => {
+    const mrEpisode = {
+      id: 'mr-ev-1', symbol: 'THEUSDT', status: 'mature', mr: { first_sign: 100 },
+      ss: { received: 100500, entry: { at: 102000, direction: 'long', price: 1.1, mode: 'mean_reversion' } },
+    };
+    const discEpisode = {
+      symbol: 'THEUSDT', status: 'discovery', enteredAt: 200000,
+      discovery: { at: 200000, direction: 'long', activityScore: 5 },
+    };
+    const kv = makeKv({
+      'mrepisode:mr-ev-1': JSON.stringify(mrEpisode),
+      'mrsymidx:THEUSDT': JSON.stringify(['mr-ev-1']),
+      [`discoveryepisode:THEUSDT:200000`]: JSON.stringify(discEpisode),
+    });
+    const res = await worker.fetch(await req('https://w.mock/lifecycle-trace?symbol=theusdt&token=secret'), { ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, { waitUntil() {} });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.symbol).toBe('THEUSDT'); // uppercase нормализиран
+    expect(body.mr).toHaveLength(1);
+    expect(body.mr[0].id).toBe('mr-ev-1');
+    expect(body.mr[0].events.find(e => e.stage === 'ss_entry').price).toBe(1.1);
+    expect(body.discovery).toHaveLength(1);
+    expect(body.discovery[0].symbol).toBe('THEUSDT');
+    expect(body.discovery[0].events[0].stage).toBe('discovery');
+  });
+  it('символ без никакви записи в нито един канал -> {symbol, mr:[], discovery:[]}, не 404/грешка', async () => {
+    const kv = makeKv();
+    const res = await worker.fetch(await req('https://w.mock/lifecycle-trace?symbol=NOTHINGUSDT&token=secret'), { ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, { waitUntil() {} });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body).toEqual({ symbol: 'NOTHINGUSDT', mr: [], discovery: [] });
   });
 });
