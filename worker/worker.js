@@ -10443,10 +10443,11 @@ export {
   MR_INTERVAL_SHADOW_B_KV_KEY, MR_INTERVAL_SHADOW_B_LOG_MAX, loadMrIntervalShadowB, saveMrIntervalShadowB,
   runMrIntervalShadowDiff, maybeRecordMrIntervalShadowCatch, buildMrIntervalShadowSummary,
   // MR СИГНАЛНА ПРЕОЦЕНКА (точка 9, 11.12.2026) - изложени само за unit тестове.
-  classifyMrRevaluationVerdict, MR_REVALUATION_MOVE_FRACTION_THRESHOLD, buildMrRevaluationRationale,
+  classifyMrRevaluationVerdict, MR_REVALUATION_RR_CHANGE_THRESHOLD, buildMrRevaluationRationale,
   calcMrRevaluationRiskReward, classifyMrPathStatus, resolveMrRevaluationEffectiveStatus,
   buildMrRevaluationRecord, mrRevaluationKey, loadMrRevaluation, saveMrRevaluation,
   buildMrRevaluationMessage, maybeRunMrRevaluation, buildMrRevaluationSummary,
+  planMrRevaluationDuplicateSuppression,
   // MR REWATCH/RE-ARM - изложени само за unit тестове.
   MR_REWATCH_CAPACITY, MR_REWATCH_CHECK_INTERVAL_MIN, MR_REWATCH_MAX_AGE_MS,
   MR_REWATCH_WEAK_STREAK_COOLDOWN_MS, MR_REWATCH_WEAK_STREAK_MAX_RETRIES,
@@ -11474,6 +11475,37 @@ function planMrDuplicateSymbolSuppression({ selfId, direction, entryPrice, other
     const priceDiffPct = (other.entry.price != null && other.entry.price > 0 && entryPrice != null)
       ? Math.abs(entryPrice - other.entry.price) / other.entry.price * 100 : null;
     if (priceDiffPct == null || priceDiffPct <= MR_POOL_DEDUP_PRICE_TOLERANCE_PCT) {
+      return { suppressed: true, duplicateOfId: other.id };
+    }
+  }
+  return { suppressed: false, duplicateOfId: null };
+}
+
+// СЪЩАТА ЗАЩИТА, РАЗШИРЕНА ВЪРХУ ПРЕОЦЕНКИТЕ (12.12.2026, собственикът -
+// "получих 8 преоценки за 4 монети... разшири защитата от дублиране и върху
+// преоценките, включително старите активни записи") - planMrDuplicateSymbolSuppression
+// по-горе пази само ENTRY известието; СЪЩИЯТ архитектурен пропуск
+// (findMrAlreadyActive не блокира дубликат за matured символ, виж коментара
+// там) означава, че ВСЕКИ от дубликатните episode-и за един и същ символ
+// независимо стартира СВОЯ собствена преоценка (maybeRunMrRevaluation) за
+// СЪЩОТО реално движение на цената - оттам "8 преоценки за 4 монети" (≈2
+// дубликата на монета). Реюзва СЪЩИЯ price/direction толеранс (established,
+// не нов праг) - разликата спрямо ENTRY версията: тук проверяваме дали
+// ДРУГИЯТ дубликат ВЕЧЕ Е ИЗПРАТИЛ преоценка със СЪЩИЯ trigger
+// (early_resolution/deadline - виж maybeRunMrRevaluation) - само ТОГАВА
+// suppress-ваме, защото за разлика от ENTRY (еднократно събитие), преоценка
+// може легитимно да се случи повторно за РАЗЛИЧНИ trigger-и по живота на
+// епизода. "Включително старите активни записи" - scope-ът е ЦЕЛИЯТ живия
+// mrpool (виж wiring-а по-долу), не само наскоро добавени членове - огледално
+// на ENTRY версията, която вече прави същото.
+function planMrRevaluationDuplicateSuppression({ selfId, direction, entryPrice, trigger, otherEntriesForSymbol }) {
+  for (const other of (otherEntriesForSymbol || [])) {
+    if (!other || other.id === selfId || !other.entry) continue;
+    if (other.entry.direction !== direction) continue;
+    const priceDiffPct = (other.entry.price != null && other.entry.price > 0 && entryPrice != null)
+      ? Math.abs(entryPrice - other.entry.price) / other.entry.price * 100 : null;
+    const sameRealEvent = priceDiffPct == null || priceDiffPct <= MR_POOL_DEDUP_PRICE_TOLERANCE_PCT;
+    if (sameRealEvent && (other.sentTriggers || []).includes(trigger)) {
       return { suppressed: true, duplicateOfId: other.id };
     }
   }
@@ -13748,7 +13780,22 @@ function resolveMrRevaluationEffectiveStatus(liveStatus, pathStatus) {
   return liveStatus;
 }
 
-function classifyMrRevaluationVerdict(effectiveStatus, priceMovedSinceEntryPct, exp) {
+// ПОПРАВКА (12.12.2026, собственикът донесе реални WLFI/EVAA/STRK случаи -
+// "WLFI: нетното R:R се подобрява от 1.49 на 3.09, но текстът твърди
+// обратното"; "EVAA +47.9%/STRK -24.4% R:R, и двете 'без съществена
+// промяна'") - ПРЕДИШНАТА версия смяташе verdict-а от priceMovedSinceEntryPct
+// (суровото % движение на цената) като дроб от ОРИГИНАЛНИЯ риск разстояние
+// (exp.riskPct) - СЪВСЕМ ДРУГА метрика от нетното R:R, което СЪЩОТО известие
+// показва ("Текущо нето R:R: X (при вход: Y)") - двете могат легитимно да се
+// разминат (R:R е НЕЛИНЕЙНО съотношение риск/потенциал, не линейна дроб от
+// суровото движение), оттам "текстът твърди обратното на числата". Поправката:
+// verdict-ът сега следва ПРЯКО СЪЩАТА netRiskRewardRatio стойност, която се
+// показва - невъзможно вече да си противоречат, защото е една и съща метрика.
+// Разграничението, което собственикът поиска ("движението на позицията" vs
+// "промяната в оставащото R:R"), идва безплатно: priceMovedSinceEntryPct
+// остава отделен, самостоятелен ред в known съобщението (buildMrRevaluationMessage),
+// вече НЕ participира в verdict класификацията.
+function classifyMrRevaluationVerdict(effectiveStatus, currentNetRiskRewardRatio, originalNetRiskRewardRatio) {
   if (effectiveStatus == null) return null;
   // НЕПОТВЪРДЕНА ПОСЛЕДОВАТЕЛНОСТ (12.12.2026 follow-up) - TP и SL/
   // обезсилване докоснати в ЕДНА И СЪЩА 5-мин свещ (виж classifyMrPathStatus
@@ -13758,25 +13805,23 @@ function classifyMrRevaluationVerdict(effectiveStatus, priceMovedSinceEntryPct, 
   if (effectiveStatus === 'tp_reached') return 'strengthened';
   if (effectiveStatus === 'invalidation_breached' || effectiveStatus === 'sl_breached_needs_reassessment') return 'invalidated';
   // active ИЛИ max_chase_breached (позицията вече е отворена - MAX CHASE
-  // важи само за НОВИ входове, не постфактум) - сравняваме спрямо
-  // ОРИГИНАЛНИЯ риск разстояние (exp.riskPct, вече избран при ENTRY), а не
-  // спрямо фиксиран % магически номер - различен за всеки символ по
-  // конструкция (ATR-производна скала, не плосък праг).
-  const sign = exp.direction === 'long' ? 1 : -1;
-  const originalRiskPct = exp.riskPct;
+  // важи само за НОВИ входове, не постфактум) - относителна промяна на
+  // нетното R:R спрямо стойността при ENTRY, а не спрямо фиксиран % магически
+  // номер - различен за всеки символ по конструкция.
   // "Недостатъчни данни" НИКОГА не твърди подобрение/влошаване (виж
   // establишения принцип "null никога не блокира/потвърждава" другаде в
   // тоя файл) - пада на 'valid' (неутрално), не на произволна страна.
-  if (priceMovedSinceEntryPct == null || !(originalRiskPct > 0)) return 'valid';
-  const moveFraction = (sign * priceMovedSinceEntryPct) / originalRiskPct;
-  if (moveFraction >= MR_REVALUATION_MOVE_FRACTION_THRESHOLD) return 'strengthened';
-  if (moveFraction <= -MR_REVALUATION_MOVE_FRACTION_THRESHOLD) return 'weakened';
+  if (currentNetRiskRewardRatio == null || !(originalNetRiskRewardRatio > 0)) return 'valid';
+  const rrChangeFraction = (currentNetRiskRewardRatio - originalNetRiskRewardRatio) / originalNetRiskRewardRatio;
+  if (rrChangeFraction >= MR_REVALUATION_RR_CHANGE_THRESHOLD) return 'strengthened';
+  if (rrChangeFraction <= -MR_REVALUATION_RR_CHANGE_THRESHOLD) return 'weakened';
   return 'valid';
 }
-// Четвърт от ОРИГИНАЛНИЯ SL риск разстояние, изминат В ПОЛЗА/СРЕЩУ посоката
-// на входа - структурно производна скала (различна за всеки сигнал по
-// неговия собствен риск), не фиксиран % еднакъв за всички монети.
-const MR_REVALUATION_MOVE_FRACTION_THRESHOLD = 0.25;
+// Четвърт относителна промяна на НЕТНОТО R:R спрямо стойността при ENTRY -
+// същия "четвърт" праг, established преди (виж предишната версия на тая
+// функция), сега приложен към ПРАВИЛНАТА метрика (R:R-то, не суровото %
+// движение на цената).
+const MR_REVALUATION_RR_CHANGE_THRESHOLD = 0.25;
 
 function buildMrRevaluationRationale(effectiveStatus, verdict, pathOverrode) {
   if (effectiveStatus === 'unconfirmed_sequence') {
@@ -13807,7 +13852,7 @@ function buildMrRevaluationRationale(effectiveStatus, verdict, pathOverrode) {
   return 'Цената е в рамките на нормалните граници спрямо входа - без съществена промяна в оставащия риск/потенциал.';
 }
 
-function buildMrRevaluationRecord({ effectiveStatus, currentPrice, priceMovedSinceEntryPct, riskReward, originalNetRiskRewardRatio, mfePct, maePct, pathOverrode, verdict, thesisCheck, now, trigger }) {
+function buildMrRevaluationRecord({ effectiveStatus, currentPrice, priceMovedSinceEntryPct, riskReward, originalNetRiskRewardRatio, mfePct, maePct, pathOverrode, verdict, thesisCheck, now, trigger, entryAt, duplicateSuppression }) {
   return {
     at: now, trigger, verdict, status: effectiveStatus,
     currentPrice, priceMovedSinceEntryPct,
@@ -13822,6 +13867,22 @@ function buildMrRevaluationRecord({ effectiveStatus, currentPrice, priceMovedSin
     executionConfirmed: riskReward ? !!riskReward.executionConfirmed : false,
     priceBasis: riskReward ? riskReward.priceBasis : null,
     mfePct: mfePct ?? null, maePct: maePct ?? null, pathOverrode: !!pathOverrode,
+    // ЧЕСТЕН MFE/MAE ПРОЗОРЕЦ (12.12.2026, собственикът - "показва период до
+    // 16.7ч назад, въпреки че сигналите са от тази сутрин") - mfePct/maePct
+    // ВИНАГИ са коректно изчислени СТРИКТНО от entryAt насам (updateExcursion
+    // филтрира с sinceTime=entryAt-1, виж там) - бъгът беше ЧИСТО в текста на
+    // известието (хардкоднато "~16.7ч" - общия капацитет на c5Closed, не
+    // реално изминалото време). hoursSinceEntry тук е ДЕЙСТВИТЕЛНОТО изминало
+    // време от ENTRY до тая преоценка - записано в самия запис, за да остане
+    // коректно в историята дори известието да се преизгради по-късно.
+    hoursSinceEntry: (entryAt != null) ? (now - entryAt) / 3600000 : null,
+    // ДУБЛИРАНИ ПРЕОЦЕНКИ ЗА СЪЩИЯ СИМВОЛ (12.12.2026, собственикът - "8
+    // преоценки за 4 монети... разшири защитата") - виж
+    // planMrRevaluationDuplicateSuppression по-горе. Записът се пази ВИНАГИ
+    // (анализът си остава валиден history), само Telegram известието се
+    // пропуска, когато друг дубликат вече е изпратил СЪЩИЯ trigger.
+    notificationSuppressed: !!duplicateSuppression?.suppressed,
+    duplicateOfId: duplicateSuppression?.duplicateOfId ?? null,
     // thesisCheck (12.12.2026 follow-up, т.1 - "актуална сила на
     // аналитичната теза" ОТДЕЛНО от самото ценово движение) - fresh re-run
     // на classifyMrSqueezeRisk (точка 6, вече shipнат механизъм) с ЖИВИ
@@ -13880,7 +13941,13 @@ function buildMrRevaluationMessage({ symbol, direction, mode, record }) {
           : '⚠️ Изпълнимостта на MEXC цената не е потвърдена - R:R спрямо аналитичната (Binance) цена')
       : null,
     (record.mfePct != null || record.maePct != null)
-      ? `Междинно развитие (от ENTRY до сега): max благоприятно ${record.mfePct != null ? (record.mfePct >= 0 ? '+' : '') + record.mfePct.toFixed(2) + '%' : '—'} · max неблагоприятно ${record.maePct != null ? (record.maePct >= 0 ? '+' : '') + record.maePct.toFixed(2) + '%' : '—'} (до ~16.7ч назад)`
+      // ЧЕСТЕН ПРОЗОРЕЦ (12.12.2026, собственикът - "показва период до 16.7ч
+      // назад, въпреки че сигналите са от тази сутрин") - record.hoursSinceEntry
+      // е ДЕЙСТВИТЕЛНОТО изминало време ENTRY->сега (виж buildMrRevaluationRecord),
+      // не фиксиран литерал "~16.7ч" (общия капацитет на c5Closed - самото
+      // изчисление винаги си е било стриктно от entryAt насам, бъгът беше
+      // само в текста).
+      ? `Междинно развитие (от ENTRY до сега${record.hoursSinceEntry != null ? `, ${record.hoursSinceEntry.toFixed(1)}ч` : ''}): max благоприятно ${record.mfePct != null ? (record.mfePct >= 0 ? '+' : '') + record.mfePct.toFixed(2) + '%' : '—'} · max неблагоприятно ${record.maePct != null ? (record.maePct >= 0 ? '+' : '') + record.maePct.toFixed(2) + '%' : '—'}`
       : null,
     // АКТУАЛНА СИЛА НА ТЕЗАТА (12.12.2026 follow-up, т.1) - ОТДЕЛЕН ред от
     // горното "движение на цената" - re-run на СЪЩАТА squeeze-verdict
@@ -13953,7 +14020,7 @@ async function maybeRunMrRevaluation(env, episode, result, now) {
           totalCostPct: exp.costs?.totalCostPct ?? null, executableRefPrice, executionConfirmed: mexcExecConfirmed,
         })
       : null;
-    const verdict = classifyMrRevaluationVerdict(effectiveStatus, dynamicRR.priceMovedSinceEntryPct, exp);
+    const verdict = classifyMrRevaluationVerdict(effectiveStatus, riskReward ? riskReward.netRiskRewardRatio : null, dynamicRR.originalNetRiskRewardRatio);
     // АКТУАЛНА СИЛА НА ТЕЗАТА (12.12.2026 follow-up, т.1) - ОТДЕЛНО от
     // verdict-а по-горе (който е ЧИСТО движение на цената спрямо
     // фиксираните SL/TP). Re-run на СЪЩАТА classifyMrSqueezeRisk (точка 6),
@@ -13969,17 +14036,38 @@ async function maybeRunMrRevaluation(env, episode, result, now) {
       oiDeltaPct: result.oiDeltaPct, longScore: result.cycleLongScore, shortScore: result.cycleShortScore,
       liqGravityDirection: result.liqGravityDirection, liqGravityTier: result.liqGravityTier,
     });
+    // ДУБЛИРАНИ ПРЕОЦЕНКИ ЗА СЪЩИЯ СИМВОЛ (виж planMrRevaluationDuplicateSuppression
+    // по-горе) - проверяваме ВИНАГИ тук (вече знаем, че trigger-ът действително
+    // ще се запише - guard-ът "if (!trigger) return" мина по-горе), сканирайки
+    // ЦЕЛИЯ живия mrpool (вкл. стари/матурирали членове, не само наскоро
+    // добавени - "включително старите активни записи").
+    const poolForRevalDedup = await loadMrPool(env);
+    const otherSameSymbolRevalIds = poolForRevalDedup.filter(m => m.symbol === episode.symbol && m.id !== episode.id).map(m => m.id);
+    const otherEntriesForRevalDedup = [];
+    for (const otherId of otherSameSymbolRevalIds) {
+      const otherEpisode = await loadMrEpisode(env, otherId);
+      if (!otherEpisode?.ss?.entry) continue;
+      const otherRevalState = await loadMrRevaluation(env, otherId);
+      const sentTriggers = (otherRevalState.revaluations || []).filter(r => !r.notificationSuppressed).map(r => r.trigger);
+      otherEntriesForRevalDedup.push({ id: otherId, entry: otherEpisode.ss.entry, sentTriggers });
+    }
+    const duplicateSuppression = planMrRevaluationDuplicateSuppression({
+      selfId: episode.id, direction: exp.direction, entryPrice: entry.price, trigger, otherEntriesForSymbol: otherEntriesForRevalDedup,
+    });
     const record = buildMrRevaluationRecord({
       effectiveStatus, currentPrice: dynamicRR.currentPrice, priceMovedSinceEntryPct: dynamicRR.priceMovedSinceEntryPct,
       riskReward, originalNetRiskRewardRatio: dynamicRR.originalNetRiskRewardRatio,
       mfePct: pathPending.mfePct, maePct: pathPending.maePct, pathOverrode, verdict, thesisCheck, now, trigger,
+      entryAt: entry.at, duplicateSuppression,
     });
     const next = {
       id: episode.id, symbol: episode.symbol, direction: exp.direction, mode: exp.mode,
       startedAt: state.startedAt ?? entry.at, revaluations: [...revaluations, record],
     };
     await saveMrRevaluation(env, episode.id, next);
-    await sendTelegram(env, buildMrRevaluationMessage({ symbol: episode.symbol, direction: exp.direction, mode: exp.mode, record }));
+    if (!duplicateSuppression.suppressed) {
+      await sendTelegram(env, buildMrRevaluationMessage({ symbol: episode.symbol, direction: exp.direction, mode: exp.mode, record }));
+    }
   } catch (e) { console.error(`MR REVALUATION error: ${e.message}`); }
 }
 

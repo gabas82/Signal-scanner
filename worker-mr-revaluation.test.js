@@ -9,11 +9,12 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import fs from 'fs';
 import {
-  classifyMrRevaluationVerdict, MR_REVALUATION_MOVE_FRACTION_THRESHOLD, buildMrRevaluationRationale,
+  classifyMrRevaluationVerdict, MR_REVALUATION_RR_CHANGE_THRESHOLD, buildMrRevaluationRationale,
   calcMrRevaluationRiskReward, classifyMrPathStatus, resolveMrRevaluationEffectiveStatus,
   buildMrRevaluationRecord, mrRevaluationKey, loadMrRevaluation, saveMrRevaluation,
   buildMrRevaluationMessage, maybeRunMrRevaluation, buildMrRevaluationSummary,
-  processMrPoolMember, loadMrEpisode, saveMrEpisode,
+  planMrRevaluationDuplicateSuppression,
+  processMrPoolMember, loadMrEpisode, saveMrEpisode, loadMrPool, saveMrPool,
 } from './worker/worker.js';
 import worker from './worker/worker.js';
 
@@ -173,27 +174,45 @@ describe('(C) resolveMrRevaluationEffectiveStatus', () => {
   });
 });
 
-describe('(D) classifyMrRevaluationVerdict - нова сигнатура (effectiveStatus, priceMovedSinceEntryPct, exp)', () => {
+// ПОПРАВКА (12.12.2026, собственикът донесе реални WLFI/EVAA/STRK случаи -
+// "текстът твърди обратното на числата") - СТАРАТА сигнатура смяташе verdict
+// от priceMovedSinceEntryPct (суровото % движение на цената) като дроб от
+// ОРИГИНАЛНИЯ риск разстояние - СЪВСЕМ ДРУГА метрика от нетното R:R, което
+// известието реално показва. НОВАТА сигнатура взема directно
+// (currentNetRiskRewardRatio, originalNetRiskRewardRatio) - verdict-ът вече
+// НЕ МОЖЕ да противоречи на показаните числа, защото е СЪЩАТА метрика.
+describe('(D) classifyMrRevaluationVerdict - нова сигнатура (effectiveStatus, currentNetRiskRewardRatio, originalNetRiskRewardRatio)', () => {
   it('effectiveStatus=null -> null', () => {
-    expect(classifyMrRevaluationVerdict(null, 5, { direction: 'long', riskPct: 5 })).toBeNull();
+    expect(classifyMrRevaluationVerdict(null, 3, 1.5)).toBeNull();
   });
   it("'tp_reached' -> 'strengthened'", () => {
-    expect(classifyMrRevaluationVerdict('tp_reached', 10, { direction: 'long', riskPct: 5 })).toBe('strengthened');
+    expect(classifyMrRevaluationVerdict('tp_reached', 10, 5)).toBe('strengthened');
   });
   it("'invalidation_breached'/'sl_breached_needs_reassessment' -> 'invalidated'", () => {
-    expect(classifyMrRevaluationVerdict('invalidation_breached', -10, { direction: 'long', riskPct: 5 })).toBe('invalidated');
-    expect(classifyMrRevaluationVerdict('sl_breached_needs_reassessment', -10, { direction: 'short', riskPct: 5 })).toBe('invalidated');
+    expect(classifyMrRevaluationVerdict('invalidation_breached', 0.5, 5)).toBe('invalidated');
+    expect(classifyMrRevaluationVerdict('sl_breached_needs_reassessment', 0.5, 5)).toBe('invalidated');
   });
   it("'max_chase_breached' - R:R-базиран verdict (СЪЩАТА логика като active)", () => {
-    const v = classifyMrRevaluationVerdict('max_chase_breached', 3, { direction: 'long', riskPct: 10 });
-    expect(v).toBe('strengthened'); // 3/10=0.3 >= 0.25 праг
+    const v = classifyMrRevaluationVerdict('max_chase_breached', 13, 10);
+    expect(v).toBe('strengthened'); // (13-10)/10=0.3 >= 0.25 праг
   });
   it('липсващи данни -> valid, никога страна без база', () => {
-    expect(classifyMrRevaluationVerdict('active', null, { direction: 'long', riskPct: 10 })).toBe('valid');
-    expect(classifyMrRevaluationVerdict('active', 5, { direction: 'long', riskPct: null })).toBe('valid');
+    expect(classifyMrRevaluationVerdict('active', null, 10)).toBe('valid');
+    expect(classifyMrRevaluationVerdict('active', 5, null)).toBe('valid');
+    expect(classifyMrRevaluationVerdict('active', 5, 0)).toBe('valid'); // originalNetRR<=0 - без база за относителна промяна
   });
   it("'unconfirmed_sequence' -> 'unconfirmed_sequence' (не отгатва страна)", () => {
-    expect(classifyMrRevaluationVerdict('unconfirmed_sequence', 5, { direction: 'long', riskPct: 5 })).toBe('unconfirmed_sequence');
+    expect(classifyMrRevaluationVerdict('unconfirmed_sequence', 5, 5)).toBe('unconfirmed_sequence');
+  });
+  // РЕАЛНИТЕ СЛУЧАИ ОТ СОБСТВЕНИКА (12.12.2026) - регресионни тестове.
+  it('WLFI казус - нето R:R 1.49 -> 3.09 (+107%) -> strengthened, НЕ "без промяна"/weakened (старата грешка)', () => {
+    expect(classifyMrRevaluationVerdict('active', 3.09, 1.49)).toBe('strengthened');
+  });
+  it('EVAA казус - нето R:R +47.9% -> strengthened, НЕ "без съществена промяна" (старата грешка пропускаше тая промяна)', () => {
+    expect(classifyMrRevaluationVerdict('active', 14.79, 10)).toBe('strengthened'); // (14.79-10)/10=0.479
+  });
+  it('STRK казус - нето R:R -24.4% -> остава valid (под 25% прага, честно изчислено от ПРАВИЛНАТА метрика - не бъг)', () => {
+    expect(classifyMrRevaluationVerdict('active', 7.56, 10)).toBe('valid'); // (7.56-10)/10=-0.244, точно под -0.25
   });
 });
 
@@ -503,10 +522,16 @@ describe('(I) maybeRunMrRevaluation - orchestration, пълен ценов пъ�
     const rec = (await loadMrRevaluation(env, 'ep-reval')).revaluations[0];
     expect(rec.thesisCheck).not.toBeNull();
     expect(rec.thesisCheck.verdict).toBe('veto'); // всичките 4 сигнала против LONG
-    // ценовото движение си остава ОТДЕЛНО - verdict-ът за R:R (движение спрямо
-    // фиксирани SL/TP, тук благоприятно - 103 срещу вход 100) НЕ се подменя
-    // от thesisCheck, въпреки VETO риска от тезата.
-    expect(rec.verdict).toBe('strengthened');
+    // ценовото движение си остава ОТДЕЛНО - verdict-ът идва ИЗЦЯЛО от нетното
+    // R:R (виж classifyMrRevaluationVerdict поправката, 12.12.2026), НЕ се
+    // подменя от thesisCheck, въпреки VETO риска от тезата. 'weakened' тук е
+    // ПРАВИЛНО (не 'strengthened', както преди поправката) - цената 103 се е
+    // приближила към TP(120), остатъчният потенциал се е свил относително
+    // повече от нарасналия остатъчен риск (R:R 1.8->1.22) - точно разликата
+    // "движение на цената" vs "промяна в оставащото R:R", която
+    // собственикът поиска да разграничим: благоприятно движение на цената
+    // НЕ гарантира подобрено оставащо R:R.
+    expect(rec.verdict).toBe('weakened');
   });
 
   it('КОРЕКЦИЯ (12.12 т.8 follow-up): потвърдена MEXC изпълнимост -> R:R спрямо ask (LONG), executionConfirmed:true в записа', async () => {
@@ -644,5 +669,166 @@ describe('(L) /mr-revaluation-diagnostics - диагностичен ендпо�
     const body = await res.json();
     expect(body.count).toBe(1);
     expect(body.records[0].id).toBe('ep-2');
+  });
+});
+
+// ЧЕСТЕН MFE/MAE ПРОЗОРЕЦ (12.12.2026, собственикът - "показва период до
+// 16.7ч назад, въпреки че сигналите са от тази сутрин"). Самото изчисление
+// (updateExcursion) винаги е било стриктно от entryAt насам - бъгът беше
+// ЧИСТО в текста ("~16.7ч" хардкоднато, общия капацитет на c5Closed, не
+// реално изминалото време).
+describe('ЧЕСТЕН MFE/MAE ПРОЗОРЕЦ (12.12.2026)', () => {
+  it('buildMrRevaluationRecord - hoursSinceEntry = (now-entryAt)/3600000, НЕ фиксиран литерал', () => {
+    const record = buildMrRevaluationRecord({
+      effectiveStatus: 'active', currentPrice: 100, priceMovedSinceEntryPct: 1,
+      riskReward: null, originalNetRiskRewardRatio: 1.8, mfePct: 0.5, maePct: -0.2, pathOverrode: false,
+      verdict: 'valid', now: 1000 + 3 * 3600000, trigger: 'deadline', entryAt: 1000,
+    });
+    expect(record.hoursSinceEntry).toBeCloseTo(3, 5);
+  });
+  it('buildMrRevaluationRecord - без entryAt -> hoursSinceEntry: null (не фабрикува)', () => {
+    const record = buildMrRevaluationRecord({
+      effectiveStatus: 'active', currentPrice: 100, priceMovedSinceEntryPct: 1,
+      riskReward: null, originalNetRiskRewardRatio: 1.8, mfePct: 0.5, maePct: -0.2, pathOverrode: false,
+      verdict: 'valid', now: 1000, trigger: 'deadline',
+    });
+    expect(record.hoursSinceEntry).toBeNull();
+  });
+  it('buildMrRevaluationMessage - показва РЕАЛНИТЕ часове, НЕ "~16.7ч"', () => {
+    const record = {
+      trigger: 'deadline', verdict: 'valid', status: 'active', currentPrice: 100,
+      mfePct: 0.5, maePct: -0.2, hoursSinceEntry: 2.3, rationale: 'тест',
+    };
+    const text = buildMrRevaluationMessage({ symbol: 'XUSDT', direction: 'long', mode: 'mean_reversion', record });
+    expect(text).toContain('2.3ч');
+    expect(text).not.toContain('16.7');
+  });
+  it('buildMrRevaluationMessage - липсващ hoursSinceEntry (стари записи отпреди поправката) -> текстът пак работи, без счупване', () => {
+    const record = {
+      trigger: 'deadline', verdict: 'valid', status: 'active', currentPrice: 100,
+      mfePct: 0.5, maePct: -0.2, hoursSinceEntry: null, rationale: 'тест',
+    };
+    const text = buildMrRevaluationMessage({ symbol: 'XUSDT', direction: 'long', mode: 'mean_reversion', record });
+    expect(text).toContain('Междинно развитие');
+    expect(text).not.toContain('ч):'); // без "N.Nч" суфикс
+  });
+});
+
+// ДУБЛИРАНИ ПРЕОЦЕНКИ ЗА СЪЩИЯ СИМВОЛ (12.12.2026, собственикът - "получих 8
+// преоценки за 4 монети... разшири защитата от дублиране и върху
+// преоценките, включително старите активни записи").
+describe('planMrRevaluationDuplicateSuppression (12.12.2026 - "8 преоценки за 4 монети")', () => {
+  it('СЪЩА посока + близка цена + ДРУГИЯТ вече е изпратил СЪЩИЯ trigger -> suppressed', () => {
+    const r = planMrRevaluationDuplicateSuppression({
+      selfId: 'db587adc', direction: 'short', entryPrice: 0.0405, trigger: 'early_resolution',
+      otherEntriesForSymbol: [{ id: '3ae00079', entry: { direction: 'short', price: 0.0406 }, sentTriggers: ['early_resolution'] }],
+    });
+    expect(r.suppressed).toBe(true);
+    expect(r.duplicateOfId).toBe('3ae00079');
+  });
+  it('СЪЩА посока + близка цена, НО другият ОЩЕ не е изпратил тоя trigger -> НЕ suppressed (някой трябва да го изпрати)', () => {
+    const r = planMrRevaluationDuplicateSuppression({
+      selfId: 'a', direction: 'long', entryPrice: 1.0, trigger: 'deadline',
+      otherEntriesForSymbol: [{ id: 'b', entry: { direction: 'long', price: 1.0 }, sentTriggers: ['early_resolution'] }],
+    });
+    expect(r.suppressed).toBe(false);
+  });
+  it('различна посока -> НЕ suppressed, дори другия да е изпратил СЪЩИЯ trigger', () => {
+    const r = planMrRevaluationDuplicateSuppression({
+      selfId: 'a', direction: 'long', entryPrice: 1.0, trigger: 'deadline',
+      otherEntriesForSymbol: [{ id: 'b', entry: { direction: 'short', price: 1.0 }, sentTriggers: ['deadline'] }],
+    });
+    expect(r.suppressed).toBe(false);
+  });
+  it('съществено различна цена (над толеранса) -> НЕ suppressed', () => {
+    const r = planMrRevaluationDuplicateSuppression({
+      selfId: 'a', direction: 'long', entryPrice: 1.0, trigger: 'deadline',
+      otherEntriesForSymbol: [{ id: 'b', entry: { direction: 'long', price: 1.05 }, sentTriggers: ['deadline'] }], // 5% > 1% толеранс
+    });
+    expect(r.suppressed).toBe(false);
+  });
+  it('self изрично изключен от собствения си списък', () => {
+    const r = planMrRevaluationDuplicateSuppression({
+      selfId: 'a', direction: 'long', entryPrice: 1.0, trigger: 'deadline',
+      otherEntriesForSymbol: [{ id: 'a', entry: { direction: 'long', price: 1.0 }, sentTriggers: ['deadline'] }],
+    });
+    expect(r.suppressed).toBe(false);
+  });
+  it('празен otherEntriesForSymbol -> НЕ suppressed', () => {
+    expect(planMrRevaluationDuplicateSuppression({ selfId: 'a', direction: 'long', entryPrice: 1.0, trigger: 'deadline', otherEntriesForSymbol: [] }))
+      .toEqual({ suppressed: false, duplicateOfId: null });
+  });
+});
+
+describe('maybeRunMrRevaluation - wiring на дубликатната защита (12.12.2026, "8 преоценки за 4 монети")', () => {
+  function baseEpisode(id, overrides = {}) {
+    return {
+      id, symbol: 'STRKUSDT', status: 'mature',
+      ss: { entry: { at: 1000, price: 0.0405, direction: 'short' }, signal_sent: 1000 },
+      experimental: {
+        direction: 'short', primarySl: 0.044, primaryTp: 0.035, invalidation: 0.046, maxChase: null,
+        riskPct: 10, validUntil: 1000 + 4 * 3600000,
+        costs: { totalCostPct: 0.5, netRiskRewardRatio: 1.8 },
+      },
+      ...overrides,
+    };
+  }
+  function candle(openTime, high, low) { return { openTime, high, low }; }
+
+  it('два дубликатни episode-а за СЪЩИЯ символ/посока/цена - само ЕДНО Telegram известие излиза, не 2', async () => {
+    const kv = makeKv();
+    const env = { ALERT_STATE: kv, TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: 'chat' };
+    globalThis.fetch = async () => new Response('error', { status: 500 }); // MEXC недостъпен - детерминизъм
+    const pool = [{ id: 'ep-A', symbol: 'STRKUSDT' }, { id: 'ep-B', symbol: 'STRKUSDT' }];
+    await saveMrPool(env, pool);
+    const episodeA = baseEpisode('ep-A');
+    const episodeB = baseEpisode('ep-B');
+    await saveMrEpisode(env, episodeA);
+    await saveMrEpisode(env, episodeB);
+    const c5Closed = [candle(1000, 0.041, 0.039)];
+    const now = episodeA.experimental.validUntil + 60000;
+
+    let telegramSends = 0;
+    const realFetchLocal = globalThis.fetch;
+    globalThis.fetch = async (u, opts) => {
+      if (String(u).includes('api.telegram.org')) { telegramSends++; return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 }); }
+      return new Response('error', { status: 500 });
+    };
+    // Последователна обработка (огледално на runMrPoolAnalysis-ия for...of) -
+    // A първа, после B вижда A-то вече записано СЪЩОТО trigger.
+    await maybeRunMrRevaluation(env, episodeA, { price: 0.041, c5Closed }, now);
+    await maybeRunMrRevaluation(env, episodeB, { price: 0.041, c5Closed }, now);
+    globalThis.fetch = realFetchLocal;
+
+    expect(telegramSends).toBe(1); // не 2 - дубликатната защита проработи
+    const recA = (await loadMrRevaluation(env, 'ep-A')).revaluations[0];
+    const recB = (await loadMrRevaluation(env, 'ep-B')).revaluations[0];
+    expect(recA.notificationSuppressed).toBe(false);
+    expect(recB.notificationSuppressed).toBe(true);
+    expect(recB.duplicateOfId).toBe('ep-A');
+    // ВАЖНО - записът ВСЕ ОЩЕ се пази (историята остава пълна), само известието е пропуснато.
+    expect(recB.status).toBeTruthy();
+  });
+
+  it('различна посока за СЪЩИЯ символ - И двата изпращат (две отделни пазарни възможности)', async () => {
+    const kv = makeKv();
+    const env = { ALERT_STATE: kv, TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: 'chat' };
+    const pool = [{ id: 'ep-C', symbol: 'STRKUSDT' }, { id: 'ep-D', symbol: 'STRKUSDT' }];
+    await saveMrPool(env, pool);
+    await saveMrEpisode(env, baseEpisode('ep-C', { ss: { entry: { at: 1000, price: 0.0405, direction: 'short' }, signal_sent: 1000 } }));
+    await saveMrEpisode(env, baseEpisode('ep-D', {
+      ss: { entry: { at: 1000, price: 0.0405, direction: 'long' }, signal_sent: 1000 },
+      experimental: { direction: 'long', primarySl: 0.038, primaryTp: 0.046, invalidation: 0.036, maxChase: null, riskPct: 10, validUntil: 1000 + 4 * 3600000, costs: { totalCostPct: 0.5, netRiskRewardRatio: 1.8 } },
+    }));
+    const c5Closed = [candle(1000, 0.041, 0.039)];
+    const now = 1000 + 4 * 3600000 + 60000;
+    let telegramSends = 0;
+    globalThis.fetch = async (u) => {
+      if (String(u).includes('api.telegram.org')) { telegramSends++; return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 }); }
+      return new Response('error', { status: 500 });
+    };
+    await maybeRunMrRevaluation(env, await loadMrEpisode(env, 'ep-C'), { price: 0.041, c5Closed }, now);
+    await maybeRunMrRevaluation(env, await loadMrEpisode(env, 'ep-D'), { price: 0.041, c5Closed }, now);
+    expect(telegramSends).toBe(2); // различни посоки - НЕ е дубликат
   });
 });
