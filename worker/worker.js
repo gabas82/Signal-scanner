@@ -10405,6 +10405,7 @@ export {
   MR_CONFIRMATION_GATE_MIN_APPLIED,
   loadMrPool, saveMrPool, buildMrEpisodeFromEvent, saveMrEpisode, loadMrEpisode,
   MR_EPISODE_SYMBOL_INDEX_MAX, mrEpisodeSymbolIndexKey, appendMrEpisodeSymbolIndex, loadMrEpisodesBySymbol,
+  buildMrLifecycleTrace, buildDiscoveryLifecycleTrace,
   MR_EPISODE_DAY_INDEX_PREFIX, MR_EPISODE_DAY_INDEX_MAX_PER_DAY, MR_EPISODE_DAY_RANGE_READ_MAX,
   mrEpisodeDayBucketKey, mrEpisodeDayBucketKeysInRange, appendMrEpisodeDayIndex, loadMrEpisodesByDayRange,
   processMrCandidateEvent, processMrPoolMember, runMrPoolAnalysis, admitMrCandidatesAndAnalyze,
@@ -11885,6 +11886,51 @@ async function loadMrEpisodesBySymbol(env, symbol) {
     if (ep) episodes.push(ep);
   }
   return episodes;
+}
+
+// ПЪЛНА ПРОСЛЕДИМОСТ (т.3 от спешния списък - "начало на импулса, засичане,
+// анализ, потвърждение или конкретна причина за отпадане") - ЧИСТИ функции,
+// нулев нов fetch/изчисление - само проекция на ВЕЧЕ записаните полета в
+// един нормализиран, хронологично подреден timeline, за да не се налага
+// ръчно съпоставяне на mr.*/ss.*/localImpulseDetected/... при диагностика.
+// НЕ пипа самите episode записи - read-only изглед.
+function buildMrLifecycleTrace(episode) {
+  const events = [];
+  const push = (stage, at, extra = {}) => { if (at != null) events.push({ stage, at, ...extra }); };
+  push('mr_first_sign', episode.mr?.first_sign != null ? episode.mr.first_sign * 1000 : null);
+  push('mr_detected', episode.mr?.detected != null ? episode.mr.detected * 1000 : null);
+  push('mr_sent', episode.mr?.sent != null ? episode.mr.sent * 1000 : null);
+  push('ss_received', episode.ss?.received);
+  if (episode.localImpulseDetected) {
+    push('local_impulse_detected', episode.localImpulseDetected.detectedAt, {
+      impulseStartAt: episode.localImpulseDetected.impulseStartAt,
+      direction: episode.localImpulseDetected.direction,
+      movePct: episode.localImpulseDetected.movePct,
+    });
+  }
+  push('ss_first_analysis', episode.ss?.first_analysis);
+  if (episode.ss?.setup) push('ss_setup', episode.ss.setup.at, { direction: episode.ss.setup.direction, mode: episode.ss.setup.mode });
+  if (episode.ss?.armed) push('ss_armed', episode.ss.armed.at, { direction: episode.ss.armed.direction, mode: episode.ss.armed.mode });
+  if (episode.ss?.entry) push('ss_entry', episode.ss.entry.at, { direction: episode.ss.entry.direction, price: episode.ss.entry.price, mode: episode.ss.entry.mode });
+  push('signal_sent', episode.ss?.signal_sent);
+  if (episode.duplicateSymbolEntrySuppressed) push('duplicate_symbol_suppressed', episode.duplicateSymbolEntrySuppressed.at, { duplicateOfId: episode.duplicateSymbolEntrySuppressed.duplicateOfId });
+  if (episode.experimental?.notificationSuppressedReason) push('notification_suppressed', episode.ss?.entry?.at, { reason: episode.experimental.notificationSuppressedReason });
+  if (episode.exitedAt != null) push('exited', episode.exitedAt, { exitReason: episode.exitReason ?? null });
+  events.sort((a, b) => a.at - b.at);
+  return { id: episode.id, symbol: episode.symbol, channel: 'mr', status: episode.status ?? null, events };
+}
+
+function buildDiscoveryLifecycleTrace(episode) {
+  const events = [];
+  const push = (stage, at, extra = {}) => { if (at != null) events.push({ stage, at, ...extra }); };
+  if (episode.wakeup) push('wakeup', episode.wakeup.at, { direction: episode.wakeup.direction, score: episode.wakeup.score });
+  if (episode.discovery) push('discovery', episode.discovery.at, { direction: episode.discovery.direction, activityScore: episode.discovery.activityScore });
+  if (episode.setup) push('setup', episode.setup.at, { direction: episode.setup.direction });
+  if (episode.armed) push('armed', episode.armed.at, { direction: episode.armed.direction });
+  if (episode.entry) push('entry', episode.entry.at, { direction: episode.entry.direction, price: episode.entry.price });
+  if (episode.exitedAt != null) push('exited', episode.exitedAt, { exitReason: episode.exitReason ?? null });
+  events.sort((a, b) => a.at - b.at);
+  return { symbol: episode.symbol, channel: 'discovery', enteredAt: episode.enteredAt ?? null, status: episode.status ?? null, events };
 }
 
 // DAY INDEX (2026-12-04, находка на MR→SS 24/48/72ч ретроспективния fork,
@@ -17668,6 +17714,45 @@ export default {
         records: records.slice(0, limit),
         summary: buildDiscoveryEpisodeSummary(records),
       }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
+    }
+
+    // ПЪЛНА ПРОСЛЕДИМОСТ ПО СИМВОЛ, И ДВАТА КАНАЛА (12.12.2026, т.3 от
+    // спешния списък - "начало на импулса, засичане, анализ, потвърждение
+    // или конкретна причина за отпадане") - read-only нормализиран timeline
+    // (виж buildMrLifecycleTrace/buildDiscoveryLifecycleTrace по-горе),
+    // съставен ИЗЦЯЛО от вече записани полета в mrepisode:/discoveryepisode:
+    // (реюзва loadMrEpisodesBySymbol и СЪЩИЯ discoveryepisode: prefix scan
+    // като /discovery-episodes по-горе) - нулев нов fetch, нулево ново
+    // състояние. Огледален auth на /mr-episodes/discovery-episodes.
+    if (path === "/lifecycle-trace" && request.method === "GET") {
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
+      if (!expectedToken || suppliedToken !== expectedToken) return json({ error: "Unauthorized" }, 401);
+      if (!env.ALERT_STATE) return json({ error: "ALERT_STATE not configured" }, 500);
+      const symbol = (url.searchParams.get("symbol") || "").trim().toUpperCase();
+      if (!symbol) return json({ error: "symbol query param required" }, 400);
+
+      const mrEpisodes = await loadMrEpisodesBySymbol(env, symbol);
+      const mr = mrEpisodes.map(buildMrLifecycleTrace).sort((a, b) => (a.events[0]?.at ?? 0) - (b.events[0]?.at ?? 0));
+
+      const discoveryKeys = [];
+      const prefix = `discoveryepisode:${symbol}:`;
+      let cursor;
+      do {
+        const listResult = await env.ALERT_STATE.list({ prefix, cursor, limit: 1000 });
+        discoveryKeys.push(...listResult.keys);
+        cursor = listResult.list_complete ? undefined : listResult.cursor;
+      } while (cursor);
+      const discoveryRecords = [];
+      for (const k of discoveryKeys) {
+        const raw = await env.ALERT_STATE.get(k.name);
+        if (!raw) continue;
+        try { discoveryRecords.push(JSON.parse(raw)); } catch (e) { /* damaged record - skip */ }
+      }
+      const discovery = discoveryRecords.map(buildDiscoveryLifecycleTrace).sort((a, b) => (a.events[0]?.at ?? 0) - (b.events[0]?.at ?? 0));
+
+      return json({ symbol, mr, discovery });
     }
 
     // FIRST QUALIFYING WAKE-UP - read-only debug ендпойнт (Етап 2, виж
