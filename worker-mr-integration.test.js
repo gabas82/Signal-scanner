@@ -40,7 +40,7 @@ import {
   classifyMrDynamicRiskStatus, buildMrEntrySnapshot, MR_VOLUME_PROFILE_LOOKBACK_DAYS, MR_PRACTICAL_ZONE_SL_EPSILON_REL,
   MR_SIGNAL_MIN_NET_RR,
   mrPoolPendingKey, writeMrPoolPending, drainMrPoolPending, mergeMissingPoolMembers, saveMrPoolSafely,
-  planMrPoolOrphanRecovery,
+  planMrPoolOrphanRecovery, runMrPoolOrphanRecoverySweep,
   isDormantMrPoolMember, findSupersedableMrPoolMember,
   MR_REACCEL_ATR_MULT, shouldForceMrPoolRecheck,
   calcMrDirectionConfirmation, classifyMrMovePhase, deriveMrMatureEntry,
@@ -3744,6 +3744,64 @@ describe('planMrPoolOrphanRecovery - еднократно почистване �
     expect(pool.some(m => m.id === 'orphan-3')).toBe(true);
     expect(JSON.parse(kv.m.get('mrepisode:old-2')).status).toBe('exited');
     expect(JSON.parse(kv.m.get('mrepisode:old-2')).exitReason).toBe('max_age');
+  });
+});
+
+// АВТОМАТИЧЕН PERIODIC SWEEP (12.12.2026, спешен списък т.4 - "Установи
+// точната причина за прекъсването MR → SS") - живата проверка показа 303/723
+// скорошни MR episode-а осиротели (получени, никога анализирани), и
+// /mr-pool-orphan-recovery съществуваше само като РЪЧЕН endpoint. Тук -
+// автоматизацията (runMrPoolOrphanRecoverySweep), wire-ната в scheduled().
+describe('runMrPoolOrphanRecoverySweep (12.12.2026, т.4 - автоматизация на /mr-pool-orphan-recovery)', () => {
+  const NOW = 1800000000000;
+  function episode(id, symbol, overrides = {}) {
+    return {
+      id, symbol, kind: 'early', priority: 3,
+      mr: { first_sign: null, detected: 1, sent: Math.floor((NOW - 1000) / 1000), price: 1.23, score: 2 },
+      ss: { received: NOW - 1000, first_analysis: null, setup: null, armed: null, entry: null, signal_sent: null, vetoCount: 0, lastVeto: null },
+      already_in: null, status: 'queued', exitReason: null, exitedAt: null,
+      ...overrides,
+    };
+  }
+  it('KV timestamp gate - НЕ due (под MR_POOL_ORPHAN_SWEEP_INTERVAL_MIN от последния run) -> skipped:"not_due", нищо не се пипа', async () => {
+    const kv = makeKv({ mrpoolorphansweep: JSON.stringify({ at: NOW - 5 * 60000 }) });
+    const r = await runMrPoolOrphanRecoverySweep(kv ? { ALERT_STATE: kv } : {}, NOW);
+    expect(r).toEqual({ skipped: 'not_due' });
+    expect(kv.m.has('mrpool')).toBe(false);
+  });
+  it('due (изтекъл интервал) - реално възстановява recoverable кандидата в mrpool, маркира просрочените exited/max_age', async () => {
+    const recoverable = episode('orphan-sweep-1', 'SWEEPUSDT');
+    const expired = episode('old-sweep-1', 'OLDSWEEPUSDT', { ss: { received: NOW - 49 * 3600000, first_analysis: null, setup: null, armed: null, entry: null, signal_sent: null, vetoCount: 0, lastVeto: null } });
+    const kv = makeKv({
+      [mrEpisodeDayBucketKey(NOW)]: JSON.stringify(['orphan-sweep-1', 'old-sweep-1']),
+      'mrepisode:orphan-sweep-1': JSON.stringify(recoverable),
+      'mrepisode:old-sweep-1': JSON.stringify(expired),
+    });
+    const r = await runMrPoolOrphanRecoverySweep({ ALERT_STATE: kv }, NOW);
+    expect(r.recoveredCount).toBe(1);
+    expect(r.expiredCount).toBe(1);
+    const pool = JSON.parse(kv.m.get('mrpool'));
+    expect(pool.some(m => m.id === 'orphan-sweep-1')).toBe(true);
+    expect(JSON.parse(kv.m.get('mrepisode:old-sweep-1')).status).toBe('exited');
+    // gate state-ът е обновен - следващо извикване ВЕДНАГА СЛЕД това е "not_due"
+    const r2 = await runMrPoolOrphanRecoverySweep({ ALERT_STATE: kv }, NOW + 1000);
+    expect(r2).toEqual({ skipped: 'not_due' });
+  });
+  it('без env.ALERT_STATE -> skipped:"no_kv", никога не хвърля', async () => {
+    const r = await runMrPoolOrphanRecoverySweep({}, NOW);
+    expect(r).toEqual({ skipped: 'no_kv' });
+  });
+  it('first run (без предишен gate state) -> счита се due, изпълнява се', async () => {
+    const recoverable = episode('orphan-sweep-2', 'SWEEP2USDT');
+    const kv = makeKv({
+      [mrEpisodeDayBucketKey(NOW)]: JSON.stringify(['orphan-sweep-2']),
+      'mrepisode:orphan-sweep-2': JSON.stringify(recoverable),
+    });
+    const r = await runMrPoolOrphanRecoverySweep({ ALERT_STATE: kv }, NOW);
+    expect(r.recoveredCount).toBe(1);
+  });
+  it('wiring - runMrPoolOrphanRecoverySweep(env) е в scheduled()-овия Promise.all списък', () => {
+    expect(workerSrc).toContain('runMrPoolOrphanRecoverySweep(env)');
   });
 });
 
