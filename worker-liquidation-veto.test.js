@@ -158,6 +158,28 @@ describe('(C) buildTelemetryRecord - vetoSource поле', () => {
     expect(softened.entryQualityScore).toBe(normal.entryQualityScore);
     expect(softened.liqSoftVetoed).toBe(true);
   });
+  // СУРОВИ GRAVITY ПОЛЕТА (12.12.2026, одобрено от собственика - "разширяване
+  // на телеметрията със суровите Gravity Distance, Cluster USD..., включително
+  // за случаите, които не достигат текущите прагове", за бъдеща калибрация на
+  // LIQ_GRAVITY_PROXIMITY_PCT/LIQ_GRAVITY_CLUSTER_MIN_USD). Чисто observability
+  // - НЕ участват в tier/veto решението, което е вече тествано другаде.
+  it('liqGravityClusterUsd/liqGravityRawDistancePct/liqGravityRawClusterUsd неподадени -> default null', () => {
+    const r = buildTelemetryRecord(baseArgs);
+    expect(r.liqGravityClusterUsd).toBeNull();
+    expect(r.liqGravityRawDistancePct).toBeNull();
+    expect(r.liqGravityRawClusterUsd).toBeNull();
+  });
+  it('подадени -> записват се точно както са подадени, независимо от liqGravityTier/liqGravityDistancePct', () => {
+    const r = buildTelemetryRecord({
+      ...baseArgs, liqGravityTier: 'none', liqGravityDistancePct: null,
+      liqGravityClusterUsd: 1850000, liqGravityRawDistancePct: 4.2, liqGravityRawClusterUsd: 1850000,
+    });
+    expect(r.liqGravityTier).toBe('none'); // потвърждава - суровите полета НЕ променят съществуващото tier поведение
+    expect(r.liqGravityDistancePct).toBeNull();
+    expect(r.liqGravityClusterUsd).toBe(1850000);
+    expect(r.liqGravityRawDistancePct).toBe(4.2);
+    expect(r.liqGravityRawClusterUsd).toBe(1850000);
+  });
 });
 
 describe('(D) Структурна проверка на wiring-а в РЕАЛНИЯ source (MR + TC ENTRY TRIGGER)', () => {
@@ -209,6 +231,22 @@ describe('(D) Структурна проверка на wiring-а в РЕАЛН
     expect(workerSrc).toContain('LIQ_PASS mean_reversion');
     expect(workerSrc).toContain('LIQ_PASS trend_continuation');
     const matches = [...workerSrc.matchAll(/if \(decision === 'confirmed' && record\.liqConfirm != null && record\.liqConfirm !== 'no_data' && record\.liqConfirm !== 'confirm'\) \{/g)];
+    expect(matches).toHaveLength(2); // MR + TC
+  });
+  // СУРОВО GRAVITY ИЗВИКВАНЕ С usdMin:0 (12.12.2026, одобрено от собственика)
+  // - чисто диагностично, реюзва СЪЩАТА функция/state - потвърждаваме, че
+  // съществува, веднъж, преди живото (филтрирано) извикване, и НЕ подменя
+  // liqCluster/liqGravityScore, използвани за реалното tier/veto решение.
+  it('паралелно usdMin:0 извикване съществува, СЛЕД живото (филтрирано по LIQ_GRAVITY_CLUSTER_MIN_USD) извикване', () => {
+    const liveIdx = workerSrc.indexOf('const liqCluster = findNearestLiquidationCluster(state, price);');
+    expect(liveIdx).toBeGreaterThan(-1);
+    const rawIdx = workerSrc.indexOf('const liqGravityRawCluster = findNearestLiquidationCluster(state, price, { usdMin: 0 });', liveIdx);
+    expect(rawIdx).toBeGreaterThan(liveIdx);
+    const rawScoreIdx = workerSrc.indexOf('const liqGravityRawScore = calcLiquidationGravityScore({ price, cluster: liqGravityRawCluster,', rawIdx);
+    expect(rawScoreIdx).toBeGreaterThan(rawIdx);
+  });
+  it('и двата buildTelemetryRecord извиквания подават liqGravityClusterUsd/liqGravityRawDistancePct/liqGravityRawClusterUsd', () => {
+    const matches = [...workerSrc.matchAll(/liqGravityClusterUsd: liqGravityScore\.clusterUsd,\s*\n\s*liqGravityRawDistancePct: liqGravityRawScore\.distancePct, liqGravityRawClusterUsd: liqGravityRawScore\.clusterUsd,/g)];
     expect(matches).toHaveLength(2); // MR + TC
   });
 });

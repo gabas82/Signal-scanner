@@ -2765,6 +2765,7 @@ function buildTelemetryRecord({
   reArmCount, triggerSource, structuralReferenceAtArm, structRefUnchanged,
   liqConfirm, vetoSource, liqSoftVetoed,
   liqGravityTier, liqGravityDirection, liqGravityDistancePct, liqCascadeBuyUsd, liqCascadeSellUsd,
+  liqGravityClusterUsd, liqGravityRawDistancePct, liqGravityRawClusterUsd,
   htfTrend4h, priceSource, momentumAgreement,
 }) {
   const chaseDistance = (structRef != null && triggerClose != null) ? Math.abs(triggerClose - structRef) : null;
@@ -2840,6 +2841,19 @@ function buildTelemetryRecord({
     // (виж htfAligned по-горе), БЕЗ нова математика.
     liqGravityTier: liqGravityTier ?? 'none', liqGravityDirection: liqGravityDirection ?? null,
     liqGravityDistancePct: liqGravityDistancePct ?? null,
+    // СУРОВИ GRAVITY ДАННИ ЗА БЪДЕЩА КАЛИБРАЦИЯ (12.12.2026, одобрено от
+    // собственика) - liqGravityClusterUsd е USD размерът на клъстера, който
+    // ВЕЧЕ участва в liqGravityTier решението по-горе (само плъмбинг - виж
+    // calcLiquidationGravityScore.clusterUsd, досега никога не се подаваше
+    // тук). liqGravityRawDistancePct/liqGravityRawClusterUsd идват от
+    // ПАРАЛЕЛНО, чисто диагностично извикване с usdMin:0 (виж call site-а в
+    // scanSymbolSignals) - показват РЕАЛНИЯ най-близък клъстер, дори под
+    // LIQ_GRAVITY_CLUSTER_MIN_USD прага (2 млн.), за да може самият праг да
+    // се калибрира някой ден - НИКОГА не участват в tier/veto решението,
+    // observability-only, огледално на liqContextUnavailable по-горе.
+    liqGravityClusterUsd: liqGravityClusterUsd ?? null,
+    liqGravityRawDistancePct: liqGravityRawDistancePct ?? null,
+    liqGravityRawClusterUsd: liqGravityRawClusterUsd ?? null,
     liqCascadeBuyUsd: liqCascadeBuyUsd ?? null, liqCascadeSellUsd: liqCascadeSellUsd ?? null,
     htfTrend4h: htfTrend4h ?? null,
     outcome5m: null, outcome15m: null, outcome30m: null, outcome60m: null, outcome240m: null, // попълват се по-късно от resolvePendingOutcomeHorizons/wiring-а в scanSymbolSignals
@@ -7446,6 +7460,20 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
   accumulateLiquidationGravity(state, liquidationOrders);
   const liqCluster = findNearestLiquidationCluster(state, price);
   const liqGravityScore = calcLiquidationGravityScore({ price, cluster: liqCluster, oiDeltaPct, takerDelta: takerFlow.delta5m, volAccel });
+  // СУРОВИ GRAVITY ДАННИ ЗА БЪДЕЩА КАЛИБРАЦИЯ (12.12.2026, одобрено от
+  // собственика - "разширяването на телеметрията със суровите Gravity
+  // Distance, Cluster USD... включително за случаите, които не достигат
+  // текущите прагове"). findNearestLiquidationCluster ВЕЧЕ филтрира по
+  // LIQ_GRAVITY_CLUSTER_MIN_USD (2 млн.) ПРЕДИ да върне клъстер - затова
+  // liqGravityScore.distancePct е null за всеки случай без клъстер >=2 млн.,
+  // дори да има по-малък клъстер наблизо. Паралелно, ЧИСТО ДИАГНОСТИЧНО
+  // извикване със usdMin:0 (реюзва СЪЩАТА функция, СЪЩИЯ вече натрупан
+  // state.liqGravity.buckets - нулев нов мрежов/KV разход) показва РЕАЛНИЯ
+  // най-близък клъстер, независимо от прага - само за observability, НИКОГА
+  // не участва в liqGravityTier/veto решението по-долу (това остава
+  // непроменено, точно както преди).
+  const liqGravityRawCluster = findNearestLiquidationCluster(state, price, { usdMin: 0 });
+  const liqGravityRawScore = calcLiquidationGravityScore({ price, cluster: liqGravityRawCluster, oiDeltaPct, takerDelta: takerFlow.delta5m, volAccel });
   const liqGravityDirection = liqGravityScore.longScore >= liqGravityScore.shortScore ? 'long' : 'short';
   const liqGravityMaxScore = Math.max(liqGravityScore.longScore, liqGravityScore.shortScore);
   const liqGravityHasHardFactor = liqGravityDirection === 'long' ? liqGravityScore.hasHardFactorLong : liqGravityScore.hasHardFactorShort;
@@ -7695,6 +7723,8 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
         // ПАЗАРЕН РЕЖИМ CONTEXT (виж коментара при buildTelemetryRecord по-горе) -
         // вече изчислени по-рано в тика стойности, нулева нова математика.
         liqGravityTier, liqGravityDirection, liqGravityDistancePct: liqGravityScore.distancePct,
+        liqGravityClusterUsd: liqGravityScore.clusterUsd,
+        liqGravityRawDistancePct: liqGravityRawScore.distancePct, liqGravityRawClusterUsd: liqGravityRawScore.clusterUsd,
         liqCascadeBuyUsd: liquidationCascade.buySumUsd, liqCascadeSellUsd: liquidationCascade.sellSumUsd,
         htfTrend4h: trend4h.bull ? 'bull' : (trend4h.bear ? 'bear' : 'neutral'),
         priceSource,
@@ -7965,6 +7995,8 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
         // ПАЗАРЕН РЕЖИМ CONTEXT (виж коментара при buildTelemetryRecord по-горе) -
         // вече изчислени по-рано в тика стойности, нулева нова математика.
         liqGravityTier, liqGravityDirection, liqGravityDistancePct: liqGravityScore.distancePct,
+        liqGravityClusterUsd: liqGravityScore.clusterUsd,
+        liqGravityRawDistancePct: liqGravityRawScore.distancePct, liqGravityRawClusterUsd: liqGravityRawScore.clusterUsd,
         liqCascadeBuyUsd: liquidationCascade.buySumUsd, liqCascadeSellUsd: liquidationCascade.sellSumUsd,
         htfTrend4h: trend4h.bull ? 'bull' : (trend4h.bear ? 'bear' : 'neutral'),
         priceSource,
