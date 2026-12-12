@@ -43,7 +43,7 @@ import {
   planMrPoolOrphanRecovery,
   isDormantMrPoolMember, findSupersedableMrPoolMember,
   MR_REACCEL_ATR_MULT, shouldForceMrPoolRecheck,
-  calcMrDirectionConfirmation, classifyMrMovePhase,
+  calcMrDirectionConfirmation, classifyMrMovePhase, deriveMrMatureEntry,
 } from './worker/worker.js';
 import worker from './worker/worker.js';
 import fs from 'fs';
@@ -2862,6 +2862,125 @@ describe('(G) buildMrExperimentalSignal - Ф3 (SL/TP/invalidation/R:R/validity/c
     expect(sig.notificationSuppressedReason).toBeNull();
   });
 
+  // ПОВИШАВАНЕ НА DIRECTION CONFIRMATION ОТ SHADOW В РЕАЛЕН GATE (12.12.2026,
+  // спешен списък т.4 - "без потвърждение няма вход"). Реюзва ТОЧНО
+  // "качествения сигнал" фикстурата по-горе (admissible:true, добро R:R) -
+  // единствената разлика е directionConfirmation.
+  describe('DIRECTION CONFIRMATION GATE (12.12.2026, т.4 - "без потвърждение няма вход")', () => {
+    const goodMatureEntry = { direction: 'long', mode: 'mean_reversion', triggerClose: 100, structRef: 130 };
+    const goodResult = {
+      price: 100, atr1h: 2, support: 95, resistance: 140, vpVal: 93, vpVah: 150,
+      targetDirection: 'long', targetPrice: 115,
+      liqGravityDirection: 'long', liqGravityClusterPrice: 120, liqGravityClusterUsd: 500000,
+      targetMagnets: [{ price: 110 }],
+    };
+
+    it("АКТИВНО противоречие (phase='reversal', СЪЩАТА посока) -> suppressed, reason=direction_confirmation_reversal", () => {
+      const directionConfirmation = { direction: 'long', appliedCount: 4, confirmingCount: 1, coveragePct: 25, phase: 'reversal' };
+      const sig = buildMrExperimentalSignal({ matureEntry: goodMatureEntry, result: goodResult, mrEvent: null, now: NOW, directionConfirmation });
+      expect(sig.notificationSuppressed).toBe(true);
+      expect(sig.notificationSuppressedReason).toBe('direction_confirmation_reversal');
+    });
+
+    it('SHORT - симетрично на LONG случая', () => {
+      const matureEntry = { direction: 'short', mode: 'mean_reversion', triggerClose: 100, structRef: 70 };
+      const result = {
+        price: 100, atr1h: 2, support: 60, resistance: 105, vpVal: 65, vpVah: 107,
+        targetDirection: 'short', targetPrice: 85,
+        liqGravityDirection: 'short', liqGravityClusterPrice: 80, liqGravityClusterUsd: 500000,
+        targetMagnets: [{ price: 90 }],
+      };
+      const directionConfirmation = { direction: 'short', appliedCount: 3, confirmingCount: 0, coveragePct: 0, phase: 'reversal' };
+      const sig = buildMrExperimentalSignal({ matureEntry, result, mrEvent: null, now: NOW, directionConfirmation });
+      expect(sig.notificationSuppressed).toBe(true);
+      expect(sig.notificationSuppressedReason).toBe('direction_confirmation_reversal');
+    });
+
+    it("phase='reversal', НО РАЗМИНАВАЩА СЕ посока (confirmation за 'short', вход 'long') -> НЕ suppressed", () => {
+      const directionConfirmation = { direction: 'short', appliedCount: 4, confirmingCount: 1, coveragePct: 25, phase: 'reversal' };
+      const sig = buildMrExperimentalSignal({ matureEntry: goodMatureEntry, result: goodResult, mrEvent: null, now: NOW, directionConfirmation });
+      expect(sig.notificationSuppressed).toBe(false);
+      expect(sig.notificationSuppressedReason).toBeNull();
+    });
+
+    it("appliedCount=0 (ЛИПСА на данни, НЕ противоречие) -> НЕ suppressed ('null никога не блокира')", () => {
+      const directionConfirmation = { direction: 'long', appliedCount: 0, confirmingCount: 0, coveragePct: null, phase: 'unknown' };
+      const sig = buildMrExperimentalSignal({ matureEntry: goodMatureEntry, result: goodResult, mrEvent: null, now: NOW, directionConfirmation });
+      expect(sig.notificationSuppressed).toBe(false);
+      expect(sig.notificationSuppressedReason).toBeNull();
+    });
+
+    it('directionConfirmation===null (изцяло липсващ) -> НЕ suppressed, непроменено старо поведение', () => {
+      const sig = buildMrExperimentalSignal({ matureEntry: goodMatureEntry, result: goodResult, mrEvent: null, now: NOW, directionConfirmation: null });
+      expect(sig.notificationSuppressed).toBe(false);
+      expect(sig.notificationSuppressedReason).toBeNull();
+    });
+
+    it("phase='continuation' (coveragePct 50-74, нито reversal нито initial_acceleration) -> НЕ suppressed", () => {
+      const directionConfirmation = { direction: 'long', appliedCount: 4, confirmingCount: 2, coveragePct: 50, phase: 'continuation' };
+      const sig = buildMrExperimentalSignal({ matureEntry: goodMatureEntry, result: goodResult, mrEvent: null, now: NOW, directionConfirmation });
+      expect(sig.notificationSuppressed).toBe(false);
+    });
+
+    it('другите suppress причини остават с ПРИОРИТЕТ пред confirmation (zoneUnusable първо в реда)', () => {
+      const matureEntry = { direction: 'long', mode: 'mean_reversion', triggerClose: 100, structRef: 95 };
+      const result = {
+        price: 100, atr1h: 2, support: 90, resistance: 140, vpVal: 85, vpVah: 150,
+        targetDirection: 'long', targetPrice: 130, targetMagnets: [],
+      };
+      const directionConfirmation = { direction: 'long', appliedCount: 4, confirmingCount: 1, coveragePct: 25, phase: 'reversal' };
+      const sig = buildMrExperimentalSignal({ matureEntry, result, mrEvent: null, now: NOW, directionConfirmation });
+      expect(sig.notificationSuppressed).toBe(true);
+      expect(sig.notificationSuppressedReason).toBe('no_admissible_entry_zone'); // не direction_confirmation_reversal
+    });
+  });
+
+  // deriveMrMatureEntry - УСКОРЯВАЩАТА страна на т.4 (виж коментара над
+  // функцията в worker.js). Чист, pure тест - wiring-а в processMrPoolMember
+  // само вика функцията, не пипа логиката.
+  describe('deriveMrMatureEntry (12.12.2026, т.4 - "незабавно при достатъчно потвърждение")', () => {
+    it('engine ВЕЧЕ има matureEntry -> запазва се непроменено, + entrySource:"engine"', () => {
+      const engineMatureEntry = { mode: 'mean_reversion', direction: 'long', triggerClose: 100, structRef: 95, status: 'entry' };
+      const r = deriveMrMatureEntry({ engineMatureEntry, directionConfirmation: null, now: NOW });
+      expect(r).toEqual({ ...engineMatureEntry, entrySource: 'engine' });
+    });
+
+    it("engine БЕЗ matureEntry, confirmation phase='initial_acceleration' (LONG) -> синтезира fast-path вход", () => {
+      const directionConfirmation = { direction: 'long', appliedCount: 4, confirmingCount: 4, coveragePct: 100, phase: 'initial_acceleration' };
+      const r = deriveMrMatureEntry({ engineMatureEntry: null, directionConfirmation, now: NOW });
+      expect(r).toEqual({
+        mode: 'mean_reversion', direction: 'long', triggerClose: null, structRef: null,
+        entrySource: 'confirmation_fast_path', at: NOW,
+      });
+    });
+
+    it('симетрично SHORT', () => {
+      const directionConfirmation = { direction: 'short', appliedCount: 3, confirmingCount: 3, coveragePct: 100, phase: 'initial_acceleration' };
+      const r = deriveMrMatureEntry({ engineMatureEntry: null, directionConfirmation, now: NOW });
+      expect(r.direction).toBe('short');
+      expect(r.entrySource).toBe('confirmation_fast_path');
+    });
+
+    it("phase='continuation' (под 75% праг) -> null, НЕ fast-path", () => {
+      const directionConfirmation = { direction: 'long', appliedCount: 4, confirmingCount: 3, coveragePct: 74, phase: 'continuation' };
+      expect(deriveMrMatureEntry({ engineMatureEntry: null, directionConfirmation, now: NOW })).toBeNull();
+    });
+
+    it('appliedCount=0 (липса на данни) -> null, не fabrикува вход от нищо', () => {
+      const directionConfirmation = { direction: 'long', appliedCount: 0, confirmingCount: 0, coveragePct: null, phase: 'unknown' };
+      expect(deriveMrMatureEntry({ engineMatureEntry: null, directionConfirmation, now: NOW })).toBeNull();
+    });
+
+    it('directionConfirmation===null -> null (нищо за работа)', () => {
+      expect(deriveMrMatureEntry({ engineMatureEntry: null, directionConfirmation: null, now: NOW })).toBeNull();
+    });
+
+    it("phase='reversal' (под engine, НЕ fast-path - fast-path-ът работи само при initial_acceleration)", () => {
+      const directionConfirmation = { direction: 'long', appliedCount: 4, confirmingCount: 0, coveragePct: 0, phase: 'reversal' };
+      expect(deriveMrMatureEntry({ engineMatureEntry: null, directionConfirmation, now: NOW })).toBeNull();
+    });
+  });
+
   // РЕАЛНИЯТ SOPH LONG СЛУЧАЙ (10.12, собственикът - "MAX CHASE 0.000623 при
   // актуална MEXC референция 0.000625 и реален вход 0.0006254, зоната е
   // коригирана, но сигналът е изпратен при цена извън нея"). zoneUnusable/
@@ -3152,7 +3271,7 @@ describe('(G) buildMrExperimentalSignal - Ф3 (SL/TP/invalidation/R:R/validity/c
     expect(idx).toBeGreaterThan(-1);
     const block = workerSrc.slice(idx, idx + 700);
     expect(block).toContain('const mexcLivePrice = await fetchMexcLivePrice(member.symbol);');
-    expect(block).toContain('const experimental = buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelayLiveState, mexcLivePrice });');
+    expect(block).toContain('const experimental = buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelayLiveState, mexcLivePrice, directionConfirmation: episode?.directionConfirmationShadow ?? null });');
   });
   it('BACKFILL branch (историчеки episode-и ОТПРЕДИ Ф3) НЕ вика fetchMexcLivePrice - "жива" цена ЗА МИНАЛ момент би било подвеждащо, не просто остаряло', () => {
     const idx = workerSrc.indexOf('episode.experimental = buildMrExperimentalSignal({ matureEntry: backfillEntry, result, mrEvent, now, liqRelayLiveState });');

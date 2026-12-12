@@ -10353,7 +10353,7 @@ export {
   computeMrRank, MR_MATURE_RANK_PENALTY, MR_FLUSH_RANK_BONUS, computeMrCheckIntervalMin, shouldMrMemberExit, computeMrPoolUpdate,
   MR_REACCEL_ATR_MULT, shouldForceMrPoolRecheck,
   calcMrDirectionConfirmation, classifyMrMovePhase,
-  MR_IMPULSE_MIN_MOVE_PCT, MR_IMPULSE_LOOKBACK_MIN, detectLocalImpulseMove,
+  MR_IMPULSE_MIN_MOVE_PCT, MR_IMPULSE_LOOKBACK_MIN, detectLocalImpulseMove, deriveMrMatureEntry,
   loadMrPool, saveMrPool, buildMrEpisodeFromEvent, saveMrEpisode, loadMrEpisode,
   MR_EPISODE_SYMBOL_INDEX_MAX, mrEpisodeSymbolIndexKey, appendMrEpisodeSymbolIndex, loadMrEpisodesBySymbol,
   MR_EPISODE_DAY_INDEX_PREFIX, MR_EPISODE_DAY_INDEX_MAX_PER_DAY, MR_EPISODE_DAY_RANGE_READ_MAX,
@@ -13015,7 +13015,7 @@ function buildMrEntrySnapshot({ result, mrEvent, mexcLivePrice, now }) {
   };
 }
 
-function buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelayLiveState = null, mexcLivePrice = null }) {
+function buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelayLiveState = null, mexcLivePrice = null, directionConfirmation = null }) {
   const direction = matureEntry.direction;
   if (direction !== 'long' && direction !== 'short') return null;
   const entryPrice = matureEntry.triggerClose ?? result.price;
@@ -13259,10 +13259,24 @@ function buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelay
   // известие, АКО/КОГАТО цената се върне в зоната - никакъв нов trigger път).
   const priceOutsideZone = !zoneUnusable && mexcExecutablePrice != null && mexcExecutablePriceReliable === true
     && (mexcExecutablePrice > practicalEntryZone.high || mexcExecutablePrice < practicalEntryZone.low);
-  const notificationSuppressed = zoneUnusable || rrUnusable || priceOutsideZone;
+  // ПОВИШАВАНЕ НА DIRECTION CONFIRMATION ОТ SHADOW В РЕАЛЕН GATE (12.12.2026,
+  // спешен списък т.4 - "без потвърждение няма вход"), БЛОКИРАЩАТА страна
+  // (виж deriveMrMatureEntry по-горе за УСКОРЯВАЩАТА страна). Suppress-ва
+  // САМО при АКТИВНО противоречие (phase==='reversal' - coveragePct<50 С
+  // реално приложени сигнали, confirmation.direction===direction - СЪЩАТА
+  // посока, не разминаване), НЕ при проста липса на данни ("null никога не
+  // блокира/потвърждава" - установен принцип навсякъде другаде във файла,
+  // виж коментара над calcMrDirectionConfirmation). Reuse-ва СЪЩИЯ
+  // notificationSuppressed/REWATCH механизъм (т.104) - suppress-нат сигнал
+  // автоматично продължава да се следи и праща, ако/когато confirmation се
+  // подобри на следващ тик, без нов trigger път.
+  const confirmationActivelyAgainst = !!(directionConfirmation && directionConfirmation.appliedCount > 0
+    && directionConfirmation.direction === direction && directionConfirmation.phase === 'reversal');
+  const notificationSuppressed = zoneUnusable || rrUnusable || priceOutsideZone || confirmationActivelyAgainst;
   const notificationSuppressedReason = zoneUnusable ? 'no_admissible_entry_zone'
     : rrUnusable ? 'unfavorable_net_rr'
     : priceOutsideZone ? 'price_outside_practical_zone'
+    : confirmationActivelyAgainst ? 'direction_confirmation_reversal'
     : null;
 
   return {
@@ -13958,9 +13972,14 @@ async function processMrPoolMember(env, member, now) {
   // записите (telemetry:{symbol}:...) вече са написани от scanSymbolSignals
   // по-горе (споделена телеметрия, виж discussion-а "независимост само за
   // sigstate") - тук само детектираме момента за собственото WhatsApp известие.
-  const matureEntry = (result.entryResult && result.entryResult.status === 'entry') ? { mode: 'mean_reversion', ...result.entryResult }
+  const engineMatureEntry = (result.entryResult && result.entryResult.status === 'entry') ? { mode: 'mean_reversion', ...result.entryResult }
     : (result.trendEntryResult && result.trendEntryResult.status === 'entry') ? { mode: 'trend_continuation', ...result.trendEntryResult }
     : null;
+  // ПОВИШАВАНЕ НА DIRECTION CONFIRMATION ОТ SHADOW В РЕАЛЕН GATE (виж
+  // deriveMrMatureEntry по-горе) - episode.directionConfirmationShadow е ВЕЧЕ
+  // пресметнат по-горе В ТОЯ СЪЩ тик (виж блока непосредствено след
+  // oiPriceCrossShadow), нулево ново изчисление.
+  const matureEntry = deriveMrMatureEntry({ engineMatureEntry, directionConfirmation: episode?.directionConfirmationShadow ?? null, now });
   if (matureEntry && episode && !episode.ss.entry) {
     updated.everHadEntry = true;
     // ANALYTICAL RUNNER SHADOW (2026-12-04, т.3-5) - виж buildMatureRunnerShadowSummary по-горе. Чисто observability.
@@ -13984,7 +14003,7 @@ async function processMrPoolMember(env, member, now) {
     // провал -> buildMrExperimentalSignal пада обратно към стария mrEvent
     // snapshot, напълно непроменено поведение).
     const mexcLivePrice = await fetchMexcLivePrice(member.symbol);
-    const experimental = buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelayLiveState, mexcLivePrice });
+    const experimental = buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelayLiveState, mexcLivePrice, directionConfirmation: episode?.directionConfirmationShadow ?? null });
     // НЕ-ИЗПОЛЗВАЕМ ВХОД (06.12, реални COMP/ESPORTS казуси) - вече изцяло
     // изчислено в buildMrExperimentalSignal (notificationSuppressed/Reason,
     // виж коментара там) - тук само четем, за да решим известие срещу REWATCH.
@@ -14972,6 +14991,39 @@ function detectLocalImpulseMove(candles, now, opts = {}) {
     };
   }
   return null;
+}
+
+// ПОВИШАВАНЕ НА DIRECTION CONFIRMATION ОТ SHADOW В РЕАЛЕН GATE (12.12.2026,
+// спешен списък т.4 - "без потвърждение няма вход... при достатъчно
+// потвърждение сигналът се изпраща незабавно, без задължително изчакване на
+// 20-ата минута"). Досега calcMrDirectionConfirmation/classifyMrMovePhase
+// бяха ЧИСТО SHADOW (episode.directionConfirmationShadow, никога не гейтваха
+// реално известие) - тая функция ги прави ДЕЙСТВИТЕЛНИЯ избор на matureEntry,
+// със ЕДИН нов, симетричен (LONG/SHORT) УСКОРЯВАЩ път, без да пипа
+// БЛОКИРАЩАТА страна (виж "confirmationActivelyAgainst" в
+// buildMrExperimentalSignal по-долу - отделна, допълваща промяна):
+//
+// Ако engine-ът (SETUP->ARMED->ENTRY state machine) ВЕЧЕ е стигнал 'entry' -
+// запазва се непроменено (entrySource:'engine', само явна маркировка за
+// прозрачност - т.3 "защо е потвърден").
+//
+// Ако engine-ът ОЩЕ НЕ е стигнал 'entry', НО confirmation вече е
+// 'initial_acceleration' (coveragePct>=75 - established праг, СЪЩИЯТ като
+// classifyMrMovePhase, не нов изфабрикуван) - тая сила САМА Е достатъчна за
+// незабавен вход, без да чакаме engine-а да узрее през SETUP/ARMED. Връща
+// умишлено МИНИМАЛЕН matureEntry-подобен обект (triggerClose/structRef null)
+// - buildMrExperimentalSignal вече пада честно (dataQuality флагове) при
+// техен недостиг, не фабрикуваме engine-специфични полета, които нямаме.
+function deriveMrMatureEntry({ engineMatureEntry, directionConfirmation, now }) {
+  if (engineMatureEntry) return { ...engineMatureEntry, entrySource: 'engine' };
+  const dc = directionConfirmation;
+  const fastPathReady = !!(dc && dc.appliedCount > 0 && dc.phase === 'initial_acceleration'
+    && (dc.direction === 'long' || dc.direction === 'short'));
+  if (!fastPathReady) return null;
+  return {
+    mode: 'mean_reversion', direction: dc.direction,
+    triggerClose: null, structRef: null, entrySource: 'confirmation_fast_path', at: now,
+  };
 }
 
 // ---- MR SQUEEZE СРЕЩУ ENTRY (точка 6, 11.12.2026 - ESPORTS LONG казус,
