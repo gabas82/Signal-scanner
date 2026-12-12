@@ -8538,6 +8538,15 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
             matureEntry: { mode: 'mean_reversion', direction: entryResult.direction, triggerClose: entryResult.triggerClose, structRef: entryResult.structRef },
             result: ereScanResult, mrEvent: null, now: Date.now(), mexcLivePrice,
           });
+          // ДЕЙСТВИТЕЛНО ИНТЕГРИРАНЕ НА detectLocalImpulseMove (12.12.2026,
+          // директива т.3 - "...за WhatsApp и Telegram MR") - реюзва
+          // ereScanResult.c5Closed (вече изтеглен от scanSymbolSignals по-горе,
+          // нулев нов fetch). Чисто информативен ред в САМОТО известие (CORE/
+          // Discovery нямат persistent "episode" ledger като MR, затова
+          // видимостта е тук, в живия изход на анализа, НЕ в отделен KV запис) -
+          // показва се само когато детектираната посока съвпада с ENTRY
+          // посоката (симетрично LONG/SHORT), никога не гейтва/блокира входа.
+          const localImpulse = detectLocalImpulseMove(ereScanResult.c5Closed, Date.now());
           const entryLines = [
             `🚨🚨🚨 ENTRY NOW — CONFIRMED 🚨🚨🚨`,
             ``,
@@ -8551,6 +8560,7 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
             ...(slTpForWhatsapp?.primarySl != null ? [`🛑 SL: ${formatPrice(slTpForWhatsapp.primarySl)} USD (${slTpForWhatsapp.primarySlSource})`] : []),
             ...(slTpForWhatsapp?.primaryTp != null ? [`🎯 TP: ${formatPrice(slTpForWhatsapp.primaryTp)} USD (${slTpForWhatsapp.primaryTpSource})`] : []),
             ...(slTpForWhatsapp?.riskRewardRatio != null ? [`⚖️ R:R: ${slTpForWhatsapp.riskRewardRatio.toFixed(2)}`] : []),
+            ...(localImpulse && localImpulse.direction === entryResult.direction ? [`💥 ЛОКАЛЕН ИМПУЛС: ${localImpulse.movePct.toFixed(1)}% от ${new Date(localImpulse.impulseStartAt).toISOString().slice(11, 16)} UTC`] : []),
             `⭐ ENTRY SCORE: ${entryResult.score}/5`,
             ``,
             `5M TRIGGER: ✓`,
@@ -8635,6 +8645,9 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
             matureEntry: { mode: 'trend_continuation', direction: trendEntryResult.direction, triggerClose: trendEntryResult.triggerClose, structRef: trendEntryResult.structRef },
             result: ereScanResult, mrEvent: null, now: Date.now(), mexcLivePrice: trendMexcLivePrice,
           });
+          // detectLocalImpulseMove (виж бележката при mean_reversion ENTRY
+          // по-горе - огледално, СЪЩИЯТ ereScanResult.c5Closed, нулев нов fetch).
+          const localImpulse = detectLocalImpulseMove(ereScanResult.c5Closed, Date.now());
           const entryLines = [
             `🚨🚨🚨 ENTRY NOW — CONFIRMED 🚨🚨🚨`,
             ``,
@@ -8648,6 +8661,7 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
             ...(slTpForWhatsapp?.primarySl != null ? [`🛑 SL: ${formatPrice(slTpForWhatsapp.primarySl)} USD (${slTpForWhatsapp.primarySlSource})`] : []),
             ...(slTpForWhatsapp?.primaryTp != null ? [`🎯 TP: ${formatPrice(slTpForWhatsapp.primaryTp)} USD (${slTpForWhatsapp.primaryTpSource})`] : []),
             ...(slTpForWhatsapp?.riskRewardRatio != null ? [`⚖️ R:R: ${slTpForWhatsapp.riskRewardRatio.toFixed(2)}`] : []),
+            ...(localImpulse && localImpulse.direction === trendEntryResult.direction ? [`💥 ЛОКАЛЕН ИМПУЛС: ${localImpulse.movePct.toFixed(1)}% от ${new Date(localImpulse.impulseStartAt).toISOString().slice(11, 16)} UTC`] : []),
             `⭐ ENTRY SCORE: ${trendEntryResult.score}/5`,
             ``,
             `5M TRIGGER: ✓`,
@@ -13982,6 +13996,25 @@ function resolveMrPriceScale(mrPrice, resultPrice) {
 async function processMrPoolMember(env, member, now) {
   const episode = await loadMrEpisode(env, member.id);
   const result = await scanSymbolSignals(env, member.symbol, 'mrsigstate');
+  // ДЕЙСТВИТЕЛНО ИНТЕГРИРАНЕ НА detectLocalImpulseMove (12.12.2026, директива
+  // т.3 - "sparkChg1h/4h не замества реалното засичане на локални движения
+  // от 5-10%... Довърши действителното интегриране на детектора в активната
+  // логика на Signal-scanner за WhatsApp и Telegram MR") - result.c5Closed
+  // (вече изтеглен от scanSymbolSignals по-горе, виж коментара там "12.12.2026
+  // т.5 follow-up" - нулев нов fetch) е ТОЧНО суровите 5-мин свещи, нужни на
+  // детектора (closed, не live - последователно със CONFIRMED/структурните
+  // детектори другаде в тоя файл, виж коментара в scanSymbolSignals). Записва
+  // се ЕДНОКРАТНО (монотонно, като "СТАТУС МОНОТОННОСТ" прецедента другаде) -
+  // веднъж засечен, impulseStartAt НЕ се мести по-късно, когато lookback
+  // прозорецът се претъркулва и намери друга свещ - "начало на импулса" от
+  // т.3 спецификацията трябва да е СТАБИЛЕН факт, не плаващ всеки тик. Чисто
+  // observability поле - НЕ гейтва ENTRY/VETO/admission, никакъв праг не се
+  // затяга (собственика изрично поиска "не затягай допълнително
+  // некалибрираните прагове").
+  if (episode && !episode.localImpulseDetected) {
+    const localImpulse = detectLocalImpulseMove(result.c5Closed, now);
+    if (localImpulse) episode.localImpulseDetected = localImpulse;
+  }
   // MR OUTCOME TRACKER (виж коментара над maybeResolveMrOutcome по-горе) - на
   // ВСЕКИ тик за episode с вече записан ENTRY (вкл. много тикове след самия
   // ENTRY, докато MATURE RUNNER SHADOW продължава да следи), резолвира due

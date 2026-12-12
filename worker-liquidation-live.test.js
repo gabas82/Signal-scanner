@@ -805,7 +805,7 @@ describe('MEXC ИЗПЪЛНИМА ЦЕНА в ENTRY NOW CONFIRMED (12.12.2026, �
   it("fetchMexcLivePrice(pos.symbol) се вика ЕДНОКРАТНО, ПРЕДИ entryLines, вътре в entryResult.status==='entry' branch-а", () => {
     const idx = workerSrc.indexOf("if (entryResult.status === 'entry') {");
     expect(idx).toBeGreaterThan(-1);
-    const block = workerSrc.slice(idx, idx + 2100);
+    const block = workerSrc.slice(idx, idx + 2900);
     expect(block).toContain('const mexcLivePrice = await fetchMexcLivePrice(pos.symbol);');
     const mexcIdx = block.indexOf('const mexcLivePrice');
     const entryLinesIdx = block.indexOf('const entryLines = [');
@@ -843,7 +843,7 @@ describe('SL/TP в ENTRY NOW CONFIRMED - MEAN REVERSION И TREND CONTINUATION (1
   it('MEAN REVERSION клон - slTpForWhatsapp се смята чрез buildMrExperimentalSignal, с ereScanResult като result', () => {
     const idx = workerSrc.indexOf("if (entryResult.status === 'entry') {");
     expect(idx).toBeGreaterThan(-1);
-    const block = workerSrc.slice(idx, idx + 3100);
+    const block = workerSrc.slice(idx, idx + 3800);
     expect(block).toContain('const slTpForWhatsapp = buildMrExperimentalSignal({');
     expect(block).toContain("matureEntry: { mode: 'mean_reversion', direction: entryResult.direction, triggerClose: entryResult.triggerClose, structRef: entryResult.structRef }");
     expect(block).toContain('result: ereScanResult');
@@ -871,9 +871,39 @@ describe('SL/TP в ENTRY NOW CONFIRMED - MEAN REVERSION И TREND CONTINUATION (1
   it('SL/TP/R:R редовете са null-safe (условен spread - липсваща стойност не чупи известието)', () => {
     const idx = workerSrc.indexOf('const slTpForWhatsapp = buildMrExperimentalSignal({');
     expect(idx).toBeGreaterThan(-1);
-    const block = workerSrc.slice(idx, idx + 1400);
+    const block = workerSrc.slice(idx, idx + 2000);
     expect(block).toContain('...(slTpForWhatsapp?.primarySl != null ? [`🛑 SL:');
     expect(block).toContain('...(slTpForWhatsapp?.primaryTp != null ? [`🎯 TP:');
     expect(block).toContain('...(slTpForWhatsapp?.riskRewardRatio != null ? [`⚖️ R:R:');
+  });
+});
+
+// ЛОКАЛЕН ИМПУЛС В ENTRY NOW WHATSAPP ИЗВЕСТИЕТО (12.12.2026, директива т.3 -
+// "sparkChg1h/4h не замества реалното засичане... Довърши действителното
+// интегриране на детектора в активната логика на Signal-scanner за WhatsApp
+// и Telegram MR"). Реюзва ereScanResult.c5Closed (вече изтеглен от
+// scanSymbolSignals - виж "т.5 follow-up" коментара, нулев нов fetch). CORE/
+// Discovery нямат persistent "episode" ledger като MR, затова видимостта е в
+// самото ENTRY NOW известие, симетрично MEAN REVERSION/TREND CONTINUATION.
+describe('ЛОКАЛЕН ИМПУЛС В ENTRY NOW (12.12.2026, т.3 - "действителното интегриране на детектора")', () => {
+  it('MEAN REVERSION клон - localImpulse смятан от detectLocalImpulseMove(ereScanResult.c5Closed, ...), условен ред само при съвпадение на посоката', () => {
+    const idx = workerSrc.indexOf("if (entryResult.status === 'entry') {");
+    expect(idx).toBeGreaterThan(-1);
+    const block = workerSrc.slice(idx, idx + 3800);
+    expect(block).toContain('const localImpulse = detectLocalImpulseMove(ereScanResult.c5Closed, Date.now());');
+    expect(block).toContain('...(localImpulse && localImpulse.direction === entryResult.direction ? [`💥 ЛОКАЛЕН ИМПУЛС:');
+  });
+  it('TREND CONTINUATION клон - симетрично, localImpulse.direction сравнен срещу trendEntryResult.direction', () => {
+    const idx = workerSrc.lastIndexOf("trendEntryResult.status === 'entry' || trendEntryResult.status === 'missed'");
+    expect(idx).toBeGreaterThan(-1);
+    const block = workerSrc.slice(idx, idx + 2500);
+    expect(block).toContain('const localImpulse = detectLocalImpulseMove(ereScanResult.c5Closed, Date.now());');
+    expect(block).toContain('...(localImpulse && localImpulse.direction === trendEntryResult.direction ? [`💥 ЛОКАЛЕН ИМПУЛС:');
+  });
+  it('редът НЕ гейтва ENTRY - условен spread (отсъствие на импулс/несъвпадение на посоката не чупи известието)', () => {
+    const idx = workerSrc.indexOf('const localImpulse = detectLocalImpulseMove(ereScanResult.c5Closed, Date.now());');
+    expect(idx).toBeGreaterThan(-1);
+    const block = workerSrc.slice(idx, idx + 1300);
+    expect(block).toMatch(/\.\.\.\(localImpulse && localImpulse\.direction === \w+\.direction \? \[`💥/);
   });
 });
