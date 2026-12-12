@@ -10388,6 +10388,7 @@ export {
   MR_REACCEL_ATR_MULT, shouldForceMrPoolRecheck,
   calcMrDirectionConfirmation, classifyMrMovePhase,
   MR_IMPULSE_MIN_MOVE_PCT, MR_IMPULSE_LOOKBACK_MIN, detectLocalImpulseMove, deriveMrMatureEntry,
+  MR_CONFIRMATION_GATE_MIN_APPLIED,
   loadMrPool, saveMrPool, buildMrEpisodeFromEvent, saveMrEpisode, loadMrEpisode,
   MR_EPISODE_SYMBOL_INDEX_MAX, mrEpisodeSymbolIndexKey, appendMrEpisodeSymbolIndex, loadMrEpisodesBySymbol,
   MR_EPISODE_DAY_INDEX_PREFIX, MR_EPISODE_DAY_INDEX_MAX_PER_DAY, MR_EPISODE_DAY_RANGE_READ_MAX,
@@ -13368,7 +13369,17 @@ function buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelay
   // notificationSuppressed/REWATCH механизъм (т.104) - suppress-нат сигнал
   // автоматично продължава да се следи и праща, ако/когато confirmation се
   // подобри на следващ тик, без нов trigger път.
-  const confirmationActivelyAgainst = !!(directionConfirmation && directionConfirmation.appliedCount > 0
+  // MR_CONFIRMATION_GATE_MIN_APPLIED (12.12 follow-up, т.2 - "прагът 50/75%
+  // не е статистически калибриран, не правим ли прекомерно блокиращ филтър")
+  // - честно потвърждение: calcMrDirectionConfirmation/classifyMrMovePhase
+  // прагове (50/75) бяха реюзнати от вече установени SHADOW константи, НЕ
+  // калибрирани срещу реални изходи (живата проверка показа 0 засега
+  // натрупани mroutcome записа с directionConfirmationAtEntry - полето е
+  // твърде ново). appliedCount>=2 е ДОПЪЛНИТЕЛНА, консервативна защита (НЕ
+  // нов изфабрикуван 50/75 праг) - пази от gate, задействан от ЕДИНСТВЕН
+  // сигнал (appliedCount=1 -> coveragePct е тривиално 0% или 100%, без
+  // реална статистическа тежест).
+  const confirmationActivelyAgainst = !!(directionConfirmation && directionConfirmation.appliedCount >= MR_CONFIRMATION_GATE_MIN_APPLIED
     && directionConfirmation.direction === direction && directionConfirmation.phase === 'reversal');
   const notificationSuppressed = zoneUnusable || rrUnusable || priceOutsideZone || confirmationActivelyAgainst;
   const notificationSuppressedReason = zoneUnusable ? 'no_admissible_entry_zone'
@@ -14981,6 +14992,17 @@ async function runExtremeReversalPrediction(env, symbol, scanResult, now = Date.
 // `null` (липсващи данни) НИКОГА не гласува нито "за", нито "против" -
 // изключва се от appliedCount, установения принцип навсякъде другаде във
 // файла ("null никога не блокира/потвърждава").
+//
+// MR_CONFIRMATION_GATE_MIN_APPLIED (12.12 follow-up, т.2 - "прагът 50/75% не
+// е статистически калибриран") - минимален брой РЕАЛНО приложени сигнали,
+// преди calcMrDirectionConfirmation/classifyMrMovePhase изхода да гейтва
+// (блокира ИЛИ ускорява) истински вход - виж confirmationActivelyAgainst в
+// buildMrExperimentalSignal и deriveMrMatureEntry по-долу. appliedCount=1
+// прави coveragePct тривиално 0% или 100% (нулева реална статистическа
+// тежест) - тая защита е ДОПЪЛНИТЕЛНА предпазна мярка, НЕ нов калибриран
+// праг (50/75 остават established SHADOW константи, виж класификацията
+// по-долу).
+const MR_CONFIRMATION_GATE_MIN_APPLIED = 2;
 function calcMrDirectionConfirmation({
   direction, setupDirection, trendSetupDirection, momentumAgreement,
   oiDeltaPct, takerDelta5m, sparkVolRatio,
@@ -15112,10 +15134,13 @@ function detectLocalImpulseMove(candles, now, opts = {}) {
 // умишлено МИНИМАЛЕН matureEntry-подобен обект (triggerClose/structRef null)
 // - buildMrExperimentalSignal вече пада честно (dataQuality флагове) при
 // техен недостиг, не фабрикуваме engine-специфични полета, които нямаме.
+// MR_CONFIRMATION_GATE_MIN_APPLIED (виж коментара над confirmationActivelyAgainst
+// в buildMrExperimentalSignal) - СЪЩАТА минимална статистическа защита тук:
+// appliedCount>=2, не само >0, преди да позволим fast-path вход.
 function deriveMrMatureEntry({ engineMatureEntry, directionConfirmation, now }) {
   if (engineMatureEntry) return { ...engineMatureEntry, entrySource: 'engine' };
   const dc = directionConfirmation;
-  const fastPathReady = !!(dc && dc.appliedCount > 0 && dc.phase === 'initial_acceleration'
+  const fastPathReady = !!(dc && dc.appliedCount >= MR_CONFIRMATION_GATE_MIN_APPLIED && dc.phase === 'initial_acceleration'
     && (dc.direction === 'long' || dc.direction === 'short'));
   if (!fastPathReady) return null;
   return {
