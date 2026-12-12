@@ -907,3 +907,39 @@ describe('ЛОКАЛЕН ИМПУЛС В ENTRY NOW (12.12.2026, т.3 - "дейс
     expect(block).toMatch(/\.\.\.\(localImpulse && localImpulse\.direction === \w+\.direction \? \[`💥/);
   });
 });
+
+// RECALL LONG - MAX CHASE/ZONE ГЕЙТ В WHATSAPP (12.12.2026, реален казус -
+// "ENTRY NOW - CONFIRMED" излезе с ENTRY 0.017520 $ И MEXC 0.017540 $, и
+// двете над MAX CHASE 0.017440 $). Коренът: slTpForWhatsapp
+// (buildMrExperimentalSignal) ВЕЧЕ изчислява notificationSuppressed (виж
+// worker-mr-integration.test.js, "RECALL LONG - реален казус 12.12" за самото
+// изчисление с точните числа), но WhatsApp send-условието го НИКОГА не
+// четеше - гейтваше само по entryQualityTier. Telegram MR
+// (processMrPoolMember) ВЕЧЕ проверяваше коректно ("if (!notificationSuppressed
+// && !duplicateSuppression.suppressed)") - затова тестовете тук покриват И
+// двата канала, симетрично, както е поискано ("в WhatsApp и Telegram MR").
+describe('RECALL LONG - MAX CHASE/ZONE suppression гейт на WhatsApp ENTRY NOW изпращането (12.12.2026)', () => {
+  it('MEAN REVERSION клон - WhatsApp send-условието проверява И entryQualityTier, И slTpForWhatsapp.notificationSuppressed', () => {
+    const idx = workerSrc.indexOf("if (entryResult.entryQualityTier !== 'D'");
+    expect(idx).toBeGreaterThan(-1);
+    const block = workerSrc.slice(idx, idx + 150);
+    expect(block).toContain("if (entryResult.entryQualityTier !== 'D' && !slTpForWhatsapp?.notificationSuppressed) {");
+  });
+  it('TREND CONTINUATION клон - симетрично, СЪЩОТО slTpForWhatsapp.notificationSuppressed четене', () => {
+    const idx = workerSrc.indexOf("if (trendEntryResult.entryQualityTier !== 'D'");
+    expect(idx).toBeGreaterThan(-1);
+    const block = workerSrc.slice(idx, idx + 150);
+    expect(block).toContain("if (trendEntryResult.entryQualityTier !== 'D' && !slTpForWhatsapp?.notificationSuppressed) {");
+  });
+  it('Telegram MR (processMrPoolMember) - потвърждение, че КАНАЛЪТ ВЕЧЕ проверява notificationSuppressed преди sendTelegram (не се нуждае от фикс, само потвърждение)', () => {
+    const idx = workerSrc.indexOf('if (!notificationSuppressed && !duplicateSuppression.suppressed) {');
+    expect(idx).toBeGreaterThan(-1);
+    const block = workerSrc.slice(idx, idx + 350);
+    expect(block).toContain('await sendTelegram(env, text);');
+  });
+  it('гейтът е ЧИСТО добавъчен - И (not OR) с entryQualityTier, никога не праща, когато преди не би пратило', () => {
+    // Регресия срещу обратна грешка (OR вместо AND би ЗАСЛАБИЛО защитата).
+    expect(workerSrc).not.toContain("entryResult.entryQualityTier !== 'D' || !slTpForWhatsapp?.notificationSuppressed");
+    expect(workerSrc).not.toContain("trendEntryResult.entryQualityTier !== 'D' || !slTpForWhatsapp?.notificationSuppressed");
+  });
+});

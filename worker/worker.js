@@ -8588,7 +8588,20 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
           // по-слабо (виж entryQualityStats) - НЕ се пращат в WhatsApp, но
           // ENTRY decision/telemetry логиката по-горе е напълно непроменена
           // (записът вече е в records/pending outcomes независимо от това).
-          if (entryResult.entryQualityTier !== 'D') {
+          //
+          // MAX CHASE/ZONE ГЕЙТ (12.12.2026, RECALL LONG казус - "ENTRY NOW
+          // CONFIRMED" излезе с ENTRY 0.017520 И MEXC 0.017540, и двете над
+          // MAX CHASE 0.017440) - slTpForWhatsapp (buildMrExperimentalSignal,
+          // виж по-горе) ВЕЧЕ изчислява notificationSuppressed (zoneUnusable/
+          // priceOutsideZone/rrUnusable - т.103/10.12 SOPH прецедент,
+          // СИМЕТРИЧНО LONG/SHORT, срещу точно тоя maxChase), но тук НИКОГА
+          // не се четеше - само entryQualityTier гейтваше известието. MR/
+          // Telegram СЪЩАТА функция ВЕЧЕ се проверява (processMrPoolMember,
+          // "if (!notificationSuppressed...)") - тук затваряме идентична
+          // дупка. ЧИСТО добавъчен гейт (И към съществуващия D-tier) -
+          // никога не прави известие по-лесно изпращано, само по-трудно,
+          // когато вече изчисленото suppression казва "не".
+          if (entryResult.entryQualityTier !== 'D' && !slTpForWhatsapp?.notificationSuppressed) {
             batch.push(entryLines.join('\n'));
           }
         } else {
@@ -8687,7 +8700,11 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
           // по-слабо (виж entryQualityStats) - НЕ се пращат в WhatsApp, но
           // ENTRY decision/telemetry логиката по-горе е напълно непроменена
           // (записът вече е в records/pending outcomes независимо от това).
-          if (trendEntryResult.entryQualityTier !== 'D') {
+          //
+          // MAX CHASE/ZONE ГЕЙТ (виж бележката при MEAN REVERSION ENTRY
+          // по-горе - огледално, СЪЩИЯТ slTpForWhatsapp/notificationSuppressed,
+          // RECALL LONG казус).
+          if (trendEntryResult.entryQualityTier !== 'D' && !slTpForWhatsapp?.notificationSuppressed) {
             batch.push(entryLines.join('\n'));
           }
         } else {
