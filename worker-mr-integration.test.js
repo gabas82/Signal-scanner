@@ -22,7 +22,7 @@ import {
   MR_WEAK_STREAK_LIMIT, MR_CHECK_INTERVAL_EARLY_MIN, MR_CHECK_INTERVAL_LATE_MIN,
   MR_LOCKED_WEAK_STREAK_SHADOW_LIMITS, applyLockedWeakStreakShadow, buildLockedWeakStreakShadowSummary,
   buildMatureRunnerShadowSummary,
-  MR_POOL_DEDUP_PRICE_TOLERANCE_PCT, planMrPoolDedupCleanup,
+  MR_POOL_DEDUP_PRICE_TOLERANCE_PCT, planMrPoolDedupCleanup, planMrDuplicateSymbolSuppression,
   TAG_OUTCOME_FLUSH_SHADOW_LOOKBACK_MS, buildRecentFlushBySymbol, buildRecentFlushShadowSummary, tagOutcomeTypeIndexKey,
   extractMrSetupArmed, buildMrExperimentalSignal, calcPracticalEntryZone, calcDynamicMrRiskReward, sendTelegram, formatPrice, formatPracticalZoneText,
   isSignificantMrCandidateForLiqWatch, registerLiqWatchSymbol,
@@ -2206,17 +2206,17 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
   // самото notificationSuppressed изчисление; тук само проверяваме, че
   // processMrPoolMember реално ГЕЙТВА sendTelegram с него и отваря REWATCH
   // в обратния случай, вместо просто да показва флага).
-  it('sendTelegram е зад "if (!notificationSuppressed)" guard (структурна проверка - гейтването реално блокира известието, не само го флагира)', () => {
+  it('sendTelegram е зад "if (!notificationSuppressed && !duplicateSuppression.suppressed)" guard (структурна проверка - гейтването реално блокира известието, не само го флагира)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 24500);
-    const guardIdx = block.indexOf('if (!notificationSuppressed) {');
+    const block = workerSrc.slice(idx, idx + 25700);
+    const guardIdx = block.indexOf('if (!notificationSuppressed && !duplicateSuppression.suppressed) {');
     const sendIdx = block.indexOf('await sendTelegram(env, text);');
     expect(guardIdx).toBeGreaterThan(-1);
     expect(sendIdx).toBeGreaterThan(guardIdx);
   });
   it('notificationSuppressed=true отваря REWATCH (buildRewatchEpisode/buildRewatchListEntry/addRewatchEntry) с origin "mr_signal_not_usable", зад "!episode.rewatchChildId" guard', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 26500);
+    const block = workerSrc.slice(idx, idx + 28100);
     const elseIdx = block.indexOf('} else if (!episode.rewatchChildId) {');
     expect(elseIdx).toBeGreaterThan(-1);
     const rewatchBlock = block.slice(elseIdx, elseIdx + 1800);
@@ -2228,9 +2228,64 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
   });
   it('processMrPoolMember вика sendTelegram (НЕ sendWhatsApp) за Ф3 известието (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 24500);
+    const block = workerSrc.slice(idx, idx + 25700);
     expect(block).toContain('await sendTelegram(env, text);');
     expect(block).not.toContain('await sendWhatsApp(env, text);');
+  });
+
+  // ДУБЛИРАНИ ИЗВЕСТИЯ ЗА СЪЩИЯ СИМВОЛ (12.12.2026, спешен списък - "без
+  // пропуски И дублирани сигнали" - живата проверка потвърди РЕАЛЕН случай:
+  // 3 отделни STRKUSDT episode-а, възстановени от orphan sweep-а, всички
+  // достигнаха ENTRY в един и същ тик и изпратиха 3 Telegram известия с
+  // ИДЕНТИЧЕН timestamp).
+  describe('planMrDuplicateSymbolSuppression (12.12.2026 - "без дублирани сигнали")', () => {
+    it('СЪЩА посока + близка цена (в рамките на MR_POOL_DEDUP_PRICE_TOLERANCE_PCT) -> suppressed (РЕАЛНИЯТ STRKUSDT случай)', () => {
+      const r = planMrDuplicateSymbolSuppression({
+        selfId: 'db587adc', direction: 'short', entryPrice: 0.0405,
+        otherEntriesForSymbol: [{ id: '3ae00079', entry: { direction: 'short', price: 0.0406 } }],
+      });
+      expect(r.suppressed).toBe(true);
+      expect(r.duplicateOfId).toBe('3ae00079');
+    });
+    it('РАЗЛИЧНА посока -> НЕ suppressed (две отделни пазарни възможности, established принцип от planMrPoolDedupCleanup)', () => {
+      const r = planMrDuplicateSymbolSuppression({
+        selfId: 'a', direction: 'long', entryPrice: 1.0,
+        otherEntriesForSymbol: [{ id: 'b', entry: { direction: 'short', price: 1.0 } }],
+      });
+      expect(r.suppressed).toBe(false);
+    });
+    it('СЪЩА посока, НО съществено различна цена (над толеранса) -> НЕ suppressed', () => {
+      const r = planMrDuplicateSymbolSuppression({
+        selfId: 'a', direction: 'long', entryPrice: 1.0,
+        otherEntriesForSymbol: [{ id: 'b', entry: { direction: 'long', price: 1.05 } }], // 5% > 1% толеранс
+      });
+      expect(r.suppressed).toBe(false);
+    });
+    it('other.entry===null/undefined (ОЩЕ не е влязъл) -> пропуска се, НЕ suppressed', () => {
+      const r = planMrDuplicateSymbolSuppression({
+        selfId: 'a', direction: 'long', entryPrice: 1.0,
+        otherEntriesForSymbol: [{ id: 'b', entry: null }],
+      });
+      expect(r.suppressed).toBe(false);
+    });
+    it('self изрично изключен от собствения си списък (selfId match -> skip)', () => {
+      const r = planMrDuplicateSymbolSuppression({
+        selfId: 'a', direction: 'long', entryPrice: 1.0,
+        otherEntriesForSymbol: [{ id: 'a', entry: { direction: 'long', price: 1.0 } }],
+      });
+      expect(r.suppressed).toBe(false);
+    });
+    it('празен otherEntriesForSymbol -> НЕ suppressed', () => {
+      expect(planMrDuplicateSymbolSuppression({ selfId: 'a', direction: 'long', entryPrice: 1.0, otherEntriesForSymbol: [] })).toEqual({ suppressed: false, duplicateOfId: null });
+    });
+    it('wiring - processMrPoolMember извиква planMrDuplicateSymbolSuppression ПРЕДИ sendTelegram, резултатът гейтва изпращането', () => {
+      const idx = workerSrc.indexOf('async function processMrPoolMember(');
+      const block = workerSrc.slice(idx, idx + 25700);
+      const planIdx = block.indexOf('duplicateSuppression = planMrDuplicateSymbolSuppression({');
+      const sendIdx = block.indexOf('await sendTelegram(env, text);');
+      expect(planIdx).toBeGreaterThan(-1);
+      expect(sendIdx).toBeGreaterThan(planIdx);
+    });
   });
 
   // MEXC ФОРМУЛИРОВКА (2026-12-05, собственикът - "референтна цена, с час на

@@ -10381,7 +10381,7 @@ export {
   MR_NO_CHASE_ATR_MULT, MR_WEAK_STREAK_LIMIT, MR_WEAK_SCORE_THRESHOLD,
   MR_LOCKED_WEAK_STREAK_SHADOW_LIMITS, applyLockedWeakStreakShadow, buildLockedWeakStreakShadowSummary,
   buildMatureRunnerShadowSummary,
-  MR_POOL_DEDUP_PRICE_TOLERANCE_PCT, planMrPoolDedupCleanup,
+  MR_POOL_DEDUP_PRICE_TOLERANCE_PCT, planMrPoolDedupCleanup, planMrDuplicateSymbolSuppression,
   TAG_OUTCOME_FLUSH_SHADOW_LOOKBACK_MS, buildRecentFlushBySymbol, buildRecentFlushShadowSummary,
   verifyMrSignature, isValidMrEvent, mrBinanceUsdmSymbol, findMrAlreadyActive,
   computeMrRank, MR_MATURE_RANK_PENALTY, MR_FLUSH_RANK_BONUS, computeMrCheckIntervalMin, shouldMrMemberExit, computeMrPoolUpdate,
@@ -11413,6 +11413,38 @@ async function planMrPoolDedupCleanup(env, pool) {
     }
   }
   return { toRemove, groups };
+}
+
+// ДУБЛИРАНИ TELEGRAM ИЗВЕСТИЯ ЗА СЪЩИЯ СИМВОЛ (12.12.2026, спешен списък -
+// собственикът поиска "без пропуски И дублирани сигнали"). Живата проверка
+// СЛЕД orphan recovery sweep-а (виж по-горе) потвърди РЕАЛЕН случай: 3
+// отделни STRKUSDT episode-а (възстановени от sweep-а, всеки със собствен id)
+// всички достигнаха ENTRY В ЕДИН И СЪЩ тик - споделят СЪЩИЯ mrsigstate/ENTRY
+// ENGINE state (символ-ключирано, не episode-ключирано), затова виждат СЪЩИЯ
+// SETUP->ARMED->ENTRY едновременно - и изпратиха 3 Telegram известия с
+// ИДЕНТИЧЕН timestamp. findMrAlreadyActive умишлено НЕ блокира нов кандидат
+// за символ, чийто предишен член вече е matured (виж коментара там -
+// "отделен, все още нерешен архитектурен въпрос") - решено тук, на НАЙ-
+// ТЕСНИЯ възможен периметър (само в момента на изпращане на известие), без
+// да пипа admission/ranking логиката никъде другаде.
+//
+// Реюзва СЪЩИЯ MR_POOL_DEDUP_PRICE_TOLERANCE_PCT праг като
+// planMrPoolDedupCleanup по-горе (established, не нов изфабрикуван) - СЪЩАТА
+// посока И близка входна цена = РЕАЛЕН дубликат (suppress); различна посока
+// ИЛИ съществено различна цена = две отделни пазарни възможности
+// (established принцип, виж коментара над planMrPoolDedupCleanup) - НЕ
+// suppress.
+function planMrDuplicateSymbolSuppression({ selfId, direction, entryPrice, otherEntriesForSymbol }) {
+  for (const other of (otherEntriesForSymbol || [])) {
+    if (!other || other.id === selfId || !other.entry) continue;
+    if (other.entry.direction !== direction) continue;
+    const priceDiffPct = (other.entry.price != null && other.entry.price > 0 && entryPrice != null)
+      ? Math.abs(entryPrice - other.entry.price) / other.entry.price * 100 : null;
+    if (priceDiffPct == null || priceDiffPct <= MR_POOL_DEDUP_PRICE_TOLERANCE_PCT) {
+      return { suppressed: true, duplicateOfId: other.id };
+    }
+  }
+  return { suppressed: false, duplicateOfId: null };
 }
 
 // MR POOL ORPHAN RECOVERY (06.12, еднократно почистване на историческите
@@ -14264,12 +14296,36 @@ async function processMrPoolMember(env, member, now) {
         experimental.dataQuality.length ? `🔎 ${experimental.dataQuality.join(', ')}` : null,
       ].filter(Boolean) : []),
     ].join('\n');
+    // ДУБЛИРАНИ ИЗВЕСТИЯ ЗА СЪЩИЯ СИМВОЛ (виж planMrDuplicateSymbolSuppression
+    // по-горе) - проверяваме САМО когато щяхме реално да пратим (notificationSuppressed
+    // вече false) - нулев допълнителен разход в обичайния случай (1 символ = 1
+    // активен член). Допълнителните KV read-ове тук са ограничени до броя
+    // ДРУГИ mrpool членове със СЪЩИЯ символ - на практика рядко >0.
+    let duplicateSuppression = { suppressed: false, duplicateOfId: null };
     if (!notificationSuppressed) {
+      const poolForDedup = await loadMrPool(env);
+      const otherSameSymbolIds = poolForDedup.filter(m => m.symbol === member.symbol && m.id !== episode.id).map(m => m.id);
+      const otherEntriesForSymbol = [];
+      for (const otherId of otherSameSymbolIds) {
+        const otherEpisode = await loadMrEpisode(env, otherId);
+        if (otherEpisode?.ss?.entry) otherEntriesForSymbol.push({ id: otherId, entry: otherEpisode.ss.entry });
+      }
+      duplicateSuppression = planMrDuplicateSymbolSuppression({
+        selfId: episode.id, direction: matureEntry.direction, entryPrice: experimental.entryPriceBinance, otherEntriesForSymbol,
+      });
+    }
+    if (!notificationSuppressed && !duplicateSuppression.suppressed) {
       episode.ss.signal_sent = now;
       // TELEGRAM, НЕ sendWhatsApp - отделен канал по изрична заявка на
       // собственика (30.11), за да не се губят/смесват с обичайните CORE/
       // DISCOVERY WhatsApp известия.
       await sendTelegram(env, text);
+    } else if (duplicateSuppression.suppressed) {
+      // Честно записваме ПРИЧИНАТА (т.3 - "защо потвърден, блокиран или
+      // отпаднал") - episode.status остава 'mature' (входът Е реален, Entry
+      // Engine-ът го е засякъл), само известието е suppress-нато, защото ДРУГ
+      // member на СЪЩИЯ символ вече е известил за СЪЩАТА възможност.
+      episode.duplicateSymbolEntrySuppressed = { at: now, duplicateOfId: duplicateSuppression.duplicateOfId };
     } else if (!episode.rewatchChildId) {
       // НАБЛЮДЕНИЕ ЗА НОВА ВХОДНА ВЪЗМОЖНОСТ (06.12, изрична заявка на
       // собственика - "при перспективни, но закъснели сигнали да се
