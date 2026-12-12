@@ -343,8 +343,13 @@ describe('(C) computeMrPoolUpdate - капацитет/active флаг/locked з
   // КАПАЦИТЕТ 8->15 (2026-12-06, собственикът - "53 от 68 никога неанализирани
   // кандидата") - потвърдено технически преди увеличението (реални Cloudflare
   // Analytics: 255/1000 subrequests, cpuTimeP50<1с, 0 грешки за 2.5ч/28 тика).
-  it('MR_POOL_CAPACITY е вече 15 (не 8)', () => {
-    expect(MR_POOL_CAPACITY).toBe(15);
+  // 15->20 (12.12.2026, "приоритетен анализ на новите... без старите да
+  // блокират") - живите /mr-shadow-rank?measure=1 данни показаха CAP20
+  // (капацитет +5) с реален ефект (5 спечелени слота, 4 реално анализирани),
+  // срещу G (по-умно подреждане) с 0 реален ефект - капацитетът е доказаният
+  // лост, виж коментара над MR_POOL_CAPACITY в worker.js.
+  it('MR_POOL_CAPACITY е вече 20 (не 15)', () => {
+    expect(MR_POOL_CAPACITY).toBe(20);
   });
 
   it(`над капацитет (${MR_POOL_CAPACITY}) - само първите ${MR_POOL_CAPACITY} по rank стават active:true, останалите active:false (queued), НИКОЙ не се изхвърля`, () => {
@@ -4102,11 +4107,12 @@ describe('MR SHADOW RANK (т.1-2 от директивата, 2026-12-05) - shad
     it('computeMrPoolShadowDiff - вариант с capacity override (CAP20) използва СВОЯ капацитет, не подаденото на реалния пул', () => {
       const now = 1700000000000;
       const members = Array.from({ length: 25 }, (_, i) => baseMember({ id: `m${i}`, symbol: `M${i}USDT`, priority: 2, kind: 'anomaly', enteredAt: now - i * 60000 }));
-      const diffs = computeMrPoolShadowDiff({ currentPool: members, newCandidates: [], lockedSymbols: new Set(), now, capacity: 15 });
+      const diffs = computeMrPoolShadowDiff({ currentPool: members, newCandidates: [], lockedSymbols: new Set(), now, capacity: MR_POOL_CAPACITY });
       // CAP20 реюзва СЪЩИЯ computeMrRank като реалния пул (само capacity се
-      // различава) - при еднакъв priority/ранкинг ред, 15->20 отваря ТОЧНО 5
-      // допълнителни слота за следващите 5-те по ред кандидата (чист,
-      // изолиран капацитетен ефект, без намеса на rankFn преподреждане).
+      // различава) - при еднакъв priority/ранкинг ред, реалният капацитет ->
+      // +MR_SHADOW_CAPACITY_BONUS отваря ТОЧНО толкова допълнителни слота за
+      // следващите кандидати по ред (чист, изолиран капацитетен ефект, без
+      // намеса на rankFn преподреждане).
       const cap20Gained = diffs.filter(d => d.variant === 'CAP20' && d.direction === 'gained');
       expect(cap20Gained.length).toBe(MR_SHADOW_CAPACITY_BONUS);
       const cap20Lost = diffs.filter(d => d.variant === 'CAP20' && d.direction === 'lost');
@@ -4115,7 +4121,7 @@ describe('MR SHADOW RANK (т.1-2 от директивата, 2026-12-05) - shad
 
     it('MR_SHADOW_RANK_VARIANTS - G_CAP20 комбинира И двата лоста (capacity override присъства, rankFn е rankMrShadowG)', () => {
       const variant = MR_SHADOW_RANK_VARIANTS.find(v => v.key === 'G_CAP20');
-      expect(variant.capacity).toBe(15 + MR_SHADOW_CAPACITY_BONUS);
+      expect(variant.capacity).toBe(MR_POOL_CAPACITY + MR_SHADOW_CAPACITY_BONUS);
       expect(variant.rankFn).toBe(rankMrShadowG);
     });
   });
