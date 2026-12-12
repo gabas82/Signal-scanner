@@ -14533,12 +14533,13 @@ async function registerLiqWatchSymbol(env, symbol) {
 async function admitMrCandidatesAndAnalyze(env, candidates, now = Date.now()) {
   if (!env.ALERT_STATE || !candidates.length) return;
   try {
-    // WRITE-AHEAD LOG ПЪРВО (виж коментара над writeMrPoolPending/
-    // drainMrPoolPending по-горе) - durable, независим от race-а по-долу.
-    // Ако "бързият път" (computeMrPoolUpdate+save по-долу) загуби
-    // competition-а с паралелен writer, следващият runMrPoolAnalysis тик
-    // гарантирано възстановява кандидата от тия ключове.
-    await writeMrPoolPending(env, candidates);
+    // WRITE-AHEAD LOG - ВЕЧЕ написан СИНХРОННО в /mr-candidate handler-а
+    // (ПРЕДИ тая функция въобще да е извикана, виж коментара там, 12.12.2026
+    // директива т.2 "възстановяване в рамките на съществуващия 5-минутен
+    // цикъл") - НЕ повтаряме тук (излишен дублиран PUT). Ако "бързият път"
+    // (computeMrPoolUpdate+save по-долу) загуби competition-а с паралелен
+    // writer, следващият runMrPoolAnalysis тик гарантирано възстановява
+    // кандидата от тия ключове (drainMrPoolPending по-горе).
     const toWatch = candidates.filter(isSignificantMrCandidateForLiqWatch);
     if (toWatch.length) await Promise.all(toWatch.map(c => registerLiqWatchSymbol(env, c.symbol)));
     // WEAK_STREAK REWATCH wake (виж секцията по-горе) - прясно пристигнал MR
@@ -15646,6 +15647,24 @@ export default {
         }
       }
       queued = admitted.length;
+      if (admitted.length) {
+        // WRITE-AHEAD LOG СИНХРОННО, ПРЕДИ ctx.waitUntil (12.12.2026 директива
+        // т.2 - "възстановяване в рамките на съществуващия 5-минутен цикъл,
+        // без допълнителни разходи") - преди тая промяна writeMrPoolPending
+        // се викаше САМО вътре в admitMrCandidatesAndAnalyze (отложена,
+        // ctx.waitUntil задача) - ако тая фонова задача въобще не стартира/
+        // не завърши (CPU лимит, worker eviction и др. Cloudflare платформени
+        // рискове), pending ключът НИКОГА не се пишеше - кандидатът остава
+        // видим само чрез mrepisode: записа (вече durable синхронно по-горе,
+        // виж processMrCandidateEvent) и достъпен единствено за бавния
+        // 20-минутен runMrPoolOrphanRecoverySweep. Самия PUT (writeMrPoolPending)
+        // е О(1)/кандидат, без read-modify-write - еднакъв разход, само
+        // по-рано изпълнен (нулев допълнителен разход, не ново сканиране).
+        // Сега WAL ключът е durable НЕЗАВИСИМО от съдбата на отложената задача
+        // по-долу - drainMrPoolPending (вече wire-нат на всеки 5-мин
+        // runMrPoolAnalysis тик) гарантирано го намира до следващия тик.
+        await writeMrPoolPending(env, admitted);
+      }
       if (admitted.length && ctx && typeof ctx.waitUntil === "function") {
         ctx.waitUntil(admitMrCandidatesAndAnalyze(env, admitted, now));
         // FASTLOOK v0 (виж коментара над runMrFastLook по-горе) - отделен

@@ -739,6 +739,33 @@ describe('(E) POST /mr-candidate - HTTP ендпойнт', () => {
     const body = await res.json();
     expect(body).toEqual({ received: 1, accepted: 0, queued: 0 });
   });
+
+  // WAL СИНХРОННО ПРЕДИ ctx.waitUntil (12.12.2026, директива т.2 -
+  // "възстановяване в рамките на съществуващия 5-минутен цикъл, без
+  // допълнителни разходи") - преди тая промяна mrpoolpending:{id} се пишеше
+  // САМО вътре в отложената admitMrCandidatesAndAnalyze (ctx.waitUntil
+  // задача) - ако тая фонова задача въобще не стартира/не завърши (CPU
+  // лимит, worker eviction), pending ключът НИКОГА не се пишеше, и
+  // кандидатът ставаше видим единствено за бавния 20-мин sweep. Тестът
+  // симулира ТОЧНО тая ситуация - ctx.waitUntil ПРИХВАЩА promise-а, но
+  // НИКОГА не го изпълнява/await-ва (точно както при CPU-лимит/eviction на
+  // фоновата задача) - и потвърждава, че mrpoolpending:{id} вече е durable
+  // ВЕДНАГА след worker.fetch() да се върне, преди deferred-ия promise
+  // въобще да е допрян.
+  it('WAL (mrpoolpending:{id}) е durable СИНХРОННО, дори ctx.waitUntil задачата никога да не се изпълни (CPU лимит/eviction симулация)', async () => {
+    const kv = makeKv();
+    const deferredPromises = [];
+    const ctx = { waitUntil(p) { deferredPromises.push(p); /* НИКОГА не await-ваме/изпълняваме - симулира eviction */ } };
+    const req = await signedRequest({}, { schema: 'mr-event-0.1', events: [sampleEvent({ id: 'evt-wal-sync', symbols: { binance_usdm: 'WALUSDT' } })] });
+    const res = await worker.fetch(req, { ALERT_STATE: kv, MIGRATION_RADAR_SS_SECRET: SECRET }, ctx);
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body).toEqual({ received: 1, accepted: 1, queued: 1 });
+    // pending ключът е ВЕЧЕ там, независимо че deferredPromises[] никога не е изпълнен/await-нат.
+    const pendingRaw = kv.m.get(mrPoolPendingKey('evt-wal-sync'));
+    expect(pendingRaw).toBeTruthy();
+    expect(JSON.parse(pendingRaw).symbol).toBe('WALUSDT');
+  });
 });
 
 describe('(D2) SYMBOL INDEX (2026-12-03 - реална находка: /mr-episodes?symbol=... връщаше 0/непълни резултати за CKB/GRVT/VANA заради truncated:true scan, след като mrepisode: записите надвишиха MAX_KEYS_SCANNED=500)', () => {
@@ -3734,6 +3761,11 @@ describe('MR POOL ADMISSION RACE FIX - write-ahead log (mrpoolpending:) + merge-
   it('РЕАЛНИЯТ PROM СЛУЧАЙ, възпроизведен детерминистично: admitMrCandidatesAndAnalyze-ова save-а бива "изтрит" от симулиран паралелен stale writer СЛЕД нея - СЛЕДВАЩИЯТ runMrPoolAnalysis тик възстановява кандидата от pending log-а, а не го губи завинаги', async () => {
     const kv = makeKv();
     const env = { ALERT_STATE: kv };
+    // WAL ключът вече се пише СИНХРОННО в /mr-candidate handler-а, ПРЕДИ
+    // admitMrCandidatesAndAnalyze да е извикана (виж коментара там, 12.12.2026
+    // директива т.2) - тук симулираме точно тая поредност директно (без
+    // целия HTTP handler), както прави реалния production код.
+    await writeMrPoolPending(env, [candidate('prom-1', 'PROMUSDT')]);
     await admitMrCandidatesAndAnalyze(env, [candidate('prom-1', 'PROMUSDT')], FIXED_NOW);
     // Потвърждение, че "бързият път" наистина е успял първо (contract на теста).
     expect(JSON.parse(kv.m.get('mrpool')).some(m => m.id === 'prom-1')).toBe(true);
