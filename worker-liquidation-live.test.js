@@ -805,7 +805,7 @@ describe('MEXC ИЗПЪЛНИМА ЦЕНА в ENTRY NOW CONFIRMED (12.12.2026, �
   it("fetchMexcLivePrice(pos.symbol) се вика ЕДНОКРАТНО, ПРЕДИ entryLines, вътре в entryResult.status==='entry' branch-а", () => {
     const idx = workerSrc.indexOf("if (entryResult.status === 'entry') {");
     expect(idx).toBeGreaterThan(-1);
-    const block = workerSrc.slice(idx, idx + 1250);
+    const block = workerSrc.slice(idx, idx + 2100);
     expect(block).toContain('const mexcLivePrice = await fetchMexcLivePrice(pos.symbol);');
     const mexcIdx = block.indexOf('const mexcLivePrice');
     const entryLinesIdx = block.indexOf('const entryLines = [');
@@ -829,5 +829,51 @@ describe('MEXC ИЗПЪЛНИМА ЦЕНА в ENTRY NOW CONFIRMED (12.12.2026, �
     expect(missedIdx).toBeGreaterThan(elseIdx); // missedLines е В else branch-а, след fetchMexcLivePrice-овия entry branch
     const elseBlock = workerSrc.slice(elseIdx, missedIdx + 300);
     expect(elseBlock).not.toContain('fetchMexcLivePrice');
+  });
+});
+
+// SL/TP В "ENTRY NOW" WHATSAPP ИЗВЕСТИЕТО (12.12.2026, спешен списък т.5 -
+// "потвърди, че и WhatsApp, и Telegram MR предоставят изпълним вход на
+// MEXC, TP и SL, а не само актуална цена"). Преди тая промяна известието
+// показваше само ENTRY + "MAX CHASE" (structRef - chase-limit референция,
+// НЕ действителен стоп-лос) - реална липса, не просто визуално пропускане.
+// Реюзва ИЗЦЯЛО buildMrExperimentalSignal (вече MR/Telegram-тествана SL/TP
+// логика) - structural проверки, established прецедент за processWatchlistSymbol.
+describe('SL/TP в ENTRY NOW CONFIRMED - MEAN REVERSION И TREND CONTINUATION (12.12.2026, т.5)', () => {
+  it('MEAN REVERSION клон - slTpForWhatsapp се смята чрез buildMrExperimentalSignal, с ereScanResult като result', () => {
+    const idx = workerSrc.indexOf("if (entryResult.status === 'entry') {");
+    expect(idx).toBeGreaterThan(-1);
+    const block = workerSrc.slice(idx, idx + 3100);
+    expect(block).toContain('const slTpForWhatsapp = buildMrExperimentalSignal({');
+    expect(block).toContain("matureEntry: { mode: 'mean_reversion', direction: entryResult.direction, triggerClose: entryResult.triggerClose, structRef: entryResult.structRef }");
+    expect(block).toContain('result: ereScanResult');
+    const slIdx = block.indexOf('🛑 SL:');
+    const tpIdx = block.indexOf('🎯 TP:');
+    const rrIdx = block.indexOf('⚖️ R:R:');
+    expect(slIdx).toBeGreaterThan(-1);
+    expect(tpIdx).toBeGreaterThan(slIdx);
+    expect(rrIdx).toBeGreaterThan(tpIdx);
+  });
+
+  it('TREND CONTINUATION клон - симетрично на MEAN REVERSION (собствен mexcLivePrice fetch, mode="trend_continuation")', () => {
+    const idx = workerSrc.lastIndexOf("trendEntryResult.status === 'entry' || trendEntryResult.status === 'missed'");
+    expect(idx).toBeGreaterThan(-1);
+    const block = workerSrc.slice(idx, idx + 2200);
+    expect(block).toContain('const trendMexcLivePrice = await fetchMexcLivePrice(pos.symbol);');
+    expect(block).toContain('const slTpForWhatsapp = buildMrExperimentalSignal({');
+    expect(block).toContain("matureEntry: { mode: 'trend_continuation', direction: trendEntryResult.direction, triggerClose: trendEntryResult.triggerClose, structRef: trendEntryResult.structRef }");
+    const slIdx = block.indexOf('🛑 SL:');
+    const tpIdx = block.indexOf('🎯 TP:');
+    expect(slIdx).toBeGreaterThan(-1);
+    expect(tpIdx).toBeGreaterThan(slIdx);
+  });
+
+  it('SL/TP/R:R редовете са null-safe (условен spread - липсваща стойност не чупи известието)', () => {
+    const idx = workerSrc.indexOf('const slTpForWhatsapp = buildMrExperimentalSignal({');
+    expect(idx).toBeGreaterThan(-1);
+    const block = workerSrc.slice(idx, idx + 1400);
+    expect(block).toContain('...(slTpForWhatsapp?.primarySl != null ? [`🛑 SL:');
+    expect(block).toContain('...(slTpForWhatsapp?.primaryTp != null ? [`🎯 TP:');
+    expect(block).toContain('...(slTpForWhatsapp?.riskRewardRatio != null ? [`⚖️ R:R:');
   });
 });

@@ -8527,6 +8527,17 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
           // огледално на MR-овото собствено извикване. null при провал (пада
           // честно - линия просто липсва, никога fabrikуван номер).
           const mexcLivePrice = await fetchMexcLivePrice(pos.symbol);
+          // SL/TP (12.12.2026, спешен списък т.5 - "потвърди, че... TP и SL,
+          // не само актуална цена"). "MAX CHASE" по-долу е structRef (chase-
+          // limit референция - isTooExtended, НЕ стоп-лос) - тая линия беше
+          // единствената "защита" в известието, без реална TP/SL цена. Реюз
+          // на СЪЩИЯ buildMrExperimentalSignal, който MR/Telegram вече ползва
+          // (нулева нова логика) - СЪЩИЯ ereScanResult вече е наличен (виж
+          // destructuring по-горе), нулев нов fetch освен вече направения mexcLivePrice.
+          const slTpForWhatsapp = buildMrExperimentalSignal({
+            matureEntry: { mode: 'mean_reversion', direction: entryResult.direction, triggerClose: entryResult.triggerClose, structRef: entryResult.structRef },
+            result: ereScanResult, mrEvent: null, now: Date.now(), mexcLivePrice,
+          });
           const entryLines = [
             `🚨🚨🚨 ENTRY NOW — CONFIRMED 🚨🚨🚨`,
             ``,
@@ -8537,6 +8548,9 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
             ``,
             `💰 ENTRY: ${formatPrice(entryResult.triggerClose)} USD`,
             ...(mexcLivePrice ? [`📍 MEXC ИЗПЪЛНИМА: ${formatPrice(mexcLivePrice.price)} USD (${mexcLivePrice.venue === 'mexc_futures' ? 'futures' : 'spot'})`] : []),
+            ...(slTpForWhatsapp?.primarySl != null ? [`🛑 SL: ${formatPrice(slTpForWhatsapp.primarySl)} USD (${slTpForWhatsapp.primarySlSource})`] : []),
+            ...(slTpForWhatsapp?.primaryTp != null ? [`🎯 TP: ${formatPrice(slTpForWhatsapp.primaryTp)} USD (${slTpForWhatsapp.primaryTpSource})`] : []),
+            ...(slTpForWhatsapp?.riskRewardRatio != null ? [`⚖️ R:R: ${slTpForWhatsapp.riskRewardRatio.toFixed(2)}`] : []),
             `⭐ ENTRY SCORE: ${entryResult.score}/5`,
             ``,
             `5M TRIGGER: ✓`,
@@ -8614,6 +8628,13 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
           // Козметично форматиране (виж бележката при mean_reversion ENTRY
           // CONFIRMED по-горе) - огледално, само MODE-редът е различен.
           const entryLiqLine = buildLiqConfirmLine(liqLiveEnabled, liquidationCascade, liquidationHasData, trendEntryResult.direction);
+          // SL/TP + MEXC изпълнима цена (виж бележката при mean_reversion
+          // ENTRY по-горе - огледално, само mode-ът е различен).
+          const trendMexcLivePrice = await fetchMexcLivePrice(pos.symbol);
+          const slTpForWhatsapp = buildMrExperimentalSignal({
+            matureEntry: { mode: 'trend_continuation', direction: trendEntryResult.direction, triggerClose: trendEntryResult.triggerClose, structRef: trendEntryResult.structRef },
+            result: ereScanResult, mrEvent: null, now: Date.now(), mexcLivePrice: trendMexcLivePrice,
+          });
           const entryLines = [
             `🚨🚨🚨 ENTRY NOW — CONFIRMED 🚨🚨🚨`,
             ``,
@@ -8623,6 +8644,10 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
             `📈 MODE: TREND CONTINUATION`,
             ``,
             `💰 ENTRY: ${formatPrice(trendEntryResult.triggerClose)} USD`,
+            ...(trendMexcLivePrice ? [`📍 MEXC ИЗПЪЛНИМА: ${formatPrice(trendMexcLivePrice.price)} USD (${trendMexcLivePrice.venue === 'mexc_futures' ? 'futures' : 'spot'})`] : []),
+            ...(slTpForWhatsapp?.primarySl != null ? [`🛑 SL: ${formatPrice(slTpForWhatsapp.primarySl)} USD (${slTpForWhatsapp.primarySlSource})`] : []),
+            ...(slTpForWhatsapp?.primaryTp != null ? [`🎯 TP: ${formatPrice(slTpForWhatsapp.primaryTp)} USD (${slTpForWhatsapp.primaryTpSource})`] : []),
+            ...(slTpForWhatsapp?.riskRewardRatio != null ? [`⚖️ R:R: ${slTpForWhatsapp.riskRewardRatio.toFixed(2)}`] : []),
             `⭐ ENTRY SCORE: ${trendEntryResult.score}/5`,
             ``,
             `5M TRIGGER: ✓`,
