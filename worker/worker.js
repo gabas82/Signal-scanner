@@ -10353,6 +10353,7 @@ export {
   computeMrRank, MR_MATURE_RANK_PENALTY, MR_FLUSH_RANK_BONUS, computeMrCheckIntervalMin, shouldMrMemberExit, computeMrPoolUpdate,
   MR_REACCEL_ATR_MULT, shouldForceMrPoolRecheck,
   calcMrDirectionConfirmation, classifyMrMovePhase,
+  MR_IMPULSE_MIN_MOVE_PCT, MR_IMPULSE_LOOKBACK_MIN, detectLocalImpulseMove,
   loadMrPool, saveMrPool, buildMrEpisodeFromEvent, saveMrEpisode, loadMrEpisode,
   MR_EPISODE_SYMBOL_INDEX_MAX, mrEpisodeSymbolIndexKey, appendMrEpisodeSymbolIndex, loadMrEpisodesBySymbol,
   MR_EPISODE_DAY_INDEX_PREFIX, MR_EPISODE_DAY_INDEX_MAX_PER_DAY, MR_EPISODE_DAY_RANGE_READ_MAX,
@@ -14913,6 +14914,64 @@ function classifyMrMovePhase({ confirmation, weakStreak, everHadSetup }) {
   if (pct < 50) return 'reversal';
   if (weakStreak != null && weakStreak > 0) return everHadSetup ? 'pullback' : 'exhaustion';
   return pct >= 75 ? 'initial_acceleration' : 'continuation';
+}
+
+// ---- ЕДИНЕН МЕХАНИЗЪМ ЗА РАННО ЗАСИЧАНЕ НА ЛОКАЛЕН ИМПУЛС (12.12.2026, т.1
+// от спешния списък - "засичане на начални локални движения от 5-10%... НЕЗАВИСИМО
+// дали кандидатът идва от MR или DISCOVERY") - ЧИСТА функция, нулев мрежов
+// fetch (приема вече изтеглени 5-мин свещи, каквито и MR fastlook-ът, и
+// scanSymbolSignals вече теглят за всеки символ). Умишлено ЕДНА обща
+// дефиниция за движение, споделена от двата канала - не два отделни прага/
+// дефиниции за MR срещу Discovery (собственикът изрично поиска "един общ
+// аналитичен механизъм").
+//
+// МЕТОД (прост, честно обясним, без изфабрикувана прецизност): в последните
+// lookbackMin минути намира НАЙ-НИСКАТА (за LONG) или НАЙ-ВИСОКАТА (за SHORT)
+// точка в прозореца и мери % движение от нея до последното затваряне.
+// impulseStartAt/startPrice идват ДИРЕКТНО от самата тая свещ (реален факт,
+// не предположение) - ПРИБЛИЗИТЕЛЕН, не гарантирано точен "начален" момент
+// (ако движението е започнало ПРЕДИ lookback прозореца, няма как да го
+// видим - затова lookbackMin трябва да покрива разумен "наскоро" хоризонт).
+// При движение в двете посоки в прозореца - избира по-голямото (симетрично
+// за LONG/SHORT, без предпочитание).
+const MR_IMPULSE_MIN_MOVE_PCT = 5; // праг "начално локално движение" (поискан диапазон 5-10%, 5 = прагът за засичане)
+const MR_IMPULSE_LOOKBACK_MIN = 60; // прозорец за търсене на "начало" - 1ч, достатъчен за "наскоро", не целия ден
+
+function detectLocalImpulseMove(candles, now, opts = {}) {
+  const minMovePct = opts.minMovePct ?? MR_IMPULSE_MIN_MOVE_PCT;
+  const lookbackMin = opts.lookbackMin ?? MR_IMPULSE_LOOKBACK_MIN;
+  if (!Array.isArray(candles) || candles.length < 2) return null;
+  const cutoff = now - lookbackMin * 60000;
+  const windowCandles = candles.filter(c => c && c.openTime != null && c.openTime >= cutoff && c.openTime <= now
+    && Number.isFinite(c.high) && Number.isFinite(c.low));
+  if (windowCandles.length < 2) return null;
+  const lastClose = windowCandles[windowCandles.length - 1].close;
+  if (!(lastClose > 0)) return null;
+
+  let lowIdx = 0, highIdx = 0;
+  for (let i = 1; i < windowCandles.length; i++) {
+    if (windowCandles[i].low < windowCandles[lowIdx].low) lowIdx = i;
+    if (windowCandles[i].high > windowCandles[highIdx].high) highIdx = i;
+  }
+  const lowCandle = windowCandles[lowIdx], highCandle = windowCandles[highIdx];
+  const upMovePct = lowCandle.low > 0 ? ((lastClose - lowCandle.low) / lowCandle.low) * 100 : 0;
+  const downMovePct = highCandle.high > 0 ? ((highCandle.high - lastClose) / highCandle.high) * 100 : 0;
+
+  if (upMovePct >= minMovePct && upMovePct >= downMovePct) {
+    return {
+      direction: 'long', movePct: upMovePct,
+      impulseStartAt: lowCandle.openTime, startPrice: lowCandle.low,
+      detectedAt: now, lastPrice: lastClose,
+    };
+  }
+  if (downMovePct >= minMovePct && downMovePct > upMovePct) {
+    return {
+      direction: 'short', movePct: downMovePct,
+      impulseStartAt: highCandle.openTime, startPrice: highCandle.high,
+      detectedAt: now, lastPrice: lastClose,
+    };
+  }
+  return null;
 }
 
 // ---- MR SQUEEZE СРЕЩУ ENTRY (точка 6, 11.12.2026 - ESPORTS LONG казус,
