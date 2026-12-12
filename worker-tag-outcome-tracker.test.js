@@ -193,6 +193,50 @@ describe('buildTagOutcomeSummary', () => {
   });
 });
 
+// SANITY ПРАГ ЗА OUTCOME% (12.12.2026, активно историческо калибриране -
+// реален ACNUSDT казус, 30.11: entryPrice сгрешена ~0.0032 вместо ~242,
+// изчислено outcome60m стигна 7.5 МИЛИОНА % и изкриви целия avgOutcomePct за
+// mmX25 в /tag-outcome-diagnostics). Тестовете тук са срещу
+// buildTagOutcomeSummary (публичния агрегатор), не директно срещу
+// buildOutcomeStatsForField (вътрешна, неекспортирана), за да отразят
+// реалния consumer път.
+describe('OUTCOME_SANITY_MAX_ABS_PCT - защита срещу corrupted outcome% (12.12.2026, ACNUSDT казус)', () => {
+  it('нормални стойности (под прага) участват в avg/winRate, както преди', () => {
+    const records = [
+      { type: 'mmX25', concurrentTypes: [], outcome60m: 2.0 },
+      { type: 'mmX25', concurrentTypes: [], outcome60m: -1.0 },
+    ];
+    const summary = buildTagOutcomeSummary(records);
+    expect(summary.byType.mmX25.m60.count).toBe(2);
+    expect(summary.byType.mmX25.m60.avgOutcomePct).toBeCloseTo(0.5, 6);
+    expect(summary.byType.mmX25.m60.winRatePct).toBe(50);
+  });
+  it('corrupted запис (|outcome| > 90%, аналог на реалния ACNUSDT 7.5М% казус) се изключва изцяло от count/avg/winRate', () => {
+    const records = [
+      { type: 'mmX25', concurrentTypes: [], outcome60m: 2.0 },
+      { type: 'mmX25', concurrentTypes: [], outcome60m: 7571908.75 }, // реалната ACNUSDT стойност
+    ];
+    const summary = buildTagOutcomeSummary(records);
+    expect(summary.byType.mmX25.m60.count).toBe(1); // НЕ 2 - corrupted записът не се брои изобщо
+    expect(summary.byType.mmX25.m60.avgOutcomePct).toBeCloseTo(2.0, 6); // не 3785955+ - изкривяването е премахнато
+  });
+  it('границата е 90% - 90 включен (участва), 90.0001 изключен', () => {
+    const atLimit = buildTagOutcomeSummary([{ type: 'x', concurrentTypes: [], outcome60m: 90 }]);
+    expect(atLimit.byType.x.m60.count).toBe(1);
+    const overLimit = buildTagOutcomeSummary([{ type: 'x', concurrentTypes: [], outcome60m: 90.0001 }]);
+    expect(overLimit.byType.x.m60.count).toBe(0);
+  });
+  it('симетрично за отрицателни стойности (голям негативен "outcome" също се изключва)', () => {
+    const summary = buildTagOutcomeSummary([{ type: 'x', concurrentTypes: [], outcome60m: -99.998 }]);
+    expect(summary.byType.x.m60.count).toBe(0);
+  });
+  it('правдоподобни реални екстремуми (до ~55%, наблюдавани в реалните данни за други символи) НЕ се засягат', () => {
+    const summary = buildTagOutcomeSummary([{ type: 'x', concurrentTypes: [], outcome60m: 54.47 }]);
+    expect(summary.byType.x.m60.count).toBe(1);
+    expect(summary.byType.x.m60.avgOutcomePct).toBeCloseTo(54.47, 6);
+  });
+});
+
 // STRUCTURAL - потвърждава wiring-а в scanSymbolSignals (нов pending запис
 // само за TAG_OUTCOME_TRACKED_TYPES + резолюция, огледално на
 // pendingOutcomes блока) директно от source-а, без да извикваме цялата
