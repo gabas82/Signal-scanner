@@ -10382,7 +10382,7 @@ export {
   MR_SIGNAL_VALID_HOURS, MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE, MR_SIGNAL_MIN_NET_RR,
   // MR POOL ADMISSION RACE FIX (06.12) - изложени само за unit тестове.
   mrPoolPendingKey, writeMrPoolPending, drainMrPoolPending, mergeMissingPoolMembers, saveMrPoolSafely,
-  planMrPoolOrphanRecovery,
+  planMrPoolOrphanRecovery, applyMrPoolOrphanRecoveryPlan, MR_POOL_ORPHAN_SWEEP_INTERVAL_MIN, runMrPoolOrphanRecoverySweep,
   isDormantMrPoolMember, findSupersedableMrPoolMember,
   // MR FASTLOOK v0 (Предложение 1, 10.12.2026) - изложени само за unit тестове.
   MR_FASTLOOK_MAX_BATCH, mrFastLookKey, saveMrFastLook, loadMrFastLook,
@@ -11402,6 +11402,29 @@ async function planMrPoolDedupCleanup(env, pool) {
 // По-младите се връщат в пула като обикновен newCandidate (ТОЧНО същия
 // candidate shape като processMrCandidateEvent) - минават през нормалния
 // ранкинг/capacity, никакъв специален "прескок на реда".
+// Прилага ВЕЧЕ изчислен toRecover/toExpire план (виж planMrPoolOrphanRecovery
+// по-долу) - извлечено от /mr-pool-orphan-recovery endpoint-а (12.12.2026,
+// находка "303 от 723 скорошни MR episode-а осиротели, никога анализирани" -
+// виж runMrPoolOrphanRecoverySweep по-долу), за да се реюзва ИДЕНТИЧНО от
+// автоматичния periodic sweep, без дублиране на apply логиката.
+async function applyMrPoolOrphanRecoveryPlan(env, pool, toRecover, toExpire, now) {
+  if (toRecover.length) {
+    const lockedSymbols = new Set();
+    for (const member of pool) {
+      const sigstate = await loadSymbolState(env, member.symbol, 'mrsigstate');
+      if (sigstate.setup || sigstate.armed) lockedSymbols.add(member.symbol);
+    }
+    const { newPool } = computeMrPoolUpdate({ currentPool: pool, newCandidates: toRecover, lockedSymbols, now });
+    await saveMrPoolSafely(env, pool, newPool);
+  }
+  for (const r of toExpire) {
+    const episode = await loadMrEpisode(env, r.id);
+    if (!episode || episode.status === 'mature' || episode.status === 'exited') continue;
+    episode.status = 'exited'; episode.exitReason = 'max_age'; episode.exitedAt = now;
+    await saveMrEpisode(env, episode);
+  }
+}
+
 function planMrPoolOrphanRecovery(episodes, livePoolIds, now, maxAgeMs = MR_POOL_MAX_AGE_MS) {
   const toRecover = [];
   const toExpire = [];
@@ -11423,6 +11446,47 @@ function planMrPoolOrphanRecovery(episodes, livePoolIds, now, maxAgeMs = MR_POOL
     }
   }
   return { toRecover, toExpire };
+}
+
+// АВТОМАТИЧЕН PERIODIC SWEEP (12.12.2026, спешен списък т.4 - "Установи
+// точната причина за прекъсването MR → SS") - /mr-pool-orphan-recovery
+// (06.12) съществуваше само като РЪЧЕН diagnostic endpoint, никога wire-нат
+// в scheduled(). Живата проверка показа 303 от 723 скорошни MR episode-а
+// (последните 4 дни) осиротели - получени (ss.received), но НИКОГА реално
+// анализирани (ss.first_analysis null, липсват от живия mrpool) - не еднократно
+// историческо наследство, а ПРОДЪЛЖАВАЩ процес (потвърдено с episode само 35
+// мин стар в тоя списък). Точната причина (защо admitMrCandidatesAndAnalyze-ия
+// "бърз път" не достига/довършва за повечето нови webhook кандидати) остава
+// непотвърдена без достъп до Cloudflare runtime логовете на тая сесия - но
+// REAL FIX, независим от самата причина: периодичен автоматичен sweep, който
+// гарантира, че НИКОЙ кандидат не остава изгубен повече от
+// MR_POOL_ORPHAN_SWEEP_INTERVAL_MIN минути, вместо да чака ръчно извикване.
+// Реюзва ИЗЦЯЛО вече тествания planMrPoolOrphanRecovery/applyMrPoolOrphanRecoveryPlan
+// (виж по-горе) - нулева нова логика, само автоматизация на съществуващата.
+// KV timestamp gate (established идиом - виж DISCOVERY_RADAR_INTERVAL_MIN) -
+// 4-дневното episode day-range сканиране е по-тежко от обикновен KV read,
+// затова не на всеки 5-мин CORE тик, а на умерен интервал.
+const MR_POOL_ORPHAN_SWEEP_INTERVAL_MIN = 20;
+const MR_POOL_ORPHAN_SWEEP_STATE_KEY = 'mrpoolorphansweep';
+async function runMrPoolOrphanRecoverySweep(env, now = Date.now()) {
+  if (!env.ALERT_STATE) return { skipped: 'no_kv' };
+  try {
+    const rawState = await env.ALERT_STATE.get(MR_POOL_ORPHAN_SWEEP_STATE_KEY);
+    const state = rawState ? JSON.parse(rawState) : { at: 0 };
+    if (now - state.at < MR_POOL_ORPHAN_SWEEP_INTERVAL_MIN * 60000) return { skipped: 'not_due' };
+    await env.ALERT_STATE.put(MR_POOL_ORPHAN_SWEEP_STATE_KEY, JSON.stringify({ at: now }));
+
+    const since = now - 4 * 24 * 3600000; // СЪЩИЯТ прозорец като /mr-pool-orphan-recovery подразбиращия
+    const byRange = await loadMrEpisodesByDayRange(env, since, now);
+    const pool = await loadMrPool(env);
+    const livePoolIds = new Set(pool.map(m => m.id));
+    const { toRecover, toExpire } = planMrPoolOrphanRecovery(byRange.records, livePoolIds, now);
+    await applyMrPoolOrphanRecoveryPlan(env, pool, toRecover, toExpire, now);
+    if (toRecover.length || toExpire.length) {
+      console.log(`MR POOL ORPHAN SWEEP: recovered=${toRecover.length} expired=${toExpire.length} (scanned ${byRange.records.length})`);
+    }
+    return { recoveredCount: toRecover.length, expiredCount: toExpire.length, scanned: byRange.records.length };
+  } catch (e) { console.error(`MR POOL ORPHAN SWEEP error: ${e.message}`); return { error: e.message }; }
 }
 
 // ═══ MR REWATCH/RE-ARM (2026-11-30, директива на собственика след EUL
@@ -16086,21 +16150,7 @@ export default {
       const livePoolIds = new Set(pool.map(m => m.id));
       const { toRecover, toExpire } = planMrPoolOrphanRecovery(byRange.records, livePoolIds, now);
       if (!dryRun) {
-        if (toRecover.length) {
-          const lockedSymbols = new Set();
-          for (const member of pool) {
-            const sigstate = await loadSymbolState(env, member.symbol, 'mrsigstate');
-            if (sigstate.setup || sigstate.armed) lockedSymbols.add(member.symbol);
-          }
-          const { newPool } = computeMrPoolUpdate({ currentPool: pool, newCandidates: toRecover, lockedSymbols, now });
-          await saveMrPoolSafely(env, pool, newPool);
-        }
-        for (const r of toExpire) {
-          const episode = await loadMrEpisode(env, r.id);
-          if (!episode || episode.status === 'mature' || episode.status === 'exited') continue;
-          episode.status = 'exited'; episode.exitReason = 'max_age'; episode.exitedAt = now;
-          await saveMrEpisode(env, episode);
-        }
+        await applyMrPoolOrphanRecoveryPlan(env, pool, toRecover, toExpire, now);
       }
       return json({
         dryRun, scanned: byRange.records.length, scannedTruncated: byRange.truncated ?? false,
@@ -17617,6 +17667,6 @@ export default {
     whatsAppChain = Promise.resolve();
     // Огледално на whatsAppChain по-горе - виж appendRecentTelemetryIndex.
     telemetryRecentIndexChain = Promise.resolve();
-    ctx.waitUntil(Promise.all([checkDcaLevels(env), checkMarketSignals(env), checkMacroSqueeze(env), checkPriceLevels(env), updateDiscoverySnapshotState(env), runDiscoveryFullAnalysis(env), trackCoinRotation(env).then(() => maybeSendDailyRotationDigest(env)), runMrPoolAnalysis(env), runMrShadowTracking(env), checkLiqRelayHealth(env), runMrRewatchAnalysis(env)]));
+    ctx.waitUntil(Promise.all([checkDcaLevels(env), checkMarketSignals(env), checkMacroSqueeze(env), checkPriceLevels(env), updateDiscoverySnapshotState(env), runDiscoveryFullAnalysis(env), trackCoinRotation(env).then(() => maybeSendDailyRotationDigest(env)), runMrPoolAnalysis(env), runMrShadowTracking(env), checkLiqRelayHealth(env), runMrRewatchAnalysis(env), runMrPoolOrphanRecoverySweep(env)]));
   }
 };
