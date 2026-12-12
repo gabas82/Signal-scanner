@@ -2910,6 +2910,20 @@ describe('(G) buildMrExperimentalSignal - Ф3 (SL/TP/invalidation/R:R/validity/c
       expect(sig.notificationSuppressedReason).toBeNull();
     });
 
+    it("appliedCount=1 (ЕДИНСТВЕН сигнал, phase='reversal' тривиално при n=1) -> НЕ suppressed (MR_CONFIRMATION_GATE_MIN_APPLIED=2 защита, 12.12 follow-up т.2)", () => {
+      const directionConfirmation = { direction: 'long', appliedCount: 1, confirmingCount: 0, coveragePct: 0, phase: 'reversal' };
+      const sig = buildMrExperimentalSignal({ matureEntry: goodMatureEntry, result: goodResult, mrEvent: null, now: NOW, directionConfirmation });
+      expect(sig.notificationSuppressed).toBe(false);
+      expect(sig.notificationSuppressedReason).toBeNull();
+    });
+
+    it('appliedCount=2 (минимумът) -> вече suppressed, точно на границата', () => {
+      const directionConfirmation = { direction: 'long', appliedCount: 2, confirmingCount: 0, coveragePct: 0, phase: 'reversal' };
+      const sig = buildMrExperimentalSignal({ matureEntry: goodMatureEntry, result: goodResult, mrEvent: null, now: NOW, directionConfirmation });
+      expect(sig.notificationSuppressed).toBe(true);
+      expect(sig.notificationSuppressedReason).toBe('direction_confirmation_reversal');
+    });
+
     it('directionConfirmation===null (изцяло липсващ) -> НЕ suppressed, непроменено старо поведение', () => {
       const sig = buildMrExperimentalSignal({ matureEntry: goodMatureEntry, result: goodResult, mrEvent: null, now: NOW, directionConfirmation: null });
       expect(sig.notificationSuppressed).toBe(false);
@@ -2969,6 +2983,18 @@ describe('(G) buildMrExperimentalSignal - Ф3 (SL/TP/invalidation/R:R/validity/c
     it('appliedCount=0 (липса на данни) -> null, не fabrикува вход от нищо', () => {
       const directionConfirmation = { direction: 'long', appliedCount: 0, confirmingCount: 0, coveragePct: null, phase: 'unknown' };
       expect(deriveMrMatureEntry({ engineMatureEntry: null, directionConfirmation, now: NOW })).toBeNull();
+    });
+
+    it("appliedCount=1 (ЕДИНСТВЕН сигнал, phase='initial_acceleration' тривиално при n=1) -> null (MR_CONFIRMATION_GATE_MIN_APPLIED=2 защита)", () => {
+      const directionConfirmation = { direction: 'long', appliedCount: 1, confirmingCount: 1, coveragePct: 100, phase: 'initial_acceleration' };
+      expect(deriveMrMatureEntry({ engineMatureEntry: null, directionConfirmation, now: NOW })).toBeNull();
+    });
+
+    it('appliedCount=2 (минимумът) -> fast-path сработва, точно на границата', () => {
+      const directionConfirmation = { direction: 'long', appliedCount: 2, confirmingCount: 2, coveragePct: 100, phase: 'initial_acceleration' };
+      const r = deriveMrMatureEntry({ engineMatureEntry: null, directionConfirmation, now: NOW });
+      expect(r).not.toBeNull();
+      expect(r.entrySource).toBe('confirmation_fast_path');
     });
 
     it('directionConfirmation===null -> null (нищо за работа)', () => {
