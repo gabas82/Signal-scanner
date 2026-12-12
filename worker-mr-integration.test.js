@@ -3286,6 +3286,63 @@ describe('(G) buildMrExperimentalSignal - Ф3 (SL/TP/invalidation/R:R/validity/c
     });
   });
 
+  // РЕАЛНИЯТ RECALL LONG СЛУЧАЙ (12.12, WhatsApp 10:40ч, собственикът -
+  // "ENTRY: 0.017520 $ / MEXC изпълнима цена: 0.017540 $ / MAX CHASE:
+  // 0.017440 $ - защо 'ENTRY NOW - CONFIRMED', когато и двете цени нарушават
+  // MAX CHASE?"). buildMrExperimentalSignal ВЕЧЕ изчисляваше правилно
+  // notificationSuppressed=true за тоя точен случай (maxChase обвързва
+  // practicalEntryZone.high=0.017440, mexcExecutablePrice=0.017540 е над
+  // него) - коренът на бъга беше, че processWatchlistSymbol (WhatsApp) НИКОГА
+  // не четеше тоя резултат преди да прати известието (Telegram MR вече
+  // проверяваше коректно). Тестовете тук фиксират ТОЧНО тая изчислителна
+  // основа с реалните числа от казуса - структурния WhatsApp send-gate фикс
+  // самия (добавянето на `!slTpForWhatsapp?.notificationSuppressed`) е
+  // покрит отделно в worker-liquidation-live.test.js.
+  describe('RECALL LONG - реален казус 12.12 (MAX CHASE нарушение, двете цени над него)', () => {
+    // support/vpVal/targetMagnets подбрани извън entryZone, за да не обвързват
+    // сами зоната (СЪЩИЯТ модел като goodResult в SOPH казуса по-горе) - R:R
+    // остава добро (netRR~2.7, над MR_SIGNAL_MIN_NET_RR=1), за да изолираме
+    // ТОЧНО priceOutsideZone като причина, не unfavorable_net_rr.
+    const recallMatureEntry = { direction: 'long', mode: 'mean_reversion', triggerClose: 0.017520, structRef: 0.017440 };
+    const recallResult = {
+      price: 0.017520, atr1h: 0.0015, support: 0.017100, resistance: 0.017950, vpVal: 0.016900, vpVah: 0.018100,
+      targetDirection: 'long', targetPrice: 0.019000,
+      liqGravityDirection: 'long', liqGravityClusterPrice: 0.018900, liqGravityClusterUsd: 500000,
+      targetMagnets: [{ price: 0.018720 }],
+    };
+
+    it('LONG - mexcExecutablePrice=0.017540 > maxChase-обвързаната zone.high=0.017440 -> notificationSuppressed=true, reason=price_outside_practical_zone (ТОЧНИТЕ числа от казуса)', () => {
+      const mexcLivePrice = { price: 0.017540, venue: 'mexc_futures', candleAt: NOW };
+      const sig = buildMrExperimentalSignal({ matureEntry: recallMatureEntry, result: recallResult, mrEvent: null, now: NOW, mexcLivePrice });
+      expect(sig.practicalEntryZone.admissible).toBe(true); // зоната самата по себе си е валидна - maxChase само я свива, не я унищожава
+      expect(sig.practicalEntryZone.high).toBeCloseTo(0.017440, 6); // MAX CHASE от казуса - реално обвързва горницата
+      expect(sig.costs.netRiskRewardRatio).toBeGreaterThanOrEqual(1); // изолираме priceOutsideZone - R:R НЕ е причината
+      expect(sig.mexc.executablePrice).toBe(0.017540);
+      expect(sig.mexc.executablePriceReliable).toBe(true);
+      expect(0.017540).toBeGreaterThan(sig.practicalEntryZone.high); // потвърждава реалния пропуск - и MEXC, и самият ENTRY (0.017520) са над MAX CHASE
+      expect(sig.notificationSuppressed).toBe(true);
+      expect(sig.notificationSuppressedReason).toBe('price_outside_practical_zone');
+    });
+
+    it('SHORT - симетричен огледален казус (мexcExecutablePrice под maxChase-обвързаната zone.low)', () => {
+      const matureEntry = { direction: 'short', mode: 'mean_reversion', triggerClose: 0.017520, structRef: 0.017600 };
+      const result = {
+        price: 0.017520, atr1h: 0.0015, support: 0.016900, resistance: 0.017950, vpVal: 0.016800, vpVah: 0.018100,
+        targetDirection: 'short', targetPrice: 0.016200,
+        liqGravityDirection: 'short', liqGravityClusterPrice: 0.016250, liqGravityClusterUsd: 500000,
+        targetMagnets: [{ price: 0.016300 }],
+      };
+      const mexcLivePrice = { price: 0.017500, venue: 'mexc_futures', candleAt: NOW };
+      const sig = buildMrExperimentalSignal({ matureEntry, result, mrEvent: null, now: NOW, mexcLivePrice });
+      expect(sig.practicalEntryZone.admissible).toBe(true);
+      expect(sig.practicalEntryZone.low).toBeCloseTo(0.017600, 6);
+      expect(sig.costs.netRiskRewardRatio).toBeGreaterThanOrEqual(1);
+      expect(0.017500).toBeLessThan(sig.practicalEntryZone.low);
+      expect(sig.notificationSuppressed).toBe(true);
+      expect(sig.notificationSuppressedReason).toBe('price_outside_practical_zone');
+    });
+  });
+
   it('LONG с пълни структурни нива - избира структурен SL/TP (НЕ ATR fallback), R:R положително', () => {
     const matureEntry = { direction: 'long', mode: 'mean_reversion', triggerClose: 100, structRef: 90 };
     const result = {
