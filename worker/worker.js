@@ -2767,6 +2767,12 @@ function buildTelemetryRecord({
   liqGravityTier, liqGravityDirection, liqGravityDistancePct, liqCascadeBuyUsd, liqCascadeSellUsd,
   liqGravityClusterUsd, liqGravityRawDistancePct, liqGravityRawClusterUsd,
   htfTrend4h, priceSource, momentumAgreement,
+  // КАНАЛ НА ДОСТАВКА (14.12.2026, т.7 от директивата за наблюдение на
+  // ADAPTIVE SHORT - "отделни резултати за WhatsApp и Telegram") - 'whatsapp'
+  // | 'telegram_mr' | null. Подава се САМО от adaptive_short call sites -
+  // MEAN REVERSION/TREND CONTINUATION НЕ го подават (остава null, нулева
+  // промяна в тяхната телеметрия).
+  channel,
 }) {
   const chaseDistance = (structRef != null && triggerClose != null) ? Math.abs(triggerClose - structRef) : null;
   const chaseDistanceAtrRatio = (atr5m > 0 && chaseDistance != null) ? chaseDistance / atr5m : null;
@@ -2885,6 +2891,9 @@ function buildTelemetryRecord({
     // точно формулировката от доклада - сигналът влиза и се проследява
     // (telemetry/pending outcomes), но не стига до WhatsApp като силен сигнал.
     entryQualityTier: liqSoftVetoed === true ? 'D' : (entryQuality ? entryQuality.tier : null),
+    // КАНАЛ НА ДОСТАВКА (виж коментара при параметъра по-горе) - 'whatsapp'
+    // | 'telegram_mr' | null (MEAN REVERSION/TREND CONTINUATION).
+    channel: channel ?? null,
     // PR #105 - TC LIFECYCLE TELEMETRY (виж buildTcArmedResetRecord по-долу) -
     // само за TREND CONTINUATION call site-а (MR никога не ги подава, остават
     // null) - ARMED -> ENTRY EVALUATION latency/move контекст.
@@ -8498,55 +8507,53 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
         try {
           const asTrigger = detectAdaptiveShortMove(ereScanResult.c5Closed, Date.now());
           if (asTrigger) {
+            const asNow = Date.now();
             const asRegimeState = await loadAdaptiveShortRegimeState(env);
-            const asRegimeGate = calcAdaptiveShortRegimeGate(asRegimeState);
-            if (asRegimeGate.pass) {
-              // ЗАПАЗВА действащата критична LIQ защита (т.5 от одобрението) -
-              // СЪЩАТА calcLiqVetoDetail, setupMode:'adaptive_short' -> НИКОГА
-              // softened (виж функцията) - твърд veto и за CASCADE, и за
-              // GRAVITY (всеки tier), огледално на MEAN REVERSION по-горе.
-              const asLiqVetoDetail = liqLiveEnabled
-                ? calcLiqVetoDetail({ direction: 'short', cascade: liquidationCascade, hasData: liquidationHasData, gravityDirection: liqGravityDirection, gravityTier: liqGravityTier, setupMode: 'adaptive_short' })
-                : { veto: false, softened: false };
-              if (!asLiqVetoDetail.veto) {
-                const asAtr5m = calcATR(ereScanResult.c5Closed, 14);
-                const asMexcLivePrice = await fetchMexcLivePrice(pos.symbol);
-                const asSignal = buildAdaptiveShortSignal({ entryPrice: asTrigger.price, atr5m: asAtr5m, mexcLivePrice: asMexcLivePrice, now: Date.now() });
-                // MR_SIGNAL_MIN_NET_RR - СЪЩАТА критична защита (т.5 от
-                // одобрението), НЕ нов праг.
-                if (asSignal && asSignal.netRiskRewardRatio != null && asSignal.netRiskRewardRatio >= MR_SIGNAL_MIN_NET_RR) {
-                  const asSigstate = await loadSymbolState(env, pos.symbol, 'sigstate');
-                  const asKey = `adaptive_short:${asTrigger.candleOpenTime}`;
-                  // "Без дублиране" (т.3 от одобрението) - СЪЩИЯТ hysteresis
-                  // механизъм като TARGET/TRAP/LIQ GRAVITY по-горе.
-                  if (canFireWithHysteresis(asSigstate.adaptiveShort, asKey, 'short', ADAPTIVE_SHORT_COOLDOWN_MIN)) {
-                    asSigstate.adaptiveShort = { key: asKey, direction: 'short', at: Date.now() };
-                    // СРАВНИТЕЛНА ТЕЛЕМЕТРИЯ (т.4 от одобрението) - СЪЩАТА
-                    // buildTelemetryRecord/pendingOutcomes инфраструктура като
-                    // MEAN REVERSION/TREND CONTINUATION по-горе (setupMode:
-                    // 'adaptive_short') - нулева нова резолюционна логика,
-                    // съществуващата resolvePendingOutcomeHorizons по-долу я
-                    // довършва автоматично на следващите тикове.
-                    const asRecord = buildTelemetryRecord({
-                      symbol: pos.symbol, direction: 'short', decision: 'confirmed', setupMode: 'adaptive_short',
-                      triggerClose: asTrigger.price, atr5m: asAtr5m,
-                    });
-                    if (env.ALERT_STATE) {
-                      const asTelemetryKey = `telemetry:${pos.symbol}:${asRecord.at}:adaptive_short`;
-                      await env.ALERT_STATE.put(asTelemetryKey, JSON.stringify(asRecord));
-                      await appendRecentTelemetryIndex(env, asRecord);
-                      if (!asSigstate.pendingOutcomes) asSigstate.pendingOutcomes = [];
-                      asSigstate.pendingOutcomes.push({
-                        key: asTelemetryKey, horizons: buildPendingOutcomeHorizons(asRecord.at),
-                        entryPrice: asTrigger.price, direction: 'short', entryAt: asRecord.at, atr5m: asAtr5m,
-                      });
-                    }
-                    await saveSymbolState(env, pos.symbol, asSigstate, 'sigstate');
-                    batch.push(buildAdaptiveShortMessage({ symbol: pos.symbol, trigger: asTrigger, regimeGate: asRegimeGate, signal: asSignal }));
-                  }
+            const asAtr5m = calcATR(ereScanResult.c5Closed, 14);
+            const asMexcLivePrice = await fetchMexcLivePrice(pos.symbol);
+            const asEval = evaluateAdaptiveShortCandidate({
+              asTrigger, regimeState: asRegimeState, liqLiveEnabled, liquidationCascade, liquidationHasData,
+              liqGravityDirection, liqGravityTier, atr5m: asAtr5m, mexcLivePrice: asMexcLivePrice, now: asNow,
+            });
+            let asStage = asEval.stage;
+            if (asStage === 'gate_passed') {
+              const asSigstate = await loadSymbolState(env, pos.symbol, 'sigstate');
+              const asKey = `adaptive_short:${asTrigger.candleOpenTime}`;
+              // "Без дублиране" (т.3 от одобрението) - СЪЩИЯТ hysteresis
+              // механизъм като TARGET/TRAP/LIQ GRAVITY по-горе.
+              if (canFireWithHysteresis(asSigstate.adaptiveShort, asKey, 'short', ADAPTIVE_SHORT_COOLDOWN_MIN)) {
+                asSigstate.adaptiveShort = { key: asKey, direction: 'short', at: asNow };
+                // СРАВНИТЕЛНА ТЕЛЕМЕТРИЯ (т.4 от одобрението) - СЪЩАТА
+                // buildTelemetryRecord/pendingOutcomes инфраструктура като
+                // MEAN REVERSION/TREND CONTINUATION по-горе (setupMode:
+                // 'adaptive_short', channel:'whatsapp') - нулева нова
+                // резолюционна логика, съществуващата
+                // resolvePendingOutcomeHorizons по-долу я довършва
+                // автоматично на следващите тикове.
+                const asRecord = buildTelemetryRecord({
+                  symbol: pos.symbol, direction: 'short', decision: 'confirmed', setupMode: 'adaptive_short',
+                  triggerClose: asTrigger.price, atr5m: asAtr5m, channel: 'whatsapp',
+                });
+                if (env.ALERT_STATE) {
+                  const asTelemetryKey = `telemetry:${pos.symbol}:${asRecord.at}:adaptive_short`;
+                  await env.ALERT_STATE.put(asTelemetryKey, JSON.stringify(asRecord));
+                  await appendRecentTelemetryIndex(env, asRecord);
+                  if (!asSigstate.pendingOutcomes) asSigstate.pendingOutcomes = [];
+                  asSigstate.pendingOutcomes.push({
+                    key: asTelemetryKey, horizons: buildPendingOutcomeHorizons(asRecord.at),
+                    entryPrice: asTrigger.price, direction: 'short', entryAt: asRecord.at, atr5m: asAtr5m,
+                  });
                 }
+                await saveSymbolState(env, pos.symbol, asSigstate, 'sigstate');
+                batch.push(buildAdaptiveShortMessage({ symbol: pos.symbol, trigger: asTrigger, regimeGate: asEval.regimeGate, signal: asEval.signal }));
+                asStage = 'confirmed';
+              } else {
+                asStage = 'blocked_cooldown';
               }
             }
+            // ФУНИЛ НАБЛЮДЕНИЕ (14.12.2026, т.1/т.7 от директивата за
+            // официално наблюдение) - виж recordAdaptiveShortFunnelEvent по-горе.
+            await recordAdaptiveShortFunnelEvent(env, { symbol: pos.symbol, channel: 'whatsapp', at: asNow, stage: asStage, movePct: asTrigger.movePct });
           }
         } catch (e) { /* никога не пипа останалата watchlist логика - виж ERE прецедента по-горе */ }
       }
@@ -10577,11 +10584,14 @@ export {
   // ADAPTIVE SHORT (13.12.2026) - изложени само за unit тестове.
   isAdaptiveShortEnabled, detectAdaptiveShortMove, ADAPTIVE_SHORT_MOVE_WINDOW_MIN, ADAPTIVE_SHORT_MOVE_THRESHOLD_PCT,
   calcDailyBtcRegimeSnapshot, loadAdaptiveShortRegimeState, updateAdaptiveShortRegimeHistory,
+  computeDailyBtcRegimeHistoryFromHourlyCandles, applyAdaptiveShortRegimeBackfill,
   calcAdaptiveShortRegimePercentile, calcAdaptiveShortRegimeGate,
   ADAPTIVE_SHORT_REGIME_LOOKBACK_DAYS, ADAPTIVE_SHORT_REGIME_PERCENTILE_MIN, ADAPTIVE_SHORT_REGIME_MIN_HISTORY_DAYS,
   buildAdaptiveShortSignal, buildAdaptiveShortMessage,
   ADAPTIVE_SHORT_SL_ATR_MULT, ADAPTIVE_SHORT_TP_ATR_MULT, ADAPTIVE_SHORT_VALID_HOURS, ADAPTIVE_SHORT_COOLDOWN_MIN,
   classifyAdaptiveShortOutcomeR, buildAdaptiveShortComparison,
+  evaluateAdaptiveShortCandidate, recordAdaptiveShortFunnelEvent, loadAdaptiveShortFunnelEvents, buildAdaptiveShortFunnelSummary,
+  ADAPTIVE_SHORT_FUNNEL_INDEX_KEY, ADAPTIVE_SHORT_FUNNEL_INDEX_MAX,
   // MR POOL ADMISSION RACE FIX (06.12) - изложени само за unit тестове.
   mrPoolPendingKey, writeMrPoolPending, drainMrPoolPending, mergeMissingPoolMembers, saveMrPoolSafely,
   planMrPoolOrphanRecovery, applyMrPoolOrphanRecoveryPlan, MR_POOL_ORPHAN_SWEEP_INTERVAL_MIN, runMrPoolOrphanRecoverySweep,
@@ -12471,6 +12481,40 @@ function calcDailyBtcRegimeSnapshot(c1hClosed) {
   return { btcVol, efficiency };
 }
 
+// ЕДНОКРАТЕН BACKFILL (14.12.2026, собственикът откри реален проблем: "без
+// 10 завършени дни BTC история и двата канала са блокирани... кодът не
+// зарежда стари дни... ако историята е била празна на 13.12, първият
+// възможен сигнал е на 23.12, не след 12ч") - ПОТВЪРДЕНО вярно: на
+// production deploy-а history тръгва ПРАЗНА и расте само с 1 запис на
+// календарен ден (виж updateAdaptiveShortRegimeHistory по-горе) - без
+// backfill регимният гейт щеше да е безусловно блокиран ~9-10 дни. ЧИСТА
+// функция - групира ВЕЧЕ изтеглени 1ч свещи по UTC календарен ден, смята
+// ЕДИН regime snapshot на ЗАВЪРШЕН ден (СЪЩАТА формула като
+// calcDailyBtcRegimeSnapshot - само денят е clock-aligned, не trailing-24ч
+// "до сега", защото миналите дни вече са приключили) - реални исторически
+// данни, НЕ синтетични/произволни стойности (собственикът изрично поиска
+// "при недостатъчна данни не правим произволни настройки").
+function computeDailyBtcRegimeHistoryFromHourlyCandles(candles) {
+  if (!Array.isArray(candles) || !candles.length) return [];
+  const byDate = {};
+  for (const c of candles) {
+    if (!c || c.openTime == null || !(c.high >= 0) || !(c.low >= 0) || !(c.close > 0)) continue;
+    const date = new Date(c.openTime).toISOString().slice(0, 10);
+    if (!byDate[date]) byDate[date] = [];
+    byDate[date].push(c);
+  }
+  const todayStr = new Date().toISOString().slice(0, 10);
+  const out = [];
+  for (const date of Object.keys(byDate).sort()) {
+    if (date >= todayStr) continue; // днешният ден е още незавършен - оставяме го на живия updateAdaptiveShortRegimeHistory
+    const dayCandles = byDate[date].sort((a, b) => a.openTime - b.openTime);
+    if (dayCandles.length < 20) continue; // непълен ден (напр. първият ден от fetch прозореца) - пропускаме, не предполагаме
+    const snapshot = calcDailyBtcRegimeSnapshot(dayCandles);
+    if (snapshot) out.push({ date, btcVol: snapshot.btcVol, efficiency: snapshot.efficiency });
+  }
+  return out;
+}
+
 async function loadAdaptiveShortRegimeState(env) {
   if (!env.ALERT_STATE) return { current: null, history: [] };
   try {
@@ -12500,6 +12544,24 @@ async function updateAdaptiveShortRegimeHistory(env, snapshot) {
   history = history.slice(-(ADAPTIVE_SHORT_REGIME_LOOKBACK_DAYS + 10));
   const current = { ...snapshot, date: todayStr };
   await env.ALERT_STATE.put(ADAPTIVE_SHORT_REGIME_KV_KEY, JSON.stringify({ current, history }));
+}
+
+// ПРИЛАГА BACKFILL-а (виж computeDailyBtcRegimeHistoryFromHourlyCandles
+// по-горе) - MERGE, НЕ презапис: backfill записите (реални, завършени
+// минали дни) се добавят САМО за дати, които ОЩЕ ги няма в текущата
+// history (idempotent - безопасно за повторно изпълнение); `current`
+// (днешният, живо натрупващ се запис) остава напълно непипнат.
+async function applyAdaptiveShortRegimeBackfill(env, hourlyCandles) {
+  const backfillDays = computeDailyBtcRegimeHistoryFromHourlyCandles(hourlyCandles);
+  const state = await loadAdaptiveShortRegimeState(env);
+  const existingDates = new Set(state.history.map(d => d.date));
+  const merged = [...state.history, ...backfillDays.filter(d => !existingDates.has(d.date))];
+  merged.sort((a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : 0);
+  const history = merged.slice(-(ADAPTIVE_SHORT_REGIME_LOOKBACK_DAYS + 10));
+  if (env.ALERT_STATE) {
+    await env.ALERT_STATE.put(ADAPTIVE_SHORT_REGIME_KV_KEY, JSON.stringify({ current: state.current, history }));
+  }
+  return { backfilledDays: backfillDays.length, totalHistoryDays: history.length, history };
 }
 
 // ЧИСТА функция - trailing percentile на `field` (cur СРЕЩУ последните
@@ -12563,6 +12625,33 @@ function buildAdaptiveShortSignal({ entryPrice, atr5m, mexcLivePrice, now }) {
   };
 }
 
+// ЕДИННА ОЦЕНКА НА КАНДИДАТ (14.12.2026) - СПОДЕЛЕНА между WhatsApp
+// (processWatchlistSymbol) и Telegram MR (processMrPoolMember) логика за
+// режим/LIQ veto/SL-TP-netRR гейтовете - премахва дублирания код между
+// двата call site-а и прави всеки гейт тестваем самостоятелно. Връща
+// {stage, regimeGate, liqVetoDetail, signal} - stage е едно от
+// 'blocked_regime'|'blocked_liq_veto'|'blocked_net_rr'|'gate_passed'.
+// Cooldown (canFireWithHysteresis) НЕ е тук - изисква per-символ KV state,
+// остава в call site-а (виж wiring-а по-долу).
+function evaluateAdaptiveShortCandidate({ asTrigger, regimeState, liqLiveEnabled, liquidationCascade, liquidationHasData, liqGravityDirection, liqGravityTier, atr5m, mexcLivePrice, now }) {
+  const regimeGate = calcAdaptiveShortRegimeGate(regimeState);
+  if (!regimeGate.pass) return { stage: 'blocked_regime', regimeGate, liqVetoDetail: null, signal: null };
+  // ЗАПАЗВА действащата критична LIQ защита (т.5 от одобрението) - СЪЩАТА
+  // calcLiqVetoDetail, setupMode:'adaptive_short' -> НИКОГА softened (виж
+  // функцията) - твърд veto и за CASCADE, и за GRAVITY (всеки tier),
+  // огледално на MEAN REVERSION по-горе.
+  const liqVetoDetail = liqLiveEnabled
+    ? calcLiqVetoDetail({ direction: 'short', cascade: liquidationCascade, hasData: liquidationHasData, gravityDirection: liqGravityDirection, gravityTier: liqGravityTier, setupMode: 'adaptive_short' })
+    : { veto: false, softened: false };
+  if (liqVetoDetail.veto) return { stage: 'blocked_liq_veto', regimeGate, liqVetoDetail, signal: null };
+  const signal = buildAdaptiveShortSignal({ entryPrice: asTrigger.price, atr5m, mexcLivePrice, now });
+  // MR_SIGNAL_MIN_NET_RR - СЪЩАТА критична защита (т.5 от одобрението), НЕ нов праг.
+  if (!signal || signal.netRiskRewardRatio == null || signal.netRiskRewardRatio < MR_SIGNAL_MIN_NET_RR) {
+    return { stage: 'blocked_net_rr', regimeGate, liqVetoDetail, signal };
+  }
+  return { stage: 'gate_passed', regimeGate, liqVetoDetail, signal };
+}
+
 // СЪОБЩЕНИЕ (т.3 от одобрението - "ясно обозначение, изпълнима MEXC входна
 // цена, TP, SL, нетно R:R и валидност") - СПОДЕЛЕНО между WhatsApp
 // (processWatchlistSymbol, batch.push) и Telegram MR (processMrPoolMember,
@@ -12586,6 +12675,68 @@ function buildAdaptiveShortMessage({ symbol, trigger, regimeGate, signal }) {
     `Валидност: ${ADAPTIVE_SHORT_VALID_HOURS}ч`,
     '⚠️ Контролиран функционален експеримент (независима историческа проверка: 54 holdout сделки, PF 3,00, E[R] +0,59R) - резултатът НЕ гарантира бъдеща доходност, сравнявай паралелно със старата логика (виж /adaptive-short-diagnostics)',
   ].join('\n');
+}
+
+// ФУНИЛ НАБЛЮДЕНИЕ (14.12.2026, собственикът поиска официално наблюдение -
+// "брой засечени импулси, потвърдени, блокирани и пропуснати сигнали" +
+// "отделни резултати за WhatsApp и Telegram") - записва ЕДНО събитие за
+// ВСЕКИ суров detectAdaptiveShortMove тригер (независимо дали стига до
+// реално известие), с крайния etap ("stage") до който е стигнал - виж
+// wiring-а в processWatchlistSymbol/processMrPoolMember. Огледално на
+// appendRecentTelemetryIndex по-горе (СЪЩИЯТ bounded-list + serialized-chain
+// модел, собствен KV ключ - не пипа telemetry:* схемата). channel разграничава
+// WhatsApp/Telegram MR за отделно отчитане (т.7 от директивата).
+const ADAPTIVE_SHORT_FUNNEL_INDEX_KEY = 'adaptiveShortFunnelIndex';
+const ADAPTIVE_SHORT_FUNNEL_INDEX_MAX = 3000;
+let adaptiveShortFunnelChain = Promise.resolve();
+function recordAdaptiveShortFunnelEvent(env, event) {
+  const p = adaptiveShortFunnelChain.then(() => recordAdaptiveShortFunnelEventSerialized(env, event));
+  adaptiveShortFunnelChain = p.catch(() => {});
+  return p;
+}
+async function recordAdaptiveShortFunnelEventSerialized(env, event) {
+  try {
+    if (!env?.ALERT_STATE) return;
+    const raw = await env.ALERT_STATE.get(ADAPTIVE_SHORT_FUNNEL_INDEX_KEY);
+    const list = raw ? JSON.parse(raw) : [];
+    list.unshift(event);
+    if (list.length > ADAPTIVE_SHORT_FUNNEL_INDEX_MAX) list.length = ADAPTIVE_SHORT_FUNNEL_INDEX_MAX;
+    await env.ALERT_STATE.put(ADAPTIVE_SHORT_FUNNEL_INDEX_KEY, JSON.stringify(list));
+  } catch (e) { /* observability-only - никога не хвърля навън, огледално на appendRecentTelemetryIndex */ }
+}
+async function loadAdaptiveShortFunnelEvents(env) {
+  if (!env?.ALERT_STATE) return [];
+  try {
+    const raw = await env.ALERT_STATE.get(ADAPTIVE_SHORT_FUNNEL_INDEX_KEY);
+    const list = raw ? JSON.parse(raw) : [];
+    return Array.isArray(list) ? list : [];
+  } catch (e) { return []; }
+}
+
+// Агрегира funnel събития по stage + channel, плюс deduplicated "уникални
+// пазарни възможности" (т.7 - "без двойно отчитане на ЕДНА И СЪЩА пазарна
+// възможност") - две събития от РАЗЛИЧЕН канал за СЪЩИЯ символ в рамките на
+// СЪЩИЯ 5-мин bucket се броят за ЕДНА възможност (WhatsApp+Telegram MR
+// засичат от същите 5-мин свещи, виж detectAdaptiveShortMove).
+function buildAdaptiveShortFunnelSummary(events, since, until) {
+  const inRange = (events || []).filter(e => e && e.at >= since && e.at <= until);
+  const byStage = {};
+  const byChannel = {};
+  const oppKeys = new Set();
+  for (const e of inRange) {
+    byStage[e.stage] = (byStage[e.stage] || 0) + 1;
+    if (!byChannel[e.channel]) byChannel[e.channel] = { detected: 0, confirmed: 0, blocked: 0 };
+    byChannel[e.channel].detected++;
+    if (e.stage === 'confirmed') byChannel[e.channel].confirmed++;
+    else byChannel[e.channel].blocked++;
+    oppKeys.add(`${e.symbol}:${Math.floor(e.at / 300000)}`);
+  }
+  return {
+    totalDetected: inRange.length,
+    byStage,
+    byChannel,
+    uniqueOpportunities: oppKeys.size,
+  };
 }
 
 // КЛАСИФИКАЦИЯ НА TP/SL ПОСЛЕДОВАТЕЛНОСТТА (13.12.2026, /adaptive-short-
@@ -14577,40 +14728,41 @@ async function processMrPoolMember(env, member, now) {
       const asTrigger = detectAdaptiveShortMove(result.c5Closed, now);
       if (asTrigger) {
         const asRegimeState = await loadAdaptiveShortRegimeState(env);
-        const asRegimeGate = calcAdaptiveShortRegimeGate(asRegimeState);
-        if (asRegimeGate.pass) {
-          const asLiqVetoDetail = result.liqLiveEnabled
-            ? calcLiqVetoDetail({ direction: 'short', cascade: result.liquidationCascade, hasData: result.liquidationHasData, gravityDirection: result.liqGravityDirection, gravityTier: result.liqGravityTier, setupMode: 'adaptive_short' })
-            : { veto: false, softened: false };
-          if (!asLiqVetoDetail.veto) {
-            const asAtr5m = calcATR(result.c5Closed, 14);
-            const asMexcLivePrice = await fetchMexcLivePrice(member.symbol);
-            const asSignal = buildAdaptiveShortSignal({ entryPrice: asTrigger.price, atr5m: asAtr5m, mexcLivePrice: asMexcLivePrice, now });
-            if (asSignal && asSignal.netRiskRewardRatio != null && asSignal.netRiskRewardRatio >= MR_SIGNAL_MIN_NET_RR) {
-              const asSigstate = await loadSymbolState(env, member.symbol, 'mrsigstate');
-              const asKey = `adaptive_short:${asTrigger.candleOpenTime}`;
-              if (canFireWithHysteresis(asSigstate.adaptiveShort, asKey, 'short', ADAPTIVE_SHORT_COOLDOWN_MIN)) {
-                asSigstate.adaptiveShort = { key: asKey, direction: 'short', at: now };
-                const asRecord = buildTelemetryRecord({
-                  symbol: member.symbol, direction: 'short', decision: 'confirmed', setupMode: 'adaptive_short',
-                  triggerClose: asTrigger.price, atr5m: asAtr5m,
-                });
-                if (env.ALERT_STATE) {
-                  const asTelemetryKey = `telemetry:${member.symbol}:${asRecord.at}:adaptive_short`;
-                  await env.ALERT_STATE.put(asTelemetryKey, JSON.stringify(asRecord));
-                  await appendRecentTelemetryIndex(env, asRecord);
-                  if (!asSigstate.pendingOutcomes) asSigstate.pendingOutcomes = [];
-                  asSigstate.pendingOutcomes.push({
-                    key: asTelemetryKey, horizons: buildPendingOutcomeHorizons(asRecord.at),
-                    entryPrice: asTrigger.price, direction: 'short', entryAt: asRecord.at, atr5m: asAtr5m,
-                  });
-                }
-                await saveSymbolState(env, member.symbol, asSigstate, 'mrsigstate');
-                await sendTelegram(env, buildAdaptiveShortMessage({ symbol: member.symbol, trigger: asTrigger, regimeGate: asRegimeGate, signal: asSignal }));
-              }
+        const asAtr5m = calcATR(result.c5Closed, 14);
+        const asMexcLivePrice = await fetchMexcLivePrice(member.symbol);
+        const asEval = evaluateAdaptiveShortCandidate({
+          asTrigger, regimeState: asRegimeState, liqLiveEnabled: result.liqLiveEnabled, liquidationCascade: result.liquidationCascade,
+          liquidationHasData: result.liquidationHasData, liqGravityDirection: result.liqGravityDirection, liqGravityTier: result.liqGravityTier,
+          atr5m: asAtr5m, mexcLivePrice: asMexcLivePrice, now,
+        });
+        let asStage = asEval.stage;
+        if (asStage === 'gate_passed') {
+          const asSigstate = await loadSymbolState(env, member.symbol, 'mrsigstate');
+          const asKey = `adaptive_short:${asTrigger.candleOpenTime}`;
+          if (canFireWithHysteresis(asSigstate.adaptiveShort, asKey, 'short', ADAPTIVE_SHORT_COOLDOWN_MIN)) {
+            asSigstate.adaptiveShort = { key: asKey, direction: 'short', at: now };
+            const asRecord = buildTelemetryRecord({
+              symbol: member.symbol, direction: 'short', decision: 'confirmed', setupMode: 'adaptive_short',
+              triggerClose: asTrigger.price, atr5m: asAtr5m, channel: 'telegram_mr',
+            });
+            if (env.ALERT_STATE) {
+              const asTelemetryKey = `telemetry:${member.symbol}:${asRecord.at}:adaptive_short`;
+              await env.ALERT_STATE.put(asTelemetryKey, JSON.stringify(asRecord));
+              await appendRecentTelemetryIndex(env, asRecord);
+              if (!asSigstate.pendingOutcomes) asSigstate.pendingOutcomes = [];
+              asSigstate.pendingOutcomes.push({
+                key: asTelemetryKey, horizons: buildPendingOutcomeHorizons(asRecord.at),
+                entryPrice: asTrigger.price, direction: 'short', entryAt: asRecord.at, atr5m: asAtr5m,
+              });
             }
+            await saveSymbolState(env, member.symbol, asSigstate, 'mrsigstate');
+            await sendTelegram(env, buildAdaptiveShortMessage({ symbol: member.symbol, trigger: asTrigger, regimeGate: asEval.regimeGate, signal: asEval.signal }));
+            asStage = 'confirmed';
+          } else {
+            asStage = 'blocked_cooldown';
           }
         }
+        await recordAdaptiveShortFunnelEvent(env, { symbol: member.symbol, channel: 'telegram_mr', at: now, stage: asStage, movePct: asTrigger.movePct });
       }
     } catch (e) { /* никога не прекъсва останалата MR Pool логика - виж ERE прецедента другаде */ }
   }
@@ -16791,6 +16943,45 @@ export default {
     // срещу mean_reversion/trend_continuation SHORT confirmed records за
     // СЪЩИЯ период - PF/E[R]/MaxDD/win rate паралелно, по подразбиране
     // последните 30 дни.
+    // ЕДНОКРАТЕН BACKFILL ENDPOINT (14.12.2026) - виж коментара над
+    // computeDailyBtcRegimeHistoryFromHourlyCandles по-горе за пълния контекст
+    // на проблема (регимната история тръгва празна при deploy, гейтът е
+    // безусловно блокиран ~9-10 дни без backfill). Fetch-ва РЕАЛНИ 1ч BTC
+    // свещи (fetchKlinesWorker, СЪЩИЯТ relay като живата логика, limit=1000
+    // -> ~41 дни) и MERGE-ва (idempotent - безопасно за повторно извикване)
+    // в adaptiveShortRegime KV състоянието. GET, не POST - само защото няма
+    // body нужда, но МЕНИ състояние - затова TELEMETRY_TOKEN-гейтнато
+    // идентично на останалите диагностични ендпойнти.
+    if (path === "/adaptive-short-regime-backfill" && request.method === "GET") {
+      const corsHeaders = { "Access-Control-Allow-Origin": "*" };
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      if (!expectedToken || suppliedToken !== expectedToken) {
+        return new Response(JSON.stringify({ error: "Unauthorized" }), {
+          status: 401, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      if (!env.ALERT_STATE) {
+        return new Response(JSON.stringify({ error: "ALERT_STATE not configured" }), {
+          status: 500, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      try {
+        const raw = await fetchKlinesWorker(env, 'BTCUSDT', '1h', 1000);
+        const hourlyCandles = klinesToCandles(raw);
+        const result = await applyAdaptiveShortRegimeBackfill(env, hourlyCandles);
+        return new Response(JSON.stringify({
+          fetchedCandles: hourlyCandles.length, backfilledDays: result.backfilledDays, totalHistoryDays: result.totalHistoryDays,
+          minRequiredDays: ADAPTIVE_SHORT_REGIME_MIN_HISTORY_DAYS, gateCanNowEvaluate: result.totalHistoryDays >= ADAPTIVE_SHORT_REGIME_MIN_HISTORY_DAYS,
+          oldestDate: result.history[0]?.date ?? null, newestDate: result.history[result.history.length - 1]?.date ?? null,
+        }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
+      } catch (e) {
+        return new Response(JSON.stringify({ error: String(e && e.message || e) }), {
+          status: 502, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+    }
+
     if (path === "/adaptive-short-diagnostics" && request.method === "GET") {
       const corsHeaders = { "Access-Control-Allow-Origin": "*" };
       const suppliedToken = getSuppliedTelemetryToken(request, url);
@@ -16812,9 +17003,24 @@ export default {
       const baselineRecords = records.filter(r => (r.setupMode === 'mean_reversion' || r.setupMode === 'trend_continuation') && r.decision === 'confirmed' && r.direction === 'short');
       const adaptiveShort = buildAdaptiveShortComparison(adaptiveRecords, { slAtrMult: ADAPTIVE_SHORT_SL_ATR_MULT, tpAtrMult: ADAPTIVE_SHORT_TP_ATR_MULT, label: 'adaptive_short' });
       const baselineShort = buildAdaptiveShortComparison(baselineRecords, { slAtrMult: MR_SIGNAL_SL_ATR_MULT, tpAtrMult: MR_SIGNAL_TP_ATR_MULT, label: 'mean_reversion_trend_continuation_short_baseline' });
+      // ПО КАНАЛ (14.12.2026, т.7 от наблюдателната директива - "отделни
+      // резултати за WhatsApp и Telegram") - СЪЩАТА класификация, само
+      // филтрирана по record.channel.
+      const whatsappRecords = adaptiveRecords.filter(r => r.channel === 'whatsapp');
+      const telegramRecords = adaptiveRecords.filter(r => r.channel === 'telegram_mr');
+      const adaptiveShortByChannel = {
+        whatsapp: buildAdaptiveShortComparison(whatsappRecords, { slAtrMult: ADAPTIVE_SHORT_SL_ATR_MULT, tpAtrMult: ADAPTIVE_SHORT_TP_ATR_MULT, label: 'adaptive_short_whatsapp' }),
+        telegram_mr: buildAdaptiveShortComparison(telegramRecords, { slAtrMult: ADAPTIVE_SHORT_SL_ATR_MULT, tpAtrMult: ADAPTIVE_SHORT_TP_ATR_MULT, label: 'adaptive_short_telegram_mr' }),
+      };
+      // ФУНИЛ (т.1 от наблюдателната директива - "брой засечени импулси,
+      // потвърдени, блокирани и пропуснати") + уникални пазарни възможности
+      // (т.7 - "без двойно отчитане") - виж buildAdaptiveShortFunnelSummary
+      // по-горе.
+      const funnelEvents = await loadAdaptiveShortFunnelEvents(env);
+      const funnel = buildAdaptiveShortFunnelSummary(funnelEvents, since, until);
       return new Response(JSON.stringify({
-        since, until, truncated, adaptiveShort, baselineShort,
-        note: 'И двата канала изпращат известие в СЪЩИЯ тик като детекцията (нулево допълнително закъснение на входа) - виж wiring-а в processWatchlistSymbol/processMrPoolMember. Само ПЪЛНО резолвнати (>=360мин стари) записи влизат в сравнението.',
+        since, until, truncated, adaptiveShort, baselineShort, adaptiveShortByChannel, funnel,
+        note: 'И двата канала изпращат известие в СЪЩИЯ тик като детекцията (нулево допълнително закъснение на входа) - виж wiring-а в processWatchlistSymbol/processMrPoolMember. Само ПЪЛНО резолвнати (>=360мин стари) записи влизат в adaptiveShort/baselineShort/adaptiveShortByChannel. funnel е от bounded recent index (ADAPTIVE_SHORT_FUNNEL_INDEX_MAX записа) - ако твърде стар период не се покрива напълно, увеличи честотата на справките.',
       }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
     }
 
