@@ -8553,7 +8553,7 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
             }
             // ФУНИЛ НАБЛЮДЕНИЕ (14.12.2026, т.1/т.7 от директивата за
             // официално наблюдение) - виж recordAdaptiveShortFunnelEvent по-горе.
-            await recordAdaptiveShortFunnelEvent(env, { symbol: pos.symbol, channel: 'whatsapp', at: asNow, stage: asStage, movePct: asTrigger.movePct });
+            await recordAdaptiveShortFunnelEvent(env, { symbol: pos.symbol, channel: 'whatsapp', at: asNow, stage: asStage, movePct: asTrigger.movePct, refAt: asTrigger.refAt, latencyMs: asNow - asTrigger.refAt });
           }
         } catch (e) { /* никога не пипа останалата watchlist логика - виж ERE прецедента по-горе */ }
       }
@@ -12723,6 +12723,7 @@ function buildAdaptiveShortFunnelSummary(events, since, until) {
   const byStage = {};
   const byChannel = {};
   const oppKeys = new Set();
+  const confirmedLatenciesMin = [];
   for (const e of inRange) {
     byStage[e.stage] = (byStage[e.stage] || 0) + 1;
     if (!byChannel[e.channel]) byChannel[e.channel] = { detected: 0, confirmed: 0, blocked: 0 };
@@ -12730,12 +12731,27 @@ function buildAdaptiveShortFunnelSummary(events, since, until) {
     if (e.stage === 'confirmed') byChannel[e.channel].confirmed++;
     else byChannel[e.channel].blocked++;
     oppKeys.add(`${e.symbol}:${Math.floor(e.at / 300000)}`);
+    // ЗАКЪСНЕНИЕ НА ВХОДА (14.12.2026, т.2 от наблюдателната директива -
+    // "време от началото на реалното движение до изпращането на сигнала") -
+    // refAt е референтната точка на detectAdaptiveShortMove (свещта
+    // ADAPTIVE_SHORT_MOVE_WINDOW_MIN=10 мин назад) - НАЙ-близкият реално
+    // наличен проксен за "началото" (истинското начало на импулса може да е
+    // всякъде вътре в тоя 10-мин прозорец - честно отбелязано, не твърдим
+    // точност отвъд наличните данни). Само за 'confirmed' - само те реално
+    // пращат известие.
+    if (e.stage === 'confirmed' && e.latencyMs != null) confirmedLatenciesMin.push(e.latencyMs / 60000);
   }
+  confirmedLatenciesMin.sort((a, b) => a - b);
+  const midLen = confirmedLatenciesMin.length;
+  const medianLatencyMin = midLen
+    ? (midLen % 2 === 1 ? confirmedLatenciesMin[(midLen - 1) / 2] : (confirmedLatenciesMin[midLen / 2 - 1] + confirmedLatenciesMin[midLen / 2]) / 2)
+    : null;
   return {
     totalDetected: inRange.length,
     byStage,
     byChannel,
     uniqueOpportunities: oppKeys.size,
+    medianSignalLatencyMin: medianLatencyMin,
   };
 }
 
@@ -14762,7 +14778,7 @@ async function processMrPoolMember(env, member, now) {
             asStage = 'blocked_cooldown';
           }
         }
-        await recordAdaptiveShortFunnelEvent(env, { symbol: member.symbol, channel: 'telegram_mr', at: now, stage: asStage, movePct: asTrigger.movePct });
+        await recordAdaptiveShortFunnelEvent(env, { symbol: member.symbol, channel: 'telegram_mr', at: now, stage: asStage, movePct: asTrigger.movePct, refAt: asTrigger.refAt, latencyMs: now - asTrigger.refAt });
       }
     } catch (e) { /* никога не прекъсва останалата MR Pool логика - виж ERE прецедента другаде */ }
   }

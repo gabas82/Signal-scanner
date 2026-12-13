@@ -505,8 +505,17 @@ describe('(J) ADAPTIVE SHORT funnel наблюдение (14.12.2026, офици
   it('buildAdaptiveShortFunnelSummary - филтрира по since/until, празен вход -> нулеви стойности, никога не хвърля', () => {
     const events = [{ symbol: 'AAA', channel: 'whatsapp', at: 5000, stage: 'confirmed', movePct: 5 }];
     expect(buildAdaptiveShortFunnelSummary(events, 10000, 20000).totalDetected).toBe(0);
-    expect(buildAdaptiveShortFunnelSummary([], 0, Infinity)).toEqual({ totalDetected: 0, byStage: {}, byChannel: {}, uniqueOpportunities: 0 });
-    expect(buildAdaptiveShortFunnelSummary(null, 0, Infinity)).toEqual({ totalDetected: 0, byStage: {}, byChannel: {}, uniqueOpportunities: 0 });
+    expect(buildAdaptiveShortFunnelSummary([], 0, Infinity)).toEqual({ totalDetected: 0, byStage: {}, byChannel: {}, uniqueOpportunities: 0, medianSignalLatencyMin: null });
+    expect(buildAdaptiveShortFunnelSummary(null, 0, Infinity)).toEqual({ totalDetected: 0, byStage: {}, byChannel: {}, uniqueOpportunities: 0, medianSignalLatencyMin: null });
+  });
+  it('buildAdaptiveShortFunnelSummary - т.2 от наблюдателната директива: медианно закъснение (refAt -> at) само за confirmed', () => {
+    const events = [
+      { symbol: 'AAA', channel: 'whatsapp', at: 20 * 60000, stage: 'confirmed', movePct: 5, refAt: 10 * 60000, latencyMs: 10 * 60000 },
+      { symbol: 'BBB', channel: 'telegram_mr', at: 30 * 60000, stage: 'confirmed', movePct: 5, refAt: 10 * 60000, latencyMs: 20 * 60000 },
+      { symbol: 'CCC', channel: 'whatsapp', at: 40 * 60000, stage: 'blocked_regime', movePct: 5, refAt: 10 * 60000, latencyMs: 30 * 60000 },
+    ];
+    const summary = buildAdaptiveShortFunnelSummary(events, 0, Infinity);
+    expect(summary.medianSignalLatencyMin).toBe(15); // средно на 2-та confirmed (10мин, 20мин) - blocked_regime не участва
   });
 });
 
