@@ -6634,13 +6634,20 @@ function formatPrice(p) {
   return p.toLocaleString('en-US', { minimumFractionDigits: decimals, maximumFractionDigits: decimals });
 }
 
-// TP % стълба, извлечена от външен VIP сигнален канал (Cornix формат): техните
-// Target 1/3/4/5/7 се мапват към нашите TP1-TP5 (по изрично желание - нямаме
-// втори вход/stop loss тук, защото вече имаме собствена DCA стратегия за това).
-// Процентите са осреднени от два реални техни сигнала (ETH и MNT), които се
-// оказаха с почти идентична %-дистанция от входа въпреки различната монета -
-// значи каналът използва фиксирана относителна стълба, не абсолютни нива.
-const TP_PCTS = [1.26, 2.34, 3.58, 4.52, 8.23];
+// TP % стълба - ОБЩА РЕФЕРЕНТНА стълбица (НЕ индивидуално оправдани цели за
+// конкретен сигнал - виж buildTpLadder/primaryTp за индивидуалната, ATR/
+// структурна стълбица в MR ЕКСПЕРИМЕНТАЛНИЯ сигнал). Актуализирани стойности
+// (директива 13.12.2026, заменят предишната VIP-канал стълба) - собственикът
+// установи при BTC и RENDER сигналите от 13.12.2026 11:45-11:46 практически
+// идентична %-дистанция до петте нива, потвърждавайки, че текущата стълба е
+// фиксирана относителна, не абсолютна за конкретната монета. Процентите по-
+// долу са РЕАЛНО ценово движение ПРЕДИ ливъridж от същата входна цена
+// (симетрично LONG нагоре / SHORT надолу) - при х3 ливъридж математическият
+// еквивалент е 3× по-голям (не е допълнителен принос, само мащаб): TP1
+// 2.52%->7.56%, TP2 4.68%->14.04%, TP3 7.16%->21.48%, TP4 9.04%->27.12%,
+// TP5 16.46%->49.38%. Нямаме втори вход/stop loss тук - има собствена DCA
+// стратегия за допълнителни входове (виж checkDcaLevels).
+const TP_PCTS = [2.52, 4.68, 7.16, 9.04, 16.46];
 
 function calcTakeProfitLevels(price, direction) {
   return TP_PCTS.map(pct => direction === 'long' ? price * (1 + pct / 100) : price * (1 - pct / 100));
@@ -10449,6 +10456,8 @@ function buildFlowWarmingSummary(records) {
 
 export {
   calcDCALevels, checkDcaLevels, checkPriceLevels, sendWhatsApp, sendTelegram, scanSymbolSignals, checkMarketSignals, checkMacroSqueeze,
+  // TP1-TP5 ОБЩА РЕФЕРЕНТНА СТЪЛБИЦА (актуализирана 13.12.2026) - изложени за unit тестове.
+  TP_PCTS, calcTakeProfitLevels,
   updateDiscoverySnapshotState, runDiscoveryFullAnalysis,
   // ЕТАП 1 - ENTRY TELEMETRY INTEGRITY AUDIT - изложени само за unit тестове
   // (виж worker-entry-telemetry-integrity.test.js), НЕ се ползват от друг
@@ -15061,6 +15070,14 @@ async function processMrPoolMember(env, member, now) {
         experimental.maxChase != null ? `⚠️ MAX CHASE: ${formatPrice(experimental.maxChase)}` : null,
         experimental.primarySl != null ? `🛑 SL: ${formatPrice(experimental.primarySl)} (${experimental.primarySlSource})` : null,
         experimental.primaryTp != null ? `🎯 TP: ${formatPrice(experimental.primaryTp)} (${experimental.primaryTpSource})` : null,
+        // ОБЩА РЕФЕРЕНТНА СТЪЛБИЦА TP1-TP5 (директива 13.12.2026) - ЧИСТО
+        // ДОПЪЛНИТЕЛНА информация, НЕ заменя индивидуалния primaryTp по-горе
+        // (структурен/ATR, базата за R:R и veto решенията) - явно надписана
+        // "обща"/"референтна", за да не се бърка с индивидуално оправдана цел.
+        // Еднаква фиксирана %-стълба за WhatsApp и Telegram (виж calcTakeProfitLevels).
+        experimental.entryPriceBinance != null
+          ? `📐 Обща референтна стълбица TP1-TP5: ${calcTakeProfitLevels(experimental.entryPriceBinance, experimental.direction).map((tp, i) => `TP${i + 1} ${formatPrice(tp)}`).join(' · ')}`
+          : null,
         // (2026-12-06, WLFI LONG казус - "показваме периода, от който е
         // изчислен историческият POC") - само статичния прозорец (винаги
         // 30 дни, вече известно), НЕ възрастта на конкретния POC bucket
