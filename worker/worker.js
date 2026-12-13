@@ -8451,6 +8451,12 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
         }
         targetLines.push(`⚠️ Ориентировъчна цел (mean-reversion) - НЕ Е entry сигнал`);
         batch.push(targetLines.join('\n'));
+        // ПЕРМАНЕНТНА СТАТИСТИКА (т.7-8, Фаза 1) - TARGET етап, още няма
+        // entry/SL, само ориентировъчна цел (targetPrice).
+        await recordSigStat(env, buildSigStatRecord({
+          symbol: pos.symbol, direction: targetDirection, channel: 'whatsapp', stage: SIGSTAT_STAGE.TARGET, at: Date.now(),
+          individualTargets: targetPrice != null ? { tp1: targetPrice } : null,
+        }));
       }
       // IDEA 03 - "AUCTION QUALITY" (виж calcAuctionQualityScore по-горе) -
       // изцяло отделно известие, огледално на TRAP. Тясна+скосена Value Area,
@@ -8553,6 +8559,11 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
                 }
                 await saveSymbolState(env, pos.symbol, asSigstate, 'sigstate');
                 batch.push(buildAdaptiveShortMessage({ symbol: pos.symbol, trigger: asTrigger, regimeGate: asEval.regimeGate, signal: asEval.signal }));
+                await recordSigStat(env, buildSigStatRecord({
+                  symbol: pos.symbol, direction: 'short', channel: 'whatsapp', stage: SIGSTAT_STAGE.ADAPTIVE_SHORT, at: asNow,
+                  entryPrice: asEval.signal?.entryPrice ?? null, sl: asEval.signal?.slPrice ?? null,
+                  individualTargets: asEval.signal?.tpPrice != null ? { tp1: asEval.signal.tpPrice } : null,
+                }));
                 asStage = 'confirmed';
               } else {
                 asStage = 'blocked_cooldown';
@@ -8629,6 +8640,9 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
           `⚠️ Все още НЕ Е entry - следи за развитие (Етап 2: ARMED)`,
         ];
         batch.push(setupLines.join('\n'));
+        await recordSigStat(env, buildSigStatRecord({
+          symbol: pos.symbol, direction: setupDirection, channel: 'whatsapp', stage: SIGSTAT_STAGE.SETUP, at: Date.now(), mode: 'mean_reversion',
+        }));
       }
       // ENTRY ENGINE - ЕТАП 2: "ARMED" (виж calcArmedTrigger по-горе) - чисто
       // структурно, sticky (не трепка при всяка промяна на swing точките).
@@ -8654,6 +8668,9 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
         const armedLiqLine = buildLiqConfirmLine(liqLiveEnabled, liquidationCascade, liquidationHasData, armedDirection);
         if (armedLiqLine) armedLines.push(armedLiqLine);
         batch.push(armedLines.join('\n'));
+        await recordSigStat(env, buildSigStatRecord({
+          symbol: pos.symbol, direction: armedDirection, channel: 'whatsapp', stage: SIGSTAT_STAGE.ARMED, at: Date.now(), mode: 'mean_reversion',
+        }));
       }
       // ENTRY ENGINE - ЕТАП 3: "ENTRY TRIGGER" (виж calcEntryTrigger по-горе) -
       // финалният преход: 🔥 ENTRY CONFIRMED ("ТОВА Е ВХОД") или ⚠️ ENTRY
@@ -8753,6 +8770,12 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
           // когато вече изчисленото suppression казва "не".
           if (entryResult.entryQualityTier !== 'D' && !slTpForWhatsapp?.notificationSuppressed) {
             batch.push(entryLines.join('\n'));
+            await recordSigStat(env, buildSigStatRecord({
+              symbol: pos.symbol, direction: entryResult.direction, channel: 'whatsapp', stage: SIGSTAT_STAGE.ENTRY, at: Date.now(), mode: 'mean_reversion',
+              entryPrice: entryResult.triggerClose, sl: slTpForWhatsapp?.primarySl ?? null,
+              individualTargets: slTpForWhatsapp?.tpLadder ?? (slTpForWhatsapp?.primaryTp != null ? { tp1: slTpForWhatsapp.primaryTp } : null),
+              referenceLadder: entryResult.triggerClose != null ? calcTakeProfitLevels(entryResult.triggerClose, entryResult.direction) : null,
+            }));
           }
         } else {
           const missedLines = [
@@ -8783,6 +8806,9 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
           `⚠️ Все още НЕ Е entry - следи за развитие (Етап 2: ARMED)`,
         ];
         batch.push(trendSetupLines.join('\n'));
+        await recordSigStat(env, buildSigStatRecord({
+          symbol: pos.symbol, direction: trendSetupDirection, channel: 'whatsapp', stage: SIGSTAT_STAGE.SETUP, at: Date.now(), mode: 'trend_continuation',
+        }));
       }
       if (trendArmedFired) {
         const symbolNoUsdt = pos.symbol.replace('USDT', '');
@@ -8793,6 +8819,9 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
         const trendArmedLiqLine = buildLiqConfirmLine(liqLiveEnabled, liquidationCascade, liquidationHasData, trendArmedDirection);
         if (trendArmedLiqLine) trendArmedLines.push(trendArmedLiqLine);
         batch.push(trendArmedLines.join('\n'));
+        await recordSigStat(env, buildSigStatRecord({
+          symbol: pos.symbol, direction: trendArmedDirection, channel: 'whatsapp', stage: SIGSTAT_STAGE.ARMED, at: Date.now(), mode: 'trend_continuation',
+        }));
       }
       if (trendEntryResult.status === 'entry' || trendEntryResult.status === 'missed') {
         const symbolNoUsdt = pos.symbol.replace('USDT', '');
@@ -8856,6 +8885,12 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
           // RECALL LONG казус).
           if (trendEntryResult.entryQualityTier !== 'D' && !slTpForWhatsapp?.notificationSuppressed) {
             batch.push(entryLines.join('\n'));
+            await recordSigStat(env, buildSigStatRecord({
+              symbol: pos.symbol, direction: trendEntryResult.direction, channel: 'whatsapp', stage: SIGSTAT_STAGE.ENTRY, at: Date.now(), mode: 'trend_continuation',
+              entryPrice: trendEntryResult.triggerClose, sl: slTpForWhatsapp?.primarySl ?? null,
+              individualTargets: slTpForWhatsapp?.tpLadder ?? (slTpForWhatsapp?.primaryTp != null ? { tp1: slTpForWhatsapp.primaryTp } : null),
+              referenceLadder: trendEntryResult.triggerClose != null ? calcTakeProfitLevels(trendEntryResult.triggerClose, trendEntryResult.direction) : null,
+            }));
           }
         } else {
           const missedLines = [
@@ -10458,6 +10493,8 @@ export {
   calcDCALevels, checkDcaLevels, checkPriceLevels, sendWhatsApp, sendTelegram, scanSymbolSignals, checkMarketSignals, checkMacroSqueeze,
   // TP1-TP5 ОБЩА РЕФЕРЕНТНА СТЪЛБИЦА (актуализирана 13.12.2026) - изложени за unit тестове.
   TP_PCTS, calcTakeProfitLevels,
+  // ПЕРМАНЕНТНА СТАТИСТИКА ПО СИГНАЛ (13.12.2026, т.7-8, Фаза 1) - изложени за unit тестове.
+  SIGSTAT_STAGE, buildSigStatId, buildSigStatRecord, recordSigStat, loadSigStatRecord,
   updateDiscoverySnapshotState, runDiscoveryFullAnalysis,
   // ЕТАП 1 - ENTRY TELEMETRY INTEGRITY AUDIT - изложени само за unit тестове
   // (виж worker-entry-telemetry-integrity.test.js), НЕ се ползват от друг
@@ -12821,6 +12858,73 @@ function buildAdaptiveShortComparison(records, { slAtrMult, tpAtrMult, label }) 
   };
 }
 
+// ═══ ПЕРМАНЕНТНА СТАТИСТИКА ПО СИГНАЛ (13.12.2026, т.7-8 от директивата -
+// "всеки изпратен сигнал в WhatsApp/Telegram да има собствена проследима
+// история, независимо колко време отнема достигането на последната цел -
+// включително година или повече"). Чисто ДОПЪЛНИТЕЛЕН запис (sigstat:{id},
+// огледално на tagoutcome:/mrepisode: - собствен KV ключ на запис, НЕ
+// bounded-list - ТРЯБВА да е перманентно адресируем, не ротиращ) - не пипа
+// никоя съществуваща gate/veto/notification логика, само записва СЛЕД
+// решението за изпращане. ФАЗА 1 (сега): схема + запис на оригиналните,
+// НЕПРОМЕНЛИВИ стойности при самото изпращане (т.7 - "оригиналните
+// ENTRY/TP/SL остават непроменени в историческия запис"). ФАЗА 2
+// (resolution sweep до TP1-8/365+ дни, честота 5мин за нови/дневно за
+// по-стари от 7 дни - одобрено от собственика) - отделна, следваща стъпка,
+// не е част от тази промяна.
+//
+// `stage` разграничава ЕТАПА на последователността TARGET -> SETUP -> ARMED
+// -> ENTRY (т.7 - собственикът поиска да обхваща и по-ранните информативни
+// етапи за "forecast accuracy" от самото начало, не само финализирания
+// ENTRY). `channel` - 'whatsapp'|'telegram_mr'. `referenceLadder` - общата
+// TP1-5 % стълба (виж calcTakeProfitLevels, актуализирана 13.12.2026),
+// `individualTargets` - структурните/ATR-базирани индивидуални цели (TP1-8/
+// SL), където има изчислени за конкретния сигнал - и двете null, когато
+// етапът още няма определена входна цена (TARGET/SETUP/ARMED).
+const SIGSTAT_STAGE = Object.freeze({
+  TARGET: 'target', SETUP: 'setup', ARMED: 'armed', ENTRY: 'entry', ADAPTIVE_SHORT: 'adaptive_short',
+});
+function buildSigStatId({ symbol, at, channel, stage }) {
+  return `${symbol}:${at}:${channel}:${stage}`;
+}
+function buildSigStatRecord({ symbol, direction, channel, stage, at, entryPrice = null, entryZone = null, referenceLadder = null, individualTargets = null, sl = null, mode = null }) {
+  const id = buildSigStatId({ symbol, at, channel, stage });
+  return {
+    id, symbol, direction: direction ?? null, channel, stage, mode: mode ?? null, sentAt: at,
+    // ОРИГИНАЛНИ СТОЙНОСТИ (т.7, т.9 - "оригиналните ENTRY/TP/SL параметри
+    // остават непроменени в историческия запис") - записват се ВЕДНЪЖ тук,
+    // никога не се презаписват от resolution sweep-а (Фаза 2) - само нови
+    // полета (highestTargetReached и т.н.) ще се добавят СЛЕД тях.
+    entryPrice: entryPrice ?? null,
+    entryZone: entryZone ?? null,
+    referenceLadder: referenceLadder ?? null,
+    individualTargets: individualTargets ?? null,
+    sl: sl ?? null,
+    // RESOLUTION STATE (Фаза 2, засега винаги начално/празно) - изрично
+    // разделение между "оригинален запис" (горе, непроменлив) и "резолюция"
+    // (долу, ще се попълва от бъдещ sweep) - т.9 от директивата.
+    status: 'pending',
+    highestTargetReached: null,
+    targetReachedAt: {},
+    slReachedAt: null,
+    mfe: null, mae: null,
+    ambiguous: false,
+    dataAvailable: true,
+  };
+}
+async function recordSigStat(env, record) {
+  try {
+    if (!env?.ALERT_STATE || !record?.id) return;
+    await env.ALERT_STATE.put(`sigstat:${record.id}`, JSON.stringify(record));
+  } catch (e) { /* observability-only - никога не хвърля навън, не пипа изпращането на известието */ }
+}
+async function loadSigStatRecord(env, id) {
+  if (!env?.ALERT_STATE) return null;
+  try {
+    const raw = await env.ALERT_STATE.get(`sigstat:${id}`);
+    return raw ? JSON.parse(raw) : null;
+  } catch (e) { return null; }
+}
+
 // ═══ DCA RESEARCH EXTENSION (2026-11-30, директива на собственика -
 // "изследователски варианти, не задължителни входни нива") ═══════════════════
 // НАД съществуващия calcDCALevels/calcLiquidationPrice/getMaintenanceRate
@@ -14782,6 +14886,11 @@ async function processMrPoolMember(env, member, now) {
             }
             await saveSymbolState(env, member.symbol, asSigstate, 'mrsigstate');
             await sendTelegram(env, buildAdaptiveShortMessage({ symbol: member.symbol, trigger: asTrigger, regimeGate: asEval.regimeGate, signal: asEval.signal }));
+            await recordSigStat(env, buildSigStatRecord({
+              symbol: member.symbol, direction: 'short', channel: 'telegram_mr', stage: SIGSTAT_STAGE.ADAPTIVE_SHORT, at: now,
+              entryPrice: asEval.signal?.entryPrice ?? null, sl: asEval.signal?.slPrice ?? null,
+              individualTargets: asEval.signal?.tpPrice != null ? { tp1: asEval.signal.tpPrice } : null,
+            }));
             asStage = 'confirmed';
           } else {
             asStage = 'blocked_cooldown';
@@ -15174,6 +15283,12 @@ async function processMrPoolMember(env, member, now) {
       // собственика (30.11), за да не се губят/смесват с обичайните CORE/
       // DISCOVERY WhatsApp известия.
       await sendTelegram(env, text);
+      await recordSigStat(env, buildSigStatRecord({
+        symbol: member.symbol, direction: experimental.direction, channel: 'telegram_mr', stage: SIGSTAT_STAGE.ENTRY, at: now, mode: matureEntry.mode,
+        entryPrice: experimental.entryPriceBinance, sl: experimental.primarySl,
+        individualTargets: experimental.tpLadder ?? (experimental.primaryTp != null ? { tp1: experimental.primaryTp } : null),
+        referenceLadder: experimental.entryPriceBinance != null ? calcTakeProfitLevels(experimental.entryPriceBinance, experimental.direction) : null,
+      }));
     } else if (duplicateSuppression.suppressed) {
       // Честно записваме ПРИЧИНАТА (т.3 - "защо потвърден, блокиран или
       // отпаднал") - episode.status остава 'mature' (входът Е реален, Entry

@@ -53,9 +53,11 @@ describe('TP1-TP5 обща референтна стълбица (13.12.2026)', 
   });
 
   describe('WhatsApp wiring (processWatchlistSymbol) - непроменено', () => {
-    it('calcTakeProfitLevels се вика точно веднъж извън дефиницията си (WhatsApp TP1-5)', () => {
+    it('calcTakeProfitLevels се вика на всяко място, където показваме общата референтна стълбица', () => {
       const calls = (workerSrc.match(/(?<!function )calcTakeProfitLevels\(/g) || []).length;
-      expect(calls).toBe(2); // WhatsApp (processWatchlistSymbol) + новия Telegram ред
+      // WhatsApp TP1-5 ред + Telegram MR референтен ред + 3x referenceLadder в
+      // sigstat записите (MR WhatsApp ENTRY, trend WhatsApp ENTRY, Telegram MR ENTRY).
+      expect(calls).toBe(5);
     });
 
     it('WhatsApp редът остава TP${i+1}: formatPrice(tp) USD', () => {
