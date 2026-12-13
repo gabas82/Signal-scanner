@@ -224,7 +224,10 @@ describe('(E) END-TO-END scanSymbolSignals - LIQ_LIVE_ENABLED', () => {
       // изложен навън за "актуална сила на тезата" re-check при преоценка)
       // са добавка към resultа - премахваме ги преди сравнение, останалото
       // трябва да е 100% същото като старата production логика.
-      const { liquidationCascade, liquidationHasData, liqLiveEnabled, flushFired, baseFired, atr1h, oiCross, capitulationExhaustionComposite, momentumAgreement, c5Closed, fundingPct, ...newResultOldShape } = newResult;
+      // плюс c1hClosed - 13.12.2026, ADAPTIVE SHORT одобрение, вече
+      // изтеглените BTC 1ч свещи, само изложени навън за режимния snapshot
+      // (виж calcDailyBtcRegimeSnapshot) - също чисто адитивно.
+      const { liquidationCascade, liquidationHasData, liqLiveEnabled, flushFired, baseFired, atr1h, oiCross, capitulationExhaustionComposite, momentumAgreement, c5Closed, fundingPct, c1hClosed, ...newResultOldShape } = newResult;
       expect(JSON.stringify(newResultOldShape)).toBe(JSON.stringify(oldResult));
       expect(liqLiveEnabled).toBe(false);
       // legacy пътят (CoinGlass, без CG_API_KEY) си остава мъртъв - потвърждение,

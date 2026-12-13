@@ -8248,6 +8248,13 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
     // видимост навън за MR СИГНАЛНА ПРЕОЦЕНКА-та (виж classifyMrPathStatus
     // по-долу), която иначе няма достъп до нищо отвъд последната close цена.
     c5Closed,
+    // ADAPTIVE SHORT (13.12.2026, виж calcDailyBtcRegimeSnapshot по-горе) -
+    // вече изтеглените BTC 1ч затворени свещи (c1h.slice(0,-1), виж
+    // декларацията по-горе) - нулево ново мрежово извикване, само видимост
+    // навън. Смислено само за BTCUSDT тика (виж wiring-а в
+    // processWatchlistSymbol), но изложено универсално - огледално на
+    // c5Closed точно по-горе.
+    c1hClosed,
   };
 }
 
@@ -8310,6 +8317,18 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
           oiDelta15m: sparkOiDelta15m, volRatio: sparkVolRatio,
         };
         if (env.ALERT_STATE) await env.ALERT_STATE.put('btcflowcontext', JSON.stringify(btcFlowContext));
+        // ADAPTIVE SHORT - РЕЖИМЕН SNAPSHOT (виж calcDailyBtcRegimeSnapshot/
+        // updateAdaptiveShortRegimeHistory по-горе) - само при BTCUSDT тик,
+        // огледално на btcFlowContext точно по-горе, нулев нов fetch
+        // (ereScanResult.c1hClosed вече изтеглен за тоя тик). Гейтнато зад
+        // isAdaptiveShortEnabled - изключен флаг = нулев допълнителен KV
+        // разход, байт-идентично на преди тая промяна.
+        if (isAdaptiveShortEnabled(env)) {
+          try {
+            const btcRegimeSnapshot = calcDailyBtcRegimeSnapshot(ereScanResult.c1hClosed);
+            if (btcRegimeSnapshot) await updateAdaptiveShortRegimeHistory(env, btcRegimeSnapshot);
+          } catch (e) { /* никога не пипа останалата логика - виж ERE прецедента по-горе */ }
+        }
       }
       // ПАЗАРЕН BREADTH КОНТЕКСТ (2026-12-05, т.2 от директивата) - само
       // натрупване в споделения accumulator (виж wiring-а в checkMarketSignals
@@ -8466,6 +8485,70 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
           `⚠️ Хипотеза за тестване (историческа ликвидационна зона) - НЕ Е entry сигнал`,
         ];
         batch.push(liqGravityLines.join('\n'));
+      }
+      // ADAPTIVE SHORT (13.12.2026, собственикът одобри контролирано
+      // функционално внедряване - виж константите/чистите функции над
+      // MR_SIGNAL_MIN_NET_RR). Изцяло отделен, изолиран тригер - НЕ пипа
+      // calcEntryTrigger/MR Pool state machine-а. Гейтнато зад
+      // isAdaptiveShortEnabled(env) - изключен флаг = нулево добавено
+      // поведение/разход, байт-идентично на преди тая промяна. Собствен
+      // try/catch - никога не прекъсва останалата watchlist логика, виж ERE
+      // прецедента по-горе.
+      if (isAdaptiveShortEnabled(env)) {
+        try {
+          const asTrigger = detectAdaptiveShortMove(ereScanResult.c5Closed, Date.now());
+          if (asTrigger) {
+            const asRegimeState = await loadAdaptiveShortRegimeState(env);
+            const asRegimeGate = calcAdaptiveShortRegimeGate(asRegimeState);
+            if (asRegimeGate.pass) {
+              // ЗАПАЗВА действащата критична LIQ защита (т.5 от одобрението) -
+              // СЪЩАТА calcLiqVetoDetail, setupMode:'adaptive_short' -> НИКОГА
+              // softened (виж функцията) - твърд veto и за CASCADE, и за
+              // GRAVITY (всеки tier), огледално на MEAN REVERSION по-горе.
+              const asLiqVetoDetail = liqLiveEnabled
+                ? calcLiqVetoDetail({ direction: 'short', cascade: liquidationCascade, hasData: liquidationHasData, gravityDirection: liqGravityDirection, gravityTier: liqGravityTier, setupMode: 'adaptive_short' })
+                : { veto: false, softened: false };
+              if (!asLiqVetoDetail.veto) {
+                const asAtr5m = calcATR(ereScanResult.c5Closed, 14);
+                const asMexcLivePrice = await fetchMexcLivePrice(pos.symbol);
+                const asSignal = buildAdaptiveShortSignal({ entryPrice: asTrigger.price, atr5m: asAtr5m, mexcLivePrice: asMexcLivePrice, now: Date.now() });
+                // MR_SIGNAL_MIN_NET_RR - СЪЩАТА критична защита (т.5 от
+                // одобрението), НЕ нов праг.
+                if (asSignal && asSignal.netRiskRewardRatio != null && asSignal.netRiskRewardRatio >= MR_SIGNAL_MIN_NET_RR) {
+                  const asSigstate = await loadSymbolState(env, pos.symbol, 'sigstate');
+                  const asKey = `adaptive_short:${asTrigger.candleOpenTime}`;
+                  // "Без дублиране" (т.3 от одобрението) - СЪЩИЯТ hysteresis
+                  // механизъм като TARGET/TRAP/LIQ GRAVITY по-горе.
+                  if (canFireWithHysteresis(asSigstate.adaptiveShort, asKey, 'short', ADAPTIVE_SHORT_COOLDOWN_MIN)) {
+                    asSigstate.adaptiveShort = { key: asKey, direction: 'short', at: Date.now() };
+                    // СРАВНИТЕЛНА ТЕЛЕМЕТРИЯ (т.4 от одобрението) - СЪЩАТА
+                    // buildTelemetryRecord/pendingOutcomes инфраструктура като
+                    // MEAN REVERSION/TREND CONTINUATION по-горе (setupMode:
+                    // 'adaptive_short') - нулева нова резолюционна логика,
+                    // съществуващата resolvePendingOutcomeHorizons по-долу я
+                    // довършва автоматично на следващите тикове.
+                    const asRecord = buildTelemetryRecord({
+                      symbol: pos.symbol, direction: 'short', decision: 'confirmed', setupMode: 'adaptive_short',
+                      triggerClose: asTrigger.price, atr5m: asAtr5m,
+                    });
+                    if (env.ALERT_STATE) {
+                      const asTelemetryKey = `telemetry:${pos.symbol}:${asRecord.at}:adaptive_short`;
+                      await env.ALERT_STATE.put(asTelemetryKey, JSON.stringify(asRecord));
+                      await appendRecentTelemetryIndex(env, asRecord);
+                      if (!asSigstate.pendingOutcomes) asSigstate.pendingOutcomes = [];
+                      asSigstate.pendingOutcomes.push({
+                        key: asTelemetryKey, horizons: buildPendingOutcomeHorizons(asRecord.at),
+                        entryPrice: asTrigger.price, direction: 'short', entryAt: asRecord.at, atr5m: asAtr5m,
+                      });
+                    }
+                    await saveSymbolState(env, pos.symbol, asSigstate, 'sigstate');
+                    batch.push(buildAdaptiveShortMessage({ symbol: pos.symbol, trigger: asTrigger, regimeGate: asRegimeGate, signal: asSignal }));
+                  }
+                }
+              }
+            }
+          }
+        } catch (e) { /* никога не пипа останалата watchlist логика - виж ERE прецедента по-горе */ }
       }
       // CAPITULATION ALERT (виж flushCanFire/baseCanFire по-горе) - изцяло
       // отделно известие, огледално на TRAP/AUCTION/MIGRATION/GRAVITY по-горе.
@@ -10491,6 +10574,14 @@ export {
   classifyMrDynamicRiskStatus, buildMrEntrySnapshot, MR_VOLUME_PROFILE_LOOKBACK_DAYS, formatPracticalZoneText,
   MR_SIGNAL_SL_ATR_MULT, MR_SIGNAL_TP_ATR_MULT, MR_SIGNAL_ENTRY_ZONE_ATR_MULT,
   MR_SIGNAL_VALID_HOURS, MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE, MR_SIGNAL_MIN_NET_RR,
+  // ADAPTIVE SHORT (13.12.2026) - изложени само за unit тестове.
+  isAdaptiveShortEnabled, detectAdaptiveShortMove, ADAPTIVE_SHORT_MOVE_WINDOW_MIN, ADAPTIVE_SHORT_MOVE_THRESHOLD_PCT,
+  calcDailyBtcRegimeSnapshot, loadAdaptiveShortRegimeState, updateAdaptiveShortRegimeHistory,
+  calcAdaptiveShortRegimePercentile, calcAdaptiveShortRegimeGate,
+  ADAPTIVE_SHORT_REGIME_LOOKBACK_DAYS, ADAPTIVE_SHORT_REGIME_PERCENTILE_MIN, ADAPTIVE_SHORT_REGIME_MIN_HISTORY_DAYS,
+  buildAdaptiveShortSignal, buildAdaptiveShortMessage,
+  ADAPTIVE_SHORT_SL_ATR_MULT, ADAPTIVE_SHORT_TP_ATR_MULT, ADAPTIVE_SHORT_VALID_HOURS, ADAPTIVE_SHORT_COOLDOWN_MIN,
+  classifyAdaptiveShortOutcomeR, buildAdaptiveShortComparison,
   // MR POOL ADMISSION RACE FIX (06.12) - изложени само за unit тестове.
   mrPoolPendingKey, writeMrPoolPending, drainMrPoolPending, mergeMissingPoolMembers, saveMrPoolSafely,
   planMrPoolOrphanRecovery, applyMrPoolOrphanRecoveryPlan, MR_POOL_ORPHAN_SWEEP_INTERVAL_MIN, runMrPoolOrphanRecoverySweep,
@@ -12283,6 +12374,276 @@ const MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE = 0.05;
 // (виж wiring-а в processMrPoolMember) - НЕ пипа риск/R:R изчисленията
 // самите, НЕ пипа ENTRY/VETO.
 const MR_SIGNAL_MIN_NET_RR = 1;
+
+// ═══ ADAPTIVE SHORT (13.12.2026, собственикът одобри "контролирано
+// функционално внедряване" след историческата проверка - виж доклада
+// "Адаптивна логика според пазарния режим: SHORT срещу LONG" - 54 независими
+// holdout сделки на реален continuous 1-мин Binance поток, 90 дни, 30
+// символа: PF 3,00, E[R] +0,59R, при тригер "движение >=4,5% за 10 минути"
+// + режимен гейт "trailing 30-дневен percentile на BTC волатилност ИЛИ
+// ефективност на тренда >= 0,67" + SL 1,5xATR/TP 2,0xATR). LONG НЯМА
+// аналогично потвърждение (губещ във ВСИЧКИ изследвани режими/половини от
+// историята/holdout-а) - затова тук СИМЕТРИЧНО ограничено само до SHORT, по
+// изричната заявка на собственика ("не приемаме, че еднакви условия и
+// прагове трябва да работят постоянно и в двете посоки" - LONG остава
+// непипнат, продължаваме отделно търсене на LONG конфигурация).
+//
+// КОНТРОЛИРАН ЕКСПЕРИМЕНТ, НЕ ENTRY ENGINE ПРОМЯНА: собствен, напълно
+// изолиран тригер + режимен гейт + SL/TP, симетричен на другите "IDEA"
+// observational блокове (TARGET/AUCTION/MIGRATION/LIQ GRAVITY в
+// processWatchlistSymbol по-долу) - НЕ пипа calcEntryTrigger/calcSetupState/
+// MR Pool state machine-а, НЕ отваря позиции автоматично (само известие,
+// виж wiring-а в processWatchlistSymbol/processMrPoolMember). Собствен kill
+// switch (ADAPTIVE_SHORT_ENABLED env var, огледално на LIQ_LIVE_ENABLED/
+// LIQ_DIAG_ENABLED конвенцията) - "осигури възможност за незабавно
+// изключване" от директивата - изключен флаг = нулево добавено поведение,
+// байт-идентично на преди тая промяна. Запазва ВСИЧКИ действащи критични
+// защити - CASCADE/GRAVITY LIQ veto (calcLiqVetoDetail, setupMode:
+// 'adaptive_short' -> НИКОГА softened, виж функцията) и MR_SIGNAL_MIN_NET_RR
+// (същата константа, не нов праг) продължават да важат непроменени.
+function isAdaptiveShortEnabled(env) {
+  return String(env?.ADAPTIVE_SHORT_ENABLED ?? '').trim() === '1';
+}
+
+// ТРИГЕР (т.1 от одобрението - "Локално движение -4,5% за 10 минути").
+// Адаптирано към наличната гранулярност на живите данни (затворени 5-мин
+// свещи - production НЯМА live 1-минутни candles, за разлика от
+// историческия тест върху Binance 1-мин архив) - 10 минути = 2 последни
+// затворени 5-мин свещи назад, честно отбелязано тук, не представено като
+// идентично на бектеста. Чисто trailing close-to-close сравнение (БЕЗ
+// high/low-в-прозореца търсене, за разлика от detectLocalImpulseMove
+// по-горе) - точно дефиницията, върху която бе направена историческата
+// проверка (realtime_scan.py: move = (ref-cur)/ref*100 при ref=close[t-window]).
+const ADAPTIVE_SHORT_MOVE_WINDOW_MIN = 10;
+const ADAPTIVE_SHORT_MOVE_THRESHOLD_PCT = 4.5;
+function detectAdaptiveShortMove(candles, now) {
+  if (!Array.isArray(candles) || candles.length < 2) return null;
+  const last = candles[candles.length - 1];
+  if (!last || !(last.close > 0)) return null;
+  const cutoff = now - ADAPTIVE_SHORT_MOVE_WINDOW_MIN * 60000;
+  let ref = null;
+  for (let i = candles.length - 1; i >= 0; i--) {
+    if (candles[i].openTime <= cutoff) { ref = candles[i]; break; }
+  }
+  if (!ref || !(ref.close > 0)) return null;
+  const movePct = (ref.close - last.close) / ref.close * 100;
+  if (movePct < ADAPTIVE_SHORT_MOVE_THRESHOLD_PCT) return null;
+  return { movePct, refPrice: ref.close, refAt: ref.openTime, price: last.close, candleOpenTime: last.openTime };
+}
+
+// РЕЖИМЕН ГЕЙТ (т.1 от одобрението - "Висок пазарен режим според trailing
+// 30-дневния BTC percentile >= 0,67, със същата дефиниция като в
+// историческия тест" - виж regime_rolling.py/regime_features.py). Две
+// СЪЩИТЕ дефиниции: btcVol = средна hourly True Range% на BTC през
+// последните 24ч (реализирана волатилност); efficiency = Kaufman-стил
+// коефициент на ефективност на тренда (|нетно 24ч движение| / сума на
+// |часовите движения|, 0 = хаотичен пазар, 1 = гладък тренд) - И ДВЕТЕ
+// trailing-only (само назад гледащи), реално изчислими в реално време, БЕЗ
+// бъдеща информация (виж коментара на собственика "как системата ще
+// разпознава... без информация от бъдещето").
+const ADAPTIVE_SHORT_REGIME_LOOKBACK_DAYS = 30;
+const ADAPTIVE_SHORT_REGIME_PERCENTILE_MIN = 0.67;
+// Честен "недостатъчно история" guard, огледално на бектеста
+// (trailing_percentile: if len(window)<10: return None) - гейтът никога не
+// минава преждевременно при <10 дни натрупана история.
+const ADAPTIVE_SHORT_REGIME_MIN_HISTORY_DAYS = 10;
+const ADAPTIVE_SHORT_REGIME_KV_KEY = 'adaptiveShortRegime';
+
+// ЧИСТА функция - приема ВЕЧЕ изтеглени BTC 1ч затворени свещи (виж
+// c1hClosed export-а в scanSymbolSignals по-долу, нулев нов fetch), връща
+// trailing-24ч snapshot. Извиква се САМО при BTCUSDT тик (виж wiring-а в
+// processWatchlistSymbol).
+function calcDailyBtcRegimeSnapshot(c1hClosed) {
+  if (!Array.isArray(c1hClosed) || c1hClosed.length < 24) return null;
+  const last24 = c1hClosed.slice(-24);
+  let trSum = 0;
+  for (let i = 1; i < last24.length; i++) {
+    const h = last24[i].high, l = last24[i].low, pc = last24[i - 1].close;
+    trSum += Math.max(h - l, Math.abs(h - pc), Math.abs(l - pc));
+  }
+  const lastClose = last24[last24.length - 1].close;
+  if (!(lastClose > 0)) return null;
+  const btcVol = (trSum / (last24.length - 1)) / lastClose * 100;
+  let sumMoves = 0;
+  for (let i = 1; i < last24.length; i++) sumMoves += Math.abs(last24[i].close - last24[i - 1].close);
+  const netMove = Math.abs(lastClose - last24[0].close);
+  const efficiency = sumMoves > 0 ? netMove / sumMoves : 0;
+  return { btcVol, efficiency };
+}
+
+async function loadAdaptiveShortRegimeState(env) {
+  if (!env.ALERT_STATE) return { current: null, history: [] };
+  try {
+    const raw = await env.ALERT_STATE.get(ADAPTIVE_SHORT_REGIME_KV_KEY);
+    if (!raw) return { current: null, history: [] };
+    const parsed = JSON.parse(raw);
+    return { current: parsed?.current ?? null, history: Array.isArray(parsed?.history) ? parsed.history : [] };
+  } catch (e) { return { current: null, history: [] }; }
+}
+
+// Обновява се САМО при BTCUSDT тик (виж wiring-а в processWatchlistSymbol,
+// огледално на btcFlowContext по-горе) - `current` е живата, trailing-24ч
+// стойност ЗА ДНЕС (презаписва се всеки тик, докато денят не се смени);
+// `history` държи ПО ЕДИН завършен запис на календарен ден (вчерашният
+// `current`, прехвърлен веднъж при смяна на датата). Percentile-ът по-долу
+// сравнява `current` СРЕЩУ history (БЕЗ днешния все още незавършен ден) -
+// огледално на бектеста (trailing_percentile: window = days[idx-30:idx],
+// cur = days[idx]).
+async function updateAdaptiveShortRegimeHistory(env, snapshot) {
+  if (!env.ALERT_STATE || !snapshot) return;
+  const state = await loadAdaptiveShortRegimeState(env);
+  const todayStr = new Date().toISOString().slice(0, 10);
+  let history = state.history;
+  if (state.current && state.current.date && state.current.date !== todayStr) {
+    history = [...history, { date: state.current.date, btcVol: state.current.btcVol, efficiency: state.current.efficiency }];
+  }
+  history = history.slice(-(ADAPTIVE_SHORT_REGIME_LOOKBACK_DAYS + 10));
+  const current = { ...snapshot, date: todayStr };
+  await env.ALERT_STATE.put(ADAPTIVE_SHORT_REGIME_KV_KEY, JSON.stringify({ current, history }));
+}
+
+// ЧИСТА функция - trailing percentile на `field` (cur СРЕЩУ последните
+// ADAPTIVE_SHORT_REGIME_LOOKBACK_DAYS ЗАВЪРШЕНИ дни, БЕЗ днешния) - виж
+// коментара над updateAdaptiveShortRegimeHistory.
+function calcAdaptiveShortRegimePercentile(regimeState, field) {
+  if (!regimeState || !regimeState.current) return null;
+  const window = regimeState.history.slice(-ADAPTIVE_SHORT_REGIME_LOOKBACK_DAYS);
+  if (window.length < ADAPTIVE_SHORT_REGIME_MIN_HISTORY_DAYS) return null;
+  const cur = regimeState.current[field];
+  if (cur == null) return null;
+  const vals = window.map(d => d[field]).filter(v => v != null);
+  if (!vals.length) return null;
+  return vals.filter(v => v <= cur).length / vals.length;
+}
+
+function calcAdaptiveShortRegimeGate(regimeState) {
+  const volPct = calcAdaptiveShortRegimePercentile(regimeState, 'btcVol');
+  const effPct = calcAdaptiveShortRegimePercentile(regimeState, 'efficiency');
+  const pass = (volPct != null && volPct >= ADAPTIVE_SHORT_REGIME_PERCENTILE_MIN)
+    || (effPct != null && effPct >= ADAPTIVE_SHORT_REGIME_PERCENTILE_MIN);
+  return { pass, volPct, effPct };
+}
+
+// SL/TP (т.1 от одобрението - "SL 1,5xATR / TP 2xATR като тествана основа,
+// съобразена с реалните входни нива и действащите защити") - adaptivM-ATR е
+// calcATR(c5Closed,14) (5-мин, 14 периода - СЪЩАТА база като MR/TC atr5m
+// другаде във файла), НЕ atr1h (виж коментара при buildMrExperimentalSignal)
+// - избрана съзнателно, защото е НАЙ-близката налична production
+// гранулярност до 20-периодния 1-минутен ATR, върху който бе направена
+// историческата проверка (виж full_trade_sim.py: atr20 на 1-мин свещи) -
+// честно отбелязано тук като адаптация, не байт-идентично пресъздаване.
+const ADAPTIVE_SHORT_SL_ATR_MULT = 1.5;
+const ADAPTIVE_SHORT_TP_ATR_MULT = 2.0;
+const ADAPTIVE_SHORT_VALID_HOURS = 3;
+// Същият cooldown като в историческия real-time scanner (realtime_scan.py:
+// COOLDOWN_MIN=90) - "Без дублиране" (т.3 от одобрението).
+const ADAPTIVE_SHORT_COOLDOWN_MIN = 90;
+
+function buildAdaptiveShortSignal({ entryPrice, atr5m, mexcLivePrice, now }) {
+  if (!(entryPrice > 0) || !(atr5m > 0)) return null;
+  const slPrice = entryPrice + ADAPTIVE_SHORT_SL_ATR_MULT * atr5m;
+  const tpPrice = entryPrice - ADAPTIVE_SHORT_TP_ATR_MULT * atr5m;
+  const riskPct = (slPrice - entryPrice) / entryPrice * 100;
+  const rewardPct = (entryPrice - tpPrice) / entryPrice * 100;
+  // СЪЩИЯТ разходен модел като buildMrExperimentalSignal по-горе
+  // (MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE*2 round-trip + консервативна
+  // приплъзване оценка) - НЕ нов изфабрикуван модел.
+  const slippagePctEstimate = 0.05;
+  const totalCostPct = MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE * 2 + slippagePctEstimate;
+  const netRewardPct = rewardPct - totalCostPct;
+  const netRiskPct = riskPct + totalCostPct;
+  const netRiskRewardRatio = netRiskPct > 0 ? netRewardPct / netRiskPct : null;
+  const mexcExecutable = calcMexcExecutionConfirmed(mexcLivePrice);
+  return {
+    direction: 'short', entryPrice, atr5m, slPrice, tpPrice,
+    riskPct, rewardPct, riskRewardRatio: riskPct > 0 ? rewardPct / riskPct : null,
+    totalCostPct, netRewardPct, netRiskPct, netRiskRewardRatio,
+    mexcPrice: mexcLivePrice?.price ?? null, mexcVenue: mexcLivePrice?.venue ?? null, mexcExecutable,
+    validUntil: now + ADAPTIVE_SHORT_VALID_HOURS * 3600000,
+  };
+}
+
+// СЪОБЩЕНИЕ (т.3 от одобрението - "ясно обозначение, изпълнима MEXC входна
+// цена, TP, SL, нетно R:R и валидност") - СПОДЕЛЕНО между WhatsApp
+// (processWatchlistSymbol, batch.push) и Telegram MR (processMrPoolMember,
+// sendTelegram) - СЪЩИЯТ текст, различен само канал за доставка.
+function buildAdaptiveShortMessage({ symbol, trigger, regimeGate, signal }) {
+  const symbolNoUsdt = symbol.replace('USDT', '');
+  const pctOrDash = v => v == null ? '--' : (v * 100).toFixed(0) + '%';
+  return [
+    '🧪⚡ ADAPTIVE SHORT ЕКСПЕРИМЕНТАЛЕН (контролиран тест, НЕ автоматичен вход)',
+    `${symbolNoUsdt} - 🔴 SHORT`,
+    `Тригер: ${trigger.movePct.toFixed(1)}% движение за ${ADAPTIVE_SHORT_MOVE_WINDOW_MIN}мин (праг ${ADAPTIVE_SHORT_MOVE_THRESHOLD_PCT}%)`,
+    `Режим: BTC vol percentile ${pctOrDash(regimeGate.volPct)} / ефективност percentile ${pctOrDash(regimeGate.effPct)} (праг >= ${pctOrDash(ADAPTIVE_SHORT_REGIME_PERCENTILE_MIN)})`,
+    '',
+    `Вход (Binance анализ): $${formatPrice(signal.entryPrice)}`,
+    signal.mexcPrice != null
+      ? `MEXC референтна цена: ~$${formatPrice(signal.mexcPrice)} (${signal.mexcVenue}${signal.mexcExecutable ? ', потвърдена изпълнимост' : ', НЕ потвърдена изпълнимост'})`
+      : 'MEXC цена: няма данни',
+    `🛑 SL: $${formatPrice(signal.slPrice)} (${ADAPTIVE_SHORT_SL_ATR_MULT}xATR5м)`,
+    `🎯 TP: $${formatPrice(signal.tpPrice)} (${ADAPTIVE_SHORT_TP_ATR_MULT}xATR5м)`,
+    `R:R: ${signal.riskRewardRatio != null ? signal.riskRewardRatio.toFixed(2) : '--'} (нето след такси: ${signal.netRiskRewardRatio != null ? signal.netRiskRewardRatio.toFixed(2) : '--'})`,
+    `Валидност: ${ADAPTIVE_SHORT_VALID_HOURS}ч`,
+    '⚠️ Контролиран функционален експеримент (независима историческа проверка: 54 holdout сделки, PF 3,00, E[R] +0,59R) - резултатът НЕ гарантира бъдеща доходност, сравнявай паралелно със старата логика (виж /adaptive-short-diagnostics)',
+  ].join('\n');
+}
+
+// КЛАСИФИКАЦИЯ НА TP/SL ПОСЛЕДОВАТЕЛНОСТТА (13.12.2026, /adaptive-short-
+// diagnostics - виж коментара над ендпойнта) - JS порт на СЪЩАТА коригирана
+// логика, върху която бе направена историческата проверка (mr_sltp_fixed.py/
+// mr_segment_fixed.py - виж доклада "Адаптивна логика според пазарния
+// режим"). Работи върху ВЕЧЕ резолвнати (resolvePendingOutcomeHorizons)
+// mfe360m/mae360m/timeToMfeMin/timeToMaeMin/maeBeforeMfePct/mfeBeforeMaePct
+// полета - mfe/mae тук са НЕОТРИЦАТЕЛНИ величини (favorable/adverse
+// excursion magnitude, виж updateExcursion по-горе), за разлика от
+// знаковата конвенция в Python бектеста. Връща R-multiple (риск = 1 единица
+// = slAtrMult*ATR) или null при недостатъчни данни - НИКОГА не хвърля.
+function classifyAdaptiveShortOutcomeR(record, slAtrMult, tpAtrMult) {
+  if (!record || !(record.atr5m > 0) || !(record.triggerClose > 0)) return null;
+  if (record.timeToMfeMin == null || record.timeToMaeMin == null) return null; // още не напълно резолвнат
+  const slPct = slAtrMult * record.atr5m / record.triggerClose * 100;
+  const tpPct = tpAtrMult * record.atr5m / record.triggerClose * 100;
+  if (!(slPct > 0)) return null;
+  const mfe = record.mfe360m ?? 0, mae = record.mae360m ?? 0;
+  const outcome = record.outcome360m ?? 0;
+  if (record.timeToMfeMin <= record.timeToMaeMin) {
+    const maeBefore = record.maeBeforeMfePct ?? 0;
+    if (maeBefore >= slPct) return -1;
+    if (mfe >= tpPct) return tpPct / slPct;
+    if (mae >= slPct) return -1;
+    return outcome / slPct;
+  }
+  const mfeBefore = record.mfeBeforeMaePct ?? 0;
+  if (mfeBefore >= tpPct) return tpPct / slPct;
+  if (mae >= slPct) return -1;
+  if (mfe >= tpPct) return tpPct / slPct;
+  return outcome / slPct;
+}
+
+// Агрегира PF/E[R]/MaxDD(R)/win rate за ЕДНА група records - виж wiring-а в
+// /adaptive-short-diagnostics по-горе. n=0 при празна/недостатъчна група -
+// честно, не изфабрикувани нули.
+function buildAdaptiveShortComparison(records, { slAtrMult, tpAtrMult, label }) {
+  const rs = [];
+  for (const r of (records || [])) {
+    const v = classifyAdaptiveShortOutcomeR(r, slAtrMult, tpAtrMult);
+    if (v != null) rs.push(v);
+  }
+  if (!rs.length) return { label, n: 0, winRatePct: null, profitFactor: null, expectancyR: null, maxDrawdownR: null, totalR: null };
+  const wins = rs.filter(v => v > 0).length;
+  const gp = rs.filter(v => v > 0).reduce((a, b) => a + b, 0);
+  const gl = rs.filter(v => v < 0).reduce((a, b) => a + Math.abs(b), 0);
+  let cum = 0, peak = 0, maxDd = 0;
+  for (const v of rs) { cum += v; peak = Math.max(peak, cum); maxDd = Math.max(maxDd, peak - cum); }
+  return {
+    label, n: rs.length,
+    winRatePct: Math.round((wins / rs.length) * 1000) / 10,
+    profitFactor: gl > 0 ? Math.round((gp / gl) * 1000) / 1000 : null,
+    expectancyR: Math.round((rs.reduce((a, b) => a + b, 0) / rs.length) * 1000) / 1000,
+    maxDrawdownR: Math.round(maxDd * 100) / 100,
+    totalR: Math.round(cum * 100) / 100,
+  };
+}
 
 // ═══ DCA RESEARCH EXTENSION (2026-11-30, директива на собственика -
 // "изследователски варианти, не задължителни входни нива") ═══════════════════
@@ -14200,6 +14561,59 @@ function resolveMrPriceScale(mrPrice, resultPrice) {
 async function processMrPoolMember(env, member, now) {
   const episode = await loadMrEpisode(env, member.id);
   const result = await scanSymbolSignals(env, member.symbol, 'mrsigstate');
+  // ADAPTIVE SHORT (13.12.2026, одобрение на собственика - "да генерира
+  // действителни експериментални сигнали в WhatsApp и Telegram MR според
+  // съответния канал") - СЪЩИТЕ чисти функции/константи като WhatsApp
+  // watchlist-а (processWatchlistSymbol, виж wiring-а там за пълния
+  // коментар) - тук доставка през sendTelegram (отделен канал, по изрична
+  // заявка на собственика 30.11 - "за да не се губят/смесват с обичайните
+  // CORE/DISCOVERY WhatsApp известия"), собствен cooldown/pendingOutcomes в
+  // 'mrsigstate' namespace-а (независим от WhatsApp-ия 'sigstate' - СЪЩИЯТ
+  // принцип като останалите MR Pool сигнали другаде във файла). Гейтнато
+  // зад isAdaptiveShortEnabled(env), собствен try/catch - никога не
+  // прекъсва останалата MR Pool логика.
+  if (isAdaptiveShortEnabled(env)) {
+    try {
+      const asTrigger = detectAdaptiveShortMove(result.c5Closed, now);
+      if (asTrigger) {
+        const asRegimeState = await loadAdaptiveShortRegimeState(env);
+        const asRegimeGate = calcAdaptiveShortRegimeGate(asRegimeState);
+        if (asRegimeGate.pass) {
+          const asLiqVetoDetail = result.liqLiveEnabled
+            ? calcLiqVetoDetail({ direction: 'short', cascade: result.liquidationCascade, hasData: result.liquidationHasData, gravityDirection: result.liqGravityDirection, gravityTier: result.liqGravityTier, setupMode: 'adaptive_short' })
+            : { veto: false, softened: false };
+          if (!asLiqVetoDetail.veto) {
+            const asAtr5m = calcATR(result.c5Closed, 14);
+            const asMexcLivePrice = await fetchMexcLivePrice(member.symbol);
+            const asSignal = buildAdaptiveShortSignal({ entryPrice: asTrigger.price, atr5m: asAtr5m, mexcLivePrice: asMexcLivePrice, now });
+            if (asSignal && asSignal.netRiskRewardRatio != null && asSignal.netRiskRewardRatio >= MR_SIGNAL_MIN_NET_RR) {
+              const asSigstate = await loadSymbolState(env, member.symbol, 'mrsigstate');
+              const asKey = `adaptive_short:${asTrigger.candleOpenTime}`;
+              if (canFireWithHysteresis(asSigstate.adaptiveShort, asKey, 'short', ADAPTIVE_SHORT_COOLDOWN_MIN)) {
+                asSigstate.adaptiveShort = { key: asKey, direction: 'short', at: now };
+                const asRecord = buildTelemetryRecord({
+                  symbol: member.symbol, direction: 'short', decision: 'confirmed', setupMode: 'adaptive_short',
+                  triggerClose: asTrigger.price, atr5m: asAtr5m,
+                });
+                if (env.ALERT_STATE) {
+                  const asTelemetryKey = `telemetry:${member.symbol}:${asRecord.at}:adaptive_short`;
+                  await env.ALERT_STATE.put(asTelemetryKey, JSON.stringify(asRecord));
+                  await appendRecentTelemetryIndex(env, asRecord);
+                  if (!asSigstate.pendingOutcomes) asSigstate.pendingOutcomes = [];
+                  asSigstate.pendingOutcomes.push({
+                    key: asTelemetryKey, horizons: buildPendingOutcomeHorizons(asRecord.at),
+                    entryPrice: asTrigger.price, direction: 'short', entryAt: asRecord.at, atr5m: asAtr5m,
+                  });
+                }
+                await saveSymbolState(env, member.symbol, asSigstate, 'mrsigstate');
+                await sendTelegram(env, buildAdaptiveShortMessage({ symbol: member.symbol, trigger: asTrigger, regimeGate: asRegimeGate, signal: asSignal }));
+              }
+            }
+          }
+        }
+      }
+    } catch (e) { /* никога не прекъсва останалата MR Pool логика - виж ERE прецедента другаде */ }
+  }
   // ДЕЙСТВИТЕЛНО ИНТЕГРИРАНЕ НА detectLocalImpulseMove (12.12.2026, директива
   // т.3 - "sparkChg1h/4h не замества реалното засичане на локални движения
   // от 5-10%... Довърши действителното интегриране на детектора в активната
@@ -16362,6 +16776,46 @@ export default {
       }
       return new Response(JSON.stringify({ count: records.length, summary: buildMrOutcomeSummary(records) }),
         { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
+    }
+
+    // ADAPTIVE SHORT - СРАВНИТЕЛНА ДИАГНОСТИКА (13.12.2026, т.4 от
+    // одобрението - "измервай паралелно резултатите от старата и новата
+    // логика"). Диагностичен, read-only ендпойнт - реюзва ВЕЧЕ изградената
+    // /telemetry day-range инфраструктура (loadTelemetryRecordsByDayRange,
+    // нулева нова KV схема) + СЪЩИТЕ mfe/mae/timeToMfeMin/timeToMaeMin/
+    // maeBeforeMfePct/mfeBeforeMaePct полета, вече пълнени от
+    // resolvePendingOutcomeHorizons за ВСЕКИ confirmed запис (виж
+    // classifyAdaptiveShortOutcomeR/buildAdaptiveShortComparison по-долу -
+    // СЪЩАТА коригирана TP/SL-sequencing класификация, върху която бе
+    // направена историческата проверка, виж доклада). Сравнява adaptive_short
+    // срещу mean_reversion/trend_continuation SHORT confirmed records за
+    // СЪЩИЯ период - PF/E[R]/MaxDD/win rate паралелно, по подразбиране
+    // последните 30 дни.
+    if (path === "/adaptive-short-diagnostics" && request.method === "GET") {
+      const corsHeaders = { "Access-Control-Allow-Origin": "*" };
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      if (!expectedToken || suppliedToken !== expectedToken) {
+        return new Response(JSON.stringify({ error: "Unauthorized" }), {
+          status: 401, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      if (!env.ALERT_STATE) {
+        return new Response(JSON.stringify({ error: "ALERT_STATE not configured" }), {
+          status: 500, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      const until = url.searchParams.get("until") ? Number(url.searchParams.get("until")) : Date.now();
+      const since = url.searchParams.get("since") ? Number(url.searchParams.get("since")) : (until - 30 * 86400000);
+      const { records, truncated } = await loadTelemetryRecordsByDayRange(env, since, until);
+      const adaptiveRecords = records.filter(r => r.setupMode === 'adaptive_short' && r.decision === 'confirmed' && r.direction === 'short');
+      const baselineRecords = records.filter(r => (r.setupMode === 'mean_reversion' || r.setupMode === 'trend_continuation') && r.decision === 'confirmed' && r.direction === 'short');
+      const adaptiveShort = buildAdaptiveShortComparison(adaptiveRecords, { slAtrMult: ADAPTIVE_SHORT_SL_ATR_MULT, tpAtrMult: ADAPTIVE_SHORT_TP_ATR_MULT, label: 'adaptive_short' });
+      const baselineShort = buildAdaptiveShortComparison(baselineRecords, { slAtrMult: MR_SIGNAL_SL_ATR_MULT, tpAtrMult: MR_SIGNAL_TP_ATR_MULT, label: 'mean_reversion_trend_continuation_short_baseline' });
+      return new Response(JSON.stringify({
+        since, until, truncated, adaptiveShort, baselineShort,
+        note: 'И двата канала изпращат известие в СЪЩИЯ тик като детекцията (нулево допълнително закъснение на входа) - виж wiring-а в processWatchlistSymbol/processMrPoolMember. Само ПЪЛНО резолвнати (>=360мин стари) записи влизат в сравнението.',
+      }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
     }
 
     // MR INTERVAL SHADOW B (Вариант B, 11.12.2026) - диагностичен, read-only

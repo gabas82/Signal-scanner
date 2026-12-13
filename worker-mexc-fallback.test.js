@@ -195,8 +195,13 @@ describe('scanSymbolSignals wiring - структурна проверка (fixt
     expect(block).not.toContain('fetchKlinesWorker(env, symbol,');
   });
   it('и двете buildTelemetryRecord call sites (MEAN REVERSION + TREND CONTINUATION) подават priceSource', () => {
-    // изключва function buildTelemetryRecord({ ... }) дефиницията - само CALL sites.
-    const matches = [...workerSrc.matchAll(/(?<!function )buildTelemetryRecord\(\{/g)];
+    // изключва function buildTelemetryRecord({ ... }) дефиницията (само CALL
+    // sites) И ADAPTIVE SHORT call sites (13.12.2026, собствени записи,
+    // setupMode: 'adaptive_short' - друга телеметрия, вижте worker-adaptive-
+    // short.test.js) - MR/TC call sites разпознаваеми по "direction:
+    // entryDirection" (споделена local променлива, адаптивния SHORT ползва
+    // литерал 'short').
+    const matches = [...workerSrc.matchAll(/buildTelemetryRecord\(\{\s*\n\s*symbol, direction: entryDirection,/g)];
     expect(matches.length).toBe(2);
     for (const m of matches) {
       const block = workerSrc.slice(m.index, m.index + 3000);

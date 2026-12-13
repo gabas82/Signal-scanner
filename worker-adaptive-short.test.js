@@ -1,0 +1,371 @@
+// ADAPTIVE SHORT (13.12.2026, собственикът одобри "контролирано функционално
+// внедряване" след историческата проверка на 54 независими holdout сделки,
+// PF 3,00 - виж доклада "Адаптивна логика според пазарния режим: SHORT
+// срещу LONG"). Тества РЕАЛНИЯ worker.js (директен ESM import). Покрива:
+// (A) isAdaptiveShortEnabled - kill switch
+// (B) detectAdaptiveShortMove - тригер (движение >=4,5% за 10мин, адаптиран
+//     към 5-мин свещна гранулярност)
+// (C) calcDailyBtcRegimeSnapshot / loadAdaptiveShortRegimeState /
+//     updateAdaptiveShortRegimeHistory - режимен snapshot + история
+// (D) calcAdaptiveShortRegimePercentile / calcAdaptiveShortRegimeGate -
+//     режимен гейт (>=0.67 percentile, OR между vol/efficiency)
+// (E) buildAdaptiveShortSignal - SL/TP/netRR
+// (F) buildAdaptiveShortMessage - съобщение (ясно обозначение+MEXC+TP/SL/RR/валидност)
+// (G) Структурна проверка на wiring-а в РЕАЛНИЯ source - LIQ veto (никога
+//     softened), MR_SIGNAL_MIN_NET_RR гейт, cooldown, pendingOutcomes в
+//     processWatchlistSymbol И processMrPoolMember
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import fs from 'fs';
+import {
+  isAdaptiveShortEnabled, detectAdaptiveShortMove, ADAPTIVE_SHORT_MOVE_WINDOW_MIN, ADAPTIVE_SHORT_MOVE_THRESHOLD_PCT,
+  calcDailyBtcRegimeSnapshot, loadAdaptiveShortRegimeState, updateAdaptiveShortRegimeHistory,
+  calcAdaptiveShortRegimePercentile, calcAdaptiveShortRegimeGate,
+  ADAPTIVE_SHORT_REGIME_LOOKBACK_DAYS, ADAPTIVE_SHORT_REGIME_PERCENTILE_MIN, ADAPTIVE_SHORT_REGIME_MIN_HISTORY_DAYS,
+  buildAdaptiveShortSignal, buildAdaptiveShortMessage,
+  ADAPTIVE_SHORT_SL_ATR_MULT, ADAPTIVE_SHORT_TP_ATR_MULT, ADAPTIVE_SHORT_VALID_HOURS, ADAPTIVE_SHORT_COOLDOWN_MIN,
+  MR_SIGNAL_MIN_NET_RR, calcMexcExecutionConfirmed,
+  classifyAdaptiveShortOutcomeR, buildAdaptiveShortComparison,
+} from './worker/worker.js';
+
+const workerSrc = fs.readFileSync('./worker/worker.js', 'utf8');
+
+function candle(openTime, close, high = close, low = close) {
+  return { openTime, open: close, high, low, close, volume: 1 };
+}
+
+describe('(A) isAdaptiveShortEnabled - kill switch', () => {
+  it('по подразбиране изключено (env без ADAPTIVE_SHORT_ENABLED)', () => {
+    expect(isAdaptiveShortEnabled({})).toBe(false);
+    expect(isAdaptiveShortEnabled(undefined)).toBe(false);
+  });
+  it('само точно "1" включва', () => {
+    expect(isAdaptiveShortEnabled({ ADAPTIVE_SHORT_ENABLED: '1' })).toBe(true);
+    expect(isAdaptiveShortEnabled({ ADAPTIVE_SHORT_ENABLED: 'true' })).toBe(false);
+    expect(isAdaptiveShortEnabled({ ADAPTIVE_SHORT_ENABLED: '0' })).toBe(false);
+  });
+});
+
+describe('(B) detectAdaptiveShortMove - тригер (-4,5% за 10мин, 5-мин свещи)', () => {
+  const now = 1000 * 60000; // кръгло, за четимост
+  it('движение >= прага (точно 2 свещи назад = 10мин) -> фира', () => {
+    const candles = [
+      candle(now - 15 * 60000, 101),
+      candle(now - 10 * 60000, 100), // референтна точка (точно 10мин назад)
+      candle(now - 5 * 60000, 97),
+      candle(now, 95), // -5% от 100
+    ];
+    const r = detectAdaptiveShortMove(candles, now);
+    expect(r).not.toBeNull();
+    expect(r.movePct).toBeCloseTo(5, 5);
+    expect(r.refPrice).toBe(100);
+    expect(r.price).toBe(95);
+  });
+  it('движение точно под прага -> null', () => {
+    const candles = [
+      candle(now - 10 * 60000, 100),
+      candle(now, 96), // -4% < 4.5%
+    ];
+    expect(detectAdaptiveShortMove(candles, now)).toBeNull();
+  });
+  it('движение НАГОРЕ (LONG посока) никога не фира - само SHORT тригер', () => {
+    const candles = [
+      candle(now - 10 * 60000, 100),
+      candle(now, 106), // +6%
+    ];
+    expect(detectAdaptiveShortMove(candles, now)).toBeNull();
+  });
+  it('няма свещ достатъчно назад (< 10мин история) -> null', () => {
+    const candles = [candle(now - 2 * 60000, 100), candle(now, 90)];
+    expect(detectAdaptiveShortMove(candles, now)).toBeNull();
+  });
+  it('невалиден вход (null/празен масив) -> null, никога не хвърля', () => {
+    expect(detectAdaptiveShortMove(null, now)).toBeNull();
+    expect(detectAdaptiveShortMove([], now)).toBeNull();
+    expect(detectAdaptiveShortMove([candle(now, 100)], now)).toBeNull();
+  });
+  it('прагът е точно ADAPTIVE_SHORT_MOVE_THRESHOLD_PCT/WINDOW_MIN константите', () => {
+    expect(ADAPTIVE_SHORT_MOVE_WINDOW_MIN).toBe(10);
+    expect(ADAPTIVE_SHORT_MOVE_THRESHOLD_PCT).toBe(4.5);
+  });
+});
+
+describe('(C) calcDailyBtcRegimeSnapshot - trailing-24ч BTC vol/efficiency', () => {
+  it('гладък монотонен тренд -> efficiency близо до 1', () => {
+    const candles = [];
+    for (let i = 0; i < 25; i++) candles.push(candle(i * 3600000, 100 + i, 100 + i + 0.1, 100 + i - 0.1));
+    const snap = calcDailyBtcRegimeSnapshot(candles);
+    expect(snap).not.toBeNull();
+    expect(snap.efficiency).toBeGreaterThan(0.9);
+    expect(snap.btcVol).toBeGreaterThan(0);
+  });
+  it('хаотично нагоре-надолу люлеене (нулево нетно движение) -> efficiency = 0', () => {
+    // Точно 24 свещи (calcDailyBtcRegimeSnapshot взема slice(-24) - подаваме
+    // точно 24, за да няма неяснота кои точно влизат) - люлеене 100/110,
+    // форсирано последната свещ да е в СЪЩАТА фаза като първата (нетно
+    // движение = 0), но с ненулево сумарно движение по пътя.
+    const prices = [];
+    for (let i = 0; i < 24; i++) prices.push(i % 2 === 0 ? 100 : 110);
+    prices[23] = prices[0];
+    const candles = prices.map((c, i) => candle(i * 3600000, c, c + 1, c - 1));
+    const snap = calcDailyBtcRegimeSnapshot(candles);
+    expect(snap.efficiency).toBeCloseTo(0, 5);
+  });
+  it('по-малко от 24 свещи -> null (недостатъчна история)', () => {
+    const candles = Array.from({ length: 10 }, (_, i) => candle(i * 3600000, 100));
+    expect(calcDailyBtcRegimeSnapshot(candles)).toBeNull();
+  });
+  it('невалиден вход -> null, никога не хвърля', () => {
+    expect(calcDailyBtcRegimeSnapshot(null)).toBeNull();
+    expect(calcDailyBtcRegimeSnapshot([])).toBeNull();
+  });
+});
+
+describe('(D) regime state load/update + percentile/gate', () => {
+  function makeKv() {
+    const store = new Map();
+    return {
+      get: vi.fn(async (k) => store.get(k) ?? null),
+      put: vi.fn(async (k, v) => { store.set(k, v); }),
+    };
+  }
+
+  it('loadAdaptiveShortRegimeState - без ALERT_STATE -> празно, никога не хвърля', async () => {
+    const r = await loadAdaptiveShortRegimeState({});
+    expect(r).toEqual({ current: null, history: [] });
+  });
+
+  it('loadAdaptiveShortRegimeState - повреден JSON -> празно, никога не хвърля', async () => {
+    const ALERT_STATE = makeKv();
+    await ALERT_STATE.put('adaptiveShortRegime', '{invalid json');
+    const r = await loadAdaptiveShortRegimeState({ ALERT_STATE });
+    expect(r).toEqual({ current: null, history: [] });
+  });
+
+  it('updateAdaptiveShortRegimeHistory - първи запис -> само current, празна history', async () => {
+    const ALERT_STATE = makeKv();
+    await updateAdaptiveShortRegimeHistory({ ALERT_STATE }, { btcVol: 0.5, efficiency: 0.2 });
+    const r = await loadAdaptiveShortRegimeState({ ALERT_STATE });
+    expect(r.current.btcVol).toBe(0.5);
+    expect(r.current.efficiency).toBe(0.2);
+    expect(r.history).toEqual([]);
+  });
+
+  it('updateAdaptiveShortRegimeHistory - смяна на деня -> вчерашния current влиза в history', async () => {
+    const ALERT_STATE = makeKv();
+    const realToday = Date;
+    // ден 1
+    global.Date = class extends realToday {
+      toISOString() { return '2026-12-01T10:00:00.000Z'; }
+    };
+    await updateAdaptiveShortRegimeHistory({ ALERT_STATE }, { btcVol: 0.5, efficiency: 0.2 });
+    // ден 2
+    global.Date = class extends realToday {
+      toISOString() { return '2026-12-02T10:00:00.000Z'; }
+    };
+    await updateAdaptiveShortRegimeHistory({ ALERT_STATE }, { btcVol: 0.9, efficiency: 0.3 });
+    global.Date = realToday;
+    const r = await loadAdaptiveShortRegimeState({ ALERT_STATE });
+    expect(r.history).toEqual([{ date: '2026-12-01', btcVol: 0.5, efficiency: 0.2 }]);
+    expect(r.current.btcVol).toBe(0.9);
+    expect(r.current.date).toBe('2026-12-02');
+  });
+
+  it('calcAdaptiveShortRegimePercentile - недостатъчна история (<10 дни) -> null', () => {
+    const regimeState = {
+      current: { btcVol: 1, efficiency: 0.5 },
+      history: Array.from({ length: 5 }, (_, i) => ({ date: `d${i}`, btcVol: 0.3, efficiency: 0.1 })),
+    };
+    expect(calcAdaptiveShortRegimePercentile(regimeState, 'btcVol')).toBeNull();
+  });
+
+  it('calcAdaptiveShortRegimePercentile - достатъчна история, cur над всички -> percentile = 1', () => {
+    const history = Array.from({ length: 30 }, (_, i) => ({ date: `d${i}`, btcVol: 0.3 + i * 0.01, efficiency: 0.1 }));
+    const regimeState = { current: { btcVol: 999, efficiency: 0.5 }, history };
+    expect(calcAdaptiveShortRegimePercentile(regimeState, 'btcVol')).toBe(1);
+  });
+
+  it('calcAdaptiveShortRegimePercentile - cur под всички -> percentile = 0', () => {
+    const history = Array.from({ length: 30 }, (_, i) => ({ date: `d${i}`, btcVol: 0.3 + i * 0.01, efficiency: 0.1 }));
+    const regimeState = { current: { btcVol: -999, efficiency: 0.5 }, history };
+    expect(calcAdaptiveShortRegimePercentile(regimeState, 'btcVol')).toBe(0);
+  });
+
+  it('calcAdaptiveShortRegimeGate - праг е точно 0.67 (OR между vol/efficiency)', () => {
+    expect(ADAPTIVE_SHORT_REGIME_PERCENTILE_MIN).toBe(0.67);
+    expect(ADAPTIVE_SHORT_REGIME_LOOKBACK_DAYS).toBe(30);
+    expect(ADAPTIVE_SHORT_REGIME_MIN_HISTORY_DAYS).toBe(10);
+    const history = Array.from({ length: 30 }, (_, i) => ({ date: `d${i}`, btcVol: i / 30, efficiency: 0 }));
+    // btcVol percentile на 0.9 над 30 равномерни стойности [0..29]/30 -> висок (>=0.67)
+    const passGate = calcAdaptiveShortRegimeGate({ current: { btcVol: 0.9, efficiency: -1 }, history });
+    expect(passGate.pass).toBe(true);
+    // и двете ниски -> не минава
+    const failGate = calcAdaptiveShortRegimeGate({ current: { btcVol: 0, efficiency: -1 }, history });
+    expect(failGate.pass).toBe(false);
+  });
+
+  it('calcAdaptiveShortRegimeGate - без история (null state) -> pass=false, никога не хвърля', () => {
+    expect(calcAdaptiveShortRegimeGate({ current: null, history: [] })).toEqual({ pass: false, volPct: null, effPct: null });
+    expect(calcAdaptiveShortRegimeGate(null)).toEqual({ pass: false, volPct: null, effPct: null });
+  });
+});
+
+describe('(E) buildAdaptiveShortSignal - SL/TP/netRR (1.5xATR/2.0xATR)', () => {
+  it('константите отговарят точно на одобрената историческа конфигурация', () => {
+    expect(ADAPTIVE_SHORT_SL_ATR_MULT).toBe(1.5);
+    expect(ADAPTIVE_SHORT_TP_ATR_MULT).toBe(2.0);
+    expect(ADAPTIVE_SHORT_VALID_HOURS).toBe(3);
+    expect(ADAPTIVE_SHORT_COOLDOWN_MIN).toBe(90);
+  });
+  it('SL над входа, TP под входа (SHORT посока), правилни разстояния', () => {
+    const s = buildAdaptiveShortSignal({ entryPrice: 100, atr5m: 2, mexcLivePrice: null, now: 1000 });
+    expect(s.slPrice).toBeCloseTo(103, 6); // 100 + 1.5*2
+    expect(s.tpPrice).toBeCloseTo(96, 6); // 100 - 2.0*2
+    expect(s.riskPct).toBeCloseTo(3, 6);
+    expect(s.rewardPct).toBeCloseTo(4, 6);
+    expect(s.riskRewardRatio).toBeCloseTo(4 / 3, 5);
+  });
+  it('нетно R:R е ПОД брутното (разходите намаляват печалбата, увеличават риска)', () => {
+    const s = buildAdaptiveShortSignal({ entryPrice: 100, atr5m: 2, mexcLivePrice: null, now: 1000 });
+    expect(s.netRiskRewardRatio).toBeLessThan(s.riskRewardRatio);
+    expect(s.netRiskRewardRatio).toBeGreaterThan(0);
+  });
+  it('невалидни входове (atr<=0 / entryPrice<=0) -> null, никога не хвърля', () => {
+    expect(buildAdaptiveShortSignal({ entryPrice: 100, atr5m: 0, now: 1 })).toBeNull();
+    expect(buildAdaptiveShortSignal({ entryPrice: 0, atr5m: 2, now: 1 })).toBeNull();
+    expect(buildAdaptiveShortSignal({ entryPrice: 100, atr5m: null, now: 1 })).toBeNull();
+  });
+  it('MEXC цена/venue/изпълнимост се пренасят коректно от fetchMexcLivePrice-стайл обект', () => {
+    const mexcLivePrice = { price: 99.5, venue: 'mexc_futures', bid: 99.4, ask: 99.6, amount24: 500000 };
+    const s = buildAdaptiveShortSignal({ entryPrice: 100, atr5m: 2, mexcLivePrice, now: 1000 });
+    expect(s.mexcPrice).toBe(99.5);
+    expect(s.mexcVenue).toBe('mexc_futures');
+    expect(s.mexcExecutable).toBe(calcMexcExecutionConfirmed(mexcLivePrice));
+    expect(s.mexcExecutable).toBe(true);
+  });
+  it('validUntil = now + ADAPTIVE_SHORT_VALID_HOURS часа', () => {
+    const s = buildAdaptiveShortSignal({ entryPrice: 100, atr5m: 2, now: 5000 });
+    expect(s.validUntil).toBe(5000 + 3 * 3600000);
+  });
+});
+
+describe('(F) buildAdaptiveShortMessage - ясно обозначение + MEXC + TP/SL/RR + валидност', () => {
+  it('съдържа всички задължителни елементи от одобрението (т.3)', () => {
+    const signal = buildAdaptiveShortSignal({ entryPrice: 100, atr5m: 2, mexcLivePrice: { price: 99.8, venue: 'mexc_futures', bid: 99.7, ask: 99.9, amount24: 500000 }, now: 1000 });
+    const trigger = { movePct: 5.2, candleOpenTime: 1000 };
+    const regimeGate = { pass: true, volPct: 0.8, effPct: 0.4 };
+    const text = buildAdaptiveShortMessage({ symbol: 'TESTUSDT', trigger, regimeGate, signal });
+    expect(text).toMatch(/ADAPTIVE SHORT/);
+    expect(text).toMatch(/ЕКСПЕРИМЕНТАЛЕН/);
+    expect(text).toMatch(/TEST/);
+    expect(text).toMatch(/SHORT/);
+    expect(text).toMatch(/MEXC/);
+    expect(text).toMatch(/SL/);
+    expect(text).toMatch(/TP/);
+    expect(text).toMatch(/R:R/);
+    expect(text).toMatch(/Валидност/);
+    expect(text).toMatch(/5\.2%/);
+  });
+  it('без MEXC данни -> явно "няма данни", никога не хвърля', () => {
+    const signal = buildAdaptiveShortSignal({ entryPrice: 100, atr5m: 2, mexcLivePrice: null, now: 1000 });
+    const text = buildAdaptiveShortMessage({ symbol: 'TESTUSDT', trigger: { movePct: 5, candleOpenTime: 1 }, regimeGate: { pass: true, volPct: null, effPct: 0.9 }, signal });
+    expect(text).toMatch(/MEXC цена: няма данни/);
+  });
+});
+
+describe('(H) classifyAdaptiveShortOutcomeR / buildAdaptiveShortComparison - сравнителна телеметрия (/adaptive-short-diagnostics)', () => {
+  function rec(overrides = {}) {
+    return { atr5m: 2, triggerClose: 100, timeToMfeMin: 10, timeToMaeMin: 300, maeBeforeMfePct: 0.5, mfeBeforeMaePct: 4, mfe360m: 4, mae360m: 0.5, outcome360m: 3, ...overrides };
+  }
+  it('TP достигнат първо (mfe стига прага, SL никога) -> R = tpPct/slPct (положителен)', () => {
+    // slPct = 1.5*2/100*100 = 3; tpPct = 2.0*2/100*100 = 4
+    const r = classifyAdaptiveShortOutcomeR(rec(), 1.5, 2.0);
+    expect(r).toBeCloseTo(4 / 3, 5);
+  });
+  it('SL достигнат ПРЕДИ TP (maeBeforeMfePct >= slPct) -> R = -1, дори при положителен краен outcome', () => {
+    const r = classifyAdaptiveShortOutcomeR(rec({ maeBeforeMfePct: 3.5, outcome360m: 10 }), 1.5, 2.0);
+    expect(r).toBe(-1);
+  });
+  it('mae достига преди mfe (timeToMaeMin < timeToMfeMin), TP все пак достигнат първо по mfeBeforeMaePct -> R положителен', () => {
+    const r = classifyAdaptiveShortOutcomeR(rec({ timeToMfeMin: 300, timeToMaeMin: 10, mfeBeforeMaePct: 4.5 }), 1.5, 2.0);
+    expect(r).toBeCloseTo(4 / 3, 5);
+  });
+  it('mae достига преди mfe, SL реално пробит (mae360m>=slPct) -> R = -1', () => {
+    const r = classifyAdaptiveShortOutcomeR(rec({ timeToMfeMin: 300, timeToMaeMin: 10, mfeBeforeMaePct: 1, mae360m: 3.5 }), 1.5, 2.0);
+    expect(r).toBe(-1);
+  });
+  it('нито SL, нито TP достигнат -> time exit, R = outcome360m/slPct (може да е дробен, не капнат на ±1)', () => {
+    const r = classifyAdaptiveShortOutcomeR(rec({ mfe360m: 1, mae360m: 1, maeBeforeMfePct: 0.5, outcome360m: 0.9 }), 1.5, 2.0);
+    expect(r).toBeCloseTo(0.9 / 3, 5);
+  });
+  it('недостатъчни данни (липсва timeToMfeMin/atr5m/triggerClose) -> null, никога не хвърля', () => {
+    expect(classifyAdaptiveShortOutcomeR(rec({ timeToMfeMin: null }), 1.5, 2.0)).toBeNull();
+    expect(classifyAdaptiveShortOutcomeR(rec({ atr5m: 0 }), 1.5, 2.0)).toBeNull();
+    expect(classifyAdaptiveShortOutcomeR(rec({ triggerClose: null }), 1.5, 2.0)).toBeNull();
+    expect(classifyAdaptiveShortOutcomeR(null, 1.5, 2.0)).toBeNull();
+  });
+  it('buildAdaptiveShortComparison - PF/E[R]/MaxDD/win rate от смесена група (2 печеливши, 1 губеща)', () => {
+    const records = [
+      rec(), // TP -> R = +4/3
+      rec({ timeToMfeMin: 20 }), // TP -> R = +4/3
+      rec({ maeBeforeMfePct: 3.5 }), // SL -> R = -1
+    ];
+    const summary = buildAdaptiveShortComparison(records, { slAtrMult: 1.5, tpAtrMult: 2.0, label: 'test' });
+    expect(summary.n).toBe(3);
+    expect(summary.winRatePct).toBeCloseTo(66.7, 1);
+    expect(summary.profitFactor).toBeCloseTo((4 / 3 * 2) / 1, 2);
+    expect(summary.expectancyR).toBeCloseTo((4 / 3 * 2 - 1) / 3, 3);
+    expect(summary.totalR).toBeCloseTo(4 / 3 * 2 - 1, 2);
+  });
+  it('buildAdaptiveShortComparison - празна/недостатъчна група -> n=0, никога не хвърля', () => {
+    expect(buildAdaptiveShortComparison([], { slAtrMult: 1.5, tpAtrMult: 2.0, label: 'empty' })).toEqual({
+      label: 'empty', n: 0, winRatePct: null, profitFactor: null, expectancyR: null, maxDrawdownR: null, totalR: null,
+    });
+    expect(buildAdaptiveShortComparison(null, { slAtrMult: 1.5, tpAtrMult: 2.0, label: 'null' }).n).toBe(0);
+  });
+});
+
+describe('(G) Структурна проверка на wiring-а в РЕАЛНИЯ source', () => {
+  it('isAdaptiveShortEnabled(env) гейтва и трите места - регимен snapshot + ADAPTIVE SHORT тригер в processWatchlistSymbol, и ADAPTIVE SHORT тригер в processMrPoolMember', () => {
+    const count = (workerSrc.match(/if \(isAdaptiveShortEnabled\(env\)\)/g) || []).length;
+    expect(count).toBe(3);
+  });
+  it('LIQ veto винаги setupMode:\'adaptive_short\' (никога softened - твърд veto)', () => {
+    const count = (workerSrc.match(/setupMode: 'adaptive_short' \}\)/g) || []).length;
+    expect(count).toBe(2);
+  });
+  it('MR_SIGNAL_MIN_NET_RR гейтва и двата call site-а (никога нов праг)', () => {
+    const count = (workerSrc.match(/asSignal\.netRiskRewardRatio >= MR_SIGNAL_MIN_NET_RR/g) || []).length;
+    expect(count).toBe(2);
+  });
+  it('cooldown (canFireWithHysteresis) гейтва и двата call site-а', () => {
+    const count = (workerSrc.match(/canFireWithHysteresis\(asSigstate\.adaptiveShort, asKey, 'short', ADAPTIVE_SHORT_COOLDOWN_MIN\)/g) || []).length;
+    expect(count).toBe(2);
+  });
+  it('pendingOutcomes wiring (сравнителна телеметрия) и в двата call site-а', () => {
+    const count = (workerSrc.match(/asSigstate\.pendingOutcomes\.push\(/g) || []).length;
+    expect(count).toBe(2);
+  });
+  it('Telegram доставка (processMrPoolMember) използва sendTelegram, НЕ batch.push', () => {
+    expect(workerSrc).toMatch(/await sendTelegram\(env, buildAdaptiveShortMessage/);
+  });
+  it('WhatsApp доставка (processWatchlistSymbol) използва batch.push', () => {
+    expect(workerSrc).toMatch(/batch\.push\(buildAdaptiveShortMessage/);
+  });
+  it('регимен snapshot се обновява САМО при BTCUSDT тик', () => {
+    const idx = workerSrc.indexOf("pos.symbol === 'BTCUSDT'");
+    const block = workerSrc.slice(idx, idx + 1200);
+    expect(block).toMatch(/calcDailyBtcRegimeSnapshot/);
+    expect(block).toMatch(/updateAdaptiveShortRegimeHistory/);
+  });
+  it('c1hClosed е изложен от scanSymbolSignals (нулев нов fetch за режимния snapshot)', () => {
+    expect(workerSrc).toMatch(/c1hClosed,\s*\n\s*\};\s*\n\}\s*\n\n\/\/ ---- Пазарни сигнали/);
+  });
+  it('/adaptive-short-diagnostics ендпойнт съществува, същата auth конвенция (TELEMETRY_TOKEN)', () => {
+    const idx = workerSrc.indexOf('path === "/adaptive-short-diagnostics"');
+    expect(idx).toBeGreaterThan(-1);
+    const block = workerSrc.slice(idx, idx + 2000);
+    expect(block).toMatch(/getSuppliedTelemetryToken/);
+    expect(block).toMatch(/loadTelemetryRecordsByDayRange/);
+    expect(block).toMatch(/buildAdaptiveShortComparison/);
+  });
+});
