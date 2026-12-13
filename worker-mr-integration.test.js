@@ -1339,7 +1339,7 @@ describe('OI/PRICE CROSS SHADOW (2026-12-04, т.2 от директивата - 
 
   it('structural - полето се пише ВЪТРЕ в if (episode) блока, ПРЕДИ ARMED/SETUP guard-а, от result.oiCross', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 9900);
+    const block = workerSrc.slice(idx, idx + 10500);
     expect(block).toContain("if (result.oiCross != null) {");
     expect(block).toContain("episode.oiPriceCrossShadow = { value: result.oiCross, at: now };");
   });
@@ -1996,14 +1996,14 @@ describe('(F) processMrPoolMember - sigstate изолация (mrsigstate:, НИ
 
   it('улавя VETO (ss.vetoCount/lastVeto) от entryResult/trendEntryResult, НЕ презаписва episode.status (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 14300);
+    const block = workerSrc.slice(idx, idx + 15000);
     expect(block).toContain("episode.ss.vetoCount = (episode.ss.vetoCount || 0) + 1;");
     expect(block).toContain("episode.ss.lastVeto = {");
   });
 
   it('episode.status никога не регресира от "mature" (GRVT регресия, поправка 29.11 - структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 13300); // 12.12 local impulse detection wiring изтласка разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 14000); // 12.12 local impulse detection wiring изтласка разстоянието допълнително - margin
     expect(block).toContain("if (!episode.ss.setup && ssSetup && episode.status !== 'mature') {");
     expect(block).toContain("if (!episode.ss.armed && ssArmed && episode.status !== 'mature') {");
     const idxShadow = workerSrc.indexOf('async function runMrShadowTracking(');
@@ -2321,7 +2321,7 @@ describe('(F) extractMrSetupArmed - улавя setup/armed и от mean_reversio
 
   it('processMrPoolMember/runMrShadowTracking извикват extractMrSetupArmed (структурна проверка - пази от регресия към директно четене на sigstate.setup/armed)', () => {
     const idxA = workerSrc.indexOf('async function processMrPoolMember(');
-    const blockA = workerSrc.slice(idxA, idxA + 11900);
+    const blockA = workerSrc.slice(idxA, idxA + 12500);
     expect(blockA).toContain('extractMrSetupArmed(sigstate)');
     const idxB = workerSrc.indexOf('async function runMrShadowTracking(');
     const blockB = workerSrc.slice(idxB, idxB + 1600);
@@ -3589,14 +3589,14 @@ describe('(G) buildMrExperimentalSignal - Ф3 (SL/TP/invalidation/R:R/validity/c
 
   it('processMrPoolMember извиква buildMrExperimentalSignal и пази резултата в episode.experimental (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 17800);
+    const block = workerSrc.slice(idx, idx + 18500);
     expect(block).toContain('buildMrExperimentalSignal(');
     expect(block).toContain('episode.experimental = experimental;');
   });
 
   it('AKE находка (30.11) - episode.ss.entry.price е СЪЩАТА цена като experimental.entryPriceBinance (matureEntry.triggerClose), не отделен result.price (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 17800);
+    const block = workerSrc.slice(idx, idx + 18500);
     expect(block).toContain('episode.ss.entry = { at: now, price: matureEntry.triggerClose ?? result.price,');
   });
 });
