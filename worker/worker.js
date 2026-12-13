@@ -10584,6 +10584,7 @@ export {
   // ADAPTIVE SHORT (13.12.2026) - изложени само за unit тестове.
   isAdaptiveShortEnabled, detectAdaptiveShortMove, ADAPTIVE_SHORT_MOVE_WINDOW_MIN, ADAPTIVE_SHORT_MOVE_THRESHOLD_PCT,
   calcDailyBtcRegimeSnapshot, loadAdaptiveShortRegimeState, updateAdaptiveShortRegimeHistory,
+  computeDailyBtcRegimeHistoryFromHourlyCandles, applyAdaptiveShortRegimeBackfill,
   calcAdaptiveShortRegimePercentile, calcAdaptiveShortRegimeGate,
   ADAPTIVE_SHORT_REGIME_LOOKBACK_DAYS, ADAPTIVE_SHORT_REGIME_PERCENTILE_MIN, ADAPTIVE_SHORT_REGIME_MIN_HISTORY_DAYS,
   buildAdaptiveShortSignal, buildAdaptiveShortMessage,
@@ -12480,6 +12481,40 @@ function calcDailyBtcRegimeSnapshot(c1hClosed) {
   return { btcVol, efficiency };
 }
 
+// ЕДНОКРАТЕН BACKFILL (14.12.2026, собственикът откри реален проблем: "без
+// 10 завършени дни BTC история и двата канала са блокирани... кодът не
+// зарежда стари дни... ако историята е била празна на 13.12, първият
+// възможен сигнал е на 23.12, не след 12ч") - ПОТВЪРДЕНО вярно: на
+// production deploy-а history тръгва ПРАЗНА и расте само с 1 запис на
+// календарен ден (виж updateAdaptiveShortRegimeHistory по-горе) - без
+// backfill регимният гейт щеше да е безусловно блокиран ~9-10 дни. ЧИСТА
+// функция - групира ВЕЧЕ изтеглени 1ч свещи по UTC календарен ден, смята
+// ЕДИН regime snapshot на ЗАВЪРШЕН ден (СЪЩАТА формула като
+// calcDailyBtcRegimeSnapshot - само денят е clock-aligned, не trailing-24ч
+// "до сега", защото миналите дни вече са приключили) - реални исторически
+// данни, НЕ синтетични/произволни стойности (собственикът изрично поиска
+// "при недостатъчна данни не правим произволни настройки").
+function computeDailyBtcRegimeHistoryFromHourlyCandles(candles) {
+  if (!Array.isArray(candles) || !candles.length) return [];
+  const byDate = {};
+  for (const c of candles) {
+    if (!c || c.openTime == null || !(c.high >= 0) || !(c.low >= 0) || !(c.close > 0)) continue;
+    const date = new Date(c.openTime).toISOString().slice(0, 10);
+    if (!byDate[date]) byDate[date] = [];
+    byDate[date].push(c);
+  }
+  const todayStr = new Date().toISOString().slice(0, 10);
+  const out = [];
+  for (const date of Object.keys(byDate).sort()) {
+    if (date >= todayStr) continue; // днешният ден е още незавършен - оставяме го на живия updateAdaptiveShortRegimeHistory
+    const dayCandles = byDate[date].sort((a, b) => a.openTime - b.openTime);
+    if (dayCandles.length < 20) continue; // непълен ден (напр. първият ден от fetch прозореца) - пропускаме, не предполагаме
+    const snapshot = calcDailyBtcRegimeSnapshot(dayCandles);
+    if (snapshot) out.push({ date, btcVol: snapshot.btcVol, efficiency: snapshot.efficiency });
+  }
+  return out;
+}
+
 async function loadAdaptiveShortRegimeState(env) {
   if (!env.ALERT_STATE) return { current: null, history: [] };
   try {
@@ -12509,6 +12544,24 @@ async function updateAdaptiveShortRegimeHistory(env, snapshot) {
   history = history.slice(-(ADAPTIVE_SHORT_REGIME_LOOKBACK_DAYS + 10));
   const current = { ...snapshot, date: todayStr };
   await env.ALERT_STATE.put(ADAPTIVE_SHORT_REGIME_KV_KEY, JSON.stringify({ current, history }));
+}
+
+// ПРИЛАГА BACKFILL-а (виж computeDailyBtcRegimeHistoryFromHourlyCandles
+// по-горе) - MERGE, НЕ презапис: backfill записите (реални, завършени
+// минали дни) се добавят САМО за дати, които ОЩЕ ги няма в текущата
+// history (idempotent - безопасно за повторно изпълнение); `current`
+// (днешният, живо натрупващ се запис) остава напълно непипнат.
+async function applyAdaptiveShortRegimeBackfill(env, hourlyCandles) {
+  const backfillDays = computeDailyBtcRegimeHistoryFromHourlyCandles(hourlyCandles);
+  const state = await loadAdaptiveShortRegimeState(env);
+  const existingDates = new Set(state.history.map(d => d.date));
+  const merged = [...state.history, ...backfillDays.filter(d => !existingDates.has(d.date))];
+  merged.sort((a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : 0);
+  const history = merged.slice(-(ADAPTIVE_SHORT_REGIME_LOOKBACK_DAYS + 10));
+  if (env.ALERT_STATE) {
+    await env.ALERT_STATE.put(ADAPTIVE_SHORT_REGIME_KV_KEY, JSON.stringify({ current: state.current, history }));
+  }
+  return { backfilledDays: backfillDays.length, totalHistoryDays: history.length, history };
 }
 
 // ЧИСТА функция - trailing percentile на `field` (cur СРЕЩУ последните
@@ -16890,6 +16943,45 @@ export default {
     // срещу mean_reversion/trend_continuation SHORT confirmed records за
     // СЪЩИЯ период - PF/E[R]/MaxDD/win rate паралелно, по подразбиране
     // последните 30 дни.
+    // ЕДНОКРАТЕН BACKFILL ENDPOINT (14.12.2026) - виж коментара над
+    // computeDailyBtcRegimeHistoryFromHourlyCandles по-горе за пълния контекст
+    // на проблема (регимната история тръгва празна при deploy, гейтът е
+    // безусловно блокиран ~9-10 дни без backfill). Fetch-ва РЕАЛНИ 1ч BTC
+    // свещи (fetchKlinesWorker, СЪЩИЯТ relay като живата логика, limit=1000
+    // -> ~41 дни) и MERGE-ва (idempotent - безопасно за повторно извикване)
+    // в adaptiveShortRegime KV състоянието. GET, не POST - само защото няма
+    // body нужда, но МЕНИ състояние - затова TELEMETRY_TOKEN-гейтнато
+    // идентично на останалите диагностични ендпойнти.
+    if (path === "/adaptive-short-regime-backfill" && request.method === "GET") {
+      const corsHeaders = { "Access-Control-Allow-Origin": "*" };
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      if (!expectedToken || suppliedToken !== expectedToken) {
+        return new Response(JSON.stringify({ error: "Unauthorized" }), {
+          status: 401, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      if (!env.ALERT_STATE) {
+        return new Response(JSON.stringify({ error: "ALERT_STATE not configured" }), {
+          status: 500, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      try {
+        const raw = await fetchKlinesWorker(env, 'BTCUSDT', '1h', 1000);
+        const hourlyCandles = klinesToCandles(raw);
+        const result = await applyAdaptiveShortRegimeBackfill(env, hourlyCandles);
+        return new Response(JSON.stringify({
+          fetchedCandles: hourlyCandles.length, backfilledDays: result.backfilledDays, totalHistoryDays: result.totalHistoryDays,
+          minRequiredDays: ADAPTIVE_SHORT_REGIME_MIN_HISTORY_DAYS, gateCanNowEvaluate: result.totalHistoryDays >= ADAPTIVE_SHORT_REGIME_MIN_HISTORY_DAYS,
+          oldestDate: result.history[0]?.date ?? null, newestDate: result.history[result.history.length - 1]?.date ?? null,
+        }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
+      } catch (e) {
+        return new Response(JSON.stringify({ error: String(e && e.message || e) }), {
+          status: 502, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+    }
+
     if (path === "/adaptive-short-diagnostics" && request.method === "GET") {
       const corsHeaders = { "Access-Control-Allow-Origin": "*" };
       const suppliedToken = getSuppliedTelemetryToken(request, url);

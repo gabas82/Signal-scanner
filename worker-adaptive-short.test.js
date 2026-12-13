@@ -19,6 +19,7 @@ import fs from 'fs';
 import {
   isAdaptiveShortEnabled, detectAdaptiveShortMove, ADAPTIVE_SHORT_MOVE_WINDOW_MIN, ADAPTIVE_SHORT_MOVE_THRESHOLD_PCT,
   calcDailyBtcRegimeSnapshot, loadAdaptiveShortRegimeState, updateAdaptiveShortRegimeHistory,
+  computeDailyBtcRegimeHistoryFromHourlyCandles, applyAdaptiveShortRegimeBackfill,
   calcAdaptiveShortRegimePercentile, calcAdaptiveShortRegimeGate,
   ADAPTIVE_SHORT_REGIME_LOOKBACK_DAYS, ADAPTIVE_SHORT_REGIME_PERCENTILE_MIN, ADAPTIVE_SHORT_REGIME_MIN_HISTORY_DAYS,
   buildAdaptiveShortSignal, buildAdaptiveShortMessage,
@@ -326,6 +327,86 @@ describe('(H) classifyAdaptiveShortOutcomeR / buildAdaptiveShortComparison - с�
   });
 });
 
+describe('(K) ADAPTIVE SHORT регимен backfill (14.12.2026, собственикът откри реален бъг - "без 10 завършени дни BTC история и двата канала са блокирани... кодът не зарежда стари дни")', () => {
+  const DAY_MS = 86400000;
+  function hourlyCandlesForDays(numDays, endDaysAgo = 1) {
+    const now = Date.now();
+    const todayMidnight = Math.floor(now / DAY_MS) * DAY_MS;
+    const endMidnight = todayMidnight - endDaysAgo * DAY_MS;
+    const startMidnight = endMidnight - numDays * DAY_MS;
+    const candles = [];
+    for (let t = startMidnight; t < endMidnight; t += 3600000) {
+      const price = 100 + 5 * Math.sin(t / (3600000 * 6));
+      candles.push({ openTime: t, open: price, high: price + 1, low: price - 1, close: price, volume: 1 });
+    }
+    return candles;
+  }
+  function makeKv(seed) {
+    const store = new Map(seed ? Object.entries(seed) : []);
+    return { get: vi.fn(async (k) => store.get(k) ?? null), put: vi.fn(async (k, v) => { store.set(k, v); }), _store: store };
+  }
+
+  it('ПОТВЪРЖДЕНИЕ НА БЪГА - празна history + <10 дни -> регимният гейт НИКОГА не минава (calcAdaptiveShortRegimePercentile връща null)', () => {
+    const emptyState = { current: { btcVol: 5, efficiency: 0.9 }, history: [] };
+    expect(calcAdaptiveShortRegimeGate(emptyState)).toEqual({ pass: false, volPct: null, effPct: null });
+    // дори с 9 дни - все още под ADAPTIVE_SHORT_REGIME_MIN_HISTORY_DAYS=10
+    const nineDaysState = { current: { btcVol: 5, efficiency: 0.9 }, history: Array.from({ length: 9 }, (_, i) => ({ date: `d${i}`, btcVol: 0.3, efficiency: 0.1 })) };
+    expect(calcAdaptiveShortRegimeGate(nineDaysState).pass).toBe(false);
+  });
+
+  it('computeDailyBtcRegimeHistoryFromHourlyCandles - връща по 1 запис на ЗАВЪРШЕН ден, изключва днешния (незавършен) ден', () => {
+    const candles = hourlyCandlesForDays(15, 1); // 15 завършени дни, завършващи "вчера"
+    const days = computeDailyBtcRegimeHistoryFromHourlyCandles(candles);
+    expect(days.length).toBe(15);
+    const todayStr = new Date().toISOString().slice(0, 10);
+    expect(days.every(d => d.date < todayStr)).toBe(true);
+    expect(days.every(d => d.btcVol > 0 && d.efficiency >= 0)).toBe(true);
+    // сортирани възходящо по дата
+    for (let i = 1; i < days.length; i++) expect(days[i].date > days[i - 1].date).toBe(true);
+  });
+
+  it('computeDailyBtcRegimeHistoryFromHourlyCandles - невалиден/празен вход -> [], никога не хвърля', () => {
+    expect(computeDailyBtcRegimeHistoryFromHourlyCandles(null)).toEqual([]);
+    expect(computeDailyBtcRegimeHistoryFromHourlyCandles([])).toEqual([]);
+  });
+
+  it('computeDailyBtcRegimeHistoryFromHourlyCandles - непълен ден (<20 свещи) се пропуска, не фабрикува данни', () => {
+    const now = Date.now();
+    const yesterdayMidnight = Math.floor(now / DAY_MS) * DAY_MS - DAY_MS;
+    const sparse = Array.from({ length: 5 }, (_, i) => ({ openTime: yesterdayMidnight + i * 3600000, open: 100, high: 101, low: 99, close: 100, volume: 1 }));
+    expect(computeDailyBtcRegimeHistoryFromHourlyCandles(sparse)).toEqual([]);
+  });
+
+  it('applyAdaptiveShortRegimeBackfill - ПОПРАВКА НА БЪГА: 15 реални дни backfill + празна history -> гейтът вече МОЖЕ да оцени (>=10 дни)', async () => {
+    const ALERT_STATE = makeKv({ adaptiveShortRegime: JSON.stringify({ current: { btcVol: 5, efficiency: 0.9, date: new Date().toISOString().slice(0, 10) }, history: [] }) });
+    const candles = hourlyCandlesForDays(15, 1);
+    const result = await applyAdaptiveShortRegimeBackfill({ ALERT_STATE }, candles);
+    expect(result.backfilledDays).toBe(15);
+    expect(result.totalHistoryDays).toBe(15);
+    const state = await loadAdaptiveShortRegimeState({ ALERT_STATE });
+    expect(state.history.length).toBe(15);
+    expect(state.current.btcVol).toBe(5); // `current` (днешният, живо натрупващ се) остава НЕПИПНАТ
+    const gate = calcAdaptiveShortRegimeGate(state);
+    expect(gate.volPct).not.toBeNull();
+    expect(gate.effPct).not.toBeNull();
+  });
+
+  it('applyAdaptiveShortRegimeBackfill - идемпотентно (повторно изпълнение не дублира дати)', async () => {
+    const ALERT_STATE = makeKv({ adaptiveShortRegime: JSON.stringify({ current: null, history: [] }) });
+    const candles = hourlyCandlesForDays(12, 1);
+    await applyAdaptiveShortRegimeBackfill({ ALERT_STATE }, candles);
+    const second = await applyAdaptiveShortRegimeBackfill({ ALERT_STATE }, candles);
+    expect(second.totalHistoryDays).toBe(12); // не 24
+  });
+
+  it('applyAdaptiveShortRegimeBackfill - без ALERT_STATE -> не хвърля, връща изчислените дни без запис', async () => {
+    const candles = hourlyCandlesForDays(5, 1);
+    await expect(applyAdaptiveShortRegimeBackfill({}, candles)).resolves.not.toThrow();
+    const result = await applyAdaptiveShortRegimeBackfill({}, candles);
+    expect(result.backfilledDays).toBe(5);
+  });
+});
+
 describe('(I) evaluateAdaptiveShortCandidate - споделен гейт (regime -> liq veto -> SL/TP/netRR)', () => {
   const baseArgs = () => ({
     asTrigger: { price: 100, movePct: 5, candleOpenTime: 1000 },
@@ -485,5 +566,13 @@ describe('(G) Структурна проверка на wiring-а в РЕАЛН
   it('и двата call site-а извикват recordAdaptiveShortFunnelEvent (т.1/т.7 от наблюдателната директива)', () => {
     const count = (workerSrc.match(/await recordAdaptiveShortFunnelEvent\(env, \{ symbol: /g) || []).length;
     expect(count).toBe(2);
+  });
+  it('/adaptive-short-regime-backfill ендпойнт съществува, същата auth конвенция, реален BTCUSDT 1ч fetch', () => {
+    const idx = workerSrc.indexOf('path === "/adaptive-short-regime-backfill"');
+    expect(idx).toBeGreaterThan(-1);
+    const block = workerSrc.slice(idx, idx + 1800);
+    expect(block).toMatch(/getSuppliedTelemetryToken/);
+    expect(block).toMatch(/fetchKlinesWorker\(env, 'BTCUSDT', '1h', 1000\)/);
+    expect(block).toMatch(/applyAdaptiveShortRegimeBackfill/);
   });
 });
