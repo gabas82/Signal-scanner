@@ -28,6 +28,8 @@ import {
   classifyAdaptiveShortOutcomeR, buildAdaptiveShortComparison,
   evaluateAdaptiveShortCandidate, recordAdaptiveShortFunnelEvent, loadAdaptiveShortFunnelEvents, buildAdaptiveShortFunnelSummary,
   ADAPTIVE_SHORT_FUNNEL_INDEX_KEY, ADAPTIVE_SHORT_FUNNEL_INDEX_MAX,
+  ADAPTIVE_SHORT_TELEMETRY_INDEX_KEY, ADAPTIVE_SHORT_TELEMETRY_INDEX_MAX,
+  recordAdaptiveShortTelemetryKey, loadAdaptiveShortTelemetryRecords,
 } from './worker/worker.js';
 
 const workerSrc = fs.readFileSync('./worker/worker.js', 'utf8');
@@ -519,6 +521,67 @@ describe('(J) ADAPTIVE SHORT funnel наблюдение (14.12.2026, офици
   });
 });
 
+describe('(L) ADAPTIVE SHORT telemetry индекс - бъг-фикс (17.12.2026, навaксваща справка след >4 денонощия прекъсвания)', () => {
+  // НАМЕРЕН РЕАЛЕН БЪГ: /adaptive-short-diagnostics разчиташе на
+  // loadTelemetryRecordsByDayRange (TELEMETRY_DAY_RANGE_READ_MAX=3000 ОБЩ
+  // капак за ВСИЧКИ setupMode-ове) - при реалния обем (mmX25/impulseAtr
+  // хиляди записа/ден) 12 реални потвърдени adaptive_short сигнала бяха
+  // напълно подминати, diagnostics показваше n=0 въпреки реални данни.
+  // Фиксът: собствен тесен индекс само на КЛЮЧОВЕТЕ (огледално на
+  // adaptiveShortFunnelIndex) - diagnostics-ът винаги чете СВЕЖИЯ запис.
+  function makeKv() {
+    const store = new Map();
+    return { get: vi.fn(async (k) => store.get(k) ?? null), put: vi.fn(async (k, v) => { store.set(k, v); }), _store: store };
+  }
+  it('recordAdaptiveShortTelemetryKey/loadAdaptiveShortTelemetryRecords - записва КЛЮЧ, чете СВЕЖИЯ запис по него (не замразено копие)', async () => {
+    const ALERT_STATE = makeKv();
+    await ALERT_STATE.put('telemetry:AAA:1000:adaptive_short', JSON.stringify({ at: 1000, symbol: 'AAA', decision: 'confirmed', direction: 'short', outcome5m: null }));
+    await recordAdaptiveShortTelemetryKey({ ALERT_STATE }, 'telemetry:AAA:1000:adaptive_short');
+    // записът се "резолвва" (друг код пътя пише обратно в СЪЩИЯ ключ) - индексът не пази копие, затова веднага вижда новата стойност.
+    await ALERT_STATE.put('telemetry:AAA:1000:adaptive_short', JSON.stringify({ at: 1000, symbol: 'AAA', decision: 'confirmed', direction: 'short', outcome5m: 2.5 }));
+    const records = await loadAdaptiveShortTelemetryRecords({ ALERT_STATE }, 0, 2000);
+    expect(records.length).toBe(1);
+    expect(records[0].outcome5m).toBe(2.5); // свеж, не замразен nulls
+  });
+  it('филтрира по since/until спрямо record.at', async () => {
+    const ALERT_STATE = makeKv();
+    await ALERT_STATE.put('telemetry:AAA:1000:adaptive_short', JSON.stringify({ at: 1000, symbol: 'AAA' }));
+    await ALERT_STATE.put('telemetry:BBB:5000:adaptive_short', JSON.stringify({ at: 5000, symbol: 'BBB' }));
+    await recordAdaptiveShortTelemetryKey({ ALERT_STATE }, 'telemetry:AAA:1000:adaptive_short');
+    await recordAdaptiveShortTelemetryKey({ ALERT_STATE }, 'telemetry:BBB:5000:adaptive_short');
+    const records = await loadAdaptiveShortTelemetryRecords({ ALERT_STATE }, 0, 2000);
+    expect(records.map(r => r.symbol)).toEqual(['AAA']);
+  });
+  it('без ALERT_STATE / празен индекс / повреден JSON -> празен списък, никога не хвърля', async () => {
+    expect(await loadAdaptiveShortTelemetryRecords({}, 0, 1000)).toEqual([]);
+    const ALERT_STATE = makeKv();
+    expect(await loadAdaptiveShortTelemetryRecords({ ALERT_STATE }, 0, 1000)).toEqual([]);
+    await ALERT_STATE.put(ADAPTIVE_SHORT_TELEMETRY_INDEX_KEY, '{bad json');
+    expect(await loadAdaptiveShortTelemetryRecords({ ALERT_STATE }, 0, 1000)).toEqual([]);
+    await expect(recordAdaptiveShortTelemetryKey({}, 'telemetry:X:1:adaptive_short')).resolves.not.toThrow();
+  });
+  it('списъкът е ограничен до ADAPTIVE_SHORT_TELEMETRY_INDEX_MAX ключа, най-новото отпред', async () => {
+    const ALERT_STATE = makeKv();
+    for (let i = 0; i < ADAPTIVE_SHORT_TELEMETRY_INDEX_MAX + 5; i++) {
+      await recordAdaptiveShortTelemetryKey({ ALERT_STATE }, `telemetry:S${i}:${i}:adaptive_short`);
+    }
+    const raw = await ALERT_STATE.get(ADAPTIVE_SHORT_TELEMETRY_INDEX_KEY);
+    const keys = JSON.parse(raw);
+    expect(keys.length).toBe(ADAPTIVE_SHORT_TELEMETRY_INDEX_MAX);
+    expect(keys[0]).toBe(`telemetry:S${ADAPTIVE_SHORT_TELEMETRY_INDEX_MAX + 4}:${ADAPTIVE_SHORT_TELEMETRY_INDEX_MAX + 4}:adaptive_short`); // най-новото отпред
+  });
+  it('структурно - /adaptive-short-diagnostics чете adaptiveRecords от loadAdaptiveShortTelemetryRecords, НЕ от споделения day-range четец', () => {
+    const idx = workerSrc.indexOf('path === "/adaptive-short-diagnostics"');
+    const block = workerSrc.slice(idx, idx + 2200);
+    expect(block).toContain('const adaptiveRecords = (await loadAdaptiveShortTelemetryRecords(env, since, until))');
+    expect(block).toContain("const baselineRecords = records.filter(r => (r.setupMode === 'mean_reversion'");
+  });
+  it('и двата adaptive_short telemetry write call sites (WhatsApp + Telegram) викат recordAdaptiveShortTelemetryKey веднага след env.ALERT_STATE.put на самия telemetry ключ', () => {
+    const matches = [...workerSrc.matchAll(/const asTelemetryKey = `telemetry:\$\{[^}]+\}:\$\{asRecord\.at\}:adaptive_short`;\s*\n\s*await env\.ALERT_STATE\.put\(asTelemetryKey, JSON\.stringify\(asRecord\)\);\s*\n\s*await appendRecentTelemetryIndex\(env, asRecord\);\s*\n\s*await recordAdaptiveShortTelemetryKey\(env, asTelemetryKey\);/g)];
+    expect(matches.length).toBe(2);
+  });
+});
+
 describe('(G) Структурна проверка на wiring-а в РЕАЛНИЯ source', () => {
   it('isAdaptiveShortEnabled(env) гейтва и трите места - регимен snapshot + ADAPTIVE SHORT тригер в processWatchlistSymbol, и ADAPTIVE SHORT тригер в processMrPoolMember', () => {
     const count = (workerSrc.match(/if \(isAdaptiveShortEnabled\(env\)\)/g) || []).length;
@@ -560,7 +623,7 @@ describe('(G) Структурна проверка на wiring-а в РЕАЛН
   it('/adaptive-short-diagnostics ендпойнт съществува, същата auth конвенция (TELEMETRY_TOKEN)', () => {
     const idx = workerSrc.indexOf('path === "/adaptive-short-diagnostics"');
     expect(idx).toBeGreaterThan(-1);
-    const block = workerSrc.slice(idx, idx + 3200);
+    const block = workerSrc.slice(idx, idx + 4000);
     expect(block).toMatch(/getSuppliedTelemetryToken/);
     expect(block).toMatch(/loadTelemetryRecordsByDayRange/);
     expect(block).toMatch(/buildAdaptiveShortComparison/);

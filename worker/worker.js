@@ -8551,6 +8551,7 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
                   const asTelemetryKey = `telemetry:${pos.symbol}:${asRecord.at}:adaptive_short`;
                   await env.ALERT_STATE.put(asTelemetryKey, JSON.stringify(asRecord));
                   await appendRecentTelemetryIndex(env, asRecord);
+                  await recordAdaptiveShortTelemetryKey(env, asTelemetryKey);
                   if (!asSigstate.pendingOutcomes) asSigstate.pendingOutcomes = [];
                   asSigstate.pendingOutcomes.push({
                     key: asTelemetryKey, horizons: buildPendingOutcomeHorizons(asRecord.at),
@@ -10638,6 +10639,8 @@ export {
   classifyAdaptiveShortOutcomeR, buildAdaptiveShortComparison,
   evaluateAdaptiveShortCandidate, recordAdaptiveShortFunnelEvent, loadAdaptiveShortFunnelEvents, buildAdaptiveShortFunnelSummary,
   ADAPTIVE_SHORT_FUNNEL_INDEX_KEY, ADAPTIVE_SHORT_FUNNEL_INDEX_MAX,
+  ADAPTIVE_SHORT_TELEMETRY_INDEX_KEY, ADAPTIVE_SHORT_TELEMETRY_INDEX_MAX,
+  recordAdaptiveShortTelemetryKey, loadAdaptiveShortTelemetryRecords,
   // MR POOL ADMISSION RACE FIX (06.12) - изложени само за unit тестове.
   mrPoolPendingKey, writeMrPoolPending, drainMrPoolPending, mergeMissingPoolMembers, saveMrPoolSafely,
   planMrPoolOrphanRecovery, applyMrPoolOrphanRecoveryPlan, MR_POOL_ORPHAN_SWEEP_INTERVAL_MIN, runMrPoolOrphanRecoverySweep,
@@ -12759,6 +12762,58 @@ async function loadAdaptiveShortFunnelEvents(env) {
   } catch (e) { return []; }
 }
 
+// БЪГ, НАМЕРЕН ПРИ ПЪРВАТА НАВАКСВАЩА СПРАВКА (17.12.2026, >4 денонощия
+// забавени официални 12ч проверки заради прекъсвания на сесията - виж
+// доклада до собственика) - /adaptive-short-diagnostics разчиташе ИЗЦЯЛО на
+// loadTelemetryRecordsByDayRange (споделен четец с TELEMETRY_DAY_RANGE_READ_MAX
+// = 3000 ОБЩ капак за ВСИЧКИ setupMode-ове), който при реалния обем (mmX25/
+// impulseAtr генерират хиляди записа/ден) вече подминава рядките adaptive_short
+// записи напълно мълчаливо - 12 реални потвърдени сигнала (проверени ръчно
+// чрез пълно KV извличане) дадоха n=0 в diagnostics. Огледално на
+// ADAPTIVE_SHORT_FUNNEL_INDEX_KEY по-горе (СЪЩИЯТ bounded-list + serialized-
+// chain модел) - собствен, тесен индекс само на adaptive_short telemetry
+// КЛЮЧОВЕТЕ (НЕ копие на самите записи - записите се резолвват асинхронно в
+// следващите 360мин, копие тук би останало замразено с null outcome-и;
+// diagnostics-ът винаги чете СВЕЖИЯ запис по ключа).
+const ADAPTIVE_SHORT_TELEMETRY_INDEX_KEY = 'adaptiveShortTelemetryIndex';
+const ADAPTIVE_SHORT_TELEMETRY_INDEX_MAX = 2000;
+let adaptiveShortTelemetryIndexChain = Promise.resolve();
+function recordAdaptiveShortTelemetryKey(env, key) {
+  const p = adaptiveShortTelemetryIndexChain.then(() => recordAdaptiveShortTelemetryKeySerialized(env, key));
+  adaptiveShortTelemetryIndexChain = p.catch(() => {});
+  return p;
+}
+async function recordAdaptiveShortTelemetryKeySerialized(env, key) {
+  try {
+    if (!env?.ALERT_STATE || !key) return;
+    const raw = await env.ALERT_STATE.get(ADAPTIVE_SHORT_TELEMETRY_INDEX_KEY);
+    const list = raw ? JSON.parse(raw) : [];
+    list.unshift(key);
+    if (list.length > ADAPTIVE_SHORT_TELEMETRY_INDEX_MAX) list.length = ADAPTIVE_SHORT_TELEMETRY_INDEX_MAX;
+    await env.ALERT_STATE.put(ADAPTIVE_SHORT_TELEMETRY_INDEX_KEY, JSON.stringify(list));
+  } catch (e) { /* observability-only - никога не хвърля навън */ }
+}
+async function loadAdaptiveShortTelemetryRecords(env, sinceMs, untilMs) {
+  if (!env?.ALERT_STATE) return [];
+  let keys;
+  try {
+    const raw = await env.ALERT_STATE.get(ADAPTIVE_SHORT_TELEMETRY_INDEX_KEY);
+    keys = raw ? JSON.parse(raw) : [];
+    if (!Array.isArray(keys)) keys = [];
+  } catch (e) { keys = []; }
+  if (!keys.length) return [];
+  const raws = await fetchKeysBatched(env, keys);
+  const records = [];
+  for (const raw of raws) {
+    if (!raw) continue;
+    try {
+      const rec = JSON.parse(raw);
+      if (rec.at >= sinceMs && rec.at <= untilMs) records.push(rec);
+    } catch (e) { /* повреден запис - прескочи */ }
+  }
+  return records;
+}
+
 // Агрегира funnel събития по stage + channel, плюс deduplicated "уникални
 // пазарни възможности" (т.7 - "без двойно отчитане на ЕДНА И СЪЩА пазарна
 // възможност") - две събития от РАЗЛИЧЕН канал за СЪЩИЯ символ в рамките на
@@ -14878,6 +14933,7 @@ async function processMrPoolMember(env, member, now) {
               const asTelemetryKey = `telemetry:${member.symbol}:${asRecord.at}:adaptive_short`;
               await env.ALERT_STATE.put(asTelemetryKey, JSON.stringify(asRecord));
               await appendRecentTelemetryIndex(env, asRecord);
+              await recordAdaptiveShortTelemetryKey(env, asTelemetryKey);
               if (!asSigstate.pendingOutcomes) asSigstate.pendingOutcomes = [];
               asSigstate.pendingOutcomes.push({
                 key: asTelemetryKey, horizons: buildPendingOutcomeHorizons(asRecord.at),
@@ -17147,7 +17203,15 @@ export default {
       const until = url.searchParams.get("until") ? Number(url.searchParams.get("until")) : Date.now();
       const since = url.searchParams.get("since") ? Number(url.searchParams.get("since")) : (until - 30 * 86400000);
       const { records, truncated } = await loadTelemetryRecordsByDayRange(env, since, until);
-      const adaptiveRecords = records.filter(r => r.setupMode === 'adaptive_short' && r.decision === 'confirmed' && r.direction === 'short');
+      // БЪГ-ФИКС (17.12.2026, виж коментара над ADAPTIVE_SHORT_TELEMETRY_INDEX_KEY) -
+      // adaptive_short записите вече идват от собствения тесен индекс, НЕ от
+      // споделения day-range четец (3000 общ капак за ВСИЧКИ setupMode-ове,
+      // mmX25/impulseAtr обемът изцяло ги подминаваше при по-дълъг период).
+      // baselineRecords остава на стария четец - mean_reversion/trend_continuation
+      // обемът е значително по-малък спрямо mmX25/impulseAtr, затова не е
+      // демонстрирано засегнат, но си остава известно ограничение.
+      const adaptiveRecords = (await loadAdaptiveShortTelemetryRecords(env, since, until))
+        .filter(r => r.decision === 'confirmed' && r.direction === 'short');
       const baselineRecords = records.filter(r => (r.setupMode === 'mean_reversion' || r.setupMode === 'trend_continuation') && r.decision === 'confirmed' && r.direction === 'short');
       const adaptiveShort = buildAdaptiveShortComparison(adaptiveRecords, { slAtrMult: ADAPTIVE_SHORT_SL_ATR_MULT, tpAtrMult: ADAPTIVE_SHORT_TP_ATR_MULT, label: 'adaptive_short' });
       const baselineShort = buildAdaptiveShortComparison(baselineRecords, { slAtrMult: MR_SIGNAL_SL_ATR_MULT, tpAtrMult: MR_SIGNAL_TP_ATR_MULT, label: 'mean_reversion_trend_continuation_short_baseline' });
