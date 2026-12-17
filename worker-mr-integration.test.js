@@ -35,6 +35,9 @@ import {
   MR_SHADOW_RANK_KV_KEY, MR_SHADOW_RANK_LOG_MAX, loadMrShadowRank, saveMrShadowRank,
   applyMrShadowRankDiffs, runMrPoolShadowRank,
   MR_STARVE_BONUS_PER_SIGNAL, MR_STARVE_BONUS_MAX, MR_STARVE_BONUS_WINDOW_MS, rankMrShadowG,
+  MR_FASTLOOK_RANK_MAX_AGE_MS, MR_FASTLOOK_STALE_MOVE_PCT, MR_FASTLOOK_RSI_EXTREME_LOW,
+  MR_FASTLOOK_RSI_EXTREME_HIGH, MR_FASTLOOK_RANK_PENALTY, makeRankMrShadowH,
+  summarizeMrShadowRankEntryOutcomes, loadMrFastLookByIds, saveMrFastLook,
   MR_SHADOW_CAPACITY_BONUS, summarizeMrShadowRankMeasurements,
   MR_SHADOW_RANK_ANALYSIS_CHECK_MAX, summarizeMrShadowStarveRealOutcomes, compareMrShadowStarveVariants,
   classifyMrDynamicRiskStatus, buildMrEntrySnapshot, MR_VOLUME_PROFILE_LOOKBACK_DAYS, MR_PRACTICAL_ZONE_SL_EPSILON_REL,
@@ -4224,6 +4227,19 @@ describe('MR SHADOW RANK (т.1-2 от директивата, 2026-12-05) - shad
     expect(state.variants.F.everLostIds).toContain('fresh4');
   });
 
+  it('runMrPoolShadowRank - зарежда FastLook от живия KV и записва H diff-и (end-to-end wiring, не само чистите функции)', async () => {
+    const now = 1700000000000;
+    const olderButFresh = baseMember({ id: 'olderButFresh', symbol: 'OLDFRESHUSDT', priority: 3, kind: 'anomaly', enteredAt: now - 600 * 60000 });
+    const youngButExhausted = baseMember({ id: 'youngButExhausted', symbol: 'YOUNGEXHUSDT', priority: 3, kind: 'anomaly', enteredAt: now - 500 * 60000 });
+    const kv = makeKv();
+    const env = { ALERT_STATE: kv };
+    await saveMrFastLook(env, 'youngButExhausted', { status: 'ok', at: now, pctMoveSinceMrDetected: 50, confirmed: { rsi15: MR_FASTLOOK_RSI_EXTREME_HIGH } });
+    await runMrPoolShadowRank(env, { currentPool: [olderButFresh, youngButExhausted], newCandidates: [], lockedSymbols: new Set(), now, capacity: 1 });
+    const state = JSON.parse(kv.m.get(MR_SHADOW_RANK_KV_KEY));
+    expect(state.variants.H.everGainedIds).toContain('olderButFresh');
+    expect(state.variants.H.everLostIds).toContain('youngButExhausted');
+  });
+
   it('runMrPoolShadowRank - НЕ пише в mrShadowRank, когато shadow решението съвпада с реалността (без разлика)', async () => {
     const now = 1700000000000;
     const a = baseMember({ id: 'a', symbol: 'AUSDT', priority: 1, kind: 'anomaly', enteredAt: now });
@@ -4332,6 +4348,161 @@ describe('MR SHADOW RANK (т.1-2 от директивата, 2026-12-05) - shad
       const gDiffs = diffs.filter(d => d.variant === 'G');
       expect(gDiffs.find(d => d.id === 'starved' && d.direction === 'gained')).toBeTruthy();
       expect(gDiffs.find(d => d.id === 'fresh' && d.direction === 'lost')).toBeTruthy();
+    });
+  });
+
+  // FASTLOOK SHADOW RANK (вариант H, 17.12.2026 - собственикът одобри SHADOW
+  // режим, "липсващ или остарял FastLook запис да не наказва кандидата").
+  describe('FASTLOOK SHADOW RANK (вариант H, 17.12.2026)', () => {
+    function fastLook(overrides) {
+      return { status: 'ok', at: 1700000000000, pctMoveSinceMrDetected: 0, confirmed: { rsi15: 50 }, ...overrides };
+    }
+    it('без FastLook запис изобщо (липсващ) - неутрално, равно на rankMrShadowG', () => {
+      const now = 1700000000000;
+      const m = baseMember({ id: 'm1', priority: 3, enteredAt: now - 600 * 60000 });
+      const rankFn = makeRankMrShadowH(new Map());
+      expect(rankFn(m, now)).toBe(rankMrShadowG(m, now));
+    });
+    it('FastLook запис по-стар от MR_FASTLOOK_RANK_MAX_AGE_MS - неутрално (остарял - "да не наказва")', () => {
+      const now = 1700000000000;
+      const m = baseMember({ id: 'm1', priority: 3, enteredAt: now - 600 * 60000 });
+      const byId = new Map([['m1', fastLook({ at: now - MR_FASTLOOK_RANK_MAX_AGE_MS - 1, pctMoveSinceMrDetected: 50 })]]);
+      const rankFn = makeRankMrShadowH(byId);
+      expect(rankFn(m, now)).toBe(rankMrShadowG(m, now));
+    });
+    it('FastLook запис status!=="ok" (напр. timeout/no_data) - неутрално, независимо от полетата', () => {
+      const now = 1700000000000;
+      const m = baseMember({ id: 'm1', priority: 3, enteredAt: now - 600 * 60000 });
+      const byId = new Map([['m1', fastLook({ status: 'timeout', at: now, pctMoveSinceMrDetected: 50 })]]);
+      const rankFn = makeRankMrShadowH(byId);
+      expect(rankFn(m, now)).toBe(rankMrShadowG(m, now));
+    });
+    it('вече анализиран (firstAnalysisPrice != null) - извън обхвата на H, неутрално независимо от FastLook', () => {
+      const now = 1700000000000;
+      const m = baseMember({ id: 'm1', priority: 3, enteredAt: now - 600 * 60000, firstAnalysisPrice: 1.23 });
+      const byId = new Map([['m1', fastLook({ at: now, pctMoveSinceMrDetected: 50 })]]);
+      const rankFn = makeRankMrShadowH(byId);
+      expect(rankFn(m, now)).toBe(rankMrShadowG(m, now));
+    });
+    it('свеж FastLook, движение под прага, RSI неутрален - без наказание', () => {
+      const now = 1700000000000;
+      const m = baseMember({ id: 'm1', priority: 3, enteredAt: now - 600 * 60000 });
+      const byId = new Map([['m1', fastLook({ at: now, pctMoveSinceMrDetected: MR_FASTLOOK_STALE_MOVE_PCT - 0.5, confirmed: { rsi15: 50 } })]]);
+      const rankFn = makeRankMrShadowH(byId);
+      expect(rankFn(m, now)).toBe(rankMrShadowG(m, now));
+    });
+    it('свеж FastLook, |pctMoveSinceMrDetected| >= прага (ОТРИЦАТЕЛНО движение също - Math.abs) - наказание MR_FASTLOOK_RANK_PENALTY', () => {
+      const now = 1700000000000;
+      const m = baseMember({ id: 'm1', priority: 3, enteredAt: now - 600 * 60000 });
+      const byId = new Map([['m1', fastLook({ at: now, pctMoveSinceMrDetected: -MR_FASTLOOK_STALE_MOVE_PCT, confirmed: { rsi15: 50 } })]]);
+      const rankFn = makeRankMrShadowH(byId);
+      expect(rankFn(m, now)).toBe(rankMrShadowG(m, now) + MR_FASTLOOK_RANK_PENALTY);
+    });
+    it('свеж FastLook, RSI15 в крайна зона (>=HIGH) - наказание MR_FASTLOOK_RANK_PENALTY', () => {
+      const now = 1700000000000;
+      const m = baseMember({ id: 'm1', priority: 3, enteredAt: now - 600 * 60000 });
+      const byId = new Map([['m1', fastLook({ at: now, pctMoveSinceMrDetected: 0, confirmed: { rsi15: MR_FASTLOOK_RSI_EXTREME_HIGH } })]]);
+      const rankFn = makeRankMrShadowH(byId);
+      expect(rankFn(m, now)).toBe(rankMrShadowG(m, now) + MR_FASTLOOK_RANK_PENALTY);
+    });
+    it('свеж FastLook, RSI15 в крайна зона (<=LOW) - наказание MR_FASTLOOK_RANK_PENALTY', () => {
+      const now = 1700000000000;
+      const m = baseMember({ id: 'm1', priority: 3, enteredAt: now - 600 * 60000 });
+      const byId = new Map([['m1', fastLook({ at: now, pctMoveSinceMrDetected: 0, confirmed: { rsi15: MR_FASTLOOK_RSI_EXTREME_LOW } })]]);
+      const rankFn = makeRankMrShadowH(byId);
+      expect(rankFn(m, now)).toBe(rankMrShadowG(m, now) + MR_FASTLOOK_RANK_PENALTY);
+    });
+    it('И двете условия едновременно (голямо движение И RSI екстремум) - сумарно наказание, таван 2*MR_FASTLOOK_RANK_PENALTY', () => {
+      const now = 1700000000000;
+      const m = baseMember({ id: 'm1', priority: 3, enteredAt: now - 600 * 60000 });
+      const byId = new Map([['m1', fastLook({ at: now, pctMoveSinceMrDetected: 50, confirmed: { rsi15: MR_FASTLOOK_RSI_EXTREME_HIGH } })]]);
+      const rankFn = makeRankMrShadowH(byId);
+      expect(rankFn(m, now)).toBe(rankMrShadowG(m, now) + 2 * MR_FASTLOOK_RANK_PENALTY);
+    });
+    it('наказанието остава В РАМКИТЕ на priority tier-а - никога не изпреварва по-силен (по-нисък priority номер) кандидат', () => {
+      const now = 1700000000000;
+      const staleP4 = baseMember({ id: 'stale', priority: 4, enteredAt: now });
+      const freshP3 = baseMember({ id: 'fresh', priority: 3, enteredAt: now });
+      const byId = new Map([['stale', fastLook({ at: now, pctMoveSinceMrDetected: 50, confirmed: { rsi15: MR_FASTLOOK_RSI_EXTREME_HIGH } })]]);
+      const rankFn = makeRankMrShadowH(byId);
+      expect(rankFn(staleP4, now)).toBeGreaterThan(rankFn(freshP3, now));
+    });
+    it('computeMrPoolShadowDiff с extraVariants - H дава слот на по-"свеж" кандидат вместо на по-млад, но FastLook-изчерпан, от СЪЩИЯ priority tier (базовата формула (G/computeMrRank) би дала слота на по-младия - penalty-ят на H обръща реда)', () => {
+      const now = 1700000000000;
+      // olderButFresh по-стар (по-висок ageMin - БЕЗ наказание под базовата формула губи от younger) -
+      // youngButExhausted по-млад (по-нисък ageMin - печели под базовата формула), но FastLook-ът му
+      // показва вероятно изчерпано движение -> H наказва точно него, обръщайки изхода.
+      const olderButFresh = baseMember({ id: 'olderButFresh', symbol: 'OLDUSDT', priority: 3, kind: 'anomaly', enteredAt: now - 600 * 60000 });
+      const youngButExhausted = baseMember({ id: 'youngButExhausted', symbol: 'YOUNGUSDT', priority: 3, kind: 'anomaly', enteredAt: now - 500 * 60000 });
+      // под базовата формула (без H) по-младият (по-нисък ageMin) печели - потвърждаваме го първо.
+      const real = computeMrPoolUpdate({ currentPool: [olderButFresh, youngButExhausted], newCandidates: [], lockedSymbols: new Set(), now, capacity: 1 });
+      expect(real.newPool.find(m => m.active).id).toBe('youngButExhausted');
+      const byId = new Map([['youngButExhausted', fastLook({ at: now, pctMoveSinceMrDetected: 50, confirmed: { rsi15: MR_FASTLOOK_RSI_EXTREME_HIGH } })]]);
+      const extraVariants = [{ key: 'H', rankFn: makeRankMrShadowH(byId) }];
+      const diffs = computeMrPoolShadowDiff({ currentPool: [olderButFresh, youngButExhausted], newCandidates: [], lockedSymbols: new Set(), now, capacity: 1, extraVariants });
+      const hDiffs = diffs.filter(d => d.variant === 'H');
+      expect(hDiffs.find(d => d.id === 'olderButFresh' && d.direction === 'gained')).toBeTruthy();
+      expect(hDiffs.find(d => d.id === 'youngButExhausted' && d.direction === 'lost')).toBeTruthy();
+      // статичните варианти (F/F2/G/CAP20/G_CAP20) остават НЕПРОМЕНЕНИ от присъствието на extraVariants -
+      // нулево странично влияние (същите diffs както при извикване БЕЗ extraVariants изобщо).
+      const diffsWithoutExtra = computeMrPoolShadowDiff({ currentPool: [olderButFresh, youngButExhausted], newCandidates: [], lockedSymbols: new Set(), now, capacity: 1 });
+      expect(diffs.filter(d => d.variant !== 'H')).toEqual(diffsWithoutExtra);
+      expect(MR_SHADOW_RANK_VARIANTS.length).toBe(5); // статичният списък остава същия, extraVariants не го мутира
+    });
+    it('computeMrPoolShadowDiff без extraVariants - непроменено поведение (backward compatible, default [])', () => {
+      const now = 1700000000000;
+      const a = baseMember({ id: 'a', symbol: 'AUSDT', priority: 2, kind: 'anomaly', enteredAt: now });
+      const diffs = computeMrPoolShadowDiff({ currentPool: [a], newCandidates: [], lockedSymbols: new Set(), now, capacity: 1 });
+      expect(diffs.filter(d => d.variant === 'H').length).toBe(0);
+    });
+  });
+
+  describe('loadMrFastLookByIds (bulk четене за H)', () => {
+    it('връща Map само за id-та с реален FastLook запис, пропуска липсващи', async () => {
+      const kv = makeKv();
+      const env = { ALERT_STATE: kv };
+      await saveMrFastLook(env, 'a', { status: 'ok', at: 1 });
+      const byId = await loadMrFastLookByIds(env, ['a', 'b-missing']);
+      expect(byId.size).toBe(1);
+      expect(byId.get('a')).toEqual({ status: 'ok', at: 1 });
+      expect(byId.has('b-missing')).toBe(false);
+    });
+    it('без ALERT_STATE/без id-та -> празна Map, без throw', async () => {
+      expect((await loadMrFastLookByIds(null, ['a'])).size).toBe(0);
+      expect((await loadMrFastLookByIds({ ALERT_STATE: makeKv() }, [])).size).toBe(0);
+      expect((await loadMrFastLookByIds({ ALERT_STATE: makeKv() }, null)).size).toBe(0);
+    });
+    it('дедуплицира повторени id-та (само едно четене на уникален ключ)', async () => {
+      const kv = makeKv();
+      const env = { ALERT_STATE: kv };
+      await saveMrFastLook(env, 'a', { status: 'ok', at: 1 });
+      const byId = await loadMrFastLookByIds(env, ['a', 'a', 'a']);
+      expect(byId.size).toBe(1);
+    });
+  });
+
+  describe('summarizeMrShadowRankEntryOutcomes ("кои навременни ENTRY печелим и кои губим", 17.12.2026)', () => {
+    it('gained id с реален ENTRY (episode.ss.entry.at) под 20 мин от received - брои се в entryUnder20Min', async () => {
+      const kv = makeKv({
+        'mrepisode:e1': JSON.stringify({ id: 'e1', status: 'mature', ss: { received: 1000, entry: { at: 1000 + 10 * 60000 } } }),
+      });
+      const env = { ALERT_STATE: kv };
+      const res = await summarizeMrShadowRankEntryOutcomes(env, { everGainedIds: ['e1'], everLostIds: [] });
+      expect(res.gained).toEqual({ checked: 1, reachedEntry: 1, entryUnder20Min: 1, stillWaiting: 0, expiredWithoutEntry: 0 });
+      expect(res.lost).toEqual({ checked: 0, reachedEntry: 0, entryUnder20Min: 0, stillWaiting: 0, expiredWithoutEntry: 0 });
+    });
+    it('lost id, изтекъл (status exited) без ENTRY - брои се в expiredWithoutEntry (реален пропуснат навременен вход, ако H би го забавил)', async () => {
+      const kv = makeKv({
+        'mrepisode:e2': JSON.stringify({ id: 'e2', status: 'exited', ss: { received: 1000 } }),
+      });
+      const env = { ALERT_STATE: kv };
+      const res = await summarizeMrShadowRankEntryOutcomes(env, { everGainedIds: [], everLostIds: ['e2'] });
+      expect(res.lost).toEqual({ checked: 1, reachedEntry: 0, entryUnder20Min: 0, stillWaiting: 0, expiredWithoutEntry: 1 });
+    });
+    it('липсващ episode - тихо прескача (checked не се увеличава)', async () => {
+      const env = { ALERT_STATE: makeKv() };
+      const res = await summarizeMrShadowRankEntryOutcomes(env, { everGainedIds: ['ghost'], everLostIds: [] });
+      expect(res.gained.checked).toBe(0);
     });
   });
 
@@ -4526,6 +4697,22 @@ describe('MR SHADOW RANK (т.1-2 от директивата, 2026-12-05) - shad
         checked: 1, stillWaiting: 1, expiredWithoutAnalysis: 0, neverAnalyzed: 1,
         actualAnalyzedCount: 0, actualAnalysisUnder5Min: 0, actualAnalysisUnder20Min: 0,
       });
+    });
+
+    it('/mr-shadow-rank?measure=1 - за вариант H допълнително включва entryOutcomes (gained/lost ENTRY проверка), НЕ само realOutcomes', async () => {
+      const kv = makeKv({
+        mrShadowRank: JSON.stringify({
+          variants: { H: { everGainedIds: ['hg1'], everLostIds: ['hl1'] } },
+          log: [],
+        }),
+        'mrepisode:hg1': JSON.stringify({ status: 'mature', ss: { received: 1000, entry: { at: 1000 + 5 * 60000 } } }),
+        'mrepisode:hl1': JSON.stringify({ status: 'queued', ss: { received: 2000 } }),
+      });
+      const res = await worker.fetch(new Request('https://w.mock/mr-shadow-rank?token=secret&measure=1'), { ALERT_STATE: kv, TELEMETRY_TOKEN: 'secret' }, { waitUntil() {} });
+      const body = await res.json();
+      expect(body.summary.H.entryOutcomes.gained).toEqual({ checked: 1, reachedEntry: 1, entryUnder20Min: 1, stillWaiting: 0, expiredWithoutEntry: 0 });
+      expect(body.summary.H.entryOutcomes.lost).toEqual({ checked: 1, reachedEntry: 0, entryUnder20Min: 0, stillWaiting: 1, expiredWithoutEntry: 0 });
+      expect(body.summary.H.realOutcomes).toBeDefined(); // H получава И общия realOutcomes (first_analysis), както всички варианти
     });
   });
 });

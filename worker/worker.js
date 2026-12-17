@@ -8200,6 +8200,11 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
 
   return {
     newFired: newFired.map(sig => sig.label),
+    // newFiredTypes (17.12.2026, за MUTED_SIGNAL_TAGS - виж isSoloMutedSignal
+    // по-долу) - ПАРАЛЕЛЕН масив от type-ове (не label-и) за тоя тик,
+    // допълнителен към newFired, НЕ го заменя - нулева промяна в
+    // съществуващото поведение/consumers на newFired.
+    newFiredTypes: newFired.map(sig => sig.type),
     atr1h,
     activeFired: activeSignals.map(sig => sig.label),
     price, support, resistance, ...confidence,
@@ -8320,7 +8325,7 @@ function buildMarketBreadthLine(breadth, thresholdPct = MARKET_BREADTH_NOTABLE_P
 async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulationBudget, breadthAccumulator = null, marketBreadthContext = null) {
     try {
       const ereScanResult = await scanSymbolSignals(env, pos.symbol);
-      const { newFired, activeFired, price, support, resistance, direction, longPct, shortPct, longScore, shortScore, majority, ratioOK, enoughScore, cyclePhase, cyclePhaseChanged, cycleLongScore, cycleShortScore, sparkKey, sparkFired, sparkDirection, sparkTier, sparkMaxScore, sparkOiDelta5m, sparkOiDelta15m, sparkOiDelta1h, sparkVolRatio, sparkChg1h, takerDelta5m, takerDelta15m, flowWarmingFired, flowWarmingDirection, flowWarmingTier, flowWarmingMaxScore, trapFired, trapDirection, trapTier, trapMaxScore, oiDeltaPct, reloadFired, reloadDirection, targetFired, targetTier, targetDirection, targetScore, targetDistancePct, targetLevelStrengthPct, targetPrice, targetMagnets, auctionFired, auctionTier, auctionDirection, auctionMaxScore, auctionWidthPct, auctionSkewRatio, migrationFired, migrationTier, migrationDirection, migrationMaxScore, migrationPct, migrationTodayPoc, migrationYesterdayPoc, liqGravityFired, liqGravityTier, liqGravityDirection, liqGravityMaxScore, liqGravityDistancePct, liqGravityClusterPrice, liqGravityClusterUsd, flushFired, baseFired, vahEvent, valEvent, setupFired, setupDirection, setupScore, setupBreakdown, armedFired, armedDirection, armedLowerHigh, armedHigherLow, armedStructureLossDown, armedStructureReclaimUp, entryResult, trendSetupFired, trendSetupDirection, trendSetupScore, trendSetupBreakdown, trendArmedFired, trendArmedDirection, trendEntryResult, liquidationCascade, liquidationHasData, liqLiveEnabled, capitulationExhaustionComposite } = ereScanResult;
+      const { newFired, newFiredTypes, activeFired, price, support, resistance, direction, longPct, shortPct, longScore, shortScore, majority, ratioOK, enoughScore, cyclePhase, cyclePhaseChanged, cycleLongScore, cycleShortScore, sparkKey, sparkFired, sparkDirection, sparkTier, sparkMaxScore, sparkOiDelta5m, sparkOiDelta15m, sparkOiDelta1h, sparkVolRatio, sparkChg1h, takerDelta5m, takerDelta15m, flowWarmingFired, flowWarmingDirection, flowWarmingTier, flowWarmingMaxScore, trapFired, trapDirection, trapTier, trapMaxScore, oiDeltaPct, reloadFired, reloadDirection, targetFired, targetTier, targetDirection, targetScore, targetDistancePct, targetLevelStrengthPct, targetPrice, targetMagnets, auctionFired, auctionTier, auctionDirection, auctionMaxScore, auctionWidthPct, auctionSkewRatio, migrationFired, migrationTier, migrationDirection, migrationMaxScore, migrationPct, migrationTodayPoc, migrationYesterdayPoc, liqGravityFired, liqGravityTier, liqGravityDirection, liqGravityMaxScore, liqGravityDistancePct, liqGravityClusterPrice, liqGravityClusterUsd, flushFired, baseFired, vahEvent, valEvent, setupFired, setupDirection, setupScore, setupBreakdown, armedFired, armedDirection, armedLowerHigh, armedHigherLow, armedStructureLossDown, armedStructureReclaimUp, entryResult, trendSetupFired, trendSetupDirection, trendSetupScore, trendSetupBreakdown, trendArmedFired, trendArmedDirection, trendEntryResult, liquidationCascade, liquidationHasData, liqLiveEnabled, capitulationExhaustionComposite } = ereScanResult;
       // EXTREME REVERSAL ENGINE v0.1 (виж коментара над runExtremeReversalPrediction
       // по-горе) - SHADOW, изолирано, нулев нов fetch (ereScanResult вече е
       // смятан по-горе за тоя тик). Собствен try/catch вече вътре в самата
@@ -8366,7 +8371,13 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
       // могат да УСИЛЯТ резултата (влизат в longScore/shortScore чрез
       // activeFired), но САМИ по себе си НЕ могат да породят ново известие -
       // задължително трябва да има поне един НОВ сигнал (newFired) в този тик.
-      if (newFired.length > 0 && majority >= MIN_NOTIFY_SCORE) {
+      // MUTED_SIGNAL_TAGS (17.12.2026, виж isSoloMutedSignal по-горе) - спира
+      // известието САМО когато ЦЕЛИЯТ newFired сет на тоя тик е съставен
+      // единствено от заглушени типове (напр. самостоятелен squeeze/shift) -
+      // longScore/shortScore/majority/activeSignals/Tag Outcome Tracker-а
+      // остават НЕПИПНАТИ (вече смятани по-горе, преди тая проверка).
+      if (newFired.length > 0 && majority >= MIN_NOTIFY_SCORE
+        && !isSoloMutedSignal(newFiredTypes, getMutedSignalTagsSet(env))) {
         const symbolNoUsdt = pos.symbol.replace('USDT', '');
         const longShort = await fetchLongShortWorker(env, pos.symbol);
         const lines = [`🔥 ${symbolNoUsdt}`];
@@ -10623,6 +10634,10 @@ export {
   MR_STARVE_BONUS_PER_SIGNAL, MR_STARVE_BONUS_MAX, MR_STARVE_BONUS_WINDOW_MS, rankMrShadowG,
   MR_SHADOW_CAPACITY_BONUS, summarizeMrShadowRankMeasurements,
   MR_SHADOW_RANK_ANALYSIS_CHECK_MAX, summarizeMrShadowStarveRealOutcomes, compareMrShadowStarveVariants,
+  // FASTLOOK SHADOW RANK H (17.12.2026) - изложени само за unit тестове.
+  MR_FASTLOOK_RANK_MAX_AGE_MS, MR_FASTLOOK_STALE_MOVE_PCT, MR_FASTLOOK_RSI_EXTREME_LOW,
+  MR_FASTLOOK_RSI_EXTREME_HIGH, MR_FASTLOOK_RANK_PENALTY, makeRankMrShadowH,
+  summarizeMrShadowRankEntryOutcomes,
   addMrShadowEntry, runMrShadowTracking, buildMrEpisodeSummary, MR_MISSED_OPPORTUNITY_PCT_THRESHOLD,
   extractMrSetupArmed, buildMrExperimentalSignal, fetchMexcLivePrice, calcMexcExecutionConfirmed, formatPrice, calcPracticalEntryZone, calcDynamicMrRiskReward,
   classifyMrDynamicRiskStatus, buildMrEntrySnapshot, MR_VOLUME_PROFILE_LOOKBACK_DAYS, formatPracticalZoneText,
@@ -10630,6 +10645,8 @@ export {
   MR_SIGNAL_VALID_HOURS, MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE, MR_SIGNAL_MIN_NET_RR,
   // ADAPTIVE SHORT (13.12.2026) - изложени само за unit тестове.
   isAdaptiveShortEnabled, detectAdaptiveShortMove, ADAPTIVE_SHORT_MOVE_WINDOW_MIN, ADAPTIVE_SHORT_MOVE_THRESHOLD_PCT,
+  // MUTED SIGNAL TAGS (17.12.2026) - изложени само за unit тестове.
+  getMutedSignalTagsSet, isSoloMutedSignal,
   calcDailyBtcRegimeSnapshot, loadAdaptiveShortRegimeState, updateAdaptiveShortRegimeHistory,
   computeDailyBtcRegimeHistoryFromHourlyCandles, applyAdaptiveShortRegimeBackfill,
   calcAdaptiveShortRegimePercentile, calcAdaptiveShortRegimeGate,
@@ -10648,7 +10665,7 @@ export {
   // MR FASTLOOK v0 (Предложение 1, 10.12.2026) - изложени само за unit тестове.
   MR_FASTLOOK_MAX_BATCH, mrFastLookKey, saveMrFastLook, loadMrFastLook,
   fetchFastLookKlines, computeMrFastLookSharedMetrics, computeMrFastLookForCandidate,
-  runMrFastLook,
+  runMrFastLook, loadMrFastLookByIds,
   // EXTREME REVERSAL ENGINE (ERE) v0.1 (10.12.2026) - изложени само за unit тестове.
   ERE_MAX_AGE_MS, ERE_ZONE_ATR_FALLBACK_MULT, ERE_POTENTIAL_TIERS, classifyErePotentialTier,
   computeEreDirectionPrediction, computeExtremeReversalPrediction,
@@ -11082,6 +11099,50 @@ function rankMrShadowG(member, now) {
   return member.priority * 1e7 + ageMin - scoreBonus + maturePenalty - flushBonus - starveBonus;
 }
 
+// FASTLOOK-ИНФОРМИРАН SHADOW RANK (вариант H, 17.12.2026 - собственикът
+// одобри предложението, изрично в SHADOW режим: "установим кои навременни
+// ENTRY печелим и кои губим... липсващ или остарял FastLook запис да не
+// наказва кандидата"). За разлика от G (бонус при ДОКАЗАН продължаващ
+// интерес чрез повторен MR сигнал), H санкционира ЧАКАЩИ (firstAnalysisPrice
+// == null) членове, чийто FastLook преглед показва вероятно ВЕЧЕ изчерпано
+// движение - ЧИСТО ОГРАНИЧЕН (MR_FASTLOOK_RANK_PENALTY, същия порядък като
+// MR_STARVE_BONUS_MAX), лексикографски безопасен (base идва от rankMrShadowG -
+// priority*1e7 основа - penalty никога не прескача priority tier, нито
+// пипа locked/активни членове - computeMrPoolUpdate ги изолира от rankFn
+// безусловно, както при F/F2/G).
+//
+// "Да не наказва при липсващ/остарял запис" - FastLook е ЕДНОКРАТЕН snapshot
+// при admission (виж runMrFastLook - никога не се опреснява докато членът
+// чака) - колкото по-дълго чака, толкова по-малко отразява "сега".
+// MR_FASTLOOK_RANK_MAX_AGE_MS прави това изрично: запис по-стар от прага,
+// липсващ запис, или status!=='ok' (no_data/timeout/error/skipped_batch_capacity)
+// -> penalty=0, НЕУТРАЛНО - третиран точно като при пълна липса на данни,
+// никога като доказателство за влошаване.
+const MR_FASTLOOK_RANK_MAX_AGE_MS = 30 * 60000;
+const MR_FASTLOOK_STALE_MOVE_PCT = 3; // |pctMoveSinceMrDetected| >= това - движението вероятно вече изчерпано
+const MR_FASTLOOK_RSI_EXTREME_LOW = 25;
+const MR_FASTLOOK_RSI_EXTREME_HIGH = 75;
+const MR_FASTLOOK_RANK_PENALTY = 300; // на всяко сработило условие, max 2 условия -> таван 600 (същия порядък като MR_STARVE_BONUS_MAX)
+// Фабрика, не чиста top-level функция - H се нуждае от преди туй асинхронно
+// заредени FastLook записи (виж loadMrFastLookByIds по-долу), а rankFn
+// подписът навсякъде другаде в тоя файл остава синхронен (member, now) -
+// затова затварянето (closure) носи fastLookById, построен ВЕДНЪЖ на tick,
+// извън самия rankFn. Нулева промяна на computeMrPoolUpdate/rankFn договора.
+function makeRankMrShadowH(fastLookById) {
+  return function rankMrShadowH(member, now) {
+    const base = rankMrShadowG(member, now);
+    if (member.firstAnalysisPrice != null) return base; // извън обхвата на H - same scope as G's starve logic
+    const fl = fastLookById instanceof Map ? fastLookById.get(member.id) : null;
+    if (!fl || fl.status !== 'ok' || fl.at == null || (now - fl.at) > MR_FASTLOOK_RANK_MAX_AGE_MS) return base; // липсващ/остарял/без данни -> неутрално
+    let penalty = 0;
+    const moveAbs = fl.pctMoveSinceMrDetected != null ? Math.abs(fl.pctMoveSinceMrDetected) : null;
+    if (moveAbs != null && moveAbs >= MR_FASTLOOK_STALE_MOVE_PCT) penalty += MR_FASTLOOK_RANK_PENALTY;
+    const rsi = fl.confirmed?.rsi15;
+    if (rsi != null && (rsi >= MR_FASTLOOK_RSI_EXTREME_HIGH || rsi <= MR_FASTLOOK_RSI_EXTREME_LOW)) penalty += MR_FASTLOOK_RANK_PENALTY;
+    return base + penalty;
+  };
+}
+
 // ДИНАМИЧНО РАЗПРЕДЕЛЕНИЕ НА КАПАЦИТЕТА (същия follow-up) - отделен, ЧИСТО
 // ортогонален лост спрямо G по-горе (computeMrPoolShadowDiff по-долу вече
 // приема `capacity` параметър - просто го правим per-variant override, за
@@ -11109,12 +11170,17 @@ const MR_SHADOW_RANK_VARIANTS = [
 // изолиране на "динамично разпределение на капацитета" като отделен лост от
 // "по-умно подреждане" (rankFn) при сравнението; без `capacity` вариантът
 // използва СЪЩИЯ капацитет като реалния пул (непроменено поведение за F/F2/G).
-function computeMrPoolShadowDiff({ currentPool, newCandidates, lockedSymbols, now, capacity = MR_POOL_CAPACITY }) {
+// extraVariants (17.12.2026, за H) - ad-hoc варианти, построени НА ТИК (за H -
+// затварянето от makeRankMrShadowH носи асинхронно заредени FastLook данни,
+// които тая функция СЪЗНАТЕЛНО остава извън - computeMrPoolShadowDiff пази
+// синхронния, чист договор за F/F2/G/CAP20/G_CAP20). По подразбиране [] -
+// нулева промяна в поведението за съществуващите извиквания/тестове.
+function computeMrPoolShadowDiff({ currentPool, newCandidates, lockedSymbols, now, capacity = MR_POOL_CAPACITY, extraVariants = [] }) {
   const real = computeMrPoolUpdate({ currentPool, newCandidates, lockedSymbols, now, capacity });
   const realActiveIds = new Set(real.newPool.filter(m => m.active).map(m => m.id));
   const byId = new Map(real.newPool.map(m => [m.id, m]));
   const diffs = [];
-  for (const variant of MR_SHADOW_RANK_VARIANTS) {
+  for (const variant of [...MR_SHADOW_RANK_VARIANTS, ...extraVariants]) {
     const shadow = computeMrPoolUpdate({ currentPool, newCandidates, lockedSymbols, now, capacity: variant.capacity ?? capacity, rankFn: variant.rankFn });
     const shadowActiveIds = new Set(shadow.newPool.filter(m => m.active).map(m => m.id));
     const shadowById = new Map(shadow.newPool.map(m => [m.id, m]));
@@ -11164,7 +11230,16 @@ function applyMrShadowRankDiffs(state, diffs) {
 }
 async function runMrPoolShadowRank(env, { currentPool, newCandidates, lockedSymbols, now, capacity = MR_POOL_CAPACITY }) {
   try {
-    const diffs = computeMrPoolShadowDiff({ currentPool, newCandidates, lockedSymbols, now, capacity });
+    // FASTLOOK SHADOW RANK (вариант H, 17.12.2026, собственикът одобри SHADOW
+    // режим) - четем FastLook САМО за чакащи (firstAnalysisPrice==null), извън
+    // тоя обхват H е идентичен на G (виж makeRankMrShadowH по-горе) - никакво
+    // ненужно четене за вече анализирани/активни членове.
+    const unanalyzedIds = [...currentPool, ...newCandidates]
+      .filter(m => m.firstAnalysisPrice == null)
+      .map(m => m.id);
+    const fastLookById = await loadMrFastLookByIds(env, unanalyzedIds);
+    const extraVariants = [{ key: 'H', rankFn: makeRankMrShadowH(fastLookById) }];
+    const diffs = computeMrPoolShadowDiff({ currentPool, newCandidates, lockedSymbols, now, capacity, extraVariants });
     if (!diffs.length) return;
     const state = await loadMrShadowRank(env);
     await saveMrShadowRank(env, applyMrShadowRankDiffs(state, diffs));
@@ -11240,6 +11315,41 @@ async function summarizeMrShadowStarveRealOutcomes(env, everGainedIds) {
   return {
     checked, stillWaiting, expiredWithoutAnalysis, neverAnalyzed: stillWaiting + expiredWithoutAnalysis,
     actualAnalyzedCount, actualAnalysisUnder5Min, actualAnalysisUnder20Min,
+  };
+}
+
+// "КОИ НАВРЕМЕННИ ENTRY ПЕЧЕЛИМ И КОИ ГУБИМ" (вариант H, 17.12.2026 - изрично
+// поискано от собственика). За разлика от summarizeMrShadowStarveRealOutcomes
+// по-горе (проверява first_analysis - G-овия фокус "чакане без анализ изобщо"),
+// тук гледаме РЕАЛНИЯ ENTRY (episode.ss.entry) за И ДВЕТЕ посоки:
+// - gained: кандидати, на които H би дал слот по-рано от реалността - колко
+//   от тях РЕАЛНО стигат до ENTRY (не просто до анализ без сетъп)?
+// - lost: кандидати, на които РЕАЛНОСТТА дава слот (H би ги изместил/забавил) -
+//   колко от тях РЕАЛНО стигат до ENTRY (т.е. навременен вход, който H би
+//   рискувал да забави)?
+// Бюджетирано (MR_SHADOW_RANK_ANALYSIS_CHECK_MAX на посока, same precedent).
+async function summarizeMrShadowRankEntryOutcomes(env, variantState) {
+  async function checkIds(ids) {
+    const slice = (ids || []).slice(-MR_SHADOW_RANK_ANALYSIS_CHECK_MAX);
+    let checked = 0, reachedEntry = 0, entryUnder20Min = 0, stillWaiting = 0, expiredWithoutEntry = 0;
+    for (const id of slice) {
+      const ep = await loadMrEpisode(env, id);
+      if (!ep) continue;
+      checked++;
+      const entryAt = ep.ss?.entry?.at;
+      if (entryAt == null) {
+        if (ep.status === 'exited') expiredWithoutEntry++; else stillWaiting++;
+        continue;
+      }
+      reachedEntry++;
+      const receivedAt = ep.ss?.received;
+      if (receivedAt != null && (entryAt - receivedAt) / 60000 <= 20) entryUnder20Min++;
+    }
+    return { checked, reachedEntry, entryUnder20Min, stillWaiting, expiredWithoutEntry };
+  }
+  return {
+    gained: await checkIds(variantState?.everGainedIds),
+    lost: await checkIds(variantState?.everLostIds),
   };
 }
 
@@ -12462,6 +12572,34 @@ const MR_SIGNAL_MIN_NET_RR = 1;
 // (същата константа, не нов праг) продължават да важат непроменени.
 function isAdaptiveShortEnabled(env) {
   return String(env?.ADAPTIVE_SHORT_ENABLED ?? '').trim() === '1';
+}
+
+// MUTED SIGNAL TAGS (17.12.2026 - собственикът одобри "обратим механизъм за
+// ограничаване на известията", засега само за проверка на ефекта от
+// заглушаване на САМОСТОЯТЕЛНИТЕ squeeze/shift сигнали - "комбинираните
+// сигнали, действащите защити и статистиката остават непокътнати"). Kill-
+// switch е ОБРАТЕН (празен binding = byte-identical поведение, същата
+// конвенция като ADAPTIVE_SHORT_ENABLED/LIQ_LIVE_ENABLED) - MUTED_SIGNAL_TAGS
+// plain_text binding, CSV от tag типове (виж `type:` полето в `fired`
+// push-овете по-горе, напр. 'squeeze'/'shift'). Обратимо мигновено (само
+// смяна на binding стойността, без redeploy); замразените типове ПРОДЪЛЖАВАТ
+// да се записват в Tag Outcome Tracker-а (за бъдеща преоценка) - само
+// ИЗХОДЯЩОТО известие се спира, нищо друго.
+function getMutedSignalTagsSet(env) {
+  const raw = String(env?.MUTED_SIGNAL_TAGS ?? '').trim();
+  if (!raw) return new Set();
+  return new Set(raw.split(',').map(s => s.trim()).filter(Boolean));
+}
+// "Самостоятелен" = ТОЧНО същото разграничение като tagSoloKey/concurrentTypes
+// по-горе (Tag Outcome Tracker-а), но приложено към ЦЕЛИЯ newFired сет на
+// тоя тик, не към отделен запис: ако ВСИЧКИ newFired типове тоя тик са
+// заглушени -> standalone muted, известието за тоя тик се спира. Ако ХОТЯ
+// БИ ЕДИН новопоявил се тип тоя тик НЕ е заглушен (комбиниран сигнал) ->
+// known false, известието излиза непроменено - активните сигнали от паметта
+// (activeFired/majority) НИКОГА не влизат в тая проверка, само newFired.
+function isSoloMutedSignal(newFiredTypes, mutedTags) {
+  return !!(newFiredTypes && newFiredTypes.length && mutedTags && mutedTags.size
+    && newFiredTypes.every(t => mutedTags.has(t)));
 }
 
 // ТРИГЕР (т.1 от одобрението - "Локално движение -4,5% за 10 минути").
@@ -15652,6 +15790,21 @@ async function loadMrFastLook(env, id) {
   const raw = await env.ALERT_STATE.get(mrFastLookKey(id));
   return raw ? JSON.parse(raw) : null;
 }
+// Bulk-четене за SHADOW RANK H (виж makeRankMrShadowH по-горе) - директни
+// get-ове по id (огледално на fetchKeysBatched другаде), НЕ ново KV
+// пространство/индекс - FastLook записите вече съществуват за тая цел.
+async function loadMrFastLookByIds(env, ids) {
+  const byId = new Map();
+  if (!env || !env.ALERT_STATE || !ids || !ids.length) return byId;
+  const uniqueIds = [...new Set(ids)];
+  const keys = uniqueIds.map(mrFastLookKey);
+  const raws = await fetchKeysBatched(env, keys);
+  for (let i = 0; i < uniqueIds.length; i++) {
+    if (!raws[i]) continue;
+    try { byId.set(uniqueIds[i], JSON.parse(raws[i])); } catch {}
+  }
+  return byId;
+}
 
 // fetchFastLookKlines - СЪЩАТА 3-степенна fallback верига като
 // fetchAllKlinesForSymbol (виж по-горе), но САМО 5m/15m (2 заявки на степен,
@@ -18062,6 +18215,11 @@ export default {
         };
         if (wantMeasure) {
           summary[key].realOutcomes = await summarizeMrShadowStarveRealOutcomes(env, v.everGainedIds);
+          // H (17.12.2026) - допълнително "кои навременни ENTRY печелим/губим"
+          // (виж summarizeMrShadowRankEntryOutcomes по-горе) - само за H,
+          // останалите варианти (F/F2/G/CAP20/G_CAP20) си остават с
+          // realOutcomes-а по-горе (G-овия фокус - "чакане без анализ").
+          if (key === 'H') summary[key].entryOutcomes = await summarizeMrShadowRankEntryOutcomes(env, v);
         }
       }
       // #101 - G/CAP20/G_CAP20 сравнение ПО УНИКАЛНИ кандидати, без
