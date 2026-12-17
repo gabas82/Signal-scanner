@@ -278,28 +278,31 @@ describe('(F) buildAdaptiveShortMessage - ясно обозначение + MEXC
 });
 
 describe('(H) classifyAdaptiveShortOutcomeR / buildAdaptiveShortComparison - сравнителна телеметрия (/adaptive-short-diagnostics)', () => {
+  // БЪГ-ФИКС (17.12.2026) - mae360m/maeBeforeMfePct са ЗНАКОВИ (отрицателни =
+  // неблагоприятно, виж calcOutcomePct/updateExcursion) - фикстурите по-долу
+  // отразяват РЕАЛНАТА конвенция, не старата (грешна) положителна.
   function rec(overrides = {}) {
-    return { atr5m: 2, triggerClose: 100, timeToMfeMin: 10, timeToMaeMin: 300, maeBeforeMfePct: 0.5, mfeBeforeMaePct: 4, mfe360m: 4, mae360m: 0.5, outcome360m: 3, ...overrides };
+    return { atr5m: 2, triggerClose: 100, timeToMfeMin: 10, timeToMaeMin: 300, maeBeforeMfePct: -0.5, mfeBeforeMaePct: 4, mfe360m: 4, mae360m: -0.5, outcome360m: 3, ...overrides };
   }
   it('TP достигнат първо (mfe стига прага, SL никога) -> R = tpPct/slPct (положителен)', () => {
     // slPct = 1.5*2/100*100 = 3; tpPct = 2.0*2/100*100 = 4
     const r = classifyAdaptiveShortOutcomeR(rec(), 1.5, 2.0);
     expect(r).toBeCloseTo(4 / 3, 5);
   });
-  it('SL достигнат ПРЕДИ TP (maeBeforeMfePct >= slPct) -> R = -1, дори при положителен краен outcome', () => {
-    const r = classifyAdaptiveShortOutcomeR(rec({ maeBeforeMfePct: 3.5, outcome360m: 10 }), 1.5, 2.0);
+  it('SL достигнат ПРЕДИ TP (maeBeforeMfePct <= -slPct) -> R = -1, дори при положителен краен outcome', () => {
+    const r = classifyAdaptiveShortOutcomeR(rec({ maeBeforeMfePct: -3.5, outcome360m: 10 }), 1.5, 2.0);
     expect(r).toBe(-1);
   });
   it('mae достига преди mfe (timeToMaeMin < timeToMfeMin), TP все пак достигнат първо по mfeBeforeMaePct -> R положителен', () => {
     const r = classifyAdaptiveShortOutcomeR(rec({ timeToMfeMin: 300, timeToMaeMin: 10, mfeBeforeMaePct: 4.5 }), 1.5, 2.0);
     expect(r).toBeCloseTo(4 / 3, 5);
   });
-  it('mae достига преди mfe, SL реално пробит (mae360m>=slPct) -> R = -1', () => {
-    const r = classifyAdaptiveShortOutcomeR(rec({ timeToMfeMin: 300, timeToMaeMin: 10, mfeBeforeMaePct: 1, mae360m: 3.5 }), 1.5, 2.0);
+  it('mae достига преди mfe, SL реално пробит (mae360m<=-slPct) -> R = -1', () => {
+    const r = classifyAdaptiveShortOutcomeR(rec({ timeToMfeMin: 300, timeToMaeMin: 10, mfeBeforeMaePct: 1, mae360m: -3.5 }), 1.5, 2.0);
     expect(r).toBe(-1);
   });
   it('нито SL, нито TP достигнат -> time exit, R = outcome360m/slPct (може да е дробен, не капнат на ±1)', () => {
-    const r = classifyAdaptiveShortOutcomeR(rec({ mfe360m: 1, mae360m: 1, maeBeforeMfePct: 0.5, outcome360m: 0.9 }), 1.5, 2.0);
+    const r = classifyAdaptiveShortOutcomeR(rec({ mfe360m: 1, mae360m: -1, maeBeforeMfePct: -0.5, outcome360m: 0.9 }), 1.5, 2.0);
     expect(r).toBeCloseTo(0.9 / 3, 5);
   });
   it('недостатъчни данни (липсва timeToMfeMin/atr5m/triggerClose) -> null, никога не хвърля', () => {
@@ -308,11 +311,22 @@ describe('(H) classifyAdaptiveShortOutcomeR / buildAdaptiveShortComparison - с�
     expect(classifyAdaptiveShortOutcomeR(rec({ triggerClose: null }), 1.5, 2.0)).toBeNull();
     expect(classifyAdaptiveShortOutcomeR(null, 1.5, 2.0)).toBeNull();
   });
+  it('голям MAE далеч отвъд SL разстоянието, но достигнат ПОСЛЕ TP прага по timeToMfe/timeToMae -> R все пак положителен (SL-то дошло по-късно, не променя вече случилия се TP)', () => {
+    // Реален случай от живите данни (AIAUSDT telegram_mr, 14.12.2026) - mae360m=-22%
+    // далеч отвъд slPct (тук 3), но timeToMfeMin < timeToMaeMin, затова проверката
+    // е по maeBeforeMfePct (какво се е случило ПРЕДИ mfe екстремума), не mae360m самото.
+    const r = classifyAdaptiveShortOutcomeR(rec({ timeToMfeMin: 10, timeToMaeMin: 1000, maeBeforeMfePct: -0.5, mfe360m: 5, mae360m: -22 }), 1.5, 2.0);
+    expect(r).toBeCloseTo(4 / 3, 5);
+  });
+  it('голям MAE далеч отвъд SL, достигнат ПРЕДИ TP (timeToMaeMin < timeToMfeMin) -> R = -1 (БЪГ-ФИКС регресия - старата сравнение mae>=slPct никога не хващаше това)', () => {
+    const r = classifyAdaptiveShortOutcomeR(rec({ timeToMfeMin: 1000, timeToMaeMin: 10, mfeBeforeMaePct: 0.5, mfe360m: 5, mae360m: -22 }), 1.5, 2.0);
+    expect(r).toBe(-1);
+  });
   it('buildAdaptiveShortComparison - PF/E[R]/MaxDD/win rate от смесена група (2 печеливши, 1 губеща)', () => {
     const records = [
       rec(), // TP -> R = +4/3
       rec({ timeToMfeMin: 20 }), // TP -> R = +4/3
-      rec({ maeBeforeMfePct: 3.5 }), // SL -> R = -1
+      rec({ maeBeforeMfePct: -3.5 }), // SL -> R = -1
     ];
     const summary = buildAdaptiveShortComparison(records, { slAtrMult: 1.5, tpAtrMult: 2.0, label: 'test' });
     expect(summary.n).toBe(3);
