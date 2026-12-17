@@ -16693,12 +16693,23 @@ export default {
         await writeMrPoolPending(env, admitted);
       }
       if (admitted.length && ctx && typeof ctx.waitUntil === "function") {
-        ctx.waitUntil(admitMrCandidatesAndAnalyze(env, admitted, now));
+        // ПОРЕДНОСТ (поправено 17.12.2026 - root cause на "FastLook почти
+        // не пише записи"): двата ctx.waitUntil дяла СПОДЕЛЯТ един и същ
+        // CPU/wall-time бюджет на това извикване (платформено ограничение,
+        // не JS грешка - затова runMrFastLook (напълно defensive, собствен
+        // try/catch навсякъде) не оставяше дори 'error' запис при засечка).
+        // admitMrCandidatesAndAnalyze е по-тежкият дял (реален анализ до 20
+        // pool members) - при по-голям обем изчерпва бюджета преди лекия,
+        // ограничен (<=25 символа) FastLook изобщо да стартира. Затова
+        // FastLook се пуска ПЪРВИ - получава приоритетен достъп до наличния
+        // бюджет, преди по-тежкият дял да го изразходва. Нулева промяна в
+        // логиката на нито една от двете функции, нулев добавен разход.
+        ctx.waitUntil(runMrFastLook(env, admitted, now));
         // FASTLOOK v0 (виж коментара над runMrFastLook по-горе) - отделен
         // ctx.waitUntil, напълно изолиран от admitMrCandidatesAndAnalyze
         // (собствен KV namespace, никога не чете/пише episode/mrsigstate/
         // mrpool) - webhook отговорът по-долу остава незасегнат.
-        ctx.waitUntil(runMrFastLook(env, admitted, now));
+        ctx.waitUntil(admitMrCandidatesAndAnalyze(env, admitted, now));
       }
       return json({ received, accepted, queued });
     }
