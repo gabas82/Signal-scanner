@@ -10614,6 +10614,7 @@ export {
   MR_LOCKED_WEAK_STREAK_SHADOW_LIMITS, applyLockedWeakStreakShadow, buildLockedWeakStreakShadowSummary,
   buildMatureRunnerShadowSummary,
   MR_POOL_DEDUP_PRICE_TOLERANCE_PCT, planMrPoolDedupCleanup, planMrDuplicateSymbolSuppression,
+  planMrPoolRewatchDuplicateCleanup,
   TAG_OUTCOME_FLUSH_SHADOW_LOOKBACK_MS, buildRecentFlushBySymbol, buildRecentFlushShadowSummary,
   verifyMrSignature, isValidMrEvent, mrBinanceUsdmSymbol, findMrAlreadyActive,
   computeMrRank, MR_MATURE_RANK_PENALTY, MR_FLUSH_RANK_BONUS, computeMrCheckIntervalMin, shouldMrMemberExit, computeMrPoolUpdate,
@@ -11779,6 +11780,30 @@ async function planMrPoolDedupCleanup(env, pool) {
   return { toRemove, groups };
 }
 
+// MR POOL REWATCH-DUPLICATE CLEANUP (17.12.2026, еднократно освобождаване на
+// вече неправомерно заетите слотове от REWATCH верига - viz. root cause фикса
+// в planMrPoolOrphanRecovery по-горе, "rewatchOf != null" изключването). Тая
+// функция чисти ИСТОРИЧЕСКИТЕ жертви (вече приети в mrpool ПРЕДИ фикса) -
+// бъдещите нови вече не се пораждат. Правилото е просто и символ-агностично:
+// член на mrpool, чийто mrepisode: носи rewatchOf != null, НИКОГА не е
+// трябвало да бъде самостоятелен mrpool кандидат (той си има собствено,
+// коректно проследяване в mrrewatch списъка) - премахва се безусловно,
+// независимо от locked/active/everHadEntry състоянието му. Ако за символа
+// има И истински, директно приет (НЕ-rewatch) член - той остава напълно
+// непипнат ("запазване на валидния активен запис за съответния символ",
+// директива на собственика). mrepisode:/mrrewatch/статистика НИКОГА не се
+// трият - само mrpool членството излиза.
+async function planMrPoolRewatchDuplicateCleanup(env, pool) {
+  const toRemove = [];
+  for (const m of pool) {
+    const episode = await loadMrEpisode(env, m.id);
+    if (episode?.rewatchOf != null) {
+      toRemove.push({ id: m.id, symbol: m.symbol, rewatchOf: episode.rewatchOf, reason: 'rewatch_orphan_duplicate' });
+    }
+  }
+  return { toRemove };
+}
+
 // ДУБЛИРАНИ TELEGRAM ИЗВЕСТИЯ ЗА СЪЩИЯ СИМВОЛ (12.12.2026, спешен списък -
 // собственикът поиска "без пропуски И дублирани сигнали"). Живата проверка
 // СЛЕД orphan recovery sweep-а (виж по-горе) потвърди РЕАЛЕН случай: 3
@@ -11885,6 +11910,17 @@ function planMrPoolOrphanRecovery(episodes, livePoolIds, now, maxAgeMs = MR_POOL
     if (ep.status !== 'queued') continue;
     if ((ep.ss?.first_analysis ?? null) != null) continue;
     if (livePoolIds.has(ep.id)) continue; // не е всъщност осиротял - бързият път го е приел нормално.
+    // REWATCH ДЕТЕ, НЕ ОСИРОТЯЛ КАНДИДАТ (17.12.2026, root cause на
+    // "REWATCH верига монополизира mrpool" - собственикът донесе реален
+    // случай, 26 поколения на един символ едновременно "active"). Дете,
+    // създадено от buildRewatchEpisode (status='queued', ss.first_analysis=
+    // null, rewatchOf=<родителски id>), изглежда ИДЕНТИЧНО на истински
+    // изгубен webhook кандидат по горните три проверки - но вече Е
+    // проследено, в СОБСТВЕНИЯ си mrrewatch списък (viz. runMrRewatchAnalysis/
+    // wakeWeakStreakRewatchEntries), не в mrpool. Без тая проверка sweep-ът
+    // го приема и в mrpool ПАРАЛЕЛНО - ако пак узрее/бъде потиснат/излезе,
+    // ражда следващо rewatch поколение със СЪЩИЯ флаг, безкрайна верига.
+    if (ep.rewatchOf != null) continue;
     const enteredAt = ep.ss?.received ?? (ep.mr?.sent != null ? ep.mr.sent * 1000 : null);
     if (enteredAt == null) continue; // без надежден timestamp - не пипаме, housekeeping-ът не е сигурен достатъчно.
     if (now - enteredAt >= maxAgeMs) {
@@ -17560,6 +17596,48 @@ export default {
         }
       }
       return json({ dryRun, poolSizeBefore: pool.length, removedCount: toRemove.length, removed: toRemove, groups });
+    }
+
+    // MR POOL REWATCH-DUPLICATE CLEANUP (17.12.2026, одобрен от собственика
+    // приоритетен REWATCH фикс - viz. коментара над planMrPoolRewatchDuplicateCleanup
+    // по-горе за root cause). Еднократна ръчна стъпка за ИСТОРИЧЕСКИТЕ жертви
+    // (вече приети в mrpool ПРЕДИ rewatchOf-изключването в
+    // planMrPoolOrphanRecovery по-горе - бъдещите вече не се пораждат).
+    // ?dryRun=true (по подразбиране) показва плана без да пипа пула/episode-ите.
+    // mrepisode:/mrrewatch/статистика НИКОГА не се пипат - само mrpool
+    // членството излиза (member.rewatchOf епизодът никога не е трябвало да е
+    // самостоятелен mrpool кандидат - той си има собствено проследяване в
+    // mrrewatch). Истинският, директно приет член на символа (ако има такъв)
+    // остава напълно непипнат.
+    if (path === "/mr-pool-rewatch-cleanup" && request.method === "POST") {
+      const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      if (!expectedToken || suppliedToken !== expectedToken) return json({ error: "Unauthorized" }, 401);
+      if (!env.ALERT_STATE) return json({ error: "ALERT_STATE not configured" }, 500);
+      const dryRun = url.searchParams.get("dryRun") !== "false";
+      const now = Date.now();
+      const pool = await loadMrPool(env);
+      const { toRemove } = await planMrPoolRewatchDuplicateCleanup(env, pool);
+      if (!dryRun && toRemove.length > 0) {
+        const removeIds = new Set(toRemove.map(r => r.id));
+        const newPool = pool.filter(m => !removeIds.has(m.id));
+        await saveMrPool(env, newPool);
+        for (const r of toRemove) {
+          const episode = await loadMrEpisode(env, r.id);
+          if (!episode) continue;
+          if (episode.status === 'mature') {
+            if (episode.poolExitedAt == null) {
+              episode.poolExitedAt = now; episode.poolExitReason = 'rewatch_orphan_cleanup';
+              await saveMrEpisode(env, episode);
+            }
+          } else if (episode.status !== 'exited') {
+            episode.status = 'exited'; episode.exitReason = 'rewatch_orphan_cleanup'; episode.exitedAt = now;
+            await saveMrEpisode(env, episode);
+          }
+        }
+      }
+      return json({ dryRun, poolSizeBefore: pool.length, removedCount: toRemove.length, removed: toRemove });
     }
 
     // MR POOL ORPHAN RECOVERY (06.12, виж planMrPoolOrphanRecovery по-горе за

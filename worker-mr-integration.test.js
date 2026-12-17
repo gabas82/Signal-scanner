@@ -23,6 +23,7 @@ import {
   MR_LOCKED_WEAK_STREAK_SHADOW_LIMITS, applyLockedWeakStreakShadow, buildLockedWeakStreakShadowSummary,
   buildMatureRunnerShadowSummary,
   MR_POOL_DEDUP_PRICE_TOLERANCE_PCT, planMrPoolDedupCleanup, planMrDuplicateSymbolSuppression,
+  planMrPoolRewatchDuplicateCleanup,
   TAG_OUTCOME_FLUSH_SHADOW_LOOKBACK_MS, buildRecentFlushBySymbol, buildRecentFlushShadowSummary, tagOutcomeTypeIndexKey,
   extractMrSetupArmed, buildMrExperimentalSignal, calcPracticalEntryZone, calcDynamicMrRiskReward, sendTelegram, formatPrice, formatPracticalZoneText,
   isSignificantMrCandidateForLiqWatch, registerLiqWatchSymbol,
@@ -1269,6 +1270,84 @@ describe('planMrPoolDedupCleanup + POST /mr-pool-dedup-cleanup (2026-12-04, т.1
     expect(epB.status).toBe('exited');
     expect(epB.exitReason).toBe('dedup_cleanup');
     expect(kv.m.has('mrrewatch')).toBe(false); // нищо не е влязло в REWATCH
+  });
+});
+
+describe('planMrPoolRewatchDuplicateCleanup + POST /mr-pool-rewatch-cleanup (17.12.2026, одобрен приоритетен REWATCH фикс - еднократно освобождаване на вече неправомерно заетите слотове от REWATCH верига)', () => {
+  it('член на mrpool, чийто episode носи rewatchOf != null - маркира се за премахване, независимо от locked/active/everHadEntry', async () => {
+    const pool = [
+      { id: 'cf796df79b8df432be83_rewatch_rewatch', symbol: 'TSTUSDT', active: true, locked: true, everHadEntry: true },
+    ];
+    const kv = makeKv({
+      'mrepisode:cf796df79b8df432be83_rewatch_rewatch': JSON.stringify({ id: 'cf796df79b8df432be83_rewatch_rewatch', symbol: 'TSTUSDT', rewatchOf: 'cf796df79b8df432be83_rewatch', status: 'exited', exitReason: 'weak_streak' }),
+    });
+    const { toRemove } = await planMrPoolRewatchDuplicateCleanup({ ALERT_STATE: kv }, pool);
+    expect(toRemove).toEqual([{ id: 'cf796df79b8df432be83_rewatch_rewatch', symbol: 'TSTUSDT', rewatchOf: 'cf796df79b8df432be83_rewatch', reason: 'rewatch_orphan_duplicate' }]);
+  });
+  it('истински, директно приет член (rewatchOf == null) - НЕ се пипа, дори за същия символ', async () => {
+    const pool = [
+      { id: 'real-1', symbol: 'TSTUSDT', active: true },
+      { id: 'cf796df79b8df432be83_rewatch', symbol: 'TSTUSDT', active: true },
+    ];
+    const kv = makeKv({
+      'mrepisode:real-1': JSON.stringify({ id: 'real-1', symbol: 'TSTUSDT', status: 'queued' }), // без rewatchOf
+      'mrepisode:cf796df79b8df432be83_rewatch': JSON.stringify({ id: 'cf796df79b8df432be83_rewatch', symbol: 'TSTUSDT', rewatchOf: 'cf796df79b8df432be83' }),
+    });
+    const { toRemove } = await planMrPoolRewatchDuplicateCleanup({ ALERT_STATE: kv }, pool);
+    expect(toRemove).toEqual([{ id: 'cf796df79b8df432be83_rewatch', symbol: 'TSTUSDT', rewatchOf: 'cf796df79b8df432be83', reason: 'rewatch_orphan_duplicate' }]);
+  });
+  it('без mrpool членове с rewatchOf - toRemove:[]', async () => {
+    const pool = [{ id: 'a', symbol: 'AUSDT' }];
+    const kv = makeKv({ 'mrepisode:a': JSON.stringify({ id: 'a', symbol: 'AUSDT', status: 'queued' }) });
+    const { toRemove } = await planMrPoolRewatchDuplicateCleanup({ ALERT_STATE: kv }, pool);
+    expect(toRemove).toEqual([]);
+  });
+
+  const call = (qs, env) => worker.fetch(new Request(`https://w.mock/mr-pool-rewatch-cleanup${qs}`, { method: 'POST' }), env, { waitUntil() {} });
+  it('без/грешен token -> 401', async () => {
+    expect((await call('', { TELEMETRY_TOKEN: 'tok' })).status).toBe(401);
+  });
+  it('по подразбиране dryRun:true - НЕ пипа mrpool/mrepisode, връща плана', async () => {
+    const pool = [{ id: 'cf796df79b8df432be83_rewatch', symbol: 'TSTUSDT' }];
+    const kv = makeKv({
+      mrpool: JSON.stringify(pool),
+      'mrepisode:cf796df79b8df432be83_rewatch': JSON.stringify({ id: 'cf796df79b8df432be83_rewatch', symbol: 'TSTUSDT', rewatchOf: 'cf796df79b8df432be83', status: 'queued' }),
+    });
+    const res = await call('?token=tok', { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+    const body = await res.json();
+    expect(body.dryRun).toBe(true);
+    expect(body.removedCount).toBe(1);
+    expect(JSON.parse(kv.m.get('mrpool'))).toHaveLength(1); // непипнато
+  });
+  it('?dryRun=false - реално премахва rewatch-дубликатите от mrpool, запазва mature episode непроменен с poolExitedAt/poolExitReason, освобождава pre-entry с status=exited/exitReason=rewatch_orphan_cleanup, истинският член остава', async () => {
+    const pool = [
+      { id: 'real-1', symbol: 'OTHERUSDT', everHadEntry: false },
+      { id: 'cf796df79b8df432be83_rewatch_rewatch_rewatch', symbol: 'TSTUSDT', everHadEntry: true, locked: true, active: true },
+      { id: 'cf796df79b8df432be83_rewatch', symbol: 'TSTUSDT', everHadEntry: false, active: true },
+    ];
+    const kv = makeKv({
+      mrpool: JSON.stringify(pool),
+      'mrepisode:real-1': JSON.stringify({ id: 'real-1', symbol: 'OTHERUSDT', status: 'queued' }),
+      'mrepisode:cf796df79b8df432be83_rewatch_rewatch_rewatch': JSON.stringify({ id: 'cf796df79b8df432be83_rewatch_rewatch_rewatch', symbol: 'TSTUSDT', rewatchOf: 'cf796df79b8df432be83_rewatch_rewatch', status: 'mature', experimental: { marker: 'keep-me' } }),
+      'mrepisode:cf796df79b8df432be83_rewatch': JSON.stringify({ id: 'cf796df79b8df432be83_rewatch', symbol: 'TSTUSDT', rewatchOf: 'cf796df79b8df432be83', status: 'queued' }),
+    });
+    const res = await call('?token=tok&dryRun=false', { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' });
+    const body = await res.json();
+    expect(body.dryRun).toBe(false);
+    expect(body.removedCount).toBe(2);
+    const newPool = JSON.parse(kv.m.get('mrpool'));
+    expect(newPool.map(m => m.id)).toEqual(['real-1']); // двата rewatch-дубликата премахнати, истинският остава
+    const matureEp = JSON.parse(kv.m.get('mrepisode:cf796df79b8df432be83_rewatch_rewatch_rewatch'));
+    expect(matureEp.status).toBe('mature'); // НЕПРОМЕНЕН - никога не регресира
+    expect(matureEp.experimental).toEqual({ marker: 'keep-me' }); // непипнато
+    expect(matureEp.poolExitedAt).toBeTypeOf('number');
+    expect(matureEp.poolExitReason).toBe('rewatch_orphan_cleanup');
+    const preEntryEp = JSON.parse(kv.m.get('mrepisode:cf796df79b8df432be83_rewatch'));
+    expect(preEntryEp.status).toBe('exited');
+    expect(preEntryEp.exitReason).toBe('rewatch_orphan_cleanup');
+    const realEp = JSON.parse(kv.m.get('mrepisode:real-1'));
+    expect(realEp.poolExitedAt).toBeUndefined(); // останал в пула - не пипнат
+    expect(realEp.status).toBe('queued'); // непипнат
   });
 });
 
@@ -4030,6 +4109,21 @@ describe('planMrPoolOrphanRecovery - еднократно почистване �
     const matured = episode('m-1', 'MATUSDT', { status: 'mature' });
     const analyzed = episode('a-1', 'AUSDT', { ss: { received: NOW - 1000, first_analysis: NOW - 500, setup: null, armed: null, entry: null, signal_sent: null, vetoCount: 0, lastVeto: null } });
     const { toRecover, toExpire } = planMrPoolOrphanRecovery([matured, analyzed], new Set(), NOW);
+    expect(toRecover).toEqual([]);
+    expect(toExpire).toEqual([]);
+  });
+  it('REWATCH ДЕТЕ (rewatchOf != null) - изглежда ИДЕНТИЧНО на осиротял кандидат (status=queued, first_analysis=null, отсъства от mrpool), но НЕ се приема - вече е проследено в mrrewatch (17.12.2026 root cause фикс)', () => {
+    const rewatchChild = episode('cf796df79b8df432be83_rewatch', 'TSTUSDT', { rewatchOf: 'cf796df79b8df432be83' });
+    const { toRecover, toExpire } = planMrPoolOrphanRecovery([rewatchChild], new Set(), NOW);
+    expect(toRecover).toEqual([]);
+    expect(toExpire).toEqual([]);
+  });
+  it('REWATCH ДЕТЕ, НАД 48ч стар - също се прескача изцяло (НЕ влиза в toExpire housekeeping-а, това не е негова грижа - runMrRewatchAnalysis/expiresAt управлява живота му)', () => {
+    const rewatchChild = episode('old-rewatch', 'OLDUSDT', {
+      rewatchOf: 'orig-1',
+      ss: { received: NOW - 49 * 3600000, first_analysis: null, setup: null, armed: null, entry: null, signal_sent: null, vetoCount: 0, lastVeto: null },
+    });
+    const { toRecover, toExpire } = planMrPoolOrphanRecovery([rewatchChild], new Set(), NOW);
     expect(toRecover).toEqual([]);
     expect(toExpire).toEqual([]);
   });
