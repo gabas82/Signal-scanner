@@ -12857,15 +12857,25 @@ function buildAdaptiveShortFunnelSummary(events, since, until) {
 }
 
 // КЛАСИФИКАЦИЯ НА TP/SL ПОСЛЕДОВАТЕЛНОСТТА (13.12.2026, /adaptive-short-
-// diagnostics - виж коментара над ендпойнта) - JS порт на СЪЩАТА коригирана
-// логика, върху която бе направена историческата проверка (mr_sltp_fixed.py/
-// mr_segment_fixed.py - виж доклада "Адаптивна логика според пазарния
-// режим"). Работи върху ВЕЧЕ резолвнати (resolvePendingOutcomeHorizons)
-// mfe360m/mae360m/timeToMfeMin/timeToMaeMin/maeBeforeMfePct/mfeBeforeMaePct
-// полета - mfe/mae тук са НЕОТРИЦАТЕЛНИ величини (favorable/adverse
-// excursion magnitude, виж updateExcursion по-горе), за разлика от
-// знаковата конвенция в Python бектеста. Връща R-multiple (риск = 1 единица
-// = slAtrMult*ATR) или null при недостатъчни данни - НИКОГА не хвърля.
+// diagnostics - виж коментара над ендпойнта). Работи върху ВЕЧЕ резолвнати
+// (resolvePendingOutcomeHorizons) mfe360m/mae360m/timeToMfeMin/timeToMaeMin/
+// maeBeforeMfePct/mfeBeforeMaePct полета.
+//
+// БЪГ-ФИКС (17.12.2026, т.1 от директивата - "провери конкретните шест
+// случая свещ по свещ" - при проверката излезе, че mae/maeBeforeMfePct тук
+// НЕ са неотрицателни величини, както твърдеше предишният коментар, а
+// ЗНАКОВИ (виж updateExcursion/calcOutcomePct по-горе - adversePct винаги
+// отрицателен за неблагоприятно движение, независимо от посоката). Старите
+// сравнения `maeBefore >= slPct`/`mae >= slPct` (slPct винаги положителен)
+// бяха структурно НЕДОСТИЖИМИ - чист SL-hit никога не се разпознаваше по
+// тоя път, само през финалния `outcome/slPct` fallback (неправилна
+// магнитуда - виж реалния AIAUSDT:1797273357908 случай, mae360m=-22% далеч
+// отвъд slPct=5.65%, но класифициран като WIN, защото mae>=slPct никога не
+// хвърляше вярно). Поправено на `<= -slPct` - СЪЩАТА семантика, вярната
+// посока на неравенството за знакова конвенция. Тестовете в (H) по-долу
+// бяха самосъгласувани с грешната конвенция (mae360m подадено положително
+// във фикстурите) - коригирани заедно с тоя фикс. Връща R-multiple (риск =
+// 1 единица = slAtrMult*ATR) или null при недостатъчни данни - НИКОГА не хвърля.
 function classifyAdaptiveShortOutcomeR(record, slAtrMult, tpAtrMult) {
   if (!record || !(record.atr5m > 0) || !(record.triggerClose > 0)) return null;
   if (record.timeToMfeMin == null || record.timeToMaeMin == null) return null; // още не напълно резолвнат
@@ -12876,14 +12886,14 @@ function classifyAdaptiveShortOutcomeR(record, slAtrMult, tpAtrMult) {
   const outcome = record.outcome360m ?? 0;
   if (record.timeToMfeMin <= record.timeToMaeMin) {
     const maeBefore = record.maeBeforeMfePct ?? 0;
-    if (maeBefore >= slPct) return -1;
+    if (maeBefore <= -slPct) return -1;
     if (mfe >= tpPct) return tpPct / slPct;
-    if (mae >= slPct) return -1;
+    if (mae <= -slPct) return -1;
     return outcome / slPct;
   }
   const mfeBefore = record.mfeBeforeMaePct ?? 0;
   if (mfeBefore >= tpPct) return tpPct / slPct;
-  if (mae >= slPct) return -1;
+  if (mae <= -slPct) return -1;
   if (mfe >= tpPct) return tpPct / slPct;
   return outcome / slPct;
 }
