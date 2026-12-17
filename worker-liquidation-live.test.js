@@ -28,6 +28,7 @@ import {
   buildTelemetryRecord, scanSymbolSignals, buildLiqConfirmLine,
   calcLiquidationCascade, accumulateLiquidationGravity, calcCapitulationExhaustionComposite,
   fetchSpotKlinesWorker, classifyMomentumAgreement, buildMarketBreadthLine, MARKET_BREADTH_NOTABLE_PCT,
+  getMutedSignalTagsSet, isSoloMutedSignal,
 } from './worker/worker.js';
 const workerSrc = fs.readFileSync('./worker/worker.js', 'utf8');
 
@@ -227,7 +228,9 @@ describe('(E) END-TO-END scanSymbolSignals - LIQ_LIVE_ENABLED', () => {
       // плюс c1hClosed - 13.12.2026, ADAPTIVE SHORT одобрение, вече
       // изтеглените BTC 1ч свещи, само изложени навън за режимния snapshot
       // (виж calcDailyBtcRegimeSnapshot) - също чисто адитивно.
-      const { liquidationCascade, liquidationHasData, liqLiveEnabled, flushFired, baseFired, atr1h, oiCross, capitulationExhaustionComposite, momentumAgreement, c5Closed, fundingPct, c1hClosed, ...newResultOldShape } = newResult;
+      // плюс newFiredTypes - 17.12.2026, MUTED_SIGNAL_TAGS - паралелен масив
+      // от type-ове към вече съществуващия newFired (label-и), чисто адитивно.
+      const { liquidationCascade, liquidationHasData, liqLiveEnabled, flushFired, baseFired, atr1h, oiCross, capitulationExhaustionComposite, momentumAgreement, c5Closed, fundingPct, c1hClosed, newFiredTypes, ...newResultOldShape } = newResult;
       expect(JSON.stringify(newResultOldShape)).toBe(JSON.stringify(oldResult));
       expect(liqLiveEnabled).toBe(false);
       // legacy пътят (CoinGlass, без CG_API_KEY) си остава мъртъв - потвърждение,
@@ -944,5 +947,82 @@ describe('RECALL LONG - MAX CHASE/ZONE suppression гейт на WhatsApp ENTRY 
     // Регресия срещу обратна грешка (OR вместо AND би ЗАСЛАБИЛО защитата).
     expect(workerSrc).not.toContain("entryResult.entryQualityTier !== 'D' || !slTpForWhatsapp?.notificationSuppressed");
     expect(workerSrc).not.toContain("trendEntryResult.entryQualityTier !== 'D' || !slTpForWhatsapp?.notificationSuppressed");
+  });
+});
+
+// (L) MUTED SIGNAL TAGS (17.12.2026 - собственикът одобри "обратим механизъм
+// за ограничаване на известията", засега само за проверка на ефекта от
+// заглушаване на САМОСТОЯТЕЛНИТЕ squeeze/shift сигнали - "комбинираните
+// сигнали, действащите защити и статистиката остават непокътнати").
+describe('(L) MUTED SIGNAL TAGS - обратим kill-switch за самостоятелни известия (17.12.2026)', () => {
+  describe('getMutedSignalTagsSet - CSV binding -> Set', () => {
+    it('липсващ/празен binding -> празен Set (byte-identical поведение по подразбиране)', () => {
+      expect(getMutedSignalTagsSet({}).size).toBe(0);
+      expect(getMutedSignalTagsSet({ MUTED_SIGNAL_TAGS: '' }).size).toBe(0);
+      expect(getMutedSignalTagsSet({ MUTED_SIGNAL_TAGS: '   ' }).size).toBe(0);
+      expect(getMutedSignalTagsSet(null).size).toBe(0);
+    });
+    it('единичен tag', () => {
+      expect([...getMutedSignalTagsSet({ MUTED_SIGNAL_TAGS: 'squeeze' })]).toEqual(['squeeze']);
+    });
+    it('CSV с няколко tag-а, trim-ва whitespace, игнорира празни сегменти (trailing/двойна запетая)', () => {
+      const set = getMutedSignalTagsSet({ MUTED_SIGNAL_TAGS: ' squeeze, shift ,, ' });
+      expect([...set].sort()).toEqual(['shift', 'squeeze']);
+    });
+  });
+
+  describe('isSoloMutedSignal - "самостоятелен" = ЦЕЛИЯТ newFired сет е заглушен', () => {
+    const muted = new Set(['squeeze', 'shift']);
+    it('празен newFiredTypes (нищо ново тоя тик) -> false, никога не спира известие без нов сигнал', () => {
+      expect(isSoloMutedSignal([], muted)).toBe(false);
+      expect(isSoloMutedSignal(null, muted)).toBe(false);
+    });
+    it('празен/липсващ mutedTags -> false (kill-switch изключен, нулево поведение)', () => {
+      expect(isSoloMutedSignal(['squeeze'], new Set())).toBe(false);
+      expect(isSoloMutedSignal(['squeeze'], null)).toBe(false);
+    });
+    it('самостоятелен заглушен tag (newFiredTypes=["squeeze"]) -> true', () => {
+      expect(isSoloMutedSignal(['squeeze'], muted)).toBe(true);
+    });
+    it('два заглушени tag-а СЪЩИЯ тик (squeeze+shift, и двата заглушени) -> true', () => {
+      expect(isSoloMutedSignal(['squeeze', 'shift'], muted)).toBe(true);
+    });
+    it('КОМБИНИРАН сигнал (заглушен ЗАЕДНО с незаглушен тип, напр. squeeze+impulse) -> false, "комбинираните сигнали... остават непокътнати"', () => {
+      expect(isSoloMutedSignal(['squeeze', 'impulse'], muted)).toBe(false);
+    });
+    it('незаглушен tag сам -> false (напр. flush, изрично запазен от собственика)', () => {
+      expect(isSoloMutedSignal(['flush'], muted)).toBe(false);
+    });
+  });
+
+  describe('wiring - processWatchlistSymbol/scanSymbolSignals', () => {
+    it('scanSymbolSignals връща newFiredTypes паралелно на newFired (адитивно поле)', () => {
+      const idx = workerSrc.indexOf('newFired: newFired.map(sig => sig.label),');
+      expect(idx).toBeGreaterThan(-1);
+      const block = workerSrc.slice(idx, idx + 500);
+      expect(block).toContain('newFiredTypes: newFired.map(sig => sig.type),');
+    });
+    it('нотификационният гейт в processWatchlistSymbol проверява !isSoloMutedSignal(newFiredTypes, getMutedSignalTagsSet(env)) ДОПЪЛНИТЕЛНО към newFired.length>0 && majority>=MIN_NOTIFY_SCORE (И, не ИЛИ - чисто ограничаващо, никога не праща, когато преди не би пратило)', () => {
+      const idx = workerSrc.indexOf('if (newFired.length > 0 && majority >= MIN_NOTIFY_SCORE');
+      expect(idx).toBeGreaterThan(-1);
+      const block = workerSrc.slice(idx, idx + 250);
+      expect(block).toContain('&& !isSoloMutedSignal(newFiredTypes, getMutedSignalTagsSet(env))) {');
+    });
+    it('destructure-ът на ereScanResult в processWatchlistSymbol включва newFiredTypes', () => {
+      const idxFn = workerSrc.indexOf('async function processWatchlistSymbol(');
+      const block = workerSrc.slice(idxFn, idxFn + 500);
+      expect(block).toContain('const { newFired, newFiredTypes, activeFired,');
+    });
+  });
+
+  describe('END-TO-END - реален scanSymbolSignals резултат носи newFiredTypes, byte-identical без MUTED_SIGNAL_TAGS', () => {
+    it('newFiredTypes е масив (празен при нулев newFired за символ без данни), getMutedSignalTagsSet/isSoloMutedSignal не се включват без binding', async () => {
+      globalThis.fetch = async () => new Response(JSON.stringify([]), { status: 200 });
+      const kv = { get: async () => null, put: async () => {} };
+      const result = await scanSymbolSignals({ ALERT_STATE: kv }, 'NODATAUSDT');
+      expect(Array.isArray(result.newFiredTypes)).toBe(true);
+      expect(result.newFiredTypes.length).toBe(result.newFired.length);
+      expect(isSoloMutedSignal(result.newFiredTypes, getMutedSignalTagsSet({}))).toBe(false);
+    });
   });
 });
