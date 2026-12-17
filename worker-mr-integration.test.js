@@ -2372,7 +2372,7 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
   });
   it('notificationSuppressed=true отваря REWATCH (buildRewatchEpisode/buildRewatchListEntry/addRewatchEntry) с origin "mr_signal_not_usable", зад "!episode.rewatchChildId" guard', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 34000);
+    const block = workerSrc.slice(idx, idx + 35500);
     const elseIdx = block.indexOf('} else if (!episode.rewatchChildId) {');
     expect(elseIdx).toBeGreaterThan(-1);
     const rewatchBlock = block.slice(elseIdx, elseIdx + 1800);
