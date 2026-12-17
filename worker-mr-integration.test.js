@@ -767,6 +767,25 @@ describe('(E) POST /mr-candidate - HTTP ендпойнт', () => {
     expect(pendingRaw).toBeTruthy();
     expect(JSON.parse(pendingRaw).symbol).toBe('WALUSDT');
   });
+
+  // FASTLOOK CPU/WALL-TIME STARVATION FIX (17.12.2026 - root cause на
+  // "30 общо mrfastlook: записа срещу 3683 mrepisode:, без активност след
+  // 15.12 08:15") - двата ctx.waitUntil дяла споделят бюджета на ЕДНО
+  // извикване; по-тежкият admitMrCandidatesAndAnalyze (реален анализ до 20
+  // pool members) диспечиран ПЪРВИ изчерпваше бюджета преди лекия, ограничен
+  // runMrFastLook изобщо да стартира - платформено прекъсване (не JS грешка),
+  // затова дори "no record at all", не 'error' статус. Тестът заключва новата
+  // поредност - runMrFastLook ПЪРВИ, за приоритетен достъп до бюджета.
+  it('wiring - в /mr-candidate webhook handler-а runMrFastLook се диспечира ПРЕДИ admitMrCandidatesAndAnalyze (FastLook CPU-starvation фикс, 17.12.2026)', () => {
+    const idx = workerSrc.indexOf('if (admitted.length && ctx && typeof ctx.waitUntil === "function")');
+    expect(idx).toBeGreaterThan(-1);
+    const block = workerSrc.slice(idx, idx + 1500);
+    const fastLookPos = block.indexOf('ctx.waitUntil(runMrFastLook(env, admitted, now));');
+    const admitPos = block.indexOf('ctx.waitUntil(admitMrCandidatesAndAnalyze(env, admitted, now));');
+    expect(fastLookPos).toBeGreaterThan(-1);
+    expect(admitPos).toBeGreaterThan(-1);
+    expect(fastLookPos).toBeLessThan(admitPos);
+  });
 });
 
 describe('(D2) SYMBOL INDEX (2026-12-03 - реална находка: /mr-episodes?symbol=... връщаше 0/непълни резултати за CKB/GRVT/VANA заради truncated:true scan, след като mrepisode: записите надвишиха MAX_KEYS_SCANNED=500)', () => {
