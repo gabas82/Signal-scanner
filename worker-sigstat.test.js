@@ -69,6 +69,28 @@ describe('ПЕРМАНЕНТНА СТАТИСТИКА ПО СИГНАЛ (sigstat
     it('SIGSTAT_STAGE покрива TARGET/SETUP/ARMED/ENTRY/ADAPTIVE_SHORT', () => {
       expect(SIGSTAT_STAGE).toEqual({ TARGET: 'target', SETUP: 'setup', ARMED: 'armed', ENTRY: 'entry', ADAPTIVE_SHORT: 'adaptive_short' });
     });
+
+    // ПОТВЪРЖДЕНИЕ ЗА ДОСТАВКА (17.12.2026, спешна находка - собственикът
+    // съобщи, че вижда потвърдени ADAPTIVE SHORT записи, но не намира самите
+    // известия) - delivery носи ДИРЕКТНИЯ резултат от sendTelegram/sendWhatsApp.
+    it('delivery по подразбиране е null (WhatsApp batch случаи - честно, не фалшиво потвърдено)', () => {
+      const r = buildSigStatRecord({ symbol: 'BTCUSDT', direction: 'long', channel: 'whatsapp', stage: SIGSTAT_STAGE.ENTRY, at: 1000, entryPrice: 100 });
+      expect(r.delivery).toBeNull();
+    });
+    it('delivery носи точно подадения резултат от sendTelegram/sendWhatsApp', () => {
+      const r = buildSigStatRecord({
+        symbol: 'BTCUSDT', direction: 'short', channel: 'telegram_mr', stage: SIGSTAT_STAGE.ADAPTIVE_SHORT, at: 1000, entryPrice: 100,
+        delivery: { ok: true, status: 200, body: '{"ok":true}' },
+      });
+      expect(r.delivery).toEqual({ ok: true, status: 200, body: '{"ok":true}' });
+    });
+    it('delivery носи честно записан провал (ok:false), НЕ скрит', () => {
+      const r = buildSigStatRecord({
+        symbol: 'BTCUSDT', direction: 'short', channel: 'telegram_mr', stage: SIGSTAT_STAGE.ADAPTIVE_SHORT, at: 1000, entryPrice: 100,
+        delivery: { ok: false, error: 'network timeout' },
+      });
+      expect(r.delivery).toEqual({ ok: false, error: 'network timeout' });
+    });
   });
 
   describe('recordSigStat / loadSigStatRecord - перманентен KV запис (НЕ bounded-list)', () => {
@@ -163,26 +185,38 @@ describe('ПЕРМАНЕНТНА СТАТИСТИКА ПО СИГНАЛ (sigstat
       expect(recIdx - pushIdx).toBeLessThan(500);
     });
 
-    it('ADAPTIVE SHORT (Telegram) - recordSigStat СЛЕД sendTelegram(buildAdaptiveShortMessage...)', () => {
+    it('ADAPTIVE SHORT (Telegram) - recordSigStat СЛЕД sendTelegram(buildAdaptiveShortMessage...), delivery резултата се подава на sigstat записа (17.12.2026 находка)', () => {
       const block = workerSrc.slice(idxMrPool, idxMrPool + 30000);
-      const sendIdx = block.indexOf('await sendTelegram(env, buildAdaptiveShortMessage(');
+      const sendIdx = block.indexOf('const asDeliveryResult = await sendTelegram(env, buildAdaptiveShortMessage(');
       const recIdx = block.indexOf('SIGSTAT_STAGE.ADAPTIVE_SHORT', sendIdx);
       expect(sendIdx).toBeGreaterThan(-1);
       expect(recIdx).toBeGreaterThan(sendIdx);
       expect(recIdx - sendIdx).toBeLessThan(500);
+      const recBlock = block.slice(recIdx, recIdx + 300);
+      expect(recBlock).toContain('delivery: asDeliveryResult');
     });
 
-    it('ENTRY (Telegram MR experimental) - recordSigStat СЛЕД await sendTelegram(env, text), носи referenceLadder+individualTargets', () => {
+    it('ENTRY (Telegram MR experimental) - recordSigStat СЛЕД await sendTelegram(env, text), носи referenceLadder+individualTargets+delivery', () => {
       const block = workerSrc.slice(idxMrPool, idxMrPool + 35000);
-      const sendIdx = block.indexOf('await sendTelegram(env, text);');
+      const sendIdx = block.indexOf('const mrDeliveryResult = await sendTelegram(env, text);');
       const recIdx = block.indexOf('SIGSTAT_STAGE.ENTRY', sendIdx);
       expect(sendIdx).toBeGreaterThan(-1);
       expect(recIdx).toBeGreaterThan(sendIdx);
-      const recBlock = block.slice(recIdx, recIdx + 400);
+      const recBlock = block.slice(recIdx, recIdx + 500);
       expect(recBlock).toContain('entryPrice: experimental.entryPriceBinance');
       expect(recBlock).toContain('sl: experimental.primarySl');
       expect(recBlock).toContain('individualTargets: experimental.tpLadder');
       expect(recBlock).toContain('referenceLadder:');
+      expect(recBlock).toContain('delivery: mrDeliveryResult');
+    });
+
+    it('WhatsApp batch случаите (ADAPTIVE SHORT + ENTRY) НЕ подават delivery - честно ограничение, batch-ва се СЛЕД известието, не изпраща директно (17.12.2026)', () => {
+      // 8-те WhatsApp sigstat извиквания не трябва да твърдят delivery, който нямат как да знаят в момента на batch.push.
+      const whatsappSigstatCalls = [...workerSrc.matchAll(/buildSigStatRecord\(\{[^}]*channel: 'whatsapp'[\s\S]{0,300}?\}\)\)/g)];
+      expect(whatsappSigstatCalls.length).toBeGreaterThan(0);
+      for (const m of whatsappSigstatCalls) {
+        expect(m[0]).not.toContain('delivery:');
+      }
     });
   });
 

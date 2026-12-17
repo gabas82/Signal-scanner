@@ -12951,19 +12951,27 @@ const SIGSTAT_STAGE = Object.freeze({
 function buildSigStatId({ symbol, at, channel, stage }) {
   return `${symbol}:${at}:${channel}:${stage}`;
 }
-function buildSigStatRecord({ symbol, direction, channel, stage, at, entryPrice = null, entryZone = null, referenceLadder = null, individualTargets = null, sl = null, mode = null }) {
+function buildSigStatRecord({ symbol, direction, channel, stage, at, entryPrice = null, entryZone = null, referenceLadder = null, individualTargets = null, sl = null, mode = null, delivery = null }) {
   const id = buildSigStatId({ symbol, at, channel, stage });
   return {
     id, symbol, direction: direction ?? null, channel, stage, mode: mode ?? null, sentAt: at,
     // ОРИГИНАЛНИ СТОЙНОСТИ (т.7, т.9 - "оригиналните ENTRY/TP/SL параметри
     // остават непроменени в историческия запис") - записват се ВЕДНЪЖ тук,
-    // никога не се презаписват от resolution sweep-а (Фаза 2) - само нови
-    // полета (highestTargetReached и т.н.) ще се добавят СЛЕД тях.
+    // никога не се презаписват от резолюцията - само нови полета
+    // (highestTargetReached и т.н.) ще се добавят СЛЕД тях.
     entryPrice: entryPrice ?? null,
     entryZone: entryZone ?? null,
     referenceLadder: referenceLadder ?? null,
     individualTargets: individualTargets ?? null,
     sl: sl ?? null,
+    // ПОТВЪРЖДЕНИЕ ЗА ДОСТАВКА (17.12.2026, спешна находка - собственикът
+    // съобщи, че вижда потвърдени ADAPTIVE SHORT записи в телеметрията, но
+    // не намира самите известия в Telegram/WhatsApp). Записва ДИРЕКТНИЯ
+    // резултат от sendTelegram/sendWhatsApp (status/body или error) - само
+    // за ПРЕКИ изпращания (Telegram, винаги директно; WhatsApp батчира
+    // известията в flushWhatsAppBatch, затова delivery=null там - честно
+    // ограничение, не фалшиво "потвърдено", виж бележката над wiring-а).
+    delivery: delivery ?? null,
     // RESOLUTION STATE (Фаза 2, засега винаги начално/празно) - изрично
     // разделение между "оригинален запис" (горе, непроменлив) и "резолюция"
     // (долу, ще се попълва от бъдещ sweep) - т.9 от директивата.
@@ -14951,11 +14959,12 @@ async function processMrPoolMember(env, member, now) {
               });
             }
             await saveSymbolState(env, member.symbol, asSigstate, 'mrsigstate');
-            await sendTelegram(env, buildAdaptiveShortMessage({ symbol: member.symbol, trigger: asTrigger, regimeGate: asEval.regimeGate, signal: asEval.signal }));
+            const asDeliveryResult = await sendTelegram(env, buildAdaptiveShortMessage({ symbol: member.symbol, trigger: asTrigger, regimeGate: asEval.regimeGate, signal: asEval.signal }));
             await recordSigStat(env, buildSigStatRecord({
               symbol: member.symbol, direction: 'short', channel: 'telegram_mr', stage: SIGSTAT_STAGE.ADAPTIVE_SHORT, at: now,
               entryPrice: asEval.signal?.entryPrice ?? null, sl: asEval.signal?.slPrice ?? null,
               individualTargets: asEval.signal?.tpPrice != null ? { tp1: asEval.signal.tpPrice } : null,
+              delivery: asDeliveryResult,
             }));
             asStage = 'confirmed';
           } else {
@@ -15348,12 +15357,13 @@ async function processMrPoolMember(env, member, now) {
       // TELEGRAM, НЕ sendWhatsApp - отделен канал по изрична заявка на
       // собственика (30.11), за да не се губят/смесват с обичайните CORE/
       // DISCOVERY WhatsApp известия.
-      await sendTelegram(env, text);
+      const mrDeliveryResult = await sendTelegram(env, text);
       await recordSigStat(env, buildSigStatRecord({
         symbol: member.symbol, direction: experimental.direction, channel: 'telegram_mr', stage: SIGSTAT_STAGE.ENTRY, at: now, mode: matureEntry.mode,
         entryPrice: experimental.entryPriceBinance, sl: experimental.primarySl,
         individualTargets: experimental.tpLadder ?? (experimental.primaryTp != null ? { tp1: experimental.primaryTp } : null),
         referenceLadder: experimental.entryPriceBinance != null ? calcTakeProfitLevels(experimental.entryPriceBinance, experimental.direction) : null,
+        delivery: mrDeliveryResult,
       }));
     } else if (duplicateSuppression.suppressed) {
       // Честно записваме ПРИЧИНАТА (т.3 - "защо потвърден, блокиран или
