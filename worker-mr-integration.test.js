@@ -38,7 +38,7 @@ import {
   MR_STARVE_BONUS_PER_SIGNAL, MR_STARVE_BONUS_MAX, MR_STARVE_BONUS_WINDOW_MS, rankMrShadowG,
   MR_FASTLOOK_RANK_MAX_AGE_MS, MR_FASTLOOK_STALE_MOVE_PCT, MR_FASTLOOK_RSI_EXTREME_LOW,
   MR_FASTLOOK_RSI_EXTREME_HIGH, MR_FASTLOOK_RANK_PENALTY, makeRankMrShadowH,
-  summarizeMrShadowRankEntryOutcomes, loadMrFastLookByIds, saveMrFastLook,
+  summarizeMrShadowRankEntryOutcomes, loadMrFastLookByIds, saveMrFastLook, loadMrFastLook,
   MR_SHADOW_CAPACITY_BONUS, summarizeMrShadowRankMeasurements,
   MR_SHADOW_RANK_ANALYSIS_CHECK_MAX, summarizeMrShadowStarveRealOutcomes, compareMrShadowStarveVariants,
   classifyMrDynamicRiskStatus, buildMrEntrySnapshot, MR_VOLUME_PROFILE_LOOKBACK_DAYS, MR_PRACTICAL_ZONE_SL_EPSILON_REL,
@@ -772,23 +772,65 @@ describe('(E) POST /mr-candidate - HTTP ендпойнт', () => {
     expect(JSON.parse(pendingRaw).symbol).toBe('WALUSDT');
   });
 
-  // FASTLOOK CPU/WALL-TIME STARVATION FIX (17.12.2026 - root cause на
-  // "30 общо mrfastlook: записа срещу 3683 mrepisode:, без активност след
-  // 15.12 08:15") - двата ctx.waitUntil дяла споделят бюджета на ЕДНО
-  // извикване; по-тежкият admitMrCandidatesAndAnalyze (реален анализ до 20
-  // pool members) диспечиран ПЪРВИ изчерпваше бюджета преди лекия, ограничен
-  // runMrFastLook изобщо да стартира - платформено прекъсване (не JS грешка),
-  // затова дори "no record at all", не 'error' статус. Тестът заключва новата
-  // поредност - runMrFastLook ПЪРВИ, за приоритетен достъп до бюджета.
-  it('wiring - в /mr-candidate webhook handler-а runMrFastLook се диспечира ПРЕДИ admitMrCandidatesAndAnalyze (FastLook CPU-starvation фикс, 17.12.2026)', () => {
-    const idx = workerSrc.indexOf('if (admitted.length && ctx && typeof ctx.waitUntil === "function")');
+  // FASTLOOK СИНХРОНЕН FIX (18.12.2026 - собственикът проследи конкретен
+  // кандидат от приемане до опит за запис: 0 от 9 нови mrfastlook: записа
+  // след предишната "поредност" корекция от 17.12.2026). 4 емпирично
+  // проверени и отхвърлени хипотези на живия Cloudflare edge (бавен relay,
+  // споделен CPU/wall-time бюджет с admitMrCandidatesAndAnalyze, изчерпан
+  // бюджет от дълъг синхронен преамбюл, конкурентен pileup) - във всички
+  // случаи runMrFastLook завършва надеждно В ИЗОЛАЦИЯ. Единствената останала
+  // разлика от реалния webhook път: ctx.waitUntil разширението не завършва
+  // надеждно точно за тая инвокация. Фикс - СЪЩИЯТ принцип като
+  // writeMrPoolPending по-горе (синхронен await, не само ctx.waitUntil),
+  // bounded с Promise.race(8s) - runMrFastLook СТАРТИРА и СЕ IZчаква преди
+  // отговора, ctx.waitUntil остава само safety-net за рядкия бавен случай.
+  // Тестът симулира ТОЧНО "ctx.waitUntil никога не изпълнява/await-ва
+  // promise-а" (CPU лимит/eviction, огледално на WAL теста по-горе) - и
+  // потвърждава, че mrfastlook: записът пак е там ВЕДНАГА след worker.fetch()
+  // да се върне, благодарение на синхронния await в самия handler, не на
+  // ctx.waitUntil.
+  it('mrfastlook: записът е durable СИНХРОННО дори ctx.waitUntil никога да не изпълни runMrFastLook (CPU лимит/eviction симулация, 18.12.2026 фикс)', async () => {
+    const kv = makeKv();
+    const klines = (() => {
+      const rows = [];
+      for (let i = 20; i >= 1; i--) {
+        const t = Date.now() - i * 900000;
+        rows.push([t, '100', '101', '99', '100.5', '1000', t + 899999, '100000', 50, '500', '50000', '0']);
+      }
+      return rows;
+    })();
+    globalThis.fetch = async (url) => {
+      const s = String(url);
+      if (s.includes('/klines')) return new Response(JSON.stringify(klines), { status: 200 });
+      return new Response(JSON.stringify({ code: -1, msg: 'mock unavailable' }), { status: 503 });
+    };
+    const deferredPromises = [];
+    const ctx = { waitUntil(p) { deferredPromises.push(p); /* НИКОГА не await-ваме/изпълняваме - симулира eviction */ } };
+    const req = await signedRequest({}, { schema: 'mr-event-0.1', events: [sampleEvent({ id: 'evt-fastlook-sync', symbols: { binance_usdm: 'FLSYNCUSDT' } })] });
+    const res = await worker.fetch(req, { ALERT_STATE: kv, MIGRATION_RADAR_SS_SECRET: SECRET, RELAY_URL: 'https://relay.mock', RELAY_TOKEN: 'secret' }, ctx);
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body).toEqual({ received: 1, accepted: 1, queued: 1 });
+    // mrfastlook: записът е ВЕЧЕ там, независимо че ctx.waitUntil promise-ите никога не са изпълнени/await-нати.
+    const record = await loadMrFastLook({ ALERT_STATE: kv }, 'evt-fastlook-sync');
+    expect(record).toBeTruthy();
+    expect(record.status).toBe('ok');
+  });
+
+  // Safety-net - runMrFastLook СЪЩО е регистриран с ctx.waitUntil (не само
+  // синхронно await-нат), за да довърши в рядкия случай, в който Promise.race
+  // изтече преди klines отговора.
+  it('wiring - runMrFastLook е регистриран И с ctx.waitUntil (safety net), И синхронно await-нат (Promise.race) ПРЕДИ отговора', () => {
+    const idx = workerSrc.indexOf('const fastLookPromise = runMrFastLook(env, admitted, now);');
     expect(idx).toBeGreaterThan(-1);
-    const block = workerSrc.slice(idx, idx + 1500);
-    const fastLookPos = block.indexOf('ctx.waitUntil(runMrFastLook(env, admitted, now));');
-    const admitPos = block.indexOf('ctx.waitUntil(admitMrCandidatesAndAnalyze(env, admitted, now));');
-    expect(fastLookPos).toBeGreaterThan(-1);
-    expect(admitPos).toBeGreaterThan(-1);
-    expect(fastLookPos).toBeLessThan(admitPos);
+    const block = workerSrc.slice(idx, idx + 400);
+    expect(block).toContain('const fastLookPromise = runMrFastLook(env, admitted, now);');
+    expect(block).toContain('ctx.waitUntil(fastLookPromise);');
+    expect(block).toContain('await Promise.race([fastLookPromise, sleep(8000)]);');
+    const raceIdx = block.indexOf('await Promise.race([fastLookPromise, sleep(8000)]);');
+    const returnIdx = workerSrc.indexOf('return json({ received, accepted, queued });', idx);
+    expect(raceIdx).toBeGreaterThan(-1);
+    expect(returnIdx).toBeGreaterThan(idx + raceIdx);
   });
 });
 

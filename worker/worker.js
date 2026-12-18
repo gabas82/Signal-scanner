@@ -16881,23 +16881,35 @@ export default {
         // runMrPoolAnalysis тик) гарантирано го намира до следващия тик.
         await writeMrPoolPending(env, admitted);
       }
+      if (admitted.length) {
+        // FASTLOOK v0 - СИНХРОННО (await), НЕ ctx.waitUntil (17.12.2026,
+        // собственикът поиска проследяване на конкретен кандидат заради "0 от
+        // 9 нови с mrfastlook: запис"). Директна диагностика на живия worker
+        // (/mr-fastlook-probe*, премахнати след потвърждението) показа:
+        // fetchFastLookKlines завършва надеждно за <1-2s - дори под реален
+        // едновременен товар от processMrPoolMember (n=20) И след изкуствено
+        // 28s забавяне ПРЕДИ ctx.waitUntil регистрацията. Единствената разлика
+        // от реалния webhook път, която НИКОЙ контролиран тест не възпроизведе:
+        // самото ctx.waitUntil разширение не завършва надеждно за ТАЯ
+        // конкретна инвокация в практиката (предишният опит, "поредност -
+        // FastLook първи", остана недостатъчен - виж git историята). Точно
+        // same риск вече мотивира синхронния writeMrPoolPending по-горе
+        // ("ако тая фонова задача въобще не стартира/не завърши") - прилагаме
+        // СЪЩИЯ принцип тук. Bounded с Promise.race (8s) - в обичайния случай
+        // (<2s) отговорът не се забавя осезаемо; в рядкия worst-case (и трите
+        // fallback източника бавни/неуспешни) не блокираме отговора
+        // неограничено, а оставяме ctx.waitUntil (регистриран ПРЕДИ race-а) да
+        // довърши записите във фонов режим - без загуба дори тогава. Нулева
+        // промяна на разхода - същите 2 заявки/символ, само гарантирано
+        // стартирани преди отговора, вместо разчитане на несигурно разширение.
+        const fastLookPromise = runMrFastLook(env, admitted, now);
+        if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(fastLookPromise);
+        await Promise.race([fastLookPromise, sleep(8000)]);
+      }
       if (admitted.length && ctx && typeof ctx.waitUntil === "function") {
-        // ПОРЕДНОСТ (поправено 17.12.2026 - root cause на "FastLook почти
-        // не пише записи"): двата ctx.waitUntil дяла СПОДЕЛЯТ един и същ
-        // CPU/wall-time бюджет на това извикване (платформено ограничение,
-        // не JS грешка - затова runMrFastLook (напълно defensive, собствен
-        // try/catch навсякъде) не оставяше дори 'error' запис при засечка).
-        // admitMrCandidatesAndAnalyze е по-тежкият дял (реален анализ до 20
-        // pool members) - при по-голям обем изчерпва бюджета преди лекия,
-        // ограничен (<=25 символа) FastLook изобщо да стартира. Затова
-        // FastLook се пуска ПЪРВИ - получава приоритетен достъп до наличния
-        // бюджет, преди по-тежкият дял да го изразходва. Нулева промяна в
-        // логиката на нито една от двете функции, нулев добавен разход.
-        ctx.waitUntil(runMrFastLook(env, admitted, now));
-        // FASTLOOK v0 (виж коментара над runMrFastLook по-горе) - отделен
-        // ctx.waitUntil, напълно изолиран от admitMrCandidatesAndAnalyze
-        // (собствен KV namespace, никога не чете/пише episode/mrsigstate/
-        // mrpool) - webhook отговорът по-долу остава незасегнат.
+        // admitMrCandidatesAndAnalyze - отделен ctx.waitUntil, непроменено
+        // (има собствен WAL/5-мин cron fallback - viz writeMrPoolPending/
+        // drainMrPoolPending по-горе - вече устойчив на тоя клас риск).
         ctx.waitUntil(admitMrCandidatesAndAnalyze(env, admitted, now));
       }
       return json({ received, accepted, queued });
