@@ -10692,9 +10692,9 @@ export {
   MR_FASTLOOK_MAX_BATCH, mrFastLookKey, saveMrFastLook, loadMrFastLook,
   fetchFastLookKlines, computeMrFastLookSharedMetrics, computeMrFastLookForCandidate,
   runMrFastLook, loadMrFastLookByIds,
-  // MR FASTLOOK WAL (18.12.2026, "0/77 живи pool члена с mrfastlook: запис"
-  // root cause fix) - изложени само за unit тестове.
-  mrFastLookPendingKey, writeMrFastLookPending, clearMrFastLookPending, drainMrFastLookPending,
+  // MR FASTLOOK POOL-SCAN BACKSTOP (19.12.2026, виж коментара над
+  // runMrFastLookBackstopForPool по-долу) - изложени само за unit тестове.
+  MR_FASTLOOK_LATE_THRESHOLD_MS, runMrFastLookBackstopForPool,
   // EXTREME REVERSAL ENGINE (ERE) v0.1 (10.12.2026) - изложени само за unit тестове.
   ERE_MAX_AGE_MS, ERE_ZONE_ATR_FALLBACK_MULT, ERE_POTENTIAL_TIERS, classifyErePotentialTier,
   computeEreDirectionPrediction, computeExtremeReversalPrediction,
@@ -15713,10 +15713,6 @@ async function runMrPoolAnalysis(env, now = Date.now()) {
     // излязло между тиковете), никога не би бил възстановен.
     const currentPoolIds = new Set(pool.map(m => m.id));
     const { recovered, staleKeys } = await drainMrPoolPending(env, currentPoolIds);
-    // FASTLOOK WAL DRAIN (18.12.2026, виж drainMrFastLookPending по-горе) -
-    // НЕЗАВИСИМО от pool/recovered състоянието по-долу (fastlookpending:
-    // ключовете съществуват отделно от mrpool-а), затова ПРЕДИ ранния return.
-    await drainMrFastLookPending(env, now);
     if (!pool.length && !recovered.length) return;
 
     const lockedSymbols = new Set();
@@ -15765,8 +15761,14 @@ async function runMrPoolAnalysis(env, now = Date.now()) {
     // ТОЧНО същите входове за коректно "на един и същ тик" сравнение).
     await runMrPoolShadowRank(env, { currentPool: mergedPoolWithFlushShadow, newCandidates: recovered, lockedSymbols, now });
     const { newPool, exited, rejectedDuplicates } = computeMrPoolUpdate({ currentPool: mergedPoolWithFlushShadow, newCandidates: recovered, lockedSymbols, now });
-    await saveMrPoolSafely(env, pool, newPool);
+    const savedPoolState = await saveMrPoolSafely(env, pool, newPool);
     if (rejectedDuplicates.length) await markMrPoolRejectedDuplicates(env, rejectedDuplicates, now);
+    // FASTLOOK POOL-SCAN BACKSTOP (19.12.2026, виж
+    // runMrFastLookBackstopForPool по-горе) - СЛЕД успешния save, върху
+    // ОКОНЧАТЕЛНОТО (reconciled) състояние на пула - покрива И трите пътя
+    // за приемане (webhook fast path/drainMrPoolPending recovery/orphan
+    // sweep) еднакво, без да зависи от втори отделен WAL запис.
+    await runMrFastLookBackstopForPool(env, savedPoolState, now);
     // Чистим pending ключовете САМО СЛЕД успешен save по-горе (ако save-ът
     // хвърли, catch-ът по-долу прескача delete-а - ключовете остават за
     // следващ опит, НЕ губим нищо при грешка).
@@ -16030,6 +16032,22 @@ function computeMrFastLookForCandidate(sharedMetrics, mrPrice) {
 // резултат (вкл. skipped/timeout/error) в собствения mrfastlook:{id} запис.
 // Никога не хвърля навън - виж catch по-долу, mirror на другите ctx.waitUntil
 // background функции в тоя файл.
+//
+// ЧЕСТНОСТ ЗА ЗАКЪСНЕНИЕТО (19.12.2026, собственикът поиска "закъснял
+// FastLook не трябва да се отчита като навременен") - всеки запис носи
+// detectedAt (ОРИГИНАЛНИЯ candidate.enteredAt, НЕ презаписан) и delayMs
+// (now - enteredAt) - честно measурирана латентност между webhook
+// засичането и реалното FastLook изпълнение, независимо откъде е дошло
+// извикването (webhook синхронния опит, ИЛИ runMrFastLookBackstopForPool
+// по-долу). late=true само над MR_FASTLOOK_LATE_THRESHOLD_MS - закъснелите
+// записи остават ЧЕСТНО различими от истински навременните (<8s webhook
+// race), никога не се представят като едно и също нещо.
+const MR_FASTLOOK_LATE_THRESHOLD_MS = 2 * 60000; // 2 мин - над worst-case 8s webhook race-а с голям марж, под 5-мин cron цикъла
+function mrFastLookLatencyFields(c, now) {
+  const detectedAt = c && c.enteredAt != null ? c.enteredAt : null;
+  const delayMs = detectedAt != null ? (now - detectedAt) : null;
+  return { detectedAt, delayMs, late: delayMs != null ? delayMs > MR_FASTLOOK_LATE_THRESHOLD_MS : null };
+}
 async function runMrFastLook(env, candidates, now = Date.now()) {
   const summary = {
     processed: candidates ? candidates.length : 0, kept: 0, skippedCapacity: 0,
@@ -16050,6 +16068,7 @@ async function runMrFastLook(env, candidates, now = Date.now()) {
       return saveMrFastLook(env, c.id, {
         status: 'skipped_batch_capacity', at: now, symbol: c.symbol,
         batchSize: candidates.length, maxBatch: MR_FASTLOOK_MAX_BATCH,
+        ...mrFastLookLatencyFields(c, now),
       });
     }));
 
@@ -16079,6 +16098,7 @@ async function runMrFastLook(env, candidates, now = Date.now()) {
             status: hasData ? 'ok' : 'no_data', at: now, symbol, attempts: fetched.attempts,
             dedup: groupIds.length > 1 ? { sharedFetchWithIds: groupIds.filter(id => id !== c.id) } : null,
             ...record,
+            ...mrFastLookLatencyFields(c, now),
           });
         }));
       } catch (e) {
@@ -16096,6 +16116,7 @@ async function runMrFastLook(env, candidates, now = Date.now()) {
           return saveMrFastLook(env, c.id, {
             status: isTimeout ? 'timeout' : 'error', at: now, symbol,
             attempts, error: String(e && e.message || e).slice(0, 300),
+            ...mrFastLookLatencyFields(c, now),
           });
         }));
       }
@@ -16107,68 +16128,48 @@ async function runMrFastLook(env, candidates, now = Date.now()) {
   return summary;
 }
 
-// ---- MR FASTLOOK WAL (18.12.2026, собственикът потвърди коренна причина и
-// поиска директна поправка - "0 от 77 живи pool члена с mrfastlook: запис",
-// въпреки v390-ия синхронен await). Диагнозата: WAL-ът, който спасява САМИЯ
-// pool admission при прекъснато изпълнение (mrPoolPendingKey/
-// writeMrPoolPending/drainMrPoolPending по-горе), никога не вика
-// runMrFastLook - ако изпълнението умре МЕЖДУ writeMrPoolPending и края на
-// FastLook стъпката (точно рискът, заради който съществува тоя WAL),
-// кандидатът коректно стига до pool-а през 5-мин drainMrPoolPending, но
-// FastLook губи единствения си шанс завинаги, без резервен механизъм.
-// ПОПРАВКА - огледална на mrPoolPendingKey шаблона: durable, независим ключ
-// (fastlookpending:{id}) за ВСЕКИ admitted кандидат, писан СИНХРОННО ПРЕДИ
-// опита за FastLook; чистен едва СЛЕД като runMrFastLook действително
-// завърши (вкл. error/timeout/skipped_capacity - всички терминални записи).
-// Ако изпълнението умре преди тая чистка, следващият 5-мин runMrPoolAnalysis
-// тик (виж drainMrFastLookPending wiring-а там) намира pending ключа и
-// ПОВТАРЯ FastLook. НУЛЕВА промяна на реалния анализ/ранкинг/notification
-// пътища - чисто diagnostic durability backstop, самото FastLook си остава
-// ЧИСТО диагностично (виж коментара над MR_FASTLOOK_MAX_BATCH по-горе).
-function mrFastLookPendingKey(id) {
-  return `fastlookpending:${id}`;
-}
-async function writeMrFastLookPending(env, candidates) {
-  if (!env.ALERT_STATE || !candidates || !candidates.length) return;
-  await Promise.all(candidates.map(c => env.ALERT_STATE.put(mrFastLookPendingKey(c.id), JSON.stringify(c))));
-}
-async function clearMrFastLookPending(env, candidates) {
-  if (!env.ALERT_STATE || !candidates || !candidates.length) return;
-  await Promise.all(candidates.map(c => env.ALERT_STATE.delete(mrFastLookPendingKey(c.id))));
-}
-// drain - извиква се от 5-мин тика. За всеки все още pending кандидат първо
-// проверява дали mrfastlook:{id} вече съществува (бързият път може да е
-// завършил МЕЖДУ pending записа и тоя тик, само без да е стигнал до
-// clearMrFastLookPending заради СЪЩИЯ клас прекъсване) - ако да, само чисти
-// pending ключа, БЕЗ повторен мрежов разход; ако не - ПОВТАРЯ runMrFastLook
-// точно за тия кандидати (MR_FASTLOOK_MAX_BATCH капването в runMrFastLook
-// важи непроменено и тук).
-async function drainMrFastLookPending(env, now = Date.now()) {
-  if (!env.ALERT_STATE) return { recovered: 0, alreadyDone: 0 };
-  let allKeys = [];
-  let cursor;
-  do {
-    const listResult = await env.ALERT_STATE.list({ prefix: 'fastlookpending:', cursor, limit: 1000 });
-    allKeys.push(...listResult.keys);
-    cursor = listResult.list_complete ? undefined : listResult.cursor;
-  } while (cursor);
-  if (!allKeys.length) return { recovered: 0, alreadyDone: 0 };
-  const pendingCandidates = [];
-  const doneKeys = [];
-  for (const k of allKeys) {
-    const id = k.name.slice('fastlookpending:'.length);
-    const existing = await loadMrFastLook(env, id);
-    if (existing) { doneKeys.push(k.name); continue; }
-    const raw = await env.ALERT_STATE.get(k.name);
-    if (!raw) { doneKeys.push(k.name); continue; }
-    try { pendingCandidates.push(JSON.parse(raw)); } catch (e) { doneKeys.push(k.name); }
-  }
-  if (doneKeys.length) await Promise.all(doneKeys.map(k => env.ALERT_STATE.delete(k)));
-  if (pendingCandidates.length) {
-    await runMrFastLook(env, pendingCandidates, now);
-    await clearMrFastLookPending(env, pendingCandidates);
-  }
-  return { recovered: pendingCandidates.length, alreadyDone: doneKeys.length };
+// ---- MR FASTLOOK POOL-SCAN BACKSTOP (19.12.2026, замества v393-ия
+// fastlookpending: WAL - собственикът провери реални нови кандидати след
+// v393 и установи 11 от 11 без mrfastlook: ЗАПИС, ОСВЕН БЕЗ fastlookpending:
+// запис - доказа, точно по enteredAt/firstActiveAt сравнение, че НИТО ЕДИН
+// от тях не е минал през webhook синхронния fast path (където v393 пишеше
+// fastlookpending:) - всичките влезли в пула САМО през mrPoolPendingKey/
+// drainMrPoolPending (5-мин WAL recovery) ИЛИ runMrPoolOrphanRecoverySweep
+// (20-мин orphan sweep) - НИТО ЕДИН от тия два ВЕЧЕ работещи пътя пишеше
+// fastlookpending:, затова v393-ия drain нямаше какво да намери. v393
+// покриваше САМО "изпълнението умира СЛЕД writeMrPoolPending, ПРЕДИ/ПО
+// ВРЕМЕ НА FastLook опита" - реалната доминираща загуба е МНОГО по-рано
+// (изпълнението умира преди дори writeMrPoolPending), засягаща и трите пътя
+// за приемане еднакво.
+//
+// ПОПРАВКА (собственикът поиска "задължението... в СЪЩЕСТВУВАЩИЯ устойчив
+// [запис]... вместо втори отделен запис", "обхвани... recovery И orphan
+// sweep") - премахва се ЦЯЛАТА отделна fastlookpending: WAL схема.
+// Единственият нужен "durable WAL за приемане" вече съществува - самият
+// `mrpool` KV ключ (saveMrPoolSafely) - ЕДИНСТВЕНИЯТ sink, през който
+// преминават И ТРИТЕ пътя (webhook fast path/admitMrCandidatesAndAnalyze,
+// drainMrPoolPending-recovered в runMrPoolAnalysis, toRecover в
+// applyMrPoolOrphanRecoveryPlan). Вместо втори запис, на ВСЕКИ 5-мин
+// runMrPoolAnalysis тик СКАНИРАМЕ самия (вече съхранен) пул за членове без
+// firstAnalysisPrice (= все още неанализирани от processMrPoolMember -
+// СЪЩИЯТ филтър, вече ползван за Shadow Rank H по-горе, доказано евтин -
+// bulk loadMrFastLookByIds, не read-modify-write), проверяваме bulk дали
+// вече имат mrfastlook:{id} (идемпотентност - "бързият" webhook опит може
+// вече да е приключил успешно) и пускаме runMrFastLook САМО за
+// останалите. Гарантирано покритие: НЯМА трети изгубен прозорец - членът
+// или е в пула (и тоя скан го намира до 5 мин), или изобщо не съществува.
+// Същия MR_FASTLOOK_MAX_BATCH таван/дедуп по символ в runMrFastLook,
+// непроменени. Закъснението спрямо реалното засичане е честно видимо в
+// detectedAt/delayMs/late полетата на самия запис (виж mrFastLookLatencyFields
+// по-горе) - закъснял FastLook никога не изглежда "навременен".
+async function runMrFastLookBackstopForPool(env, pool, now = Date.now()) {
+  if (!env.ALERT_STATE || !pool || !pool.length) return { scanned: 0, attempted: 0 };
+  const unanalyzed = pool.filter(m => m.firstAnalysisPrice == null);
+  if (!unanalyzed.length) return { scanned: 0, attempted: 0 };
+  const existing = await loadMrFastLookByIds(env, unanalyzed.map(m => m.id));
+  const needsFastLook = unanalyzed.filter(m => !existing.has(m.id));
+  if (needsFastLook.length) await runMrFastLook(env, needsFastLook, now);
+  return { scanned: unanalyzed.length, attempted: needsFastLook.length };
 }
 
 // ---- EXTREME REVERSAL ENGINE (ERE) v0.1 (одобрено от собственика 10.12.2026
@@ -17063,31 +17064,20 @@ export default {
         // (/mr-fastlook-probe*, премахнати след потвърждението) показа:
         // fetchFastLookKlines завършва надеждно за <1-2s - дори под реален
         // едновременен товар от processMrPoolMember (n=20) И след изкуствено
-        // 28s забавяне ПРЕДИ ctx.waitUntil регистрацията. Единствената разлика
-        // от реалния webhook път, която НИКОЙ контролиран тест не възпроизведе:
-        // самото ctx.waitUntil разширение не завършва надеждно за ТАЯ
-        // конкретна инвокация в практиката (предишният опит, "поредност -
-        // FastLook първи", остана недостатъчен - виж git историята). Точно
-        // same риск вече мотивира синхронния writeMrPoolPending по-горе
-        // ("ако тая фонова задача въобще не стартира/не завърши") - прилагаме
-        // СЪЩИЯ принцип тук. Bounded с Promise.race (8s) - в обичайния случай
-        // (<2s) отговорът не се забавя осезаемо; в рядкия worst-case (и трите
-        // fallback източника бавни/неуспешни) не блокираме отговора
-        // неограничено, а оставяме ctx.waitUntil (регистриран ПРЕДИ race-а) да
-        // довърши записите във фонов режим - без загуба дори тогава. Нулева
-        // промяна на разхода - същите 2 заявки/символ, само гарантирано
-        // стартирани преди отговора, вместо разчитане на несигурно разширение.
-        // WAL (18.12.2026, виж mrFastLookPendingKey/drainMrFastLookPending
-        // по-горе) - СЪЩИЯТ клас риск, заради който съществува
-        // writeMrPoolPending по-горе, важи и тук (0/77 потвърдено в
-        // практиката) - pending ключът се пише ПРЕДИ опита, чисти се едва
-        // СЛЕД реално завършен runMrFastLook (вкл. в background клона, ако
-        // race-ът по-долу го изпревари); ако изпълнението умре преди тая
-        // чистка, 5-мин тика го намира и повтаря опита.
-        await writeMrFastLookPending(env, admitted);
+        // 28s забавяне ПРЕДИ ctx.waitUntil регистрацията. Bounded с
+        // Promise.race (8s) - в обичайния случай (<2s) отговорът не се
+        // забавя осезаемо; в рядкия worst-case не блокираме отговора
+        // неограничено, а оставяме ctx.waitUntil (регистриран ПРЕДИ race-а)
+        // да довърши записите във фонов режим.
+        // ЗАБЕЛЕЖКА (19.12.2026) - за случая, в който ДОРИ тоя синхронен
+        // опит не достигне/завърши (изпълнението умира по-рано в заявката,
+        // виж коментара над runMrFastLookBackstopForPool по-горе) - вече НЕ
+        // разчитаме на отделен WAL запис тук; runMrFastLookBackstopForPool
+        // (wire-нат в runMrPoolAnalysis) намира ВСЕКИ pool член без
+        // firstAnalysisPrice и без mrfastlook: запис до следващия 5-мин тик,
+        // независимо дали е стигнал до тук изобщо.
         const fastLookPromise = runMrFastLook(env, admitted, now)
-          .then(summary => clearMrFastLookPending(env, admitted).then(() => summary))
-          .catch(e => { console.error(`MR INTEGRATION fastlook WAL clear error: ${e.message}`); });
+          .catch(e => { console.error(`MR INTEGRATION fastlook error: ${e.message}`); });
         if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(fastLookPromise);
         await Promise.race([fastLookPromise, sleep(8000)]);
       }

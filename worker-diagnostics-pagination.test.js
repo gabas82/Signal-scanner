@@ -107,11 +107,11 @@ describe('Структурна проверка - и 4-те endpoint-а вече
     // TRACKER, т.3, 11.12) - същия модел като (11), ЕДНА страница, limit:200.
     // (13) /mr-revaluation-diagnostics (MR СИГНАЛНА ПРЕОЦЕНКА, т.9, 11.12) -
     // същия модел като (11)/(12), ЕДНА страница, limit:200.
-    // (14) drainMrFastLookPending (MR FASTLOOK WAL fix, 18.12.2026, виж
-    // worker.js) - СЪЩИЯТ модел като (10) drainMrPoolPending (собствен
-    // do/while, ЕДНО извикване = пълен drain).
+    // (v393-ия fastlookpending: WAL do/while, (14) по-горе, бе премахнат
+    // 19.12.2026 - виж runMrFastLookBackstopForPool в worker.js, вече
+    // проверява самия mrpool/mrfastlook:, без отделен WAL префикс/списък.)
     const bareListMatches = [...workerSrc.matchAll(/\.list\(\{\s*prefix:(?!\s*,\s*cursor)/g)];
-    expect(bareListMatches.length).toBe(14);
+    expect(bareListMatches.length).toBe(13);
   });
   it('MAX_KEYS_SCANNED за всичките 4 е безопасно под Cloudflare subrequest лимита (500, не 10000/5000/2000 както при първия, счупен опит)', () => {
     const matches = [...workerSrc.matchAll(/const MAX_KEYS_SCANNED = (\d+);/g)].map(m => Number(m[1]));

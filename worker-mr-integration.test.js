@@ -47,7 +47,7 @@ import {
   mrPoolPendingKey, writeMrPoolPending, drainMrPoolPending, mergeMissingPoolMembers, saveMrPoolSafely,
   planMrPoolOrphanRecovery, runMrPoolOrphanRecoverySweep,
   isDormantMrPoolMember, findSupersedableMrPoolMember,
-  mrFastLookPendingKey, writeMrFastLookPending, clearMrFastLookPending, drainMrFastLookPending, runMrFastLook,
+  runMrFastLook, runMrFastLookBackstopForPool, MR_FASTLOOK_LATE_THRESHOLD_MS,
   MR_REACCEL_ATR_MULT, shouldForceMrPoolRecheck, applyMrPoolReaccel,
   calcMrDirectionConfirmation, classifyMrMovePhase, deriveMrMatureEntry,
   buildMrLifecycleTrace, buildDiscoveryLifecycleTrace,
@@ -937,14 +937,10 @@ describe('(E) POST /mr-candidate - HTTP ендпойнт', () => {
   // синхронно await-нат), за да довърши в рядкия случай, в който Promise.race
   // изтече преди klines отговора.
   it('wiring - runMrFastLook е регистриран И с ctx.waitUntil (safety net), И синхронно await-нат (Promise.race) ПРЕДИ отговора', () => {
-    const walIdx = workerSrc.indexOf('await writeMrFastLookPending(env, admitted);');
-    expect(walIdx).toBeGreaterThan(-1);
-    const idx = workerSrc.indexOf('const fastLookPromise = runMrFastLook(env, admitted, now)', walIdx);
+    const idx = workerSrc.indexOf('const fastLookPromise = runMrFastLook(env, admitted, now)');
     expect(idx).toBeGreaterThan(-1);
-    expect(idx).toBeGreaterThan(walIdx); // WAL записан ПРЕДИ опита, виж drainMrFastLookPending по-горе.
     const block = workerSrc.slice(idx, idx + 500);
     expect(block).toContain('const fastLookPromise = runMrFastLook(env, admitted, now)');
-    expect(block).toContain('.then(summary => clearMrFastLookPending(env, admitted).then(() => summary))');
     expect(block).toContain('ctx.waitUntil(fastLookPromise);');
     expect(block).toContain('await Promise.race([fastLookPromise, sleep(8000)]);');
     const raceIdx = block.indexOf('await Promise.race([fastLookPromise, sleep(8000)]);');
@@ -4396,93 +4392,112 @@ describe('runMrPoolOrphanRecoverySweep (12.12.2026, т.4 - автоматиза�
   });
 });
 
-// MR FASTLOOK WAL FIX (18.12.2026) - собственикът потвърди реален случай:
-// 0 от 77 живи mrpool члена с mrfastlook: запис, въпреки v390-ия синхронен
-// await. Виж коментара над mrFastLookPendingKey/drainMrFastLookPending в
-// worker.js за пълния технически контекст (огледално на MR POOL ADMISSION
-// RACE FIX по-горе, но за FastLook вместо за самия pool admission).
-describe('MR FASTLOOK WAL FIX - write-ahead log (fastlookpending:) за runMrFastLook', () => {
-  function fastlookCandidate(id, symbol, overrides = {}) {
-    return { id, symbol, priority: 3, kind: 'anomaly', lastPrice: 1, ...overrides };
+// MR FASTLOOK POOL-SCAN BACKSTOP (19.12.2026) - собственикът провери реални
+// нови кандидати след v393 (fastlookpending: WAL) и установи 11 от 11 без
+// mrfastlook: ЗАПИС *И* без fastlookpending: запис - доказа чрез
+// enteredAt/firstActiveAt сравнение, че НИТО ЕДИН от тях не мина през
+// webhook синхронния fast path (единственото място, където v393 пишеше
+// fastlookpending:) - всичките влязоха в пула САМО през
+// drainMrPoolPending (5-мин WAL recovery) или runMrPoolOrphanRecoverySweep
+// (20-мин orphan sweep), нито едното от които v393 покриваше. Поправка -
+// премахва се отделния WAL; runMrFastLookBackstopForPool сканира самия
+// (вече durable, споделен от И ТРИТЕ пътя) `mrpool` за членове без
+// firstAnalysisPrice и без mrfastlook: запис, виж коментара в worker.js.
+describe('MR FASTLOOK POOL-SCAN BACKSTOP - runMrFastLookBackstopForPool', () => {
+  function poolMember(id, symbol, overrides = {}) {
+    return { id, symbol, priority: 3, kind: 'anomaly', lastPrice: 1, active: false, firstAnalysisPrice: null, ...overrides };
   }
 
-  it('writeMrFastLookPending/drainMrFastLookPending - round trip: pending кандидат без mrfastlook: запис се ПОВТАРЯ през runMrFastLook, pending ключът се чисти след това', async () => {
+  it('член без firstAnalysisPrice и без mrfastlook: запис - runMrFastLook се пуска за него', async () => {
     globalThis.fetch = async () => new Response(JSON.stringify({ code: -1, msg: 'mock unavailable' }), { status: 503 });
     const kv = makeKv();
     const env = { ALERT_STATE: kv };
-    await writeMrFastLookPending(env, [fastlookCandidate('fl-1', 'FLUSDT')]);
-    expect(kv.m.has(mrFastLookPendingKey('fl-1'))).toBe(true);
-    expect(await loadMrFastLook(env, 'fl-1')).toBeNull(); // симулира "изпълнението умря ПРЕДИ runMrFastLook"
-    const { recovered } = await drainMrFastLookPending(env, 1800000000000);
-    expect(recovered).toBe(1);
-    // runMrFastLook действително изпълнен от drain-а - записал е ТЕРМИНАЛЕН
-    // статус (klines fetch-ът реално ще се провали в тест среда - ОК, важното
-    // е, че мрfastlook: записът СЪЩЕСТВУВА, а не че е 'ok').
-    expect(await loadMrFastLook(env, 'fl-1')).toBeTruthy();
-    expect(kv.m.has(mrFastLookPendingKey('fl-1'))).toBe(false); // pending ключът вече е изчистен
+    const pool = [poolMember('bs-1', 'BSUSDT')];
+    expect(await loadMrFastLook(env, 'bs-1')).toBeNull();
+    const { scanned, attempted } = await runMrFastLookBackstopForPool(env, pool, 1800000000000);
+    expect(scanned).toBe(1);
+    expect(attempted).toBe(1);
+    // klines fetch-ът реално ще се провали в тест среда - ОК, важното е,
+    // че мрfastlook: записът вече СЪЩЕСТВУВА (терминален статус).
+    expect(await loadMrFastLook(env, 'bs-1')).toBeTruthy();
   });
 
-  it('drainMrFastLookPending - кандидат, чийто "бърз път" ВЕЧЕ е записал mrfastlook: (просто не е стигнал до clearMrFastLookPending) - НЕ се преповтаря (без излишен мрежов разход), само се чисти pending ключът', async () => {
+  it('член, който ВЕЧЕ има mrfastlook: запис (webhook fast path вече е приключил) - НЕ се преповтаря (без излишен мрежов разход)', async () => {
     const kv = makeKv();
     const env = { ALERT_STATE: kv };
-    await writeMrFastLookPending(env, [fastlookCandidate('fl-2', 'FL2USDT')]);
-    await saveMrFastLook(env, 'fl-2', { status: 'ok', at: 1800000000000, symbol: 'FL2USDT' });
-    const { recovered, alreadyDone } = await drainMrFastLookPending(env, 1800000000000);
-    expect(recovered).toBe(0);
-    expect(alreadyDone).toBe(1);
-    expect(kv.m.has(mrFastLookPendingKey('fl-2'))).toBe(false);
-    const record = await loadMrFastLook(env, 'fl-2');
-    expect(record.status).toBe('ok'); // непипнат, не презаписан от drain-а
+    await saveMrFastLook(env, 'bs-2', { status: 'ok', at: 1800000000000, symbol: 'BS2USDT' });
+    const pool = [poolMember('bs-2', 'BS2USDT')];
+    const { scanned, attempted } = await runMrFastLookBackstopForPool(env, pool, 1800000000000);
+    expect(scanned).toBe(1);
+    expect(attempted).toBe(0); // вече готово - нулев допълнителен разход
+    const record = await loadMrFastLook(env, 'bs-2');
+    expect(record.status).toBe('ok'); // непипнат, не презаписан
   });
 
-  it('clearMrFastLookPending - чисти точно подадените pending ключове, не пипа останалите', async () => {
+  it('член с вече попълнен firstAnalysisPrice (анализиран нормално) - изцяло извън обхвата, не се проверява дори bulk-но', async () => {
     const kv = makeKv();
     const env = { ALERT_STATE: kv };
-    await writeMrFastLookPending(env, [fastlookCandidate('fl-3', 'FL3USDT'), fastlookCandidate('fl-4', 'FL4USDT')]);
-    await clearMrFastLookPending(env, [fastlookCandidate('fl-3', 'FL3USDT')]);
-    expect(kv.m.has(mrFastLookPendingKey('fl-3'))).toBe(false);
-    expect(kv.m.has(mrFastLookPendingKey('fl-4'))).toBe(true);
+    const pool = [poolMember('bs-3', 'BS3USDT', { firstAnalysisPrice: 1.23 })];
+    const { scanned, attempted } = await runMrFastLookBackstopForPool(env, pool, 1800000000000);
+    expect(scanned).toBe(0);
+    expect(attempted).toBe(0);
   });
 
-  it('drainMrFastLookPending - без env.ALERT_STATE или без pending ключове -> {recovered:0}, никога не хвърля', async () => {
-    expect(await drainMrFastLookPending({})).toEqual({ recovered: 0, alreadyDone: 0 });
+  it('без env.ALERT_STATE, без pool, или празен pool -> {scanned:0, attempted:0}, никога не хвърля', async () => {
+    expect(await runMrFastLookBackstopForPool({}, [poolMember('x', 'XUSDT')])).toEqual({ scanned: 0, attempted: 0 });
     const kv = makeKv();
-    expect(await drainMrFastLookPending({ ALERT_STATE: kv })).toEqual({ recovered: 0, alreadyDone: 0 });
+    expect(await runMrFastLookBackstopForPool({ ALERT_STATE: kv }, [])).toEqual({ scanned: 0, attempted: 0 });
+    expect(await runMrFastLookBackstopForPool({ ALERT_STATE: kv }, null)).toEqual({ scanned: 0, attempted: 0 });
   });
 
-  it('РЕАЛНИЯТ "0 от 77" случай, възпроизведен детерминистично: изпълнението умира МЕЖДУ writeMrFastLookPending и runMrFastLook (симулирано - пропускаме самото извикване) - следващият runMrPoolAnalysis тик (drainMrFastLookPending wiring) все пак записва терминален mrfastlook: запис', async () => {
+  it('РЕАЛНИЯТ "11 от 11" случай, възпроизведен детерминистично: кандидати, влезли в пула САМО през drainMrPoolPending/orphan sweep (НИКОГА през webhook синхронния опит) - backstop сканът все пак ги покрива', async () => {
     globalThis.fetch = async () => new Response(JSON.stringify({ code: -1, msg: 'mock unavailable' }), { status: 503 });
     const kv = makeKv();
     const env = { ALERT_STATE: kv };
-    // Точно поредността от /mr-candidate handler-а: WAL ПРЕДИ опита...
-    await writeMrFastLookPending(env, [fastlookCandidate('prod-1', 'PRODUSDT')]);
-    // ...но runMrFastLook НИКОГА не се изпълнява тук (execution killed, виж
-    // коментара в worker.js) - затова mrfastlook:prod-1 липсва.
-    expect(await loadMrFastLook(env, 'prod-1')).toBeNull();
-    // Следващият 5-мин тик намира pending ключа и довършва работата.
-    const { recovered } = await drainMrFastLookPending(env);
-    expect(recovered).toBe(1);
-    expect(await loadMrFastLook(env, 'prod-1')).toBeTruthy();
+    // Пулът вече съдържа тия членове (admitnati през recovery, НЕ през
+    // webhook handler-а - runMrFastLook НИКОГА не е извикван за тях).
+    const pool = [poolMember('rec-1', 'RECUSDT'), poolMember('rec-2', 'REC2USDT')];
+    expect(await loadMrFastLook(env, 'rec-1')).toBeNull();
+    expect(await loadMrFastLook(env, 'rec-2')).toBeNull();
+    const { attempted } = await runMrFastLookBackstopForPool(env, pool, 1800000000000);
+    expect(attempted).toBe(2);
+    expect(await loadMrFastLook(env, 'rec-1')).toBeTruthy();
+    expect(await loadMrFastLook(env, 'rec-2')).toBeTruthy();
   });
 
-  it('wiring - runMrPoolAnalysis вика drainMrFastLookPending ПРЕДИ ранния "if (!pool.length && !recovered.length) return" (fastlookpending: е независим от pool/recovered състоянието)', () => {
+  it('wiring - runMrPoolAnalysis вика runMrFastLookBackstopForPool СЛЕД успешния saveMrPoolSafely (върху reconciled състоянието, не върху суровия newPool)', () => {
     const idx = workerSrc.indexOf('async function runMrPoolAnalysis(');
     expect(idx).toBeGreaterThan(-1);
-    const block = workerSrc.slice(idx, idx + 1200);
-    const drainIdx = block.indexOf('await drainMrFastLookPending(env, now);');
-    const earlyReturnIdx = block.indexOf('if (!pool.length && !recovered.length) return;');
-    expect(drainIdx).toBeGreaterThan(-1);
-    expect(earlyReturnIdx).toBeGreaterThan(-1);
-    expect(drainIdx).toBeLessThan(earlyReturnIdx);
+    const block = workerSrc.slice(idx, idx + 4500);
+    const saveIdx = block.indexOf('const savedPoolState = await saveMrPoolSafely(env, pool, newPool);');
+    const backstopIdx = block.indexOf('await runMrFastLookBackstopForPool(env, savedPoolState, now);');
+    expect(saveIdx).toBeGreaterThan(-1);
+    expect(backstopIdx).toBeGreaterThan(-1);
+    expect(backstopIdx).toBeGreaterThan(saveIdx);
   });
 
-  it('wiring - /mr-candidate handler-ът пише writeMrFastLookPending ПРЕДИ runMrFastLook, чисти го едва след clearMrFastLookPending', () => {
-    const walIdx = workerSrc.indexOf('await writeMrFastLookPending(env, admitted);');
-    const runIdx = workerSrc.indexOf('const fastLookPromise = runMrFastLook(env, admitted, now)', walIdx);
-    const clearIdx = workerSrc.indexOf('clearMrFastLookPending(env, admitted)', runIdx);
-    expect(walIdx).toBeGreaterThan(-1);
-    expect(runIdx).toBeGreaterThan(walIdx);
-    expect(clearIdx).toBeGreaterThan(runIdx);
+  it('честност за закъснението - mrFastLookLatencyFields: detectedAt=enteredAt, delayMs=now-enteredAt, late=true само над MR_FASTLOOK_LATE_THRESHOLD_MS', async () => {
+    globalThis.fetch = async () => new Response(JSON.stringify({ code: -1, msg: 'mock unavailable' }), { status: 503 });
+    const kv = makeKv();
+    const env = { ALERT_STATE: kv };
+    const enteredAt = 1800000000000;
+    const now = enteredAt + MR_FASTLOOK_LATE_THRESHOLD_MS + 60000; // отвъд прага
+    await runMrFastLookBackstopForPool(env, [poolMember('late-1', 'LATEUSDT', { enteredAt })], now);
+    const record = await loadMrFastLook(env, 'late-1');
+    expect(record.detectedAt).toBe(enteredAt);
+    expect(record.delayMs).toBe(MR_FASTLOOK_LATE_THRESHOLD_MS + 60000);
+    expect(record.late).toBe(true);
+  });
+
+  it('честност за закъснението - в рамките на прага -> late=false', async () => {
+    globalThis.fetch = async () => new Response(JSON.stringify({ code: -1, msg: 'mock unavailable' }), { status: 503 });
+    const kv = makeKv();
+    const env = { ALERT_STATE: kv };
+    const enteredAt = 1800000000000;
+    const now = enteredAt + 1000; // 1s - нормалния webhook синхронен случай
+    await runMrFastLookBackstopForPool(env, [poolMember('fresh-1', 'FRESHUSDT', { enteredAt })], now);
+    const record = await loadMrFastLook(env, 'fresh-1');
+    expect(record.late).toBe(false);
   });
 });
 
