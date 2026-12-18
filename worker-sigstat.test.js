@@ -14,6 +14,7 @@ import { describe, it, expect, vi } from 'vitest';
 import fs from 'fs';
 import {
   SIGSTAT_STAGE, buildSigStatId, buildSigStatRecord, recordSigStat, loadSigStatRecord,
+  STANDARD_LOGIC_VERSION,
 } from './worker/worker.js';
 
 const workerSrc = fs.readFileSync('./worker/worker.js', 'utf8');
@@ -171,10 +172,27 @@ describe('ПЕРМАНЕНТНА СТАТИСТИКА ПО СИГНАЛ (sigstat
     });
 
     it('SETUP/ARMED/ENTRY trend_continuation (WhatsApp) - и трите имат собствен recordSigStat с mode trend_continuation', () => {
-      const block = workerSrc.slice(idxWatchlist, idxWatchlist + 40400);
+      const block = workerSrc.slice(idxWatchlist, idxWatchlist + 40600);
       expect(block).toContain("SIGSTAT_STAGE.SETUP, at: Date.now(), mode: 'trend_continuation'");
       expect(block).toContain("SIGSTAT_STAGE.ARMED, at: Date.now(), mode: 'trend_continuation'");
       expect(block).toContain("SIGSTAT_STAGE.ENTRY, at: Date.now(), mode: 'trend_continuation'");
+    });
+
+    // СИГНАЛНО ОБОЗНАЧЕНИЕ (18.12.2026) - двата ENTRY NOW CONFIRMED известия
+    // (mean_reversion и trend_continuation) завършват с buildSignalTagLine
+    // STANDARD/ACTIVE ПРЕДИ batch.push, така че и двата винаги носят версия
+    // + генериращ час, отделни от самия Cloudflare deploy номер.
+    it('ENTRY mean_reversion и trend_continuation (WhatsApp) - entryLines съдържа buildSignalTagLine STANDARD/ACTIVE ПРЕДИ batch.push', () => {
+      const block = workerSrc.slice(idxWatchlist, idxWatchlist + 40600);
+      const tagLine = "buildSignalTagLine({ strategy: 'STANDARD', status: 'ACTIVE', version: STANDARD_LOGIC_VERSION, now: Date.now() }),";
+      const firstTagIdx = block.indexOf(tagLine);
+      const firstPushIdx = block.indexOf("batch.push(entryLines.join('\\n'));", firstTagIdx);
+      expect(firstTagIdx).toBeGreaterThan(-1);
+      expect(firstPushIdx).toBeGreaterThan(firstTagIdx);
+      const secondTagIdx = block.indexOf(tagLine, firstTagIdx + tagLine.length);
+      const secondPushIdx = block.indexOf("batch.push(entryLines.join('\\n'));", secondTagIdx);
+      expect(secondTagIdx).toBeGreaterThan(firstPushIdx);
+      expect(secondPushIdx).toBeGreaterThan(secondTagIdx);
     });
 
     it('ADAPTIVE SHORT (WhatsApp) - recordSigStat СЛЕД batch.push(buildAdaptiveShortMessage...)', () => {

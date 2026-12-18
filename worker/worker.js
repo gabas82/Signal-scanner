@@ -6634,6 +6634,24 @@ function formatPrice(p) {
   return p.toLocaleString('en-US', { minimumFractionDigits: decimals, maximumFractionDigits: decimals });
 }
 
+// СИГНАЛНО ОБОЗНАЧЕНИЕ (18.12.2026, изрична заявка на собственика - "да мога
+// категорично да различавам сигналите по старата логика от тези след
+// актуализациите" - версията на Cloudflare deploy-я САМА ПО СЕБЕ СИ НЕ
+// означава актуализирана аналитична стратегия, затова версиите тук са
+// НАПЪЛНО ОТДЕЛНИ от нея). Трите версии по-долу се бутат РЪЧНО, само когато
+// РЕАЛНО се променят параметри/логика на съответния канал - НЕ при чисто
+// инфраструктурни/pipeline фиксове (REWATCH/FastLook/MR POOL дедуп,
+// 17-18.12.2026), затова всички остават v1 след тях. Чисто декоративен ред
+// в самите известия - добавя се БЕЗ да променя ENTRY/VETO/suppression
+// решенията по-горе в кода.
+const STANDARD_LOGIC_VERSION = 'STANDARD-v1';
+const MR_STANDARD_LOGIC_VERSION = 'MR-STANDARD-v1';
+const ADAPTIVE_SHORT_LOGIC_VERSION = 'ADAPTIVE-SHORT-v1';
+function buildSignalTagLine({ strategy, status, version, now }) {
+  const ts = new Date(now).toISOString().slice(0, 16).replace('T', ' ');
+  return `🏷️ ${strategy} · ${status} · ${version} · ${ts} UTC`;
+}
+
 // TP % стълба - ОБЩА РЕФЕРЕНТНА стълбица (НЕ индивидуално оправдани цели за
 // конкретен сигнал - виж buildTpLadder/primaryTp за индивидуалната, ATR/
 // структурна стълбица в MR ЕКСПЕРИМЕНТАЛНИЯ сигнал). Актуализирани стойности
@@ -8762,6 +8780,8 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
             `🏆 QUALITY TIER: ${entryResult.entryQualityTier ?? '—'} (score ${entryResult.entryQualityScore ?? '—'})`,
             ``,
             `⚠️ MAX CHASE: ${formatPrice(entryResult.structRef)} USD`,
+            ``,
+            buildSignalTagLine({ strategy: 'STANDARD', status: 'ACTIVE', version: STANDARD_LOGIC_VERSION, now: Date.now() }),
           ];
           // PR #119 - D-tier confirmed входове исторически се представят
           // по-слабо (виж entryQualityStats) - НЕ се пращат в WhatsApp, но
@@ -8886,6 +8906,8 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
             `🏆 QUALITY TIER: ${trendEntryResult.entryQualityTier ?? '—'} (score ${trendEntryResult.entryQualityScore ?? '—'})`,
             ``,
             `⚠️ MAX CHASE: ${formatPrice(trendEntryResult.structRef)} USD`,
+            ``,
+            buildSignalTagLine({ strategy: 'STANDARD', status: 'ACTIVE', version: STANDARD_LOGIC_VERSION, now: Date.now() }),
           ];
           // PR #119 - D-tier confirmed входове исторически се представят
           // по-слабо (виж entryQualityStats) - НЕ се пращат в WhatsApp, но
@@ -10503,6 +10525,8 @@ function buildFlowWarmingSummary(records) {
 
 export {
   calcDCALevels, checkDcaLevels, checkPriceLevels, sendWhatsApp, sendTelegram, scanSymbolSignals, checkMarketSignals, checkMacroSqueeze,
+  // СИГНАЛНО ОБОЗНАЧЕНИЕ (18.12.2026) - изложени за unit тестове.
+  buildSignalTagLine, STANDARD_LOGIC_VERSION, MR_STANDARD_LOGIC_VERSION, ADAPTIVE_SHORT_LOGIC_VERSION,
   // TP1-TP5 ОБЩА РЕФЕРЕНТНА СТЪЛБИЦА (актуализирана 13.12.2026) - изложени за unit тестове.
   TP_PCTS, calcTakeProfitLevels,
   // ПЕРМАНЕНТНА СТАТИСТИКА ПО СИГНАЛ (13.12.2026, т.7-8, Фаза 1) - изложени за unit тестове.
@@ -10619,7 +10643,7 @@ export {
   verifyMrSignature, isValidMrEvent, mrBinanceUsdmSymbol, findMrAlreadyActive,
   computeMrRank, MR_MATURE_RANK_PENALTY, MR_FLUSH_RANK_BONUS, computeMrCheckIntervalMin, shouldMrMemberExit, computeMrPoolUpdate,
   markMrPoolRejectedDuplicates,
-  MR_REACCEL_ATR_MULT, shouldForceMrPoolRecheck,
+  MR_REACCEL_ATR_MULT, shouldForceMrPoolRecheck, applyMrPoolReaccel,
   calcMrDirectionConfirmation, classifyMrMovePhase,
   MR_IMPULSE_MIN_MOVE_PCT, MR_IMPULSE_LOOKBACK_MIN, detectLocalImpulseMove, deriveMrMatureEntry,
   MR_CONFIRMATION_GATE_MIN_APPLIED,
@@ -11417,6 +11441,51 @@ function shouldForceMrPoolRecheck(member, newPrice, now) {
   return movedAtr >= MR_REACCEL_ATR_MULT;
 }
 
+// СПОДЕЛЕНА екстракция (18.12.2026, собственикът - "нов самостоятелен
+// импулс трябва да задейства преоценка в съществуващия слот", не само при
+// already_in_mrpool на входа, а и за backstop-а в computeMrPoolUpdate по-
+// долу, където ВТОРИ event за същия символ минава покрай входната проверка
+// заради WAL race-а). Нулева промяна на прага/механиката - СЪЩАТА логика,
+// извлечена от processMrCandidateEvent, за да я реюзва и markMrPoolRejectedDuplicates.
+// Defensive try/catch - грешка тук никога не бива да пречи на вече записания
+// mrevent/episode на извиквача.
+async function applyMrPoolReaccel(env, symbol, price, now) {
+  try {
+    const poolBeforeReaccel = await loadMrPool(env);
+    const idx = poolBeforeReaccel.findIndex(m => m.symbol === symbol);
+    if (idx === -1) return;
+    const member = poolBeforeReaccel[idx];
+    const poolWithReaccel = [...poolBeforeReaccel];
+    // ПОВТОРЕН СИГНАЛ ЗА ВСЕКИ член (активен ИЛИ опашка) - 12.12 follow-up,
+    // т.2/#101 диагностика ("свежо потвърдено движение" за все още
+    // неанализирани членове). Чисто observability поле
+    // (repeatSignalCount/lastRepeatSignalAt/lastRepeatSignalPrice) -
+    // computeMrRank (РЕАЛНИЯТ ранг) никога не ги чете, само rankMrShadowG
+    // по-долу (SHADOW вариант). Нулев нов мрежов разход - реюзва СЪЩИЯ
+    // event/candidate, който вече пристига при извиквача.
+    // ВАЖНО (собственика, 12.12 follow-up #2) - цената от MR event-а се
+    // пази в ОТДЕЛНО поле (lastRepeatSignalPrice), НИКОГА в member.lastPrice
+    // - lastPrice се чете от shouldMrMemberExit (no_chase) И от
+    // shouldForceMrPoolRecheck (базовата сравнителна цена за СЛЕДВАЩОТО
+    // повторно ускорение) - MR-овата собствена цена може да е в друг
+    // мащаб/източник от Binance/MEXC result.price (виж resolveMrPriceScale
+    // другаде във файла); смесването им би изкривило и двете вече
+    // съществуващи проверки с чужд източник на данни. lastPrice продължава
+    // да се пипа САМО от processMrPoolMember (резултат от scanSymbolSignals).
+    let updatedMember = {
+      ...member,
+      repeatSignalCount: (member.repeatSignalCount || 0) + 1,
+      lastRepeatSignalAt: now,
+      lastRepeatSignalPrice: price ?? member.lastRepeatSignalPrice,
+    };
+    if (member.active && shouldForceMrPoolRecheck(member, price ?? null, now)) {
+      updatedMember = { ...updatedMember, nextCheckAt: now, forcedRecheckAt: now };
+    }
+    poolWithReaccel[idx] = updatedMember;
+    await saveMrPoolSafely(env, poolBeforeReaccel, poolWithReaccel);
+  } catch (e) { console.error(`MR REACCEL error: ${e.message}`); }
+}
+
 // ---- INTERVAL SHADOW (ВАРИАНТ B, 11.12.2026 - "Variant B продължава към
 // практическа SHADOW проверка при реалния аналитичен капацитет", собственика)
 // - офлайн симулацията (quality_compare.js, Dec 2-11 исторически dataset)
@@ -11641,10 +11710,17 @@ function computeMrPoolUpdate({ currentPool, newCandidates, lockedSymbols, now, c
 async function markMrPoolRejectedDuplicates(env, rejectedDuplicates, now) {
   for (const c of rejectedDuplicates) {
     const episode = await loadMrEpisode(env, c.id);
-    if (!episode || episode.status === 'mature' || episode.status === 'exited') continue;
-    episode.already_in = 'mrpool';
-    episode.status = 'skipped_already_active';
-    await saveMrEpisode(env, episode);
+    if (episode && episode.status !== 'mature' && episode.status !== 'exited') {
+      episode.already_in = 'mrpool';
+      episode.status = 'skipped_already_active';
+      await saveMrEpisode(env, episode);
+    }
+    // ПОВТОРНО УСКОРЕНИЕ (18.12.2026, собственикът - "нов самостоятелен
+    // импулс трябва да задейства преоценка в съществуващия слот") -
+    // отхвърленият дубликат носи СВОЙ собствен, независим MR сигнал за
+    // символа (виж applyMrPoolReaccel по-горе) - прилагаме го върху
+    // ОЦЕЛЕЛИЯ pool член, НЕЗАВИСИМО от статуса на тоя episode по-горе.
+    await applyMrPoolReaccel(env, c.symbol, c.lastPrice ?? null, now);
   }
 }
 
@@ -12499,47 +12575,14 @@ async function processMrCandidateEvent(env, event, now) {
       // sigstate:{symbol} (CORE/DISCOVERY-ното, НЕ mrsigstate:) - нулев нов
       // анализ, нулева нова мрежова заявка.
       await addMrShadowEntry(env, event.id, binanceSymbol, now);
-      // ПОВТОРНО УСКОРЕНИЕ (виж shouldForceMrPoolRecheck по-горе) - само за
-      // alreadyIn==='mrpool' (CORE/DISCOVERY-ните имат собствен, вече
-      // по-бърз 5-мин cron цикъл - извън обхвата тук). Defensive try/catch -
-      // грешка тук никога не бива да пречи на вече записания mrevent/episode.
+      // ПОВТОРНО УСКОРЕНИЕ (виж applyMrPoolReaccel/shouldForceMrPoolRecheck
+      // по-горе, екстрахирано 18.12.2026 - собственикът поиска "нов
+      // самостоятелен импулс трябва да задейства преоценка в съществуващия
+      // слот" и за backstop пътя в computeMrPoolUpdate, не само тук) - само
+      // за alreadyIn==='mrpool' (CORE/DISCOVERY-ните имат собствен, вече
+      // по-бърз 5-мин cron цикъл - извън обхвата тук).
       if (alreadyIn === 'mrpool') {
-        try {
-          const poolBeforeReaccel = await loadMrPool(env);
-          const idx = poolBeforeReaccel.findIndex(m => m.symbol === binanceSymbol);
-          if (idx !== -1) {
-            const member = poolBeforeReaccel[idx];
-            const poolWithReaccel = [...poolBeforeReaccel];
-            // ПОВТОРЕН СИГНАЛ ЗА ВСЕКИ член (активен ИЛИ опашка) - 12.12
-            // follow-up, т.2/#101 диагностика ("свежо потвърдено движение" за
-            // все още неанализирани членове). Чисто observability поле
-            // (repeatSignalCount/lastRepeatSignalAt/lastRepeatSignalPrice) -
-            // computeMrRank (РЕАЛНИЯТ ранг) никога не ги чете, само
-            // rankMrShadowG по-долу (SHADOW вариант). Нулев нов мрежов
-            // разход - реюзва СЪЩИЯ event, който вече пристига тук.
-            // ВАЖНО (собственика, 12.12 follow-up #2) - цената от MR event-а
-            // се пази в ОТДЕЛНО поле (lastRepeatSignalPrice), НИКОГА в
-            // member.lastPrice - lastPrice се чете от shouldMrMemberExit
-            // (no_chase) И от shouldForceMrPoolRecheck (базовата сравнителна
-            // цена за СЛЕДВАЩОТО повторно ускорение) - MR-овата собствена
-            // цена може да е в друг мащаб/източник от Binance/MEXC
-            // result.price (виж resolveMrPriceScale другаде във файла);
-            // смесването им би изкривило и двете вече съществуващи проверки
-            // с чужд източник на данни. lastPrice продължава да се пипа
-            // САМО от processMrPoolMember (резултат от scanSymbolSignals).
-            let updatedMember = {
-              ...member,
-              repeatSignalCount: (member.repeatSignalCount || 0) + 1,
-              lastRepeatSignalAt: now,
-              lastRepeatSignalPrice: event.price ?? member.lastRepeatSignalPrice,
-            };
-            if (member.active && shouldForceMrPoolRecheck(member, event.price ?? null, now)) {
-              updatedMember = { ...updatedMember, nextCheckAt: now, forcedRecheckAt: now };
-            }
-            poolWithReaccel[idx] = updatedMember;
-            await saveMrPoolSafely(env, poolBeforeReaccel, poolWithReaccel);
-          }
-        } catch (e) { console.error(`MR REACCEL error: ${e.message}`); }
+        await applyMrPoolReaccel(env, binanceSymbol, event.price ?? null, now);
       }
       return { status: `already_in_${alreadyIn}` };
     }
@@ -12952,6 +12995,8 @@ function buildAdaptiveShortMessage({ symbol, trigger, regimeGate, signal }) {
     `R:R: ${signal.riskRewardRatio != null ? signal.riskRewardRatio.toFixed(2) : '--'} (нето след такси: ${signal.netRiskRewardRatio != null ? signal.netRiskRewardRatio.toFixed(2) : '--'})`,
     `Валидност: ${ADAPTIVE_SHORT_VALID_HOURS}ч`,
     '⚠️ Контролиран функционален експеримент (независима историческа проверка: 54 holdout сделки, PF 3,00, E[R] +0,59R) - резултатът НЕ гарантира бъдеща доходност, сравнявай паралелно със старата логика (виж /adaptive-short-diagnostics)',
+    '',
+    buildSignalTagLine({ strategy: 'ADAPTIVE', status: 'EXPERIMENTAL', version: ADAPTIVE_SHORT_LOGIC_VERSION, now: Date.now() }),
   ].join('\n');
 }
 
@@ -15562,6 +15607,8 @@ async function processMrPoolMember(env, member, now) {
           : 'MEXC цена: няма данни',
         experimental.dataQuality.length ? `🔎 ${experimental.dataQuality.join(', ')}` : null,
       ].filter(Boolean) : []),
+      '',
+      buildSignalTagLine({ strategy: 'MR-STANDARD', status: 'EXPERIMENTAL', version: MR_STANDARD_LOGIC_VERSION, now }),
     ].join('\n');
     // ДУБЛИРАНИ ИЗВЕСТИЯ ЗА СЪЩИЯ СИМВОЛ (виж planMrDuplicateSymbolSuppression
     // по-горе) - проверяваме САМО когато щяхме реално да пратим (notificationSuppressed

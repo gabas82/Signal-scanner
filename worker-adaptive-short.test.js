@@ -30,6 +30,7 @@ import {
   ADAPTIVE_SHORT_FUNNEL_INDEX_KEY, ADAPTIVE_SHORT_FUNNEL_INDEX_MAX,
   ADAPTIVE_SHORT_TELEMETRY_INDEX_KEY, ADAPTIVE_SHORT_TELEMETRY_INDEX_MAX,
   recordAdaptiveShortTelemetryKey, loadAdaptiveShortTelemetryRecords,
+  buildSignalTagLine, ADAPTIVE_SHORT_LOGIC_VERSION,
 } from './worker/worker.js';
 
 const workerSrc = fs.readFileSync('./worker/worker.js', 'utf8');
@@ -274,6 +275,28 @@ describe('(F) buildAdaptiveShortMessage - ясно обозначение + MEXC
     const signal = buildAdaptiveShortSignal({ entryPrice: 100, atr5m: 2, mexcLivePrice: null, now: 1000 });
     const text = buildAdaptiveShortMessage({ symbol: 'TESTUSDT', trigger: { movePct: 5, candleOpenTime: 1 }, regimeGate: { pass: true, volPct: null, effPct: 0.9 }, signal });
     expect(text).toMatch(/MEXC цена: няма данни/);
+  });
+  // СИГНАЛНО ОБОЗНАЧЕНИЕ (18.12.2026, "да мога категорично да разпознавам
+  // сигналите по старата логика от тези след актуализациите") - ADAPTIVE
+  // SHORT винаги се показва като ADAPTIVE/EXPERIMENTAL, с версия отделна
+  // от Cloudflare deploy версията.
+  it('съдържа ADAPTIVE/EXPERIMENTAL обозначението и версията на логиката', () => {
+    const signal = buildAdaptiveShortSignal({ entryPrice: 100, atr5m: 2, mexcLivePrice: null, now: 1000 });
+    const text = buildAdaptiveShortMessage({ symbol: 'TESTUSDT', trigger: { movePct: 5, candleOpenTime: 1 }, regimeGate: { pass: true, volPct: null, effPct: 0.9 }, signal });
+    expect(text).toContain('ADAPTIVE');
+    expect(text).toContain('EXPERIMENTAL');
+    expect(text).toContain(ADAPTIVE_SHORT_LOGIC_VERSION);
+  });
+});
+
+describe('buildSignalTagLine (18.12.2026) - обозначение стратегия/статус/версия/час, отделно от deploy версията', () => {
+  it('форматира стратегия, статус, версия и UTC час в един ред', () => {
+    const line = buildSignalTagLine({ strategy: 'STANDARD', status: 'ACTIVE', version: 'STANDARD-v1', now: Date.UTC(2026, 11, 18, 3, 15) });
+    expect(line).toContain('STANDARD');
+    expect(line).toContain('ACTIVE');
+    expect(line).toContain('STANDARD-v1');
+    expect(line).toContain('2026-12-18 03:15');
+    expect(line).toContain('UTC');
   });
 });
 

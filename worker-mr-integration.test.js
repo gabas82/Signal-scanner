@@ -47,9 +47,10 @@ import {
   mrPoolPendingKey, writeMrPoolPending, drainMrPoolPending, mergeMissingPoolMembers, saveMrPoolSafely,
   planMrPoolOrphanRecovery, runMrPoolOrphanRecoverySweep,
   isDormantMrPoolMember, findSupersedableMrPoolMember,
-  MR_REACCEL_ATR_MULT, shouldForceMrPoolRecheck,
+  MR_REACCEL_ATR_MULT, shouldForceMrPoolRecheck, applyMrPoolReaccel,
   calcMrDirectionConfirmation, classifyMrMovePhase, deriveMrMatureEntry,
   buildMrLifecycleTrace, buildDiscoveryLifecycleTrace,
+  buildSignalTagLine, STANDARD_LOGIC_VERSION, MR_STANDARD_LOGIC_VERSION,
 } from './worker/worker.js';
 import worker from './worker/worker.js';
 import fs from 'fs';
@@ -465,6 +466,44 @@ describe('(C) computeMrPoolUpdate - капацитет/active флаг/locked з
     it('липсващ episode - не хвърля грешка', async () => {
       const kv = makeKv();
       await expect(markMrPoolRejectedDuplicates({ ALERT_STATE: kv }, [{ id: 'missing', symbol: 'DUPUSDT' }], now)).resolves.toBeUndefined();
+    });
+
+    // ПОВТОРНО УСКОРЕНИЕ И ЗА BACKSTOP-А (18.12.2026, собственикът - "нов
+    // самостоятелен импулс трябва да задейства преоценка в съществуващия
+    // слот") - отхвърленият дубликат (WAL race, вижда computeMrPoolUpdate)
+    // пак трябва да форсира преоценка на оцелелия pool член, огледално на
+    // already_in_mrpool клона.
+    it('отхвърлен дубликат с достатъчно движение - форсира nextCheckAt=now на оцелелия активен pool член', async () => {
+      const survivor = {
+        id: 'surv1', symbol: 'DUPUSDT', priority: 2, enteredAt: now - 1000, active: true,
+        lastPrice: 1.0, firstAnalysisAtr1h: 0.02, nextCheckAt: now + 10 * 60000,
+      };
+      const kv = makeKv({ mrpool: JSON.stringify([survivor]), 'mrepisode:rej3': JSON.stringify({ id: 'rej3', symbol: 'DUPUSDT', status: 'queued' }) });
+      const rejected = [{ id: 'rej3', symbol: 'DUPUSDT', lastPrice: survivor.lastPrice + MR_REACCEL_ATR_MULT * survivor.firstAnalysisAtr1h }];
+      await markMrPoolRejectedDuplicates({ ALERT_STATE: kv }, rejected, now);
+      const pool = JSON.parse(kv.m.get('mrpool'));
+      const updated = pool.find(m => m.id === 'surv1');
+      expect(updated.nextCheckAt).toBe(now);
+      expect(updated.forcedRecheckAt).toBe(now);
+      expect(updated.repeatSignalCount).toBe(1);
+    });
+    it('отхвърлен дубликат с недостатъчно движение - nextCheckAt остава непроменен', async () => {
+      const survivor = {
+        id: 'surv2', symbol: 'DUPUSDT', priority: 2, enteredAt: now - 1000, active: true,
+        lastPrice: 1.0, firstAnalysisAtr1h: 0.02, nextCheckAt: now + 10 * 60000,
+      };
+      const kv = makeKv({ mrpool: JSON.stringify([survivor]), 'mrepisode:rej4': JSON.stringify({ id: 'rej4', symbol: 'DUPUSDT', status: 'queued' }) });
+      const rejected = [{ id: 'rej4', symbol: 'DUPUSDT', lastPrice: survivor.lastPrice + 0.1 * survivor.firstAnalysisAtr1h }];
+      await markMrPoolRejectedDuplicates({ ALERT_STATE: kv }, rejected, now);
+      const pool = JSON.parse(kv.m.get('mrpool'));
+      expect(pool.find(m => m.id === 'surv2').nextCheckAt).toBe(survivor.nextCheckAt);
+    });
+  });
+
+  describe('applyMrPoolReaccel (18.12.2026) - СПОДЕЛЕНА екстракция, извикана от processMrCandidateEvent И markMrPoolRejectedDuplicates', () => {
+    it('символ, отсъстващ от mrpool - no-op, не хвърля', async () => {
+      const kv = makeKv({ mrpool: JSON.stringify([]) });
+      await expect(applyMrPoolReaccel({ ALERT_STATE: kv }, 'MISSINGUSDT', 1, now)).resolves.toBeUndefined();
     });
   });
 });
@@ -2583,7 +2622,7 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
   // в обратния случай, вместо просто да показва флага).
   it('sendTelegram е зад "if (!notificationSuppressed && !duplicateSuppression.suppressed)" guard (структурна проверка - гейтването реално блокира известието, не само го флагира)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 31800);
+    const block = workerSrc.slice(idx, idx + 31900);
     const guardIdx = block.indexOf('if (!notificationSuppressed && !duplicateSuppression.suppressed) {');
     const sendIdx = block.indexOf('await sendTelegram(env, text);');
     expect(guardIdx).toBeGreaterThan(-1);
@@ -2591,7 +2630,7 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
   });
   it('notificationSuppressed=true отваря REWATCH (buildRewatchEpisode/buildRewatchListEntry/addRewatchEntry) с origin "mr_signal_not_usable", зад "!episode.rewatchChildId" guard', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 35500);
+    const block = workerSrc.slice(idx, idx + 35600);
     const elseIdx = block.indexOf('} else if (!episode.rewatchChildId) {');
     expect(elseIdx).toBeGreaterThan(-1);
     const rewatchBlock = block.slice(elseIdx, elseIdx + 1800);
@@ -2603,9 +2642,23 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
   });
   it('processMrPoolMember вика sendTelegram (НЕ sendWhatsApp) за Ф3 известието (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 31800);
+    const block = workerSrc.slice(idx, idx + 31900);
     expect(block).toContain('await sendTelegram(env, text);');
     expect(block).not.toContain('await sendWhatsApp(env, text);');
+  });
+  // СИГНАЛНО ОБОЗНАЧЕНИЕ (18.12.2026) - "text" масивът завършва с
+  // buildSignalTagLine ПРЕДИ .join('\n'), така че известието винаги носи
+  // MR-STANDARD/EXPERIMENTAL + версия + генериращ час, отделно от самия
+  // sendTelegram гейт по-горе.
+  it('"text" (Ф3 известието) съдържа buildSignalTagLine с MR-STANDARD/EXPERIMENTAL ПРЕДИ .join (структурна проверка)', () => {
+    const idx = workerSrc.indexOf('async function processMrPoolMember(');
+    const block = workerSrc.slice(idx, idx + 31900);
+    const tagIdx = block.indexOf("buildSignalTagLine({ strategy: 'MR-STANDARD', status: 'EXPERIMENTAL', version: MR_STANDARD_LOGIC_VERSION, now }),");
+    const joinIdx = block.indexOf("].join('\\n');");
+    const sendIdx = block.indexOf('await sendTelegram(env, text);');
+    expect(tagIdx).toBeGreaterThan(-1);
+    expect(joinIdx).toBeGreaterThan(tagIdx);
+    expect(sendIdx).toBeGreaterThan(joinIdx);
   });
 
   // ДУБЛИРАНИ ИЗВЕСТИЯ ЗА СЪЩИЯ СИМВОЛ (12.12.2026, спешен списък - "без
@@ -2655,7 +2708,7 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
     });
     it('wiring - processMrPoolMember извиква planMrDuplicateSymbolSuppression ПРЕДИ sendTelegram, резултатът гейтва изпращането', () => {
       const idx = workerSrc.indexOf('async function processMrPoolMember(');
-      const block = workerSrc.slice(idx, idx + 31800);
+      const block = workerSrc.slice(idx, idx + 31900);
       const planIdx = block.indexOf('duplicateSuppression = planMrDuplicateSymbolSuppression({');
       const sendIdx = block.indexOf('await sendTelegram(env, text);');
       expect(planIdx).toBeGreaterThan(-1);
