@@ -10618,6 +10618,7 @@ export {
   TAG_OUTCOME_FLUSH_SHADOW_LOOKBACK_MS, buildRecentFlushBySymbol, buildRecentFlushShadowSummary,
   verifyMrSignature, isValidMrEvent, mrBinanceUsdmSymbol, findMrAlreadyActive,
   computeMrRank, MR_MATURE_RANK_PENALTY, MR_FLUSH_RANK_BONUS, computeMrCheckIntervalMin, shouldMrMemberExit, computeMrPoolUpdate,
+  markMrPoolRejectedDuplicates,
   MR_REACCEL_ATR_MULT, shouldForceMrPoolRecheck,
   calcMrDirectionConfirmation, classifyMrMovePhase,
   MR_IMPULSE_MIN_MOVE_PCT, MR_IMPULSE_LOOKBACK_MIN, detectLocalImpulseMove, deriveMrMatureEntry,
@@ -10929,18 +10930,23 @@ async function findMrAlreadyActive(env, symbol) {
     // но processMrCandidateEvent (ОСНОВНИЯТ вход за нови MR кандидати) никога
     // не я получи - нов event за символ, вече анализиран от предишен mrpool
     // член, минаваше напълно необезпокоявано.
-    // Проверяваме САМО ПРЕДИ-ENTRY членове (!everHadEntry) - втори независим
-    // опит за символ, чийто ПРЕДИШЕН mrpool член ВЕЧЕ е узрял (mature/
-    // everHadEntry) е отделен, все още нерешен архитектурен въпрос (виж
-    // декемврийската директива т.3-5, "Analytical Runner" - дали узрели
-    // епизоди трябва да продължават да заемат "already active" статус за
-    // символа си) - умишлено НЕ се блокира тук, само недвусмисленото
-    // разхищение (паралелен дублиращ анализ на символ, чийто ПРЕДИШЕН опит
-    // ВЕЧЕ активно тече, преди дори да стигне ENTRY) се предотвратява.
+    // ПОПРАВКА (18.12.2026, собственикът потвърди реален случай - LUMIAUSDT
+    // зае 3 активни слота, INITUSDT 2, И двете при фиксиран capacity=20,
+    // пряко гладуващи нови кандидати). Предишната версия проверяваше САМО
+    // ПРЕДИ-ENTRY членове (!everHadEntry) - умишлено остававаше отворено,
+    // докато "Analytical Runner" (т.3-5 от декемврийската директива, виж
+    // MR_MATURE_RANK_PENALTY по-горе) РЕШИ дали узрели епизоди трябва да
+    // продължават да заемат "already active" статус. Директивата СЕГА е
+    // недвусмислена - "един символ заема максимум един активен слот" -
+    // затова изключението отпада: символ, вече присъстващ в mrpool, ВИНАГИ
+    // блокира нов паралелен член, независимо от everHadEntry. Analytical
+    // Runner-ът (MR_MATURE_RANK_PENALTY) остава непроменен - той решава
+    // КОЙ от конкуриращите се СИМВОЛИ печели слот, тая проверка решава дали
+    // СЪЩИЯТ символ изобщо получава ВТОРИ, излишен член.
     try {
       const rawMrPool = await env.ALERT_STATE.get('mrpool');
       const mrPool = rawMrPool ? JSON.parse(rawMrPool) : [];
-      if (mrPool.some(m => m.symbol === symbol && !m.everHadEntry)) return 'mrpool';
+      if (mrPool.some(m => m.symbol === symbol)) return 'mrpool';
     } catch (e) { /* не блокира mr-candidate обработката заради счупен mrpool запис */ }
   }
   return null;
@@ -11566,7 +11572,38 @@ function computeMrPoolUpdate({ currentPool, newCandidates, lockedSymbols, now, c
     if (exitReason) { exited.push({ ...member, locked, exitReason }); continue; }
     survivors.push(applyLockedWeakStreakShadow({ ...member, locked }, locked, now));
   }
-  const pool = [...survivors, ...newCandidates.map((c) => {
+  // ПОСЛЕДНА ЛИНИЯ НА ЗАЩИТА СРЕЩУ СИМВОЛНО ДУБЛИРАНЕ (18.12.2026, собственикът
+  // потвърди LUMIAUSDT×3/INITUSDT×2 реален случай - "един символ максимум
+  // един активен слот"). findMrAlreadyActive (processMrCandidateEvent) вече
+  // пази ТОЗИ инвариант НА ВХОД, но има присъщ race прозорец - WAL-ът
+  // (writeMrPoolPending/drainMrPoolPending) пази кандидата durable ПРЕДИ да
+  // влезе в самия mrpool ключ, затова ВТОРИ независим event за СЪЩИЯ символ,
+  // пристигнал докато ПЪРВИЯТ още чака drain, минава необезпокоявано покрай
+  // входната проверка (тя чете само вече-записания mrpool, не WAL опашката).
+  // И двата извиквачи (admitMrCandidatesAndAnalyze - бързия път, и
+  // runMrPoolAnalysis - cron drain-а) подават newCandidates тук, затова тук е
+  // ЕДИНСТВЕНАТА обща точка, където крайната истина (survivors) е позната -
+  // затворен backstop, независимо КАК е възникнал дубликатът. Детерминирано
+  // "кой печели": survivor-ите ВИНАГИ печелят (запазен прогрес/история);
+  // между самите newCandidates за еднакъв символ - по-силен priority (по-ниско
+  // число), после по-ранен enteredAt. Губещите се връщат в rejectedDuplicates -
+  // извикващите маркират епизодите им skipped_already_active (огледално на
+  // processMrCandidateEvent), НЕ изчезват невидимо.
+  const survivorSymbols = new Set(survivors.map(m => m.symbol));
+  const acceptedNewBySymbol = new Map();
+  const rejectedDuplicates = [];
+  for (const c of [...newCandidates].sort((a, b) => {
+    const p = (a.priority ?? 99) - (b.priority ?? 99);
+    return p !== 0 ? p : (a.enteredAt ?? now) - (b.enteredAt ?? now);
+  })) {
+    if (survivorSymbols.has(c.symbol) || acceptedNewBySymbol.has(c.symbol)) {
+      rejectedDuplicates.push(c);
+      continue;
+    }
+    acceptedNewBySymbol.set(c.symbol, c);
+  }
+  const acceptedNewCandidates = newCandidates.filter(c => acceptedNewBySymbol.get(c.symbol) === c);
+  const pool = [...survivors, ...acceptedNewCandidates.map((c) => {
     const locked = isLocked(c.symbol);
     return applyLockedWeakStreakShadow({ ...c, locked }, locked, now);
   })];
@@ -11591,7 +11628,24 @@ function computeMrPoolUpdate({ currentPool, newCandidates, lockedSymbols, now, c
     ...lockedMembers.map(m => stampActive(m, true)),
     ...unlockedMembers.map((m, idx) => stampActive(m, idx < openSlots)),
   ];
-  return { newPool, exited };
+  return { newPool, exited, rejectedDuplicates };
+}
+
+// REJECTED DUPLICATES (виж backstop-а в computeMrPoolUpdate по-горе,
+// 18.12.2026) - episode записите им ВЕЧЕ съществуват (приети от
+// processMrCandidateEvent/orphan recovery, ПРЕДИ race-ът между WAL-а и
+// drain-а да се прояви) - само обновяваме статуса им, огледално на
+// "already_in_mrpool" клона в processMrCandidateEvent, вместо да изчезнат
+// невидимо от mrpool без следа (точно проблемът, който WAL-ът другаде вече
+// реши за обратния случай - изгубени, не задвоени, кандидати).
+async function markMrPoolRejectedDuplicates(env, rejectedDuplicates, now) {
+  for (const c of rejectedDuplicates) {
+    const episode = await loadMrEpisode(env, c.id);
+    if (!episode || episode.status === 'mature' || episode.status === 'exited') continue;
+    episode.already_in = 'mrpool';
+    episode.status = 'skipped_already_active';
+    await saveMrEpisode(env, episode);
+  }
 }
 
 // MRPOOL ADMISSION WRITE-AHEAD LOG (06.12, собственикът поиска отстраняване
@@ -11892,8 +11946,9 @@ async function applyMrPoolOrphanRecoveryPlan(env, pool, toRecover, toExpire, now
       const sigstate = await loadSymbolState(env, member.symbol, 'mrsigstate');
       if (sigstate.setup || sigstate.armed) lockedSymbols.add(member.symbol);
     }
-    const { newPool } = computeMrPoolUpdate({ currentPool: pool, newCandidates: toRecover, lockedSymbols, now });
+    const { newPool, rejectedDuplicates } = computeMrPoolUpdate({ currentPool: pool, newCandidates: toRecover, lockedSymbols, now });
     await saveMrPoolSafely(env, pool, newPool);
+    if (rejectedDuplicates.length) await markMrPoolRejectedDuplicates(env, rejectedDuplicates, now);
   }
   for (const r of toExpire) {
     const episode = await loadMrEpisode(env, r.id);
@@ -15655,8 +15710,9 @@ async function runMrPoolAnalysis(env, now = Date.now()) {
     // параметърът не се мутира от самата функция, но извикваме shadow-а с
     // ТОЧНО същите входове за коректно "на един и същ тик" сравнение).
     await runMrPoolShadowRank(env, { currentPool: mergedPoolWithFlushShadow, newCandidates: recovered, lockedSymbols, now });
-    const { newPool, exited } = computeMrPoolUpdate({ currentPool: mergedPoolWithFlushShadow, newCandidates: recovered, lockedSymbols, now });
+    const { newPool, exited, rejectedDuplicates } = computeMrPoolUpdate({ currentPool: mergedPoolWithFlushShadow, newCandidates: recovered, lockedSymbols, now });
     await saveMrPoolSafely(env, pool, newPool);
+    if (rejectedDuplicates.length) await markMrPoolRejectedDuplicates(env, rejectedDuplicates, now);
     // Чистим pending ключовете САМО СЛЕД успешен save по-горе (ако save-ът
     // хвърли, catch-ът по-долу прескача delete-а - ключовете остават за
     // следващ опит, НЕ губим нищо при грешка).
@@ -15756,8 +15812,9 @@ async function admitMrCandidatesAndAnalyze(env, candidates, now = Date.now()) {
       if (sigstate.setup || sigstate.armed) lockedSymbols.add(member.symbol);
     }
     await runMrPoolShadowRank(env, { currentPool: pool, newCandidates: candidates, lockedSymbols, now });
-    const { newPool } = computeMrPoolUpdate({ currentPool: pool, newCandidates: candidates, lockedSymbols, now });
+    const { newPool, rejectedDuplicates } = computeMrPoolUpdate({ currentPool: pool, newCandidates: candidates, lockedSymbols, now });
     const savedPool = await saveMrPoolSafely(env, pool, newPool);
+    if (rejectedDuplicates.length) await markMrPoolRejectedDuplicates(env, rejectedDuplicates, now);
     const admittedIds = new Set(candidates.map(c => c.id));
     // Пропускаме анализ, ако кандидатът изобщо не оцеля в savedPool (race -
     // mergeMissingPoolMembers не би го премахнал, той си е в newPool; реална

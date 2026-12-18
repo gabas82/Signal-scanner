@@ -15,6 +15,7 @@ import { describe, it, expect, afterEach } from 'vitest';
 import {
   verifyMrSignature, isValidMrEvent, mrBinanceUsdmSymbol, findMrAlreadyActive,
   computeMrRank, MR_MATURE_RANK_PENALTY, MR_FLUSH_RANK_BONUS, computeMrCheckIntervalMin, shouldMrMemberExit, computeMrPoolUpdate,
+  markMrPoolRejectedDuplicates,
   loadMrPool, saveMrPool, buildMrEpisodeFromEvent, processMrCandidateEvent,
   processMrPoolMember, runMrPoolAnalysis, admitMrCandidatesAndAnalyze,
   addMrShadowEntry, runMrShadowTracking, buildMrEpisodeSummary, MR_MISSED_OPPORTUNITY_PCT_THRESHOLD,
@@ -175,9 +176,9 @@ describe('(B) findMrAlreadyActive - дедуп спрямо CORE/DISCOVERY (сп
     const kv = makeKv({ mrpool: JSON.stringify([{ id: 'x', symbol: 'HYPERUSDT', active: false, everHadEntry: false }]) });
     expect(await findMrAlreadyActive({ ALERT_STATE: kv }, 'HYPERUSDT')).toBe('mrpool');
   });
-  it('символ в mrpool, но ВЕЧЕ everHadEntry:true (узрял) -> null - умишлено НЕ се блокира (отделен, нерешен архитектурен въпрос, т.3-5 от директивата)', async () => {
+  it('ПОПРАВКА 18.12.2026 (LUMIAUSDT/INITUSDT реален случай - 3/2 излишни активни слота) - символ в mrpool, ВЕЧЕ everHadEntry:true (узрял) -> ПАК "mrpool" (един символ = максимум един слот, без изключение)', async () => {
     const kv = makeKv({ mrpool: JSON.stringify([{ id: 'x', symbol: 'HYPERUSDT', everHadEntry: true }]) });
-    expect(await findMrAlreadyActive({ ALERT_STATE: kv }, 'HYPERUSDT')).toBe(null);
+    expect(await findMrAlreadyActive({ ALERT_STATE: kv }, 'HYPERUSDT')).toBe('mrpool');
   });
   it('CORE/DISCOVERY проверките продължават да имат приоритет пред mrpool проверката', async () => {
     const kv = makeKv({ mrpool: JSON.stringify([{ id: 'x', symbol: 'THEUSDT', everHadEntry: false }]), discoverypool: JSON.stringify([{ symbol: 'THEUSDT' }]) });
@@ -395,6 +396,77 @@ describe('(C) computeMrPoolUpdate - капацитет/active флаг/locked з
     expect(exited).toHaveLength(1);
     expect(exited[0].exitReason).toBe('max_age');
   });
+
+  // СИМВОЛНО ДУБЛИРАНЕ BACKSTOP (18.12.2026, реален случай - LUMIAUSDT 3
+  // активни слота, INITUSDT 2, при фиксиран capacity=20) - findMrAlreadyActive
+  // пази "един символ = един слот" НА ВХОД, но WAL race прозорецът (виж
+  // writeMrPoolPending/drainMrPoolPending) позволява ВТОРИ независим
+  // newCandidate за СЪЩИЯ символ да пристигне тук. computeMrPoolUpdate е
+  // единствената обща точка и за двата извиквача (admitMrCandidatesAndAnalyze,
+  // runMrPoolAnalysis), затова тук е последната линия на защита.
+  describe('СИМВОЛНО ДУБЛИРАНЕ BACKSTOP (18.12.2026)', () => {
+    it('newCandidate със символ, вече зает от survivor - отхвърля се в rejectedDuplicates, НЕ влиза в newPool', () => {
+      const currentPool = [{ id: 'survivor1', symbol: 'DUPUSDT', priority: 2, enteredAt: now, lastScore: 0, everHadEntry: true }];
+      const newCandidates = [{ id: 'new1', symbol: 'DUPUSDT', priority: 1, enteredAt: now, lastScore: 0 }];
+      const { newPool, rejectedDuplicates } = computeMrPoolUpdate({ currentPool, newCandidates, lockedSymbols: new Set(), now });
+      expect(newPool.map(m => m.id)).toEqual(['survivor1']);
+      expect(rejectedDuplicates.map(c => c.id)).toEqual(['new1']);
+    });
+    it('survivor печели дори при по-силен priority на новия кандидат (запазен прогрес/история, не просто priority competition)', () => {
+      const currentPool = [{ id: 'survivor1', symbol: 'DUPUSDT', priority: 3, enteredAt: now, lastScore: 0, everHadSetup: true }];
+      const newCandidates = [{ id: 'new1', symbol: 'DUPUSDT', priority: 1, enteredAt: now, lastScore: 0 }];
+      const { newPool, rejectedDuplicates } = computeMrPoolUpdate({ currentPool, newCandidates, lockedSymbols: new Set(), now });
+      expect(newPool.find(m => m.symbol === 'DUPUSDT').id).toBe('survivor1');
+      expect(rejectedDuplicates.map(c => c.id)).toEqual(['new1']);
+    });
+    it('два newCandidates за еднакъв, ВСЕ ОЩЕ отсъстващ символ - печели по-силният priority (по-ниско число), другият в rejectedDuplicates', () => {
+      const newCandidates = [
+        { id: 'weak', symbol: 'RACEUSDT', priority: 3, enteredAt: now, lastScore: 0 },
+        { id: 'strong', symbol: 'RACEUSDT', priority: 1, enteredAt: now, lastScore: 0 },
+      ];
+      const { newPool, rejectedDuplicates } = computeMrPoolUpdate({ currentPool: [], newCandidates, lockedSymbols: new Set(), now });
+      expect(newPool.map(m => m.id)).toEqual(['strong']);
+      expect(rejectedDuplicates.map(c => c.id)).toEqual(['weak']);
+    });
+    it('еднакъв priority при състезание между newCandidates - печели по-ранният enteredAt', () => {
+      const newCandidates = [
+        { id: 'later', symbol: 'RACEUSDT', priority: 2, enteredAt: now + 1000, lastScore: 0 },
+        { id: 'earlier', symbol: 'RACEUSDT', priority: 2, enteredAt: now, lastScore: 0 },
+      ];
+      const { newPool, rejectedDuplicates } = computeMrPoolUpdate({ currentPool: [], newCandidates, lockedSymbols: new Set(), now });
+      expect(newPool.map(m => m.id)).toEqual(['earlier']);
+      expect(rejectedDuplicates.map(c => c.id)).toEqual(['later']);
+    });
+    it('различни символи - никакво отхвърляне, и двата влизат', () => {
+      const newCandidates = [
+        { id: 'a', symbol: 'AUSDT', priority: 2, enteredAt: now, lastScore: 0 },
+        { id: 'b', symbol: 'BUSDT', priority: 2, enteredAt: now, lastScore: 0 },
+      ];
+      const { newPool, rejectedDuplicates } = computeMrPoolUpdate({ currentPool: [], newCandidates, lockedSymbols: new Set(), now });
+      expect(newPool.map(m => m.id).sort()).toEqual(['a', 'b']);
+      expect(rejectedDuplicates).toHaveLength(0);
+    });
+  });
+
+  describe('markMrPoolRejectedDuplicates (18.12.2026) - огледално на already_in_mrpool клона в processMrCandidateEvent', () => {
+    it('queued episode - маркира already_in=mrpool, status=skipped_already_active', async () => {
+      const kv = makeKv({ 'mrepisode:rej1': JSON.stringify({ id: 'rej1', symbol: 'DUPUSDT', status: 'queued', already_in: null }) });
+      await markMrPoolRejectedDuplicates({ ALERT_STATE: kv }, [{ id: 'rej1', symbol: 'DUPUSDT' }], now);
+      const episode = JSON.parse(kv.m.get('mrepisode:rej1'));
+      expect(episode.already_in).toBe('mrpool');
+      expect(episode.status).toBe('skipped_already_active');
+    });
+    it('episode вече mature - НЕ презаписва статуса (status монотонност, огледално на другите exit клонове)', async () => {
+      const kv = makeKv({ 'mrepisode:rej2': JSON.stringify({ id: 'rej2', symbol: 'DUPUSDT', status: 'mature' }) });
+      await markMrPoolRejectedDuplicates({ ALERT_STATE: kv }, [{ id: 'rej2', symbol: 'DUPUSDT' }], now);
+      const episode = JSON.parse(kv.m.get('mrepisode:rej2'));
+      expect(episode.status).toBe('mature');
+    });
+    it('липсващ episode - не хвърля грешка', async () => {
+      const kv = makeKv();
+      await expect(markMrPoolRejectedDuplicates({ ALERT_STATE: kv }, [{ id: 'missing', symbol: 'DUPUSDT' }], now)).resolves.toBeUndefined();
+    });
+  });
 });
 
 describe('(C2) LOCKED WEAK_STREAK SHADOW (2026-12-04, т.1 от директивата - "олекотено предварително наблюдение") - чисто observability, НЕ променя shouldMrMemberExit', () => {
@@ -526,10 +598,14 @@ describe('(D) processMrCandidateEvent - дедуп/no_binance_contract/already_i
     expect(episode.already_in).toBe('mrpool');
     expect(episode.status).toBe('skipped_already_active');
   });
-  it('символ вече в mrpool, но ВЕЧЕ everHadEntry:true (узрял) -> "accepted" - умишлено НЕ се блокира (т.3-5 от директивата, отделен архитектурен въпрос)', async () => {
+  it('ПОПРАВКА 18.12.2026 - символ вече в mrpool, ВЕЧЕ everHadEntry:true (узрял) -> ПАК "already_in_mrpool" (един символ = максимум един слот, без изключение)', async () => {
     const kv = makeKv({ mrpool: JSON.stringify([{ id: 'other-evt', symbol: 'THEUSDT', everHadEntry: true }]) });
     const result = await processMrCandidateEvent({ ALERT_STATE: kv }, sampleEvent(), 1795900000000);
-    expect(result.status).toBe('accepted');
+    expect(result.status).toBe('already_in_mrpool');
+    expect(result.candidate).toBeUndefined();
+    const episode = JSON.parse(kv.m.get('mrepisode:evt-1'));
+    expect(episode.already_in).toBe('mrpool');
+    expect(episode.status).toBe('skipped_already_active');
   });
 });
 
@@ -4389,14 +4465,14 @@ describe('MR SHADOW RANK (т.1-2 от директивата, 2026-12-05) - shad
     const idxAnalysis = workerSrc.indexOf('async function runMrPoolAnalysis(');
     const blockAnalysis = workerSrc.slice(idxAnalysis, idxAnalysis + 3500);
     const shadowPos1 = blockAnalysis.indexOf('await runMrPoolShadowRank(env,');
-    const realPos1 = blockAnalysis.indexOf('const { newPool, exited } = computeMrPoolUpdate(');
+    const realPos1 = blockAnalysis.indexOf('const { newPool, exited, rejectedDuplicates } = computeMrPoolUpdate(');
     expect(shadowPos1).toBeGreaterThan(-1);
     expect(shadowPos1).toBeLessThan(realPos1);
 
     const idxAdmit = workerSrc.indexOf('async function admitMrCandidatesAndAnalyze(');
     const blockAdmit = workerSrc.slice(idxAdmit, idxAdmit + 2500);
     const shadowPos2 = blockAdmit.indexOf('await runMrPoolShadowRank(env,');
-    const realPos2 = blockAdmit.indexOf('const { newPool } = computeMrPoolUpdate(');
+    const realPos2 = blockAdmit.indexOf('const { newPool, rejectedDuplicates } = computeMrPoolUpdate(');
     expect(shadowPos2).toBeGreaterThan(-1);
     expect(shadowPos2).toBeLessThan(realPos2);
   });
