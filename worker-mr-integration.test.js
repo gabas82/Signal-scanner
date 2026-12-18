@@ -4468,8 +4468,8 @@ describe('MR FASTLOOK POOL-SCAN BACKSTOP - runMrFastLookBackstopForPool', () => 
   it('wiring - runMrPoolAnalysis вика runMrFastLookBackstopForPool СЛЕД успешния saveMrPoolSafely (върху reconciled състоянието, не върху суровия newPool)', () => {
     const idx = workerSrc.indexOf('async function runMrPoolAnalysis(');
     expect(idx).toBeGreaterThan(-1);
-    const block = workerSrc.slice(idx, idx + 4500);
-    const saveIdx = block.indexOf('const savedPoolState = await saveMrPoolSafely(env, pool, newPool);');
+    const block = workerSrc.slice(idx, idx + 7200);
+    const saveIdx = block.indexOf('const savedPoolState = await saveMrPoolSafely(env, pool, newPoolProcessed);');
     const backstopIdx = block.indexOf('await runMrFastLookBackstopForPool(env, savedPoolState, now);');
     expect(saveIdx).toBeGreaterThan(-1);
     expect(backstopIdx).toBeGreaterThan(-1);

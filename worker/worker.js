@@ -15761,7 +15761,46 @@ async function runMrPoolAnalysis(env, now = Date.now()) {
     // ТОЧНО същите входове за коректно "на един и същ тик" сравнение).
     await runMrPoolShadowRank(env, { currentPool: mergedPoolWithFlushShadow, newCandidates: recovered, lockedSymbols, now });
     const { newPool, exited, rejectedDuplicates } = computeMrPoolUpdate({ currentPool: mergedPoolWithFlushShadow, newCandidates: recovered, lockedSymbols, now });
-    const savedPoolState = await saveMrPoolSafely(env, pool, newPool);
+    // "СЪЩИЯ ТИК" ПОПРАВКА (19.12.2026, виж пълната latency-верига проверка
+    // по бележка на собственика - "Начало на импулса -> Radar засичане ->
+    // изпращане -> получен webhook -> приемане в пула -> FastLook ->
+    // допустим ENTRY") - измерено върху 66 реални записа: analysisLagMs
+    // (активиране -> first_analysis) е КОНСИСТЕНТНО ~5.00 мин за ВСИЧКИ,
+    // не "~0" както коментарът на dueActive/processed по-горе твърди.
+    // ПРИЧИНА (потвърдена чрез код, не предположение): dueActive се смята
+    // ПРЕДИ computeMrPoolUpdate, от СТАРОТО pool състояние - член, който
+    // computeMrPoolUpdate ТЪКМО сега повишава queued->active (capacity
+    // преразпределение ИЛИ нов recovered кандидат с свободен слот), не е в
+    // dueActive тоя тик - изчаква СЛЕДВАЩИЯ 5-мин тик за своя първи анализ,
+    // въпреки че кодът изрично очаква "СЪЩИЯ тик". ПОПРАВКА - огледална на
+    // FastLook backstop-а по-горе: след computeMrPoolUpdate, за ВСЕКИ член,
+    // който Е active в newPool, НО още не е обработен тоя тик (не е бил в
+    // dueActive), пускаме processMrPoolMember ВЕДНАГА, преди save-а. НУЛЕВА
+    // промяна на computeMrRank/капацитета/ENTRY/VETO решенията - само КОГА
+    // вече решения active член получава първия си реален поглед (по-рано,
+    // не по-късно, затваря закъснение, не отваря ново).
+    const alreadyActiveIds = new Set(mergedPoolWithFlushShadow.filter(m => m.active).map(m => m.id));
+    const newlyActive = newPool.filter(m => m.active && !alreadyActiveIds.has(m.id));
+    // ОТДЕЛЕН try/catch ЗА ВСЕКИ член (за разлика от dueActive цикъла по-горе,
+    // който разчита на външния catch) - тук е ЗАДЪЛЖИТЕЛНО: newlyActive може
+    // да съдържа ПРЯСНО приет (recovered) кандидат от pending WAL-а В СЪЩИЯ
+    // тик - ако необработен throw тук стигне до външния catch, ЦЕЛИЯТ save по-
+    // долу (вкл. staleKeys изчистването) се пропуска и губим не само тоя член,
+    // а И вече готовия резултат на dueActive-членовете от СЪЩИЯ тик. Грешка
+    // тук просто оставя члена необработен тоя тик (пада обратно на обичайния
+    // 5-мин график, както преди фикса) - никога не отнема вече спечелен
+    // напредък (same idiom като ADAPTIVE SHORT по-горе в processMrPoolMember).
+    for (const member of newlyActive) {
+      try {
+        const updated = await processMrPoolMember(env, member, now);
+        updated.nextCheckAt = now + computeMrCheckIntervalMin(updated, now) * 60000;
+        processed.set(member.id, updated);
+      } catch (e) {
+        console.error(`MR INTEGRATION newly-active same-tick analysis error (${member.symbol}): ${e.message}`);
+      }
+    }
+    const newPoolProcessed = newlyActive.length ? newPool.map(m => processed.get(m.id) || m) : newPool;
+    const savedPoolState = await saveMrPoolSafely(env, pool, newPoolProcessed);
     if (rejectedDuplicates.length) await markMrPoolRejectedDuplicates(env, rejectedDuplicates, now);
     // FASTLOOK POOL-SCAN BACKSTOP (19.12.2026, виж
     // runMrFastLookBackstopForPool по-горе) - СЛЕД успешния save, върху
