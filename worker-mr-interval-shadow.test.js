@@ -235,7 +235,7 @@ describe('(H) wiring - структурни проверки (установен
   it('runMrPoolAnalysis - computeMrIntervalShadowDiff/runMrIntervalShadowDiff се смятат ПРЕДИ processMrPoolMember да консумира dueActive, applyMrIntervalShadowAdvance след обработката', () => {
     const idx = workerSrc.indexOf('async function runMrPoolAnalysis(');
     expect(idx).toBeGreaterThan(-1);
-    const block = workerSrc.slice(idx, idx + 2000);
+    const block = workerSrc.slice(idx, idx + 2200);
     const dueActiveIdx = block.indexOf('const dueActive = pool.filter(');
     const diffIdx = block.indexOf('computeMrIntervalShadowDiff(pool, dueActiveIds, now)');
     const runDiffIdx = block.indexOf('await runMrIntervalShadowDiff(env, intervalShadowExtra);');

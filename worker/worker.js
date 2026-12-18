@@ -10692,6 +10692,9 @@ export {
   MR_FASTLOOK_MAX_BATCH, mrFastLookKey, saveMrFastLook, loadMrFastLook,
   fetchFastLookKlines, computeMrFastLookSharedMetrics, computeMrFastLookForCandidate,
   runMrFastLook, loadMrFastLookByIds,
+  // MR FASTLOOK WAL (18.12.2026, "0/77 живи pool члена с mrfastlook: запис"
+  // root cause fix) - изложени само за unit тестове.
+  mrFastLookPendingKey, writeMrFastLookPending, clearMrFastLookPending, drainMrFastLookPending,
   // EXTREME REVERSAL ENGINE (ERE) v0.1 (10.12.2026) - изложени само за unit тестове.
   ERE_MAX_AGE_MS, ERE_ZONE_ATR_FALLBACK_MULT, ERE_POTENTIAL_TIERS, classifyErePotentialTier,
   computeEreDirectionPrediction, computeExtremeReversalPrediction,
@@ -15710,6 +15713,10 @@ async function runMrPoolAnalysis(env, now = Date.now()) {
     // излязло между тиковете), никога не би бил възстановен.
     const currentPoolIds = new Set(pool.map(m => m.id));
     const { recovered, staleKeys } = await drainMrPoolPending(env, currentPoolIds);
+    // FASTLOOK WAL DRAIN (18.12.2026, виж drainMrFastLookPending по-горе) -
+    // НЕЗАВИСИМО от pool/recovered състоянието по-долу (fastlookpending:
+    // ключовете съществуват отделно от mrpool-а), затова ПРЕДИ ранния return.
+    await drainMrFastLookPending(env, now);
     if (!pool.length && !recovered.length) return;
 
     const lockedSymbols = new Set();
@@ -16098,6 +16105,70 @@ async function runMrFastLook(env, candidates, now = Date.now()) {
   }
   summary.durationMs = Date.now() - startedAt;
   return summary;
+}
+
+// ---- MR FASTLOOK WAL (18.12.2026, собственикът потвърди коренна причина и
+// поиска директна поправка - "0 от 77 живи pool члена с mrfastlook: запис",
+// въпреки v390-ия синхронен await). Диагнозата: WAL-ът, който спасява САМИЯ
+// pool admission при прекъснато изпълнение (mrPoolPendingKey/
+// writeMrPoolPending/drainMrPoolPending по-горе), никога не вика
+// runMrFastLook - ако изпълнението умре МЕЖДУ writeMrPoolPending и края на
+// FastLook стъпката (точно рискът, заради който съществува тоя WAL),
+// кандидатът коректно стига до pool-а през 5-мин drainMrPoolPending, но
+// FastLook губи единствения си шанс завинаги, без резервен механизъм.
+// ПОПРАВКА - огледална на mrPoolPendingKey шаблона: durable, независим ключ
+// (fastlookpending:{id}) за ВСЕКИ admitted кандидат, писан СИНХРОННО ПРЕДИ
+// опита за FastLook; чистен едва СЛЕД като runMrFastLook действително
+// завърши (вкл. error/timeout/skipped_capacity - всички терминални записи).
+// Ако изпълнението умре преди тая чистка, следващият 5-мин runMrPoolAnalysis
+// тик (виж drainMrFastLookPending wiring-а там) намира pending ключа и
+// ПОВТАРЯ FastLook. НУЛЕВА промяна на реалния анализ/ранкинг/notification
+// пътища - чисто diagnostic durability backstop, самото FastLook си остава
+// ЧИСТО диагностично (виж коментара над MR_FASTLOOK_MAX_BATCH по-горе).
+function mrFastLookPendingKey(id) {
+  return `fastlookpending:${id}`;
+}
+async function writeMrFastLookPending(env, candidates) {
+  if (!env.ALERT_STATE || !candidates || !candidates.length) return;
+  await Promise.all(candidates.map(c => env.ALERT_STATE.put(mrFastLookPendingKey(c.id), JSON.stringify(c))));
+}
+async function clearMrFastLookPending(env, candidates) {
+  if (!env.ALERT_STATE || !candidates || !candidates.length) return;
+  await Promise.all(candidates.map(c => env.ALERT_STATE.delete(mrFastLookPendingKey(c.id))));
+}
+// drain - извиква се от 5-мин тика. За всеки все още pending кандидат първо
+// проверява дали mrfastlook:{id} вече съществува (бързият път може да е
+// завършил МЕЖДУ pending записа и тоя тик, само без да е стигнал до
+// clearMrFastLookPending заради СЪЩИЯ клас прекъсване) - ако да, само чисти
+// pending ключа, БЕЗ повторен мрежов разход; ако не - ПОВТАРЯ runMrFastLook
+// точно за тия кандидати (MR_FASTLOOK_MAX_BATCH капването в runMrFastLook
+// важи непроменено и тук).
+async function drainMrFastLookPending(env, now = Date.now()) {
+  if (!env.ALERT_STATE) return { recovered: 0, alreadyDone: 0 };
+  let allKeys = [];
+  let cursor;
+  do {
+    const listResult = await env.ALERT_STATE.list({ prefix: 'fastlookpending:', cursor, limit: 1000 });
+    allKeys.push(...listResult.keys);
+    cursor = listResult.list_complete ? undefined : listResult.cursor;
+  } while (cursor);
+  if (!allKeys.length) return { recovered: 0, alreadyDone: 0 };
+  const pendingCandidates = [];
+  const doneKeys = [];
+  for (const k of allKeys) {
+    const id = k.name.slice('fastlookpending:'.length);
+    const existing = await loadMrFastLook(env, id);
+    if (existing) { doneKeys.push(k.name); continue; }
+    const raw = await env.ALERT_STATE.get(k.name);
+    if (!raw) { doneKeys.push(k.name); continue; }
+    try { pendingCandidates.push(JSON.parse(raw)); } catch (e) { doneKeys.push(k.name); }
+  }
+  if (doneKeys.length) await Promise.all(doneKeys.map(k => env.ALERT_STATE.delete(k)));
+  if (pendingCandidates.length) {
+    await runMrFastLook(env, pendingCandidates, now);
+    await clearMrFastLookPending(env, pendingCandidates);
+  }
+  return { recovered: pendingCandidates.length, alreadyDone: doneKeys.length };
 }
 
 // ---- EXTREME REVERSAL ENGINE (ERE) v0.1 (одобрено от собственика 10.12.2026
@@ -17006,7 +17077,17 @@ export default {
         // довърши записите във фонов режим - без загуба дори тогава. Нулева
         // промяна на разхода - същите 2 заявки/символ, само гарантирано
         // стартирани преди отговора, вместо разчитане на несигурно разширение.
-        const fastLookPromise = runMrFastLook(env, admitted, now);
+        // WAL (18.12.2026, виж mrFastLookPendingKey/drainMrFastLookPending
+        // по-горе) - СЪЩИЯТ клас риск, заради който съществува
+        // writeMrPoolPending по-горе, важи и тук (0/77 потвърдено в
+        // практиката) - pending ключът се пише ПРЕДИ опита, чисти се едва
+        // СЛЕД реално завършен runMrFastLook (вкл. в background клона, ако
+        // race-ът по-долу го изпревари); ако изпълнението умре преди тая
+        // чистка, 5-мин тика го намира и повтаря опита.
+        await writeMrFastLookPending(env, admitted);
+        const fastLookPromise = runMrFastLook(env, admitted, now)
+          .then(summary => clearMrFastLookPending(env, admitted).then(() => summary))
+          .catch(e => { console.error(`MR INTEGRATION fastlook WAL clear error: ${e.message}`); });
         if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(fastLookPromise);
         await Promise.race([fastLookPromise, sleep(8000)]);
       }

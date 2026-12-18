@@ -47,6 +47,7 @@ import {
   mrPoolPendingKey, writeMrPoolPending, drainMrPoolPending, mergeMissingPoolMembers, saveMrPoolSafely,
   planMrPoolOrphanRecovery, runMrPoolOrphanRecoverySweep,
   isDormantMrPoolMember, findSupersedableMrPoolMember,
+  mrFastLookPendingKey, writeMrFastLookPending, clearMrFastLookPending, drainMrFastLookPending, runMrFastLook,
   MR_REACCEL_ATR_MULT, shouldForceMrPoolRecheck, applyMrPoolReaccel,
   calcMrDirectionConfirmation, classifyMrMovePhase, deriveMrMatureEntry,
   buildMrLifecycleTrace, buildDiscoveryLifecycleTrace,
@@ -936,10 +937,14 @@ describe('(E) POST /mr-candidate - HTTP ендпойнт', () => {
   // синхронно await-нат), за да довърши в рядкия случай, в който Promise.race
   // изтече преди klines отговора.
   it('wiring - runMrFastLook е регистриран И с ctx.waitUntil (safety net), И синхронно await-нат (Promise.race) ПРЕДИ отговора', () => {
-    const idx = workerSrc.indexOf('const fastLookPromise = runMrFastLook(env, admitted, now);');
+    const walIdx = workerSrc.indexOf('await writeMrFastLookPending(env, admitted);');
+    expect(walIdx).toBeGreaterThan(-1);
+    const idx = workerSrc.indexOf('const fastLookPromise = runMrFastLook(env, admitted, now)', walIdx);
     expect(idx).toBeGreaterThan(-1);
-    const block = workerSrc.slice(idx, idx + 400);
-    expect(block).toContain('const fastLookPromise = runMrFastLook(env, admitted, now);');
+    expect(idx).toBeGreaterThan(walIdx); // WAL записан ПРЕДИ опита, виж drainMrFastLookPending по-горе.
+    const block = workerSrc.slice(idx, idx + 500);
+    expect(block).toContain('const fastLookPromise = runMrFastLook(env, admitted, now)');
+    expect(block).toContain('.then(summary => clearMrFastLookPending(env, admitted).then(() => summary))');
     expect(block).toContain('ctx.waitUntil(fastLookPromise);');
     expect(block).toContain('await Promise.race([fastLookPromise, sleep(8000)]);');
     const raceIdx = block.indexOf('await Promise.race([fastLookPromise, sleep(8000)]);');
@@ -4391,6 +4396,96 @@ describe('runMrPoolOrphanRecoverySweep (12.12.2026, т.4 - автоматиза�
   });
 });
 
+// MR FASTLOOK WAL FIX (18.12.2026) - собственикът потвърди реален случай:
+// 0 от 77 живи mrpool члена с mrfastlook: запис, въпреки v390-ия синхронен
+// await. Виж коментара над mrFastLookPendingKey/drainMrFastLookPending в
+// worker.js за пълния технически контекст (огледално на MR POOL ADMISSION
+// RACE FIX по-горе, но за FastLook вместо за самия pool admission).
+describe('MR FASTLOOK WAL FIX - write-ahead log (fastlookpending:) за runMrFastLook', () => {
+  function fastlookCandidate(id, symbol, overrides = {}) {
+    return { id, symbol, priority: 3, kind: 'anomaly', lastPrice: 1, ...overrides };
+  }
+
+  it('writeMrFastLookPending/drainMrFastLookPending - round trip: pending кандидат без mrfastlook: запис се ПОВТАРЯ през runMrFastLook, pending ключът се чисти след това', async () => {
+    globalThis.fetch = async () => new Response(JSON.stringify({ code: -1, msg: 'mock unavailable' }), { status: 503 });
+    const kv = makeKv();
+    const env = { ALERT_STATE: kv };
+    await writeMrFastLookPending(env, [fastlookCandidate('fl-1', 'FLUSDT')]);
+    expect(kv.m.has(mrFastLookPendingKey('fl-1'))).toBe(true);
+    expect(await loadMrFastLook(env, 'fl-1')).toBeNull(); // симулира "изпълнението умря ПРЕДИ runMrFastLook"
+    const { recovered } = await drainMrFastLookPending(env, 1800000000000);
+    expect(recovered).toBe(1);
+    // runMrFastLook действително изпълнен от drain-а - записал е ТЕРМИНАЛЕН
+    // статус (klines fetch-ът реално ще се провали в тест среда - ОК, важното
+    // е, че мрfastlook: записът СЪЩЕСТВУВА, а не че е 'ok').
+    expect(await loadMrFastLook(env, 'fl-1')).toBeTruthy();
+    expect(kv.m.has(mrFastLookPendingKey('fl-1'))).toBe(false); // pending ключът вече е изчистен
+  });
+
+  it('drainMrFastLookPending - кандидат, чийто "бърз път" ВЕЧЕ е записал mrfastlook: (просто не е стигнал до clearMrFastLookPending) - НЕ се преповтаря (без излишен мрежов разход), само се чисти pending ключът', async () => {
+    const kv = makeKv();
+    const env = { ALERT_STATE: kv };
+    await writeMrFastLookPending(env, [fastlookCandidate('fl-2', 'FL2USDT')]);
+    await saveMrFastLook(env, 'fl-2', { status: 'ok', at: 1800000000000, symbol: 'FL2USDT' });
+    const { recovered, alreadyDone } = await drainMrFastLookPending(env, 1800000000000);
+    expect(recovered).toBe(0);
+    expect(alreadyDone).toBe(1);
+    expect(kv.m.has(mrFastLookPendingKey('fl-2'))).toBe(false);
+    const record = await loadMrFastLook(env, 'fl-2');
+    expect(record.status).toBe('ok'); // непипнат, не презаписан от drain-а
+  });
+
+  it('clearMrFastLookPending - чисти точно подадените pending ключове, не пипа останалите', async () => {
+    const kv = makeKv();
+    const env = { ALERT_STATE: kv };
+    await writeMrFastLookPending(env, [fastlookCandidate('fl-3', 'FL3USDT'), fastlookCandidate('fl-4', 'FL4USDT')]);
+    await clearMrFastLookPending(env, [fastlookCandidate('fl-3', 'FL3USDT')]);
+    expect(kv.m.has(mrFastLookPendingKey('fl-3'))).toBe(false);
+    expect(kv.m.has(mrFastLookPendingKey('fl-4'))).toBe(true);
+  });
+
+  it('drainMrFastLookPending - без env.ALERT_STATE или без pending ключове -> {recovered:0}, никога не хвърля', async () => {
+    expect(await drainMrFastLookPending({})).toEqual({ recovered: 0, alreadyDone: 0 });
+    const kv = makeKv();
+    expect(await drainMrFastLookPending({ ALERT_STATE: kv })).toEqual({ recovered: 0, alreadyDone: 0 });
+  });
+
+  it('РЕАЛНИЯТ "0 от 77" случай, възпроизведен детерминистично: изпълнението умира МЕЖДУ writeMrFastLookPending и runMrFastLook (симулирано - пропускаме самото извикване) - следващият runMrPoolAnalysis тик (drainMrFastLookPending wiring) все пак записва терминален mrfastlook: запис', async () => {
+    globalThis.fetch = async () => new Response(JSON.stringify({ code: -1, msg: 'mock unavailable' }), { status: 503 });
+    const kv = makeKv();
+    const env = { ALERT_STATE: kv };
+    // Точно поредността от /mr-candidate handler-а: WAL ПРЕДИ опита...
+    await writeMrFastLookPending(env, [fastlookCandidate('prod-1', 'PRODUSDT')]);
+    // ...но runMrFastLook НИКОГА не се изпълнява тук (execution killed, виж
+    // коментара в worker.js) - затова mrfastlook:prod-1 липсва.
+    expect(await loadMrFastLook(env, 'prod-1')).toBeNull();
+    // Следващият 5-мин тик намира pending ключа и довършва работата.
+    const { recovered } = await drainMrFastLookPending(env);
+    expect(recovered).toBe(1);
+    expect(await loadMrFastLook(env, 'prod-1')).toBeTruthy();
+  });
+
+  it('wiring - runMrPoolAnalysis вика drainMrFastLookPending ПРЕДИ ранния "if (!pool.length && !recovered.length) return" (fastlookpending: е независим от pool/recovered състоянието)', () => {
+    const idx = workerSrc.indexOf('async function runMrPoolAnalysis(');
+    expect(idx).toBeGreaterThan(-1);
+    const block = workerSrc.slice(idx, idx + 1200);
+    const drainIdx = block.indexOf('await drainMrFastLookPending(env, now);');
+    const earlyReturnIdx = block.indexOf('if (!pool.length && !recovered.length) return;');
+    expect(drainIdx).toBeGreaterThan(-1);
+    expect(earlyReturnIdx).toBeGreaterThan(-1);
+    expect(drainIdx).toBeLessThan(earlyReturnIdx);
+  });
+
+  it('wiring - /mr-candidate handler-ът пише writeMrFastLookPending ПРЕДИ runMrFastLook, чисти го едва след clearMrFastLookPending', () => {
+    const walIdx = workerSrc.indexOf('await writeMrFastLookPending(env, admitted);');
+    const runIdx = workerSrc.indexOf('const fastLookPromise = runMrFastLook(env, admitted, now)', walIdx);
+    const clearIdx = workerSrc.indexOf('clearMrFastLookPending(env, admitted)', runIdx);
+    expect(walIdx).toBeGreaterThan(-1);
+    expect(runIdx).toBeGreaterThan(walIdx);
+    expect(clearIdx).toBeGreaterThan(runIdx);
+  });
+});
+
 describe('MR SHADOW RANK (т.1-2 от директивата, 2026-12-05) - shadow-only F/F2 срещу реалния ранг', () => {
   function baseMember(overrides) {
     return { active: false, lastScore: null, lastPrice: null, weakStreak: 0,
@@ -4516,7 +4611,7 @@ describe('MR SHADOW RANK (т.1-2 от директивата, 2026-12-05) - shad
 
   it('wiring - runMrPoolShadowRank се вика ПРЕДИ computeMrPoolUpdate/saveMrPool в runMrPoolAnalysis и admitMrCandidatesAndAnalyze (структурна проверка)', () => {
     const idxAnalysis = workerSrc.indexOf('async function runMrPoolAnalysis(');
-    const blockAnalysis = workerSrc.slice(idxAnalysis, idxAnalysis + 3500);
+    const blockAnalysis = workerSrc.slice(idxAnalysis, idxAnalysis + 3600);
     const shadowPos1 = blockAnalysis.indexOf('await runMrPoolShadowRank(env,');
     const realPos1 = blockAnalysis.indexOf('const { newPool, exited, rejectedDuplicates } = computeMrPoolUpdate(');
     expect(shadowPos1).toBeGreaterThan(-1);
