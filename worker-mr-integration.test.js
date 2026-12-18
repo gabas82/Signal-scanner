@@ -4154,6 +4154,42 @@ describe('admitMrCandidatesAndAnalyze - регистрира LIQ покрити�
     const list = JSON.parse(kv.m.get('mrrewatch'));
     expect(list.find(e => e.symbol === 'WAKEUSDT').retryCount).toBe(1); // cooldown-ът (7200000ms от enteredAt) е изтекъл -> реално събуждане
   });
+
+  it('v397 - toAnalyzeNow ИЗОЛАЦИЯ: processMrPoolMember хвърля за ЕДИН кандидат (BADUSDT, мрежова грешка) - ДРУГИЯТ кандидат (OKUSDT) в СЪЩАТА партида все пак получава firstAnalysisPrice/nextCheckAt, резултатът му НЕ се губи', async () => {
+    Date.now = () => FIXED_NOW;
+    globalThis.fetch = async (url) => {
+      const s = String(url);
+      if (s.includes('symbol=BADUSDT') && s.includes('/klines')) {
+        throw new Error('simulated network failure for BADUSDT');
+      }
+      if (s.includes('/klines')) {
+        const u = new URL(s);
+        return new Response(JSON.stringify(klines(u.searchParams.get('interval'), Number(u.searchParams.get('limit')))), { status: 200 });
+      }
+      return new Response(JSON.stringify({ code: -1 }), { status: 503 });
+    };
+    const kv = makeKv({});
+    const env = { ALERT_STATE: kv, RELAY_URL: 'https://relay.mock', RELAY_TOKEN: 'secret' };
+    const member = (id, symbol) => ({
+      id, symbol, priority: 3, kind: 'anomaly', enteredAt: FIXED_NOW, active: false,
+      lastScore: null, lastPrice: null, weakStreak: 0, everHadSetup: false, everHadEntry: false,
+      setupInvalidatedCount: 0, firstAnalysisPrice: null, firstAnalysisAtr1h: null,
+      lastCheckedAt: null, nextCheckAt: FIXED_NOW,
+    });
+    // BADUSDT е ПЪРВИ в партидата нарочно - преди фикса хвърлянето му щеше да
+    // спре целия toAnalyzeNow цикъл И да осуети втория saveMrPoolSafely, губейки
+    // и OKUSDT (който идва СЛЕД него в масива).
+    const candidates = [member('bad-1', 'BADUSDT'), member('ok-1', 'OKUSDT')];
+    await admitMrCandidatesAndAnalyze(env, candidates, FIXED_NOW);
+    const pool = JSON.parse(kv.m.get('mrpool'));
+    const bad = pool.find(m => m.id === 'bad-1');
+    const ok = pool.find(m => m.id === 'ok-1');
+    expect(bad.active).toBe(true); // admission-ът (първият save) е успял за двата
+    expect(ok.active).toBe(true);
+    expect(bad.firstAnalysisPrice).toBeNull(); // провалът не е скрит - пада на обичайния 5-мин dueActive цикъл
+    expect(ok.firstAnalysisPrice).not.toBeNull(); // КЛЮЧОВА ПРОВЕРКА - резултатът на ok-1 НЕ е изгубен заради провала на bad-1
+    expect(ok.nextCheckAt).not.toBe(FIXED_NOW);
+  });
 });
 
 // MR POOL ADMISSION RACE FIX (06.12) - PROM/1000SATSUSDT/MERLUSDT реалният
