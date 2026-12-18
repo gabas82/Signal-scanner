@@ -17104,10 +17104,10 @@ export default {
         // fetchFastLookKlines завършва надеждно за <1-2s - дори под реален
         // едновременен товар от processMrPoolMember (n=20) И след изкуствено
         // 28s забавяне ПРЕДИ ctx.waitUntil регистрацията. Bounded с
-        // Promise.race (8s) - в обичайния случай (<2s) отговорът не се
-        // забавя осезаемо; в рядкия worst-case не блокираме отговора
-        // неограничено, а оставяме ctx.waitUntil (регистриран ПРЕДИ race-а)
-        // да довърши записите във фонов режим.
+        // Promise.race - в обичайния случай отговорът не се забавя осезаемо;
+        // в рядкия worst-case не блокираме отговора неограничено, а оставяме
+        // ctx.waitUntil (регистриран ПРЕДИ race-а) да довърши записите във
+        // фонов режим.
         // ЗАБЕЛЕЖКА (19.12.2026) - за случая, в който ДОРИ тоя синхронен
         // опит не достигне/завърши (изпълнението умира по-рано в заявката,
         // виж коментара над runMrFastLookBackstopForPool по-горе) - вече НЕ
@@ -17115,10 +17115,32 @@ export default {
         // (wire-нат в runMrPoolAnalysis) намира ВСЕКИ pool член без
         // firstAnalysisPrice и без mrfastlook: запис до следващия 5-мин тик,
         // независимо дали е стигнал до тук изобщо.
+        // ПРИЧИНА ЗА 60.3-МИН ЗАКЪСНЕНИЕТО "Radar засичане -> изпращане"
+        // (20.12.2026, директива на собственика - "приоритетно изясни и
+        // отстрани") - проверено в кода на gabas82/migration-radar
+        // (handoff.py, _post: `urllib.request.urlopen(req, timeout=10)`) -
+        // Radar изпраща ЦЕЛИЯ outbox в ЕДНА POST заявка с ТВЪРД 10-сек client
+        // timeout; при провал цялата пратка остава в outbox и се пробва
+        // СЛЕДВАЩИЯ час (CRON hourly), презаписвайки times.sent - точно
+        // механизмът, който произвежда измерения ~60/120-мин delay. GH
+        // Actions логовете на perp-scan (последни 9 тика) показват handoff_
+        // outbox трайно ~18-33 при handoff_new само 5-14/тик - по подразбиране
+        // МНОЗИНСТВОТО опити за доставка се провалят на първия път (на места
+        // 0 доставени за цял тик), после успяват на следващия - "all-or-
+        // nothing" модел, съвместим точно с ЕДИН бавен/просрочен HTTP отговор
+        // от НАС, не с мрежова нестабилност у Radar (стабилна ~4-мин
+        // продължителност на самия scan job, потвърдено). Старият 8000ms
+        // бюджет тук, върху по-големи пратки (до ~30+ нови кандидата наведнъж,
+        // всеки с own processMrCandidateEvent KV round-trips + writeMrPoolPending
+        // ПРЕДИ тоя блок), реално доближава/надвишава Radar-овите 10s -
+        // self-inflicted риск, изцяло в НАШ контрол. Понижено до 2500ms -
+        // runMrFastLookBackstopForPool (v394, вече потвърден на реален
+        // трафик) гарантира пълно покритие дори при 0ms тук, затова
+        // намалението е чист риск-минус, нулева функционална загуба.
         const fastLookPromise = runMrFastLook(env, admitted, now)
           .catch(e => { console.error(`MR INTEGRATION fastlook error: ${e.message}`); });
         if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(fastLookPromise);
-        await Promise.race([fastLookPromise, sleep(8000)]);
+        await Promise.race([fastLookPromise, sleep(2500)]);
       }
       if (admitted.length && ctx && typeof ctx.waitUntil === "function") {
         // admitMrCandidatesAndAnalyze - отделен ctx.waitUntil, непроменено

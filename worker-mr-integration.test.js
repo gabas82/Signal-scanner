@@ -942,8 +942,8 @@ describe('(E) POST /mr-candidate - HTTP ендпойнт', () => {
     const block = workerSrc.slice(idx, idx + 500);
     expect(block).toContain('const fastLookPromise = runMrFastLook(env, admitted, now)');
     expect(block).toContain('ctx.waitUntil(fastLookPromise);');
-    expect(block).toContain('await Promise.race([fastLookPromise, sleep(8000)]);');
-    const raceIdx = block.indexOf('await Promise.race([fastLookPromise, sleep(8000)]);');
+    expect(block).toContain('await Promise.race([fastLookPromise, sleep(2500)]);');
+    const raceIdx = block.indexOf('await Promise.race([fastLookPromise, sleep(2500)]);');
     const returnIdx = workerSrc.indexOf('return json({ received, accepted, queued });', idx);
     expect(raceIdx).toBeGreaterThan(-1);
     expect(returnIdx).toBeGreaterThan(idx + raceIdx);
