@@ -15917,11 +15917,26 @@ async function admitMrCandidatesAndAnalyze(env, candidates, now = Date.now()) {
     // и тук - крайно рядко, но processMrPoolMember изисква реален member обект).
     const savedById = new Map(savedPool.map(m => [m.id, m]));
     const toAnalyzeNow = newPool.filter(m => admittedIds.has(m.id) && m.active && savedById.has(m.id));
+    // ОТДЕЛЕН try/catch ЗА ВСЕКИ член (same idiom като newlyActive в
+    // runMrPoolAnalysis, v395) - тая функция тече в ctx.waitUntil (фонова
+    // задача, виж извикването й в /mr-candidate handler-а), БЕЗ гаранция за
+    // довършване (CPU лимит/eviction - Cloudflare платформен риск). Преди
+    // тая поправка, ЕДИН хвърлен processMrPoolMember (мрежова грешка за
+    // конкретен символ) чупеше целия toAnalyzeNow цикъл - губехме анализа
+    // не само на тоя член, а И на вече обработените преди него В СЪЩИЯ
+    // batch (вторият saveMrPoolSafely по-долу въобще не се достигаше).
+    // Член, пропуснат тук, пада обратно на обичайния 5-мин dueActive цикъл
+    // (runMrPoolAnalysis, nextCheckAt остава null => due веднага следващия
+    // тик) - никога не отнема вече спечелен напредък на останалите членове.
     const processed = [];
     for (const member of toAnalyzeNow) {
-      const updated = await processMrPoolMember(env, member, now);
-      updated.nextCheckAt = now + computeMrCheckIntervalMin(updated, now) * 60000;
-      processed.push(updated);
+      try {
+        const updated = await processMrPoolMember(env, member, now);
+        updated.nextCheckAt = now + computeMrCheckIntervalMin(updated, now) * 60000;
+        processed.push(updated);
+      } catch (e) {
+        console.error(`MR INTEGRATION admission same-request analysis error (${member.symbol}): ${e.message}`);
+      }
     }
     if (processed.length) {
       const byId = new Map(processed.map(m => [m.id, m]));
