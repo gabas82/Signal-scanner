@@ -17513,6 +17513,104 @@ export default {
       }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
     }
 
+    // FASTLOOK READ (19.12.2026, собственикът поиска read-only достъп до
+    // FastLook - виж mrfastlook:{id}/runMrFastLook по-горе) - досега FastLook
+    // нямаше НИКАКЪВ read ендпойнт (само вътрешна консумация за ранкинга,
+    // виж makeRankMrShadowH). ?id=X - единичен запис (СЪЩИЯ id като
+    // mrepisode:{id} - по ID връзка, не по име). ?symbol=X - всички episode-и
+    // на символа (loadMrEpisodesBySymbol, точен индекс) + техните FastLook
+    // snapshot-и (loadMrFastLookByIds, batched) в едно, явно свързани по id.
+    // Чисто read-only, нулев нов fetch/изчисление - само експониране навън.
+    if (path === "/mr-fastlook" && request.method === "GET") {
+      const corsHeaders = { "Access-Control-Allow-Origin": "*" };
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      if (!expectedToken || suppliedToken !== expectedToken) {
+        return new Response(JSON.stringify({ error: "Unauthorized" }), {
+          status: 401, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      if (!env.ALERT_STATE) {
+        return new Response(JSON.stringify({ error: "ALERT_STATE not configured" }), {
+          status: 500, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      const id = url.searchParams.get("id");
+      const symbol = url.searchParams.get("symbol");
+      if (!id && !symbol) {
+        return new Response(JSON.stringify({ error: "id or symbol query param required" }), {
+          status: 400, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      if (id) {
+        const record = await loadMrFastLook(env, id);
+        return new Response(JSON.stringify({ id, record }), {
+          headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders }
+        });
+      }
+      const episodes = await loadMrEpisodesBySymbol(env, symbol);
+      const byId = await loadMrFastLookByIds(env, episodes.map((e) => e.id));
+      const records = episodes.map((e) => ({ id: e.id, record: byId.get(e.id) ?? null }));
+      return new Response(JSON.stringify({ symbol, count: records.length, records }), {
+        headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders }
+      });
+    }
+
+    // SIGSTAT READ (19.12.2026, собственикът поиска read-only достъп до
+    // "журнала за решения") - sigstat:{symbol}:{at}:{channel}:{stage} (виж
+    // recordSigStat/buildSigStatRecord по-горе) НЯМА собствен индекс - пряк
+    // prefix scan по символ, огледално на discoveryepisode: скана в
+    // /discovery-episodes по-горе. Единственият начин днес да се видят
+    // SETUP/ARMED/ENTRY/TARGET/ADAPTIVE_SHORT записи за CORE канала
+    // конкретно - discoveryepisode/mrepisode имат собствени агрегирани
+    // изгледи, CORE няма друг еквивалент.
+    if (path === "/sigstat" && request.method === "GET") {
+      const corsHeaders = { "Access-Control-Allow-Origin": "*" };
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      if (!expectedToken || suppliedToken !== expectedToken) {
+        return new Response(JSON.stringify({ error: "Unauthorized" }), {
+          status: 401, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      if (!env.ALERT_STATE) {
+        return new Response(JSON.stringify({ error: "ALERT_STATE not configured" }), {
+          status: 500, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      const symbol = (url.searchParams.get("symbol") || "").trim().toUpperCase();
+      if (!symbol) {
+        return new Response(JSON.stringify({ error: "symbol query param required" }), {
+          status: 400, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      const channelFilter = url.searchParams.get("channel");
+      const stageFilter = url.searchParams.get("stage");
+      const since = url.searchParams.get("since") ? Number(url.searchParams.get("since")) : null;
+      const until = url.searchParams.get("until") ? Number(url.searchParams.get("until")) : null;
+      const limit = Math.min(parseInt(url.searchParams.get("limit") || "100", 10) || 100, 500);
+      const MAX_KEYS_SCANNED = 2000;
+      const { keys: allKeys, truncated } = await listKvKeysWithTruncation(env.ALERT_STATE, `sigstat:${symbol}:`, MAX_KEYS_SCANNED);
+      const raws = await fetchKeysBatched(env, allKeys.map((k) => k.name));
+      let records = [];
+      for (const raw of raws) {
+        if (!raw) continue;
+        try { records.push(JSON.parse(raw)); } catch (e) { continue; }
+      }
+      records = records.filter((rec) => {
+        if (channelFilter && rec.channel !== channelFilter) return false;
+        if (stageFilter && rec.stage !== stageFilter) return false;
+        if (since != null && (rec.sentAt == null || rec.sentAt < since)) return false;
+        if (until != null && (rec.sentAt == null || rec.sentAt > until)) return false;
+        return true;
+      });
+      records.sort((a, b) => (b.sentAt ?? 0) - (a.sentAt ?? 0));
+      return new Response(JSON.stringify({
+        symbol, count: records.length, truncated,
+        records: records.slice(0, limit),
+      }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
+    }
+
     // DYNAMIC NET R:R (2026-12-04, т.5) - виж коментара над
     // calcDynamicMrRiskReward по-горе - read-only диагностичен ендпойнт,
     // НИКОГА не пипа episode-а. 1 живо scanSymbolSignals извикване на
