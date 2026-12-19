@@ -8287,6 +8287,13 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
     // видимост навън за MR СИГНАЛНА ПРЕОЦЕНКА-та (виж classifyMrPathStatus
     // по-долу), която иначе няма достъп до нищо отвъд последната close цена.
     c5Closed,
+    // priceSource (19.12.2026, МАП условие Г - "свежа MEXC котировка") -
+    // вече изтеглена по-горе (fetchAllKlinesForSymbol) стойност
+    // ('binance'|'mexc_futures'|'mexc_spot'), досега използвана само за
+    // telemetry записите (buildTelemetryRecord) - тук само добавяме
+    // видимост навън, нулево ново изчисление/заявка, никой съществуващ
+    // caller не го четеше преди.
+    priceSource,
     // ADAPTIVE SHORT (13.12.2026, виж calcDailyBtcRegimeSnapshot по-горе) -
     // вече изтеглените BTC 1ч затворени свещи (c1h.slice(0,-1), виж
     // декларацията по-горе) - нулево ново мрежово извикване, само видимост
@@ -10647,6 +10654,8 @@ export {
   calcMrDirectionConfirmation, classifyMrMovePhase,
   MR_IMPULSE_MIN_MOVE_PCT, MR_IMPULSE_LOOKBACK_MIN, detectLocalImpulseMove, deriveMrMatureEntry,
   MR_CONFIRMATION_GATE_MIN_APPLIED,
+  // MR MAP - ЖИВА КАРТА (19.12.2026) - изложени за unit тестове.
+  MR_MAP_HISTORY_MAX, computeMrMapConditions, updateMrMapFlags,
   loadMrPool, saveMrPool, buildMrEpisodeFromEvent, saveMrEpisode, loadMrEpisode,
   MR_EPISODE_SYMBOL_INDEX_MAX, mrEpisodeSymbolIndexKey, appendMrEpisodeSymbolIndex, loadMrEpisodesBySymbol,
   buildMrLifecycleTrace, buildDiscoveryLifecycleTrace,
@@ -15335,6 +15344,12 @@ async function processMrPoolMember(env, member, now) {
   }
 
   if (episode) {
+    // MR MAP (19.12.2026) - виж computeMrMapConditions/updateMrMapFlags
+    // по-горе. liveImpulse се пресмята НАНОВО тук (НЕ episode.localImpulse
+    // Detected, виж коментара над computeMrMapConditions защо) върху
+    // result.c5Closed - вече изтеглени свещи, нулев нов fetch.
+    const liveImpulse = detectLocalImpulseMove(result.c5Closed, now);
+    episode.map = updateMrMapFlags(episode, computeMrMapConditions({ episode, result, hasSetupOrArmed, liveImpulse }), now);
     // OI/PRICE CROSS SHADOW (2026-12-04, т.2 от директивата - "допълнителен
     // аналитичен контекст, симетрично за LONG/SHORT") - result.oiCross (виж
     // interpretOiPriceCross/export-а по-горе) вече се смята всеки тик, нулев
@@ -16634,6 +16649,94 @@ function detectLocalImpulseMove(candles, now, opts = {}) {
   return null;
 }
 
+// MR MAP - ЖИВА КАРТА (19.12.2026, собственикът поиска "жива карта, която
+// се попълва автоматично за новите епизоди от момента, в който я пуснем в
+// SHADOW"). ЧЕТИРИ НЕЗАВИСИМИ условия: А.RADAR (засечена аномалия),
+// Б.ИМПУЛС (движение+посока+подкрепа от обема), В.SCANNER (локална
+// структура/оформящ се SETUP), Г.MEXC (свежа котировка+данни за
+// ликвидност). ЧИСТО SHADOW/observability - "картата НЕ Е филтър за вход",
+// НЕ гейтва/забавя/отменя сигнал, НЕ добавя VETO (изрична забрана).
+// Отметките са НЕЗАВИСИМИ (не се изискват в ред А→Б→В→Г) и ДИНАМИЧНИ -
+// могат да падат обратно (3/4→2/4), ЗА РАЗЛИКА от "СТАТУС МОНОТОННОСТ"
+// прецедента другаде във файла (episode.status, виж коментара над
+// processMrPoolMember) - тук изрично обратното поведение, по изрична
+// заявка на собственика. "Няма данни" (met=null) е различно от "условието
+// не е изпълнено" (met=false) - никога не сгъваме null в false. Нулев нов
+// мрежов разход - всички входове са вече изтеглени/изчислени от ТОЗИ СЪЩ
+// тик на processMrPoolMember (result/sigstate/episode), виж wiring-а там.
+const MR_MAP_HISTORY_MAX = 60; // таван на историята на флиповете - "запазвай историята", но не неограничено (виж MAX_KEYS_SCANNED/TELEMETRY_DAY_INDEX_MAX_PER_DAY прецедента за капване другаде във файла)
+
+function computeMrMapConditions({ episode, result, hasSetupOrArmed, liveImpulse }) {
+  // А - RADAR: самото съществуване на episode вече значи засечена аномалия
+  // (mrepisode се създава точно при MR detection, виж buildMrEpisodeFromEvent).
+  const a = {
+    met: !!(episode && episode.mr && episode.mr.detected != null),
+    detail: episode && episode.mr ? { detectedAt: episode.mr.detected, price: episode.mr.price } : null,
+    source: 'mrepisode.mr',
+  };
+  // Б - ИМПУЛС: liveImpulse се подава ПРЯСНО пресметнат всеки тик (виж
+  // wiring-а в processMrPoolMember) - НЕ episode.localImpulseDetected,
+  // което е умишлено монотонно/"веднъж засечено" за ДРУГА, по-ранна цел
+  // (т.3 от 12.12.2026 директивата - "начало на импулса трябва да е
+  // стабилен факт"). За картата собственикът изрично поиска обратимост
+  // ("не постоянно натрупващи се") - затова тук пресмятаме НАНОВО всеки
+  // тик (detectLocalImpulseMove е чиста функция, нулев нов разход).
+  const b = {
+    met: !!liveImpulse,
+    detail: liveImpulse ? { direction: liveImpulse.direction, movePct: liveImpulse.movePct, impulseStartAt: liveImpulse.impulseStartAt } : null,
+    source: 'detectLocalImpulseMove(live)',
+  };
+  // В - SCANNER: hasSetupOrArmed е ВЕЧЕ пресмятано тоя тик в
+  // processMrPoolMember (четено от mrsigstate СЛЕД scanSymbolSignals) -
+  // също живо/обратимо по природа (sigstate.setup/armed се нулират от
+  // Entry Engine state machine-а сам, виж "invalidation detection"
+  // коментара там).
+  const c = {
+    met: !!hasSetupOrArmed,
+    detail: hasSetupOrArmed ? { mode: result.trendSetupDirection ? 'trend_continuation' : (result.setupDirection ? 'mean_reversion' : null) } : null,
+    source: 'mrsigstate.hasSetupOrArmed',
+  };
+  // Г - MEXC: result.priceSource показва КОЙ венюр реално е върнал прясна
+  // цена/свещи тоя тик. 'mexc_futures'/'mexc_spot' = пряко MEXC
+  // потвърждение (met=true). 'binance' = прясна котировка съществува някъде,
+  // но НЕ е MEXC-специфично потвърждение - по шаблона на собственика
+  // ("листването на борсата не е доказателство за изпълнимост") тук
+  // ЧЕСТНО met=null ("нямаме данни" за MEXC конкретно), НЕ false. Реална
+  // дълбочина на книгата (ликвидност за конкретния размер) никъде не се
+  // изчислява в системата - detail.liquidityForSize='unknown' винаги,
+  // никога подразбирано като изпълнено.
+  const mexcConfirmed = result.priceSource === 'mexc_futures' || result.priceSource === 'mexc_spot';
+  const d = {
+    met: mexcConfirmed ? true : null,
+    detail: { priceSource: result.priceSource ?? null, liquidityForSize: 'unknown' },
+    source: 'scanSymbolSignals.priceSource',
+  };
+  return { a, b, c, d };
+}
+
+function updateMrMapFlags(episode, conditionsNow, now) {
+  const prev = (episode && episode.map) || {};
+  const history = Array.isArray(prev.history) ? prev.history.slice() : [];
+  const next = { history };
+  for (const key of ['a', 'b', 'c', 'd']) {
+    const prevState = prev[key] || null;
+    const cur = conditionsNow[key];
+    const changed = !prevState || prevState.met !== cur.met;
+    next[key] = {
+      met: cur.met, detail: cur.detail, source: cur.source,
+      since: changed ? now : prevState.since,
+      at: now,
+    };
+    if (changed) {
+      history.push({ flag: key, from: prevState ? prevState.met : null, to: cur.met, at: now });
+    }
+  }
+  if (history.length > MR_MAP_HISTORY_MAX) history.splice(0, history.length - MR_MAP_HISTORY_MAX);
+  next.countMet = ['a', 'b', 'c', 'd'].filter(k => next[k].met === true).length;
+  next.updatedAt = now;
+  return next;
+}
+
 // ПОВИШАВАНЕ НА DIRECTION CONFIRMATION ОТ SHADOW В РЕАЛЕН GATE (12.12.2026,
 // спешен списък т.4 - "без потвърждение няма вход... при достатъчно
 // потвърждение сигналът се изпраща незабавно, без задължително изчакване на
@@ -17335,6 +17438,78 @@ export default {
         count: records.length, truncated,
         records: records.slice(0, limit),
         summary: buildMrEpisodeSummary(records),
+      }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
+    }
+
+    // MR MAP (19.12.2026) - виж computeMrMapConditions/updateMrMapFlags по-горе.
+    // Read-only, token-gated, огледално на /mr-episodes точно над - преизползва
+    // СЪЩИТЕ helper-и (loadMrEpisodesBySymbol/loadMrEpisodesByDayRange/
+    // listKvKeysWithTruncation/fetchKeysBatched), нулев нов механизъм.
+    // scanner блокът показва СОБСТВЕНОТО решение на Scanner (status/entry/veto)
+    // ОТДЕЛНО от картата - по изрична заявка ("ENTRY е отделен статус от
+    // Scanner... ако Scanner даде ENTRY при 2/4, покажи го веднага").
+    if (path === "/mr-map" && request.method === "GET") {
+      const corsHeaders = { "Access-Control-Allow-Origin": "*" };
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      if (!expectedToken || suppliedToken !== expectedToken) {
+        return new Response(JSON.stringify({ error: "Unauthorized" }), {
+          status: 401, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      if (!env.ALERT_STATE) {
+        return new Response(JSON.stringify({ error: "ALERT_STATE not configured" }), {
+          status: 500, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      const symbolFilter = url.searchParams.get("symbol");
+      const since = url.searchParams.get("since") ? Number(url.searchParams.get("since")) : null;
+      const until = url.searchParams.get("until") ? Number(url.searchParams.get("until")) : null;
+      const minCount = url.searchParams.get("minCount") ? Number(url.searchParams.get("minCount")) : null;
+      const limit = Math.min(parseInt(url.searchParams.get("limit") || "100", 10) || 100, 500);
+
+      let rawRecords, truncated;
+      if (symbolFilter) {
+        rawRecords = await loadMrEpisodesBySymbol(env, symbolFilter);
+        truncated = false;
+      } else if (since != null && until != null) {
+        const byRange = await loadMrEpisodesByDayRange(env, since, until);
+        rawRecords = byRange.records;
+        truncated = byRange.truncated;
+      } else {
+        const MAX_KEYS_SCANNED = 500;
+        const { keys: allKeys, truncated: scanTruncated } = await listKvKeysWithTruncation(env.ALERT_STATE, "mrepisode:", MAX_KEYS_SCANNED);
+        truncated = scanTruncated;
+        const raws = await fetchKeysBatched(env, allKeys.map(k => k.name));
+        rawRecords = [];
+        for (const raw of raws) {
+          if (!raw) continue;
+          try { rawRecords.push(JSON.parse(raw)); } catch (e) { continue; }
+        }
+      }
+
+      const withMap = rawRecords.filter((rec) => rec.map != null);
+      const filtered = withMap.filter((rec) => {
+        const receivedAt = rec.ss ? rec.ss.received : null;
+        if (since != null && (receivedAt == null || receivedAt < since)) return false;
+        if (until != null && (receivedAt == null || receivedAt > until)) return false;
+        if (minCount != null && (rec.map.countMet ?? 0) < minCount) return false;
+        return true;
+      });
+      filtered.sort((a, b) => (b.map.updatedAt ?? 0) - (a.map.updatedAt ?? 0));
+
+      const records = filtered.slice(0, limit).map((rec) => ({
+        id: rec.id, symbol: rec.symbol,
+        map: rec.map,
+        scanner: { status: rec.status ?? null, entry: rec.ss?.entry ?? null, vetoCount: rec.ss?.vetoCount ?? 0, lastVeto: rec.ss?.lastVeto ?? null },
+      }));
+      const byCount = { 0: 0, 1: 0, 2: 0, 3: 0, 4: 0 };
+      for (const rec of filtered) { const n = rec.map.countMet ?? 0; byCount[n] = (byCount[n] || 0) + 1; }
+
+      return new Response(JSON.stringify({
+        count: filtered.length, truncated,
+        records,
+        summary: { byCount, total: filtered.length },
       }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
     }
 
