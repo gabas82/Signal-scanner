@@ -2766,6 +2766,12 @@ function buildTelemetryRecord({
   liqConfirm, vetoSource, liqSoftVetoed,
   liqGravityTier, liqGravityDirection, liqGravityDistancePct, liqCascadeBuyUsd, liqCascadeSellUsd,
   liqGravityClusterUsd, liqGravityRawDistancePct, liqGravityRawClusterUsd,
+  // LIQ SOFTENED SHADOW ЕКСПЕРИМЕНТ (19.12.2026) - виж
+  // calcLiqSoftenedShadowExperiment по-горе. Чисто observability, подава се
+  // само от TREND CONTINUATION call site-а (единственият, където softened
+  // изобщо е възможен) - null другаде, нулева промяна за MEAN
+  // REVERSION/ADAPTIVE SHORT записите.
+  liqSoftenedShadow012,
   htfTrend4h, priceSource, momentumAgreement,
   // КАНАЛ НА ДОСТАВКА (14.12.2026, т.7 от директивата за наблюдение на
   // ADAPTIVE SHORT - "отделни резултати за WhatsApp и Telegram") - 'whatsapp'
@@ -2836,6 +2842,11 @@ function buildTelemetryRecord({
     // смекчено (не е хард veto инак) - за бъдещ анализ дали смекчаването
     // реално помага (сравнение срещу старото поведение чрез LIQ_SOFTENED лог).
     liqSoftVetoed: liqSoftVetoed === true,
+    // LIQ SOFTENED SHADOW ЕКСПЕРИМЕНТ (19.12.2026) - виж коментара при
+    // параметъра по-горе и calcLiqSoftenedShadowExperiment. null когато не е
+    // подадено (MEAN REVERSION/ADAPTIVE SHORT) - изрично различимо от "не е
+    // смекчило" (false), за да не се бърка липса на данни с отрицателен резултат.
+    liqSoftenedShadow012: liqSoftenedShadow012 ?? null,
     // ПАЗАРЕН РЕЖИМ CONTEXT (VETO RETROSPECTIVE, точка 4 от директивата от
     // 2026-11-26) - снимка на вече изчислените (в СЪЩИЯ тик, без нови заявки)
     // gravity/cascade стойности, ВИДИМИ до сега единствено в ефимерните
@@ -6063,6 +6074,24 @@ function calcLiqVeto(args) {
   return calcLiqVetoDetail(args).veto;
 }
 
+// LIQ SOFTENED - SHADOW ЕКСПЕРИМЕНТ (19.12.2026, собственикът поиска
+// паралелен SHADOW вариант на доклад предложение #1: добавя минимален
+// |gravityDistancePct| праг от 0.12% ВЪРХУ съществуващото watch-tier
+// смекчаване по-горе, за сравнение с живата логика. ЧИСТО SHADOW - НИКОГА
+// не влиза в calcLiqVeto/calcEntryTrigger, само се записва в telemetry за
+// наблюдение (виж wiring-а в TREND CONTINUATION блока по-долу). Живата
+// логика (calcLiqVetoDetail по-горе) остава НЕПРОМЕНЕНА - 6 случая не са
+// достатъчна извадка за промяна (т.4 от директивата, 19.12.2026).
+const LIQ_SOFTENED_SHADOW_MIN_DISTANCE_PCT = 0.12;
+function calcLiqSoftenedShadowExperiment({ direction, cascade, hasData, gravityDirection, gravityTier, gravityDistancePct, setupMode }) {
+  const cascadeAgainst = hasData === true && liqConfirmStatus(cascade, hasData, direction) === 'against';
+  const gravityAgainst = gravityTier !== 'none' && gravityDirection != null && gravityDirection !== direction;
+  const distanceOk = gravityDistancePct != null && Math.abs(gravityDistancePct) >= LIQ_SOFTENED_SHADOW_MIN_DISTANCE_PCT;
+  const wouldSoften = setupMode === 'trend_continuation' && !cascadeAgainst && gravityAgainst && gravityTier === 'watch' && distanceOk;
+  const wouldVeto = cascadeAgainst || (gravityAgainst && !wouldSoften);
+  return { wouldVeto, wouldSoften };
+}
+
 function liqDiagUsdBin(usd) {
   let idx = 0;
   for (let i = 0; i < LIQ_DIAG_USD_BINS.length; i++) if (usd >= LIQ_DIAG_USD_BINS[i]) idx = i;
@@ -7990,6 +8019,12 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
       ? calcLiqVetoDetail({ direction: entryDirection, cascade: liquidationCascade, hasData: liquidationHasData, gravityDirection: liqGravityDirection, gravityTier: liqGravityTier, setupMode: 'trend_continuation' })
       : { veto: false, softened: false };
     const liqVeto = liqVetoDetail.veto;
+    // SHADOW ЕКСПЕРИМЕНТ (19.12.2026, виж calcLiqSoftenedShadowExperiment по-горе)
+    // - ЧИСТО observability, резултатът НЕ се чете от liqVeto/calcEntryTrigger
+    // по-долу, само от telemetry записа (wiring-а по-долу).
+    const liqSoftenedShadow012 = liqLiveEnabled
+      ? calcLiqSoftenedShadowExperiment({ direction: entryDirection, cascade: liquidationCascade, hasData: liquidationHasData, gravityDirection: liqGravityDirection, gravityTier: liqGravityTier, gravityDistancePct: liqGravityScore.distancePct, setupMode: 'trend_continuation' })
+      : { wouldVeto: false, wouldSoften: false };
     const lastClosed5mCandle = c5Closed.length ? c5Closed[c5Closed.length - 1] : null;
     trendEntryResult = calcEntryTrigger({
       direction: entryDirection,
@@ -8041,6 +8076,7 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
         liqConfirm: liqLiveEnabled ? liqConfirmStatus(liquidationCascade, liquidationHasData, entryDirection) : null,
         vetoSource: trendEntryResult.vetoSource,
         liqSoftVetoed: liqVetoDetail.softened,
+        liqSoftenedShadow012: { veto: liqSoftenedShadow012.wouldVeto, softened: liqSoftenedShadow012.wouldSoften },
         // ПАЗАРЕН РЕЖИМ CONTEXT (виж коментара при buildTelemetryRecord по-горе) -
         // вече изчислени по-рано в тика стойности, нулева нова математика.
         liqGravityTier, liqGravityDirection, liqGravityDistancePct: liqGravityScore.distancePct,
@@ -8075,6 +8111,13 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
       // смекчаването реално помага.
       if (decision === 'confirmed' && liqVetoDetail.softened) {
         console.log(`LIQ_SOFTENED trend_continuation ${symbol} ${entryDirection} gravityTier=${liqGravityTier ?? 'none'} gravityDir=${liqGravityDirection ?? null} gravityDistancePct=${liqGravityScore.distancePct ?? null} cascadeBuyUsd=${Math.round(liquidationCascade.buySumUsd ?? 0)} cascadeSellUsd=${Math.round(liquidationCascade.sellSumUsd ?? 0)} price=${price}`);
+        // LIQ_SOFTENED_SHADOW_012 (19.12.2026) - ЧИСТО observability, отделен
+        // needle от LIQ_SOFTENED - само логва при реално живо смекчаване
+        // (условието по-горе), показва дали SHADOW варианта (минимален
+        // |gravityDistancePct| 0.12%, виж calcLiqSoftenedShadowExperiment)
+        // СЪЩО би смекчил (agree=true) или би veto-нал вместо (agree=false,
+        // по-строгият праг не е изпълнен) - НЕ влияе на живото решение.
+        console.log(`LIQ_SOFTENED_SHADOW_012 trend_continuation ${symbol} ${entryDirection} agree=${liqSoftenedShadow012.wouldSoften} gravityDistancePct=${liqGravityScore.distancePct ?? null}`);
       }
       trendEntryResult.entryQualityScore = record.entryQualityScore;
       trendEntryResult.entryQualityTier = record.entryQualityTier;
@@ -10600,7 +10643,7 @@ export {
   buildRecentTelemetryIndexEntry, appendRecentTelemetryIndex,
   // BINANCE LIQUIDATION LIVE - изложени само за unit тестове.
   isLiqLiveEnabled, fetchLiquidationOrdersLive, liqConfirmStatus, LIQ_CONFIRM_LABELS,
-  buildLiqConfirmLine, calcLiqVeto, calcLiqVetoDetail,
+  buildLiqConfirmLine, calcLiqVeto, calcLiqVetoDetail, calcLiqSoftenedShadowExperiment,
   // ENTRY ENGINE core - изложени само за unit тестове (виж calcLiqVeto wiring-а).
   calcFlowVeto, calcFlowBoost, calcEntryTrigger,
   // CAPITULATION ALERT (FLUSH/BASE hysteresis + претоварна защита) - изложени
