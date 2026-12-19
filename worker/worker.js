@@ -4662,6 +4662,21 @@ function getSuppliedTelemetryToken(request, url) {
   return (url.searchParams.get("token") || "").trim();
 }
 
+// JOKER SCOPED READ TOKEN (19.12.2026) - собственикът изрично отказа общ
+// втори ключ за всичките ~25 read-only endpoint-а ("не одобрявам общ втори
+// ключ"); поиска ключ валиден САМО за /mr-map и /mr-episodes, независимо
+// отменим от TELEMETRY_TOKEN. env.JOKER_SCOPED_TOKEN се проверява
+// ИЗКЛЮЧИТЕЛНО вътре в тази функция, която се вика само от тези два
+// handler-а по-долу - структурно не отключва нищо друго, дори да изтече.
+function isAuthorizedForJokerScopedEndpoint(request, url, env) {
+  const supplied = getSuppliedTelemetryToken(request, url);
+  const mainToken = (env.TELEMETRY_TOKEN || "").trim();
+  if (mainToken && supplied === mainToken) return true;
+  const jokerToken = (env.JOKER_SCOPED_TOKEN || "").trim();
+  if (jokerToken && supplied === jokerToken) return true;
+  return false;
+}
+
 // ═══ MEXC ДИАГНОСТИКА (т.3 от директивата 2026-11-26) ═══════════════════════
 // Отговаря на конкретния въпрос "достижим ли е MEXC Spot/Futures ОТ САМАТА
 // Cloudflare Workers edge мрежа" - sandbox средата на тая conversation НЯМА
@@ -17372,9 +17387,7 @@ export default {
       // да е минала. Токенът продължава да пази съдържанието - CORS само
       // позволява на браузъра да ПРОЧЕТЕ отговора.
       const corsHeaders = { "Access-Control-Allow-Origin": "*" };
-      const suppliedToken = getSuppliedTelemetryToken(request, url);
-      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
-      if (!expectedToken || suppliedToken !== expectedToken) {
+      if (!isAuthorizedForJokerScopedEndpoint(request, url, env)) {
         return new Response(JSON.stringify({ error: "Unauthorized" }), {
           status: 401, headers: { "Content-Type": "application/json", ...corsHeaders }
         });
@@ -17450,9 +17463,7 @@ export default {
     // Scanner... ако Scanner даде ENTRY при 2/4, покажи го веднага").
     if (path === "/mr-map" && request.method === "GET") {
       const corsHeaders = { "Access-Control-Allow-Origin": "*" };
-      const suppliedToken = getSuppliedTelemetryToken(request, url);
-      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
-      if (!expectedToken || suppliedToken !== expectedToken) {
+      if (!isAuthorizedForJokerScopedEndpoint(request, url, env)) {
         return new Response(JSON.stringify({ error: "Unauthorized" }), {
           status: 401, headers: { "Content-Type": "application/json", ...corsHeaders }
         });
