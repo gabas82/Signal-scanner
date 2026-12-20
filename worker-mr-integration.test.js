@@ -2334,8 +2334,31 @@ describe('ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически пр
       return new Response(JSON.stringify({ code: -1 }), { status: 503 });
     };
   }
+  // 4%+ импулсна 5м серия (над 2% MR_MISSED_OPPORTUNITY_PCT_THRESHOLD прага),
+  // СЪЩИЯТ формат като detectLocalImpulseMove очаква - реюзвана от няколко
+  // теста по-долу (т.1 follow-up, 20.12.2026).
+  function build5mImpulseCandles(now, startPrice, endPrice) {
+    const candles = [];
+    const steps = 12;
+    for (let i = steps; i >= 0; i--) {
+      const price = startPrice + (endPrice - startPrice) * ((steps - i) / steps);
+      candles.push({ openTime: now - i * IV['5m'], open: price, high: price + 0.05, low: price - 0.05, close: price, volume: 1 });
+    }
+    return candles;
+  }
+  // Флет 15м серия (константно ниво ± малък range) - "достатъчно богата"
+  // FastLook история (>=56 затворени свещи -> >=14 синтетични 1ч след 4x
+  // агрегация -> ATR(14) смятаем) за buildQueueFastLookMarketResult.
+  // `count` под 56 умишлено симулира "недостатъчни данни" (т.2 follow-up).
+  function build15mFlatCandles(count, price, range, endTime) {
+    const candles = [];
+    for (let i = 0; i < count; i++) {
+      candles.push({ openTime: endTime - (count - i) * IV['15m'], open: price, high: price + range, low: price - range, close: price, volume: 10 });
+    }
+    return candles;
+  }
 
-  describe('т.1 - QUEUE IMPULSE оценява ОЩЕ queued кандидати, независимо от активен слот', () => {
+  describe('т.1 follow-up (20.12.2026, "валиден ENTRY преди получаване на слот") - buildQueueFastLookMarketResult: ATR/структурни нива от FastLook 5м/15м данни, нулева нова мрежова заявка', () => {
     it('evaluateQueueImpulseForQueuedMember - queued член (active:false) с импулсна серия през FastLook-тип свещи -> episode СЕ оценява (queueShadowSignal ИЛИ queueImpulseNoEntry), НЕ се пропуска мълчаливо', async () => {
       Date.now = () => FIXED_NOW;
       const kv = makeKv();
@@ -2343,13 +2366,9 @@ describe('ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически пр
       const episode = buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-jq1' }), 'JQ1USDT', FIXED_NOW);
       await kv.put('mrepisode:evt-jq1', JSON.stringify(episode));
       const queuedMember = { id: 'evt-jq1', symbol: 'JQ1USDT', active: false, lastPrice: 100 };
-      // 4% импулсна 5м серия (над 2% прага), СЪЩИЯТ формат като detectLocalImpulseMove очаква.
-      const candles = [];
-      for (let i = 12; i >= 0; i--) {
-        const price = 100 + (12 - i) * (4 / 12);
-        candles.push({ openTime: FIXED_NOW - i * IV['5m'], open: price, high: price + 1, low: price - 1, close: price, volume: 1 });
-      }
-      await evaluateQueueImpulseForQueuedMember(env, queuedMember, candles, FIXED_NOW);
+      const c5 = build5mImpulseCandles(FIXED_NOW, 100, 104);
+      const c15 = build15mFlatCandles(88, 103, 0.3, FIXED_NOW);
+      await evaluateQueueImpulseForQueuedMember(env, queuedMember, c5, c15, FIXED_NOW);
       const saved = JSON.parse(kv.m.get('mrepisode:evt-jq1'));
       // ПРЕДИ тая поправка - episode НИКОГА не се пипаше тук (queued членове
       // изобщо не минаваха през processMrPoolMember) - сега И двете полета
@@ -2357,19 +2376,38 @@ describe('ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически пр
       expect(saved.queueShadowSignal || saved.queueImpulseNoEntry).toBeTruthy();
     });
 
-    it('evaluateQueueImpulseForQueuedMember - ЧЕСТНО: без ATR/support/resistance (FastLook-тип данни) обикновено -> queueImpulseNoEntry с конкретна причина, НЕ фабрикуван trade plan', async () => {
+    it('ВАЛИДЕН ENTRY ОТ СТРУКТУРНИ НИВА (не само ATR fallback) - FastLook 15м флет база под пробива дава реален support/ATR -> primarySl идва от "support", зоната е admissible, нетно R:R >= 1', async () => {
+      Date.now = () => FIXED_NOW;
+      const kv = makeKv();
+      const env = { ALERT_STATE: kv };
+      const episode = buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-jq1b' }), 'JQ1BUSDT', FIXED_NOW);
+      await kv.put('mrepisode:evt-jq1b', JSON.stringify(episode));
+      const queuedMember = { id: 'evt-jq1b', symbol: 'JQ1BUSDT', active: false, lastPrice: 100 };
+      const c5 = build5mImpulseCandles(FIXED_NOW, 100, 104);
+      const c15 = build15mFlatCandles(88, 103, 0.3, FIXED_NOW); // база ТОЧНО под пробива - реален, близък support
+      await evaluateQueueImpulseForQueuedMember(env, queuedMember, c5, c15, FIXED_NOW);
+      const saved = JSON.parse(kv.m.get('mrepisode:evt-jq1b'));
+      expect(saved.queueShadowSignal).toBeTruthy();
+      const exp = saved.queueShadowSignal.experimental;
+      expect(exp.notificationSuppressed).toBe(false);
+      expect(exp.primarySl).not.toBeNull();
+      expect(exp.primarySlSource).toBe('support'); // СТРУКТУРНО ниво, не atr_fallback
+      expect(exp.dataQuality).not.toContain('no_atr_entry_zone_degraded'); // реален ATR от синтетични 1ч свещи
+      expect(exp.dataQuality).not.toContain('sl_atr_fallback_only');
+      expect(exp.practicalEntryZone.admissible).toBe(true);
+      expect(exp.costs.netRiskRewardRatio).toBeGreaterThanOrEqual(1);
+    });
+
+    it('ЧЕСТНО: ГЕНУИННО недостатъчни данни (само 10 от нужните >=56 затворени 15м свещи за синтетичен ATR(14)) -> queueImpulseNoEntry с конкретна причина, НЕ фабрикуван trade plan', async () => {
       Date.now = () => FIXED_NOW;
       const kv = makeKv();
       const env = { ALERT_STATE: kv };
       const episode = buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-jq2' }), 'JQ2USDT', FIXED_NOW);
       await kv.put('mrepisode:evt-jq2', JSON.stringify(episode));
       const queuedMember = { id: 'evt-jq2', symbol: 'JQ2USDT', active: false, lastPrice: 100 };
-      const candles = [];
-      for (let i = 12; i >= 0; i--) {
-        const price = 100 + (12 - i) * (4 / 12);
-        candles.push({ openTime: FIXED_NOW - i * IV['5m'], open: price, high: price + 0.1, low: price - 0.1, close: price, volume: 1 });
-      }
-      await evaluateQueueImpulseForQueuedMember(env, queuedMember, candles, FIXED_NOW);
+      const c5 = build5mImpulseCandles(FIXED_NOW, 100, 104);
+      const c15 = build15mFlatCandles(10, 103, 0.3, FIXED_NOW); // под 56 -> atr1h null
+      await evaluateQueueImpulseForQueuedMember(env, queuedMember, c5, c15, FIXED_NOW);
       const saved = JSON.parse(kv.m.get('mrepisode:evt-jq2'));
       expect(saved.queueImpulseNoEntry).toBeTruthy();
       expect(typeof saved.queueImpulseNoEntry.reason).toBe('string');
@@ -2383,8 +2421,9 @@ describe('ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически пр
       const episode = buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-jq3' }), 'JQ3USDT', FIXED_NOW);
       await kv.put('mrepisode:evt-jq3', JSON.stringify(episode));
       const activeMember = { id: 'evt-jq3', symbol: 'JQ3USDT', active: true, lastPrice: 100 };
-      const candles = [{ openTime: FIXED_NOW, open: 104, high: 105, low: 103, close: 104, volume: 1 }];
-      await evaluateQueueImpulseForQueuedMember(env, activeMember, candles, FIXED_NOW);
+      const c5 = [{ openTime: FIXED_NOW, open: 104, high: 105, low: 103, close: 104, volume: 1 }];
+      const c15 = build15mFlatCandles(88, 103, 0.3, FIXED_NOW);
+      await evaluateQueueImpulseForQueuedMember(env, activeMember, c5, c15, FIXED_NOW);
       const saved = JSON.parse(kv.m.get('mrepisode:evt-jq3'));
       expect(saved.queueShadowSignal).toBeUndefined();
       expect(saved.queueImpulseNoEntry).toBeUndefined();
@@ -2398,8 +2437,9 @@ describe('ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически пр
       await kv.put('mrepisode:evt-jq4', JSON.stringify(episode));
       const queuedMember = { id: 'evt-jq4', symbol: 'JQ4USDT', active: false, lastPrice: 100, priority: 2 };
       const memberBefore = JSON.stringify(queuedMember);
-      const candles = [{ openTime: FIXED_NOW, open: 104, high: 105, low: 103, close: 104, volume: 1 }];
-      await evaluateQueueImpulseForQueuedMember(env, queuedMember, candles, FIXED_NOW);
+      const c5 = [{ openTime: FIXED_NOW, open: 104, high: 105, low: 103, close: 104, volume: 1 }];
+      const c15 = build15mFlatCandles(88, 103, 0.3, FIXED_NOW);
+      await evaluateQueueImpulseForQueuedMember(env, queuedMember, c5, c15, FIXED_NOW);
       expect(JSON.stringify(queuedMember)).toBe(memberBefore);
     });
 
@@ -2421,6 +2461,122 @@ describe('ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически пр
       // достига функцията), не конкретен резултат.
       expect(kv.m.get('mrfastlook:evt-jqw')).toBeTruthy();
       expect(fetchCallCount).toBe(2); // 5м + 15м fetch-ове (съществуващият FastLook разход) - нулев ДОПЪЛНИТЕЛЕН fetch заради новия callback
+    });
+  });
+
+  describe('т.1+2 follow-up END-TO-END (20.12.2026, "ИСКАМ работещ инструмент, който открива възможности навреме") - queued кандидат (НИКОГА active) -> импулс -> пълен виртуален ENTRY -> TOP 5 -> потвърдено публикуване', () => {
+    afterEach(() => { globalThis.fetch = undefined; });
+
+    it('queued кандидат (active:false през ЦЕЛИЯ тест) -> засечен импулс -> пълен виртуален ENTRY (SL от support, не само ATR) -> runQueueImpulseTop5Ranking го ранкира -> потвърдено публикуване в отделния Telegram канал', async () => {
+      Date.now = () => FIXED_NOW;
+      const kv = makeKv();
+      const env = { ALERT_STATE: kv, TELEGRAM_BOT_TOKEN: 'tok', MR_TOP5_TELEGRAM_CHAT_ID: 'EXPERIMENTAL_CHAT' };
+      const episode = buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-e2e1' }), 'E2E1USDT', FIXED_NOW);
+      await kv.put('mrepisode:evt-e2e1', JSON.stringify(episode));
+      const queuedMember = { id: 'evt-e2e1', symbol: 'E2E1USDT', active: false, lastPrice: 100 };
+
+      // СТЪПКА 1 - QUEUE IMPULSE, докато кандидатът ОЩЕ чака слот (active:false).
+      const c5 = build5mImpulseCandles(FIXED_NOW, 100, 104);
+      const c15 = build15mFlatCandles(88, 103, 0.3, FIXED_NOW);
+      await evaluateQueueImpulseForQueuedMember(env, queuedMember, c5, c15, FIXED_NOW);
+      const afterQueueImpulse = JSON.parse(kv.m.get('mrepisode:evt-e2e1'));
+      expect(afterQueueImpulse.queueShadowSignal).toBeTruthy();
+      expect(afterQueueImpulse.queueShadowSignal.experimental.primarySlSource).toBe('support');
+      expect(queuedMember.active).toBe(false); // ВСЕ ОЩЕ без активен слот
+
+      // СТЪПКА 2 - TOP 5 ранкинг + Telegram доставка (currentPrice = последната
+      // известна цена на queued члена, точно каквото runQueueImpulseTop5Ranking чете).
+      let telegramBody = null;
+      globalThis.fetch = async (url, options) => {
+        const s = String(url);
+        if (s.includes('api.mexc.com')) return new Response(JSON.stringify({ success: false }), { status: 200 });
+        if (s.includes('api.telegram.org')) { telegramBody = JSON.parse(options.body); return new Response(JSON.stringify({ ok: true }), { status: 200 }); }
+        return new Response(JSON.stringify({}), { status: 503 });
+      };
+      queuedMember.lastPrice = 104; // текуща цена, СЪЩАТА като entry - все още active:false
+      await runQueueImpulseTop5Ranking(env, [queuedMember], FIXED_NOW);
+
+      const afterRanking = JSON.parse(kv.m.get('mrepisode:evt-e2e1'));
+      expect(afterRanking.queueImpulseRank).toBeTruthy();
+      expect(afterRanking.queueImpulseRank.status).toBe('active');
+      expect(afterRanking.queueImpulseRank.rank).toBe(1); // единствен кандидат -> TOP 1
+      expect(afterRanking.queueImpulseTop5Notified).toBeTruthy(); // ПОТВЪРДЕНА доставка (т.3, вече одобрена поправка)
+      expect(telegramBody).toBeTruthy();
+      expect(telegramBody.chat_id).toBe('EXPERIMENTAL_CHAT'); // отделният канал (т.2, вече одобрена поправка)
+      expect(queuedMember.active).toBe(false); // НИКОГА не е получил активен слот през целия тест
+    });
+  });
+
+  describe('т.2 follow-up (20.12.2026, "реална повторна оценка") - queueImpulseNoEntry НЕ блокира повторна оценка при обновени свещи', () => {
+    it('цикъл 1 - недостатъчни FastLook данни -> queueImpulseNoEntry; цикъл 2 - СЪЩИЯТ queued кандидат (active ОСТАВА false) с по-богати свещи -> достига queueShadowSignal', async () => {
+      const kv = makeKv();
+      const env = { ALERT_STATE: kv };
+      const episode = buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-retry2' }), 'RETRY2USDT', FIXED_NOW);
+      await kv.put('mrepisode:evt-retry2', JSON.stringify(episode));
+      const queuedMember = { id: 'evt-retry2', symbol: 'RETRY2USDT', active: false, lastPrice: 100 };
+
+      Date.now = () => FIXED_NOW;
+      const c5Cycle1 = build5mImpulseCandles(FIXED_NOW, 100, 104);
+      const c15Thin = build15mFlatCandles(10, 103, 0.3, FIXED_NOW); // недостатъчно за ATR
+      await evaluateQueueImpulseForQueuedMember(env, queuedMember, c5Cycle1, c15Thin, FIXED_NOW);
+      let saved = JSON.parse(kv.m.get('mrepisode:evt-retry2'));
+      expect(saved.queueImpulseNoEntry).toBeTruthy();
+      expect(saved.queueShadowSignal).toBeUndefined();
+      expect(queuedMember.active).toBe(false);
+
+      const NOW2 = FIXED_NOW + 300000; // следващ тик, 5 мин по-късно
+      Date.now = () => NOW2;
+      const c5Cycle2 = build5mImpulseCandles(NOW2, 100, 104);
+      const c15Rich = build15mFlatCandles(88, 103, 0.3, NOW2); // по-нови/по-богати свещи от СЪЩИЯ FastLook източник
+      await evaluateQueueImpulseForQueuedMember(env, queuedMember, c5Cycle2, c15Rich, NOW2);
+      saved = JSON.parse(kv.m.get('mrepisode:evt-retry2'));
+      // КЛЮЧОВАТА проверка на т.2 - предишният queueImpulseNoEntry НЕ е
+      // блокирал тая втора оценка (ПРЕДИ тая поправка guard-ът щеше да върне
+      // false веднага, episode-ът завинаги щеше да остане с queueImpulseNoEntry).
+      expect(saved.queueShadowSignal).toBeTruthy();
+      expect(queuedMember.active).toBe(false); // НИКОГА не е получил активен слот между циклите
+    });
+
+    it('wiring - runMrFastLookBackstopForPool: член с ВЕЧЕ съществуващ FastLook запис, но ОЩЕ неразрешен episode (нито queueShadowSignal, нито ss.entry) -> ПОВТОРЕН FastLook на следващия цикъл (НЕ блокиран от съществуващия mrfastlook: запис)', async () => {
+      const kv = makeKv();
+      const flatRouter = fastlookRouter(100);
+      let fetchCallCount = 0;
+      globalThis.fetch = async (...args) => { fetchCallCount++; return flatRouter(...args); };
+      const env = { ALERT_STATE: kv, RELAY_URL: 'https://relay.mock', RELAY_TOKEN: 'secret' };
+      const episode = buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-recheck1' }), 'RECHECK1USDT', FIXED_NOW);
+      await kv.put('mrepisode:evt-recheck1', JSON.stringify(episode));
+      const pool = [{ id: 'evt-recheck1', symbol: 'RECHECK1USDT', active: false, lastPrice: 100, firstAnalysisPrice: null, priority: 2 }];
+
+      Date.now = () => FIXED_NOW;
+      await runMrFastLookBackstopForPool(env, pool, FIXED_NOW); // цикъл 1 - флет данни, честно без резултат, НО mrfastlook: запис вече съществува
+      expect(kv.m.get('mrfastlook:evt-recheck1')).toBeTruthy();
+      const fetchCountAfterCycle1 = fetchCallCount;
+      expect(fetchCountAfterCycle1).toBeGreaterThan(0);
+
+      const NOW2 = FIXED_NOW + 300000;
+      Date.now = () => NOW2;
+      await runMrFastLookBackstopForPool(env, pool, NOW2); // цикъл 2 - episode ОЩЕ неразрешен -> трябва пак да опита FastLook
+      expect(fetchCallCount).toBeGreaterThan(fetchCountAfterCycle1); // ПОВТОРЕН fetch, не пропуснат заради стария mrfastlook: запис
+      globalThis.fetch = undefined;
+    });
+
+    it('wiring - runMrFastLookBackstopForPool: член с ВЕЧЕ captured queueShadowSignal (замразен план) -> НЕ се връща за повторен FastLook (разходът спира естествено)', async () => {
+      const kv = makeKv();
+      let fetchCallCount = 0;
+      globalThis.fetch = async (...args) => { fetchCallCount++; return fastlookRouter(100)(...args); };
+      const env = { ALERT_STATE: kv, RELAY_URL: 'https://relay.mock', RELAY_TOKEN: 'secret' };
+      const episode = buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-frozen2' }), 'FROZEN2USDT', FIXED_NOW);
+      episode.queueShadowSignal = {
+        at: FIXED_NOW, direction: 'long', movePctAtDetection: 4, impulseStartAt: FIXED_NOW, volumeSupport: null,
+        anomalyContext: {}, experimental: { direction: 'long', entryPriceBinance: 100, primarySl: 95, primaryTp: 115, validUntil: FIXED_NOW + 3600000, costs: { netRiskRewardRatio: 2 }, notificationSuppressed: false },
+      };
+      await kv.put('mrepisode:evt-frozen2', JSON.stringify(episode));
+      await kv.put('mrfastlook:evt-frozen2', JSON.stringify({ status: 'ok', at: FIXED_NOW - 300000, symbol: 'FROZEN2USDT' }));
+      const pool = [{ id: 'evt-frozen2', symbol: 'FROZEN2USDT', active: false, lastPrice: 100, firstAnalysisPrice: null, priority: 2 }];
+      Date.now = () => FIXED_NOW;
+      await runMrFastLookBackstopForPool(env, pool, FIXED_NOW);
+      expect(fetchCallCount).toBe(0); // замразен план -> нулев FastLook разход
+      globalThis.fetch = undefined;
     });
   });
 

@@ -1435,6 +1435,30 @@ function calcSupportResistance(candles, lookback = 20) {
   };
 }
 
+// Синтетично агрегиране на по-дребни свещи в по-едра таймфрейм единица (чист
+// OHLCV reshape, НЕ нова мрежова заявка/данни - виж buildQueueFastLookMarketResult
+// по-долу, Жокер корекция т.1, 20.12.2026 follow-up). Групира от НАЙ-СКОРОШНАТА
+// свещ назад (евентуален непълен най-стар остатък се отрязва) - най-пресните
+// синтетични свещи остават завършени, не старите.
+function aggregateCandlesToHigherTimeframe(candles, groupSize) {
+  if (!Array.isArray(candles) || candles.length < groupSize) return [];
+  const usable = candles.length - (candles.length % groupSize);
+  const trimmed = candles.slice(candles.length - usable);
+  const out = [];
+  for (let i = 0; i < trimmed.length; i += groupSize) {
+    const group = trimmed.slice(i, i + groupSize);
+    out.push({
+      openTime: group[0].openTime,
+      open: group[0].open,
+      high: Math.max(...group.map(c => c.high)),
+      low: Math.min(...group.map(c => c.low)),
+      close: group[group.length - 1].close,
+      volume: group.reduce((s, c) => s + (c.volume || 0), 0),
+    });
+  }
+  return out;
+}
+
 // Съотношение дълги/къси позиции (Binance "Top Trader"/"Global" account ratio,
 // 1ч период) - през relay-я по същата причина като klines/ticker. Връща null
 // при грешка/липсващи данни, за да не чупи известието заради спомагателна инфо.
@@ -15291,15 +15315,25 @@ function resolveMrPriceScale(mrPrice, resultPrice) {
 //
 // marketResult е "result-подобен" обект - за ACTIVE членове това Е пълният
 // scanSymbolSignals резултат (atr1h/support/resistance/VP/liquidity, пълна
-// картина); за ОЩЕ queued членове (FastLook backstop, виж wiring-а по-долу)
-// е умишлено ПО-БЕДЕН обект, само от FastLook 5м/15м данните (ЧЕСТНО null
-// за atr1h/support/resistance/VP/liquidity - FastLook изрично НЕ ги смята,
-// за да остане евтин, виж коментара над fetchFastLookKlines - "FastLook НЕ
-// е заместител на scanSymbolSignals"). Практическа последица, ЧЕСТНО
-// разкрита, не скрита: при queued кандидат buildMrExperimentalSignal пада
-// на ATR fallback без ATR -> обикновено zoneUnusable/rrUnusable ->
-// queueImpulseNoEntry с конкретна причина, НЕ фабрикуван план - "нямаме
-// нужните данни, докато е в опашката" е честен резултат, не бъг.
+// картина, вкл. 30-дневен volume profile и жив ликвидационен фийд); за ОЩЕ
+// queued членове (FastLook backstop, виж wiring-а по-долу) идва от
+// buildQueueFastLookMarketResult (20.12.2026, Жокер т.1 follow-up) - СЪЩИТЕ
+// изчислителни функции (calcATR/calcSupportResistance/buildVolumeProfile/
+// calcValueArea/getHVNLVN/calcTargetScore/findNearestMagnets), но върху
+// ВЕЧЕ изтеглените FastLook 5м/15м свещи (нулева нова мрежова заявка) -
+// atr1h/support/resistance от синтетични 1ч свещи (4×15м агрегация),
+// vpVal/vpVah/targetDirection/targetPrice/targetMagnets от volume profile
+// на наличните ЗАТВОРЕНИ 15м свещи (~50ч прозорец - ЧЕСТНО по-кратък от
+// стандартните 30 дни, по-слаб/по-малко стабилен POC, не фабрикуван
+// заместител). liqGravity* остава null - изисква отделен жив ликвидационен
+// фийд, недостъпен без нова мрежова заявка; SL/TP каскадата в
+// buildMrExperimentalSignal вече грациозно пада на vp_poc_target/hvn_magnet/
+// atr_fallback без него. Практическа последица, ЧЕСТНО разкрита: queued
+// кандидат може да стигне ПЪЛЕН виртуален ENTRY (SL/TP от реални структурни
+// нива ИЛИ ATR fallback) ПРЕДИ да получи активен слот - точно целта на
+// Жокер т.1; queueImpulseNoEntry остава честен резултат само когато
+// действително няма детектиран импулс ИЛИ зоната/R:R не е използваема, не
+// защото данните системно липсват.
 //
 // Връща true, ако нещо е записано на episode-а (queueShadowSignal ИЛИ
 // queueImpulseNoEntry), false иначе - processMrPoolMember-ският caller
@@ -15307,8 +15341,18 @@ function resolveMrPriceScale(mrPrice, resultPrice) {
 // поведението там е БАЙТ-ИДЕНТИЧНО на преди рефакторинга); queued-пътя
 // ползва връщаната стойност да реши дали да пази episode-а сам (виж
 // wiring-а в runMrFastLookBackstopForPool по-долу).
+//
+// ЖОКЕР КОРЕКЦИЯ Т.2 (20.12.2026, "реална повторна оценка") - guard-ът
+// ВЕЧЕ НЕ блокира на queueImpulseNoEntry (само на queueShadowSignal/
+// ss.entry, двете СИ ОСТАВАТ еднократни/замразени резултати). Предишната
+// версия третираше "нямахме нужните данни ТОЗИ тик" като окончателен
+// отказ завинаги - собственикът изрично поиска обратното: нито
+// queueImpulseNoEntry, нито наличен предишен FastLook запис да пречат на
+// нова проверка при обновени свещи/нов импулс. qsImpulse guard-ът долу
+// (detectLocalImpulseMove) си остава естественият throttle - без реален
+// нов импулс в прозореца, пак няма презапис на всеки тик.
 async function evaluateQueueImpulseForMember(env, episode, member, marketResult, now) {
-  if (!(episode && !episode.ss.entry && !episode.queueShadowSignal && !episode.queueImpulseNoEntry)) return false;
+  if (!(episode && !episode.ss.entry && !episode.queueShadowSignal)) return false;
   const qsImpulse = detectLocalImpulseMove(marketResult.c5Closed, now, { minMovePct: MR_MISSED_OPPORTUNITY_PCT_THRESHOLD });
   if (!qsImpulse) return false;
   const qsExperimental = buildMrExperimentalSignal({
@@ -15354,8 +15398,9 @@ async function evaluateQueueImpulseForMember(env, episode, member, marketResult,
   } else {
     // БЕЗ ВАЛИДЕН ВХОД (т.2 от директивата на собственика - "запиши
     // точната причина"). Реюзва notificationSuppressedReason 1:1 - НЕ нова
-    // класификация. ЕДНОКРАТНО, огледално на queueShadowSignal - НЕ пробваме
-    // пак на следващ тик (симетрично на "еднократен замразен план" принципа).
+    // класификация. НЕ е еднократно/замразено (Жокер корекция т.2, виж
+    // guard-а по-горе) - следващ тик с нов импулс/по-богати данни ПРЕЗАПИСВА
+    // тук, докато queueShadowSignal не се появи.
     episode.queueImpulseNoEntry = {
       at: now, direction: qsImpulse.direction, movePctAtDetection: qsImpulse.movePct,
       reason: qsExperimental ? (qsExperimental.notificationSuppressedReason ?? 'notification_suppressed_unknown_reason') : 'experimental_signal_unavailable',
@@ -16064,10 +16109,10 @@ async function runQueueImpulseTop5Ranking(env, pool, now) {
     // пропускат тук (преди тая поправка "!member.active continue" изключваше
     // ги от ранкинга дори ако evaluateQueueImpulseForQueuedMember по-горе
     // вече им беше записал queueShadowSignal - симетрично на оная поправка,
-    // не отделна). На практика queued кандидатите почти никога не стигат
-    // валиден queueShadowSignal (FastLook няма ATR/структурни данни, виж
-    // коментара над evaluateQueueImpulseForMember) - това е ЧЕСТНО известена
-    // характеристика, не скрит бъг.
+    // не отделна). След 20.12.2026 т.1 follow-up (buildQueueFastLookMarketResult)
+    // queued кандидатите вече РЕАЛНО могат да стигнат валиден queueShadowSignal
+    // (ATR/структурни нива от FastLook 5м/15м данни, виж коментара над
+    // evaluateQueueImpulseForMember) - не само изключение.
     const episode = await loadMrEpisode(env, member.id);
     if (!episode || !episode.queueShadowSignal || episode.ss?.entry) continue;
     const qs = episode.queueShadowSignal;
@@ -16515,10 +16560,12 @@ function mrFastLookLatencyFields(c, now) {
   return { detectedAt, delayMs, late: delayMs != null ? delayMs > MR_FASTLOOK_LATE_THRESHOLD_MS : null };
 }
 // onCandidateData (20.12.2026, Жокер корекция т.1 - виж evaluateQueueImpulseForMember
-// по-горе) - опционален callback(candidate, c5Candles), извикан САМО когато
-// имаме използваеми данни (hasData), ПРЕДИ saveMrFastLook - позволява на
-// runMrFastLookBackstopForPool по-долу да оцени QUEUE IMPULSE за ОЩЕ queued
-// кандидати със СЪЩИТЕ вече изтеглени 5м свещи (нулев допълнителен fetch).
+// по-горе) - опционален callback(candidate, c5Candles, c15Candles), извикан
+// САМО когато имаме използваеми данни (hasData), ПРЕДИ saveMrFastLook -
+// позволява на runMrFastLookBackstopForPool по-долу да оцени QUEUE IMPULSE
+// за ОЩЕ queued кандидати със СЪЩИТЕ вече изтеглени 5м/15м свещи (нулев
+// допълнителен fetch; c15Candles добавен 20.12.2026 follow-up - синтетичен
+// ATR1h/support/resistance/volume profile, виж buildQueueFastLookMarketResult).
 // Никога не чупи самия FastLook запис (собствен try/catch) - webhook fast
 // path-ът (другия caller) не подава callback -> поведението там е
 // БАЙТ-ИДЕНТИЧНО на преди тая промяна.
@@ -16565,12 +16612,17 @@ async function runMrFastLook(env, candidates, now = Date.now(), onCandidateData 
         // брояч, не просто "ok" с празни полета.
         const hasData = shared.price != null;
         const c5Candles = hasData ? klinesToCandles(fetched.k5) : null;
+        // c15Candles (20.12.2026, Жокер т.1 follow-up) - СЪЩИЯТ вече изтеглен
+        // fetched.k15 (нулев нов fetch), само изрично подаден на callback-а -
+        // виж buildQueueFastLookMarketResult по-горе за употребата (синтетичен
+        // ATR1h/support/resistance/volume profile от FastLook-ниво данни).
+        const c15Candles = hasData ? klinesToCandles(fetched.k15) : null;
         await Promise.all(group.map(async (c) => {
           if (hasData) summary.ok++; else summary.noData++;
           summary.kvWrites++;
           const record = computeMrFastLookForCandidate(shared, c.lastPrice ?? null);
           if (hasData && onCandidateData) {
-            try { await onCandidateData(c, c5Candles); } catch (e) { /* никога не чупи FastLook записа - виж ERE прецедента другаде */ }
+            try { await onCandidateData(c, c5Candles, c15Candles); } catch (e) { /* никога не чупи FastLook записа - виж ERE прецедента другаде */ }
           }
           return saveMrFastLook(env, c.id, {
             status: hasData ? 'ok' : 'no_data', at: now, symbol, attempts: fetched.attempts,
@@ -16651,31 +16703,84 @@ async function runMrFastLook(env, candidates, now = Date.now(), onCandidateData 
 // последица (обикновено queueImpulseNoEntry, не фабрикуван план). Никога не
 // пипа самия pool член (member/lastPrice/priority/опашка остават СТРОГО
 // непроменени - "без промяна в приоритета/опашката").
-async function evaluateQueueImpulseForQueuedMember(env, member, c5Candles, now) {
+// ЖОКЕР КОРЕКЦИЯ Т.1 FOLLOW-UP (20.12.2026, "валиден ENTRY преди получаване на
+// слот" - собственикът изрично поиска реални ATR/структурни нива/ENTRY/SL/TP/
+// нетно R:R, докато кандидатът ОЩЕ чака слот, не само честно null). Строи
+// "result-подобен" обект от ВЕЧЕ изтеглените FastLook 5м/15м свещи (нулева
+// нова мрежова заявка) чрез СЪЩИТЕ съществуващи чисти изчислителни функции,
+// каквито scanSymbolSignals ползва за ACTIVE членове - само върху ПО-КРАТКА
+// история:
+// - atr1h/support/resistance: синтетични 1ч свещи (4×15м агрегация, виж
+//   aggregateCandlesToHigherTimeframe по-горе) -> calcATR/calcSupportResistance,
+//   СЪЩИТЕ формули/период/lookback като активния път (14/20).
+// - vpVal/vpVah/targetDirection/targetPrice/targetMagnets: buildVolumeProfile/
+//   calcPOC/calcValueArea/getHVNLVN/calcTargetScore/findNearestMagnets върху
+//   наличните ЗАТВОРЕНИ 15м свещи (до ~200, ~50ч прозорец) - ЧЕСТНО по-кратък
+//   прозорец от стандартните 30 дни (viz MR_VOLUME_PROFILE_LOOKBACK_DAYS) -
+//   по-слаб/по-малко статистически стабилен POC, не фабрикуван заместител.
+// - liqGravity*: ОСТАВА null - изисква отделен жив ликвидационен фийд
+//   (liquidationOrders, виж scanSymbolSignals), недостъпен тук без нова
+//   мрежова заявка - честно пропуснат TP източник, SL/TP каскадата в
+//   buildMrExperimentalSignal вече грациозно пада на vp_poc_target/hvn_magnet/
+//   atr_fallback без него.
+function buildQueueFastLookMarketResult(c5Candles, c15Candles) {
+  const price = c5Candles.length ? c5Candles[c5Candles.length - 1].close : null;
+  const c15Closed = c15Candles.length ? c15Candles.slice(0, -1) : [];
+  const c1hSynthetic = aggregateCandlesToHigherTimeframe(c15Closed, 4);
+  const atr1h = c1hSynthetic.length ? calcATR(c1hSynthetic, 14) : null;
+  const sr = c1hSynthetic.length ? calcSupportResistance(c1hSynthetic, 20) : { support: null, resistance: null };
+  const volumeProfile = c15Closed.length ? buildVolumeProfile(c15Closed) : null;
+  const vpPoc = volumeProfile ? calcPOC(volumeProfile) : null;
+  const vpValueArea = volumeProfile ? calcValueArea(volumeProfile) : null;
+  const vpNodes = volumeProfile ? getHVNLVN(volumeProfile) : { hvn: [], lvn: [] };
+  const targetScore = calcTargetScore({ price, poc: vpPoc, profileTotalVolume: volumeProfile ? volumeProfile.totalVolume : null });
+  const targetMagnets = findNearestMagnets(price, targetScore.direction, targetScore.targetPrice, vpNodes.hvn);
+  return {
+    price, c5Closed: c5Candles, sparkVolRatio: null,
+    atr1h, support: sr.support, resistance: sr.resistance,
+    vpVal: vpValueArea ? vpValueArea.val : null, vpVah: vpValueArea ? vpValueArea.vah : null,
+    targetDirection: targetScore.direction, targetPrice: targetScore.targetPrice, targetMagnets,
+    liqGravityDirection: null, liqGravityClusterPrice: null, liqGravityClusterUsd: null,
+  };
+}
+async function evaluateQueueImpulseForQueuedMember(env, member, c5Candles, c15Candles, now) {
   if (member.active) return; // защита - тук очакваме САМО still-queued членове
   const episode = await loadMrEpisode(env, member.id);
   if (!episode) return;
-  const marketResult = {
-    price: c5Candles.length ? c5Candles[c5Candles.length - 1].close : null,
-    c5Closed: c5Candles, sparkVolRatio: null, atr1h: null,
-    support: null, resistance: null, vpVal: null, vpVah: null,
-    targetDirection: null, targetPrice: null, targetMagnets: [],
-    liqGravityDirection: null, liqGravityClusterPrice: null, liqGravityClusterUsd: null,
-  };
+  const marketResult = buildQueueFastLookMarketResult(c5Candles, c15Candles || []);
   if (marketResult.price == null) return;
   const changed = await evaluateQueueImpulseForMember(env, episode, member, marketResult, now);
   if (changed) await saveMrEpisode(env, episode);
 }
 
+// ЖОКЕР КОРЕКЦИЯ Т.2 (20.12.2026, "реална повторна оценка") - FastLook вече
+// не е строго "еднократен поглед завинаги" за members-и, чиято QUEUE IMPULSE
+// оценка ОЩЕ не е приключила (нито queueShadowSignal - замразен план, нито
+// ss.entry - узрял реален сигнал). Members-и, които ВЕЧЕ имат FastLook запис,
+// но episode-ът им още чака, се връщат в пула за ПОВТОРЕН FastLook (по-нови
+// свещи от СЪЩИЯ вече съществуващ механизъм/източник - без нов тип заявка).
+// Подлежат на СЪЩИЯ MR_FASTLOOK_MAX_BATCH таван като "никога непогледнатите"
+// (виж runMrFastLook по-долу - сортира по priority, независимо от тая
+// разлика) - нулево увеличение на тавана заявки/цикъл, само друг избор кои
+// кандидати го изчерпват. Members-и с вече captured резултат (queueShadowSignal/
+// ss.entry) НЕ се връщат повторно - разходът спира естествено щом episode-ът
+// се "замрази".
 async function runMrFastLookBackstopForPool(env, pool, now = Date.now()) {
   if (!env.ALERT_STATE || !pool || !pool.length) return { scanned: 0, attempted: 0 };
   const unanalyzed = pool.filter(m => m.firstAnalysisPrice == null);
   if (!unanalyzed.length) return { scanned: 0, attempted: 0 };
   const existing = await loadMrFastLookByIds(env, unanalyzed.map(m => m.id));
-  const needsFastLook = unanalyzed.filter(m => !existing.has(m.id));
+  const neverLookedAt = unanalyzed.filter(m => !existing.has(m.id));
+  const alreadyLookedAt = unanalyzed.filter(m => existing.has(m.id));
+  const stillUnresolved = [];
+  for (const m of alreadyLookedAt) {
+    const episode = await loadMrEpisode(env, m.id);
+    if (episode && !episode.queueShadowSignal && !episode.ss?.entry) stillUnresolved.push(m);
+  }
+  const needsFastLook = [...neverLookedAt, ...stillUnresolved];
   if (needsFastLook.length) {
-    await runMrFastLook(env, needsFastLook, now, async (c, c5Candles) => {
-      await evaluateQueueImpulseForQueuedMember(env, c, c5Candles, now);
+    await runMrFastLook(env, needsFastLook, now, async (c, c5Candles, c15Candles) => {
+      await evaluateQueueImpulseForQueuedMember(env, c, c5Candles, c15Candles, now);
     });
   }
   return { scanned: unanalyzed.length, attempted: needsFastLook.length };
