@@ -240,17 +240,25 @@ async function sendWhatsAppSerialized(env, text) {
 // механизъм (той съществува заради специфичния TextMeBot "1 съобщение/5с"
 // лимит; Telegram Bot API позволява много по-висок throughput за единичен
 // бот/чат, затова няма нужда от същата сложност тук).
-async function sendTelegram(env, text) {
-  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) {
+// chatId (20.12.2026, Жокер корекция т.2 - "действително отделен канал... а
+// не стария чат") - опционален override, по подразбиране env.TELEGRAM_CHAT_ID
+// (БАЙТ-ИДЕНТИЧНО поведение за ВСИЧКИ съществуващи 2-аргументни извиквания).
+// СЪЩИЯТ бот/токен (env.TELEGRAM_BOT_TOKEN) - само ДЕСТИНАЦИЯТА се различава,
+// точно както собственикът поиска ("same bot, нов канал/chat_id", не нов
+// бот). Ако chatId липсва (напр. env.MR_TOP5_TELEGRAM_CHAT_ID все още не е
+// зададен в Cloudflare) - ok:false с ясна грешка, НИКОГА тих fallback към
+// основния чат (би възпроизвело точно бъга, който тая поправка затваря).
+async function sendTelegram(env, text, chatId = env.TELEGRAM_CHAT_ID) {
+  if (!env.TELEGRAM_BOT_TOKEN || !chatId) {
     console.error('Telegram secrets not set - skipping notification');
-    return { ok: false, error: 'TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID not set' };
+    return { ok: false, error: 'TELEGRAM_BOT_TOKEN/chat id not set' };
   }
   const url = `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`;
   try {
     const r = await fetchWithTimeout(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ chat_id: env.TELEGRAM_CHAT_ID, text }),
+      body: JSON.stringify({ chat_id: chatId, text }),
     });
     const body = await r.text();
     if (r.ok) return { ok: true, status: r.status, body: body.slice(0, 500) };
@@ -10723,6 +10731,7 @@ export {
   // QUEUE IMPULSE + TOP 5 POTENTIAL (20.12.2026) - изложени само за unit тестове.
   compareQueueImpulseCandidates, rankQueueImpulseCandidates, formatQueueImpulseMexcStatus,
   buildQueueImpulseTop5Message, maybeSendQueueImpulseTop5Notification, runQueueImpulseTop5Ranking,
+  evaluateQueueImpulseForMember, evaluateQueueImpulseForQueuedMember,
   resolveMrPriceScale, MR_PRICE_SCALE_CANDIDATES, MR_PRICE_SCALE_SANE_PCT_BOUND,
   rankMrShadowF, rankMrShadowFBounded, MR_SHADOW_RANK_VARIANTS, computeMrPoolShadowDiff,
   MR_SHADOW_RANK_KV_KEY, MR_SHADOW_RANK_LOG_MAX, loadMrShadowRank, saveMrShadowRank,
@@ -14723,7 +14732,19 @@ function buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelay
 // close цени от scanSymbolSignals - истинско изпълнение/slippage остава
 // непознато. status тук е наблюдение на текущо състояние, не исторически
 // trigger факт.
-function classifyMrDynamicRiskStatus({ direction, currentPrice, primarySl, invalidation, primaryTp, maxChase }) {
+// candleHigh/candleLow (20.12.2026, Жокер корекция т.4 - "ако TP и SL са
+// достигнати в една свещ... отбелязваме резултата като нееднозначен, без да
+// предполагаме последователността") - ОПЦИОНАЛНИ (по подразбиране null,
+// БАЙТ-ИДЕНТИЧНО поведение за ВСИЧКИ съществуващи извиквания, вкл.
+// calcDynamicMrRiskReward по-долу - никой от тях не ги подава). Само когато
+// И двете са подадени И primarySl/primaryTp са налични, проверяваме дали
+// самият candle РАНГЕ (high/low, не само close/currentPrice) е пресякъл И
+// двете нива - нямаме intra-candle (tick) данни да кажем кое е станало
+// първо, затова честно 'tp_sl_ambiguous_same_candle', НЕ произволен
+// приоритет (преди тая поправка tpReached винаги печелеше в if-веригата
+// по-долу, мълчаливо ПРЕДПОЛАГАЙКИ TP първо, дори когато SL range-ът СЪЩО е
+// бил пресечен - точно бъгът, който Жокер откри).
+function classifyMrDynamicRiskStatus({ direction, currentPrice, primarySl, invalidation, primaryTp, maxChase, candleHigh = null, candleLow = null }) {
   const sign = direction === 'long' ? 1 : -1;
   // "Достигнат ИЛИ преминат" (т.2 от директивата) - <=0, не само <0: точно
   // на нивото се брои за достигнат, не само отвъд него.
@@ -14733,6 +14754,13 @@ function classifyMrDynamicRiskStatus({ direction, currentPrice, primarySl, inval
   // MAX CHASE е В ПОСОКАТА на входа (вече избягал допълнително преди/след
   // ENTRY) - отделно от SL/invalidation/TP риск-стълбицата, не ѝ замества приоритета.
   const maxChaseBreached = maxChase != null && sign * (currentPrice - maxChase) > 0;
+  if (candleHigh != null && candleLow != null && primarySl != null && primaryTp != null) {
+    const slInRange = sign === 1 ? candleLow <= primarySl : candleHigh >= primarySl;
+    const tpInRange = sign === 1 ? candleHigh >= primaryTp : candleLow <= primaryTp;
+    if (slInRange && tpInRange) {
+      return { status: 'tp_sl_ambiguous_same_candle', slBreached: true, invalidationBreached, tpReached: true, maxChaseBreached };
+    }
+  }
   if (tpReached) return { status: 'tp_reached', slBreached, invalidationBreached, tpReached, maxChaseBreached };
   if (invalidationBreached) return { status: 'invalidation_breached', slBreached, invalidationBreached, tpReached, maxChaseBreached };
   if (slBreached) return { status: 'sl_breached_needs_reassessment', slBreached, invalidationBreached, tpReached, maxChaseBreached };
@@ -15249,6 +15277,94 @@ function resolveMrPriceScale(mrPrice, resultPrice) {
   return correctedPct <= MR_PRICE_SCALE_SANE_PCT_BOUND ? best.mult : 1;
 }
 
+// ---- QUEUE IMPULSE (20.12.2026, собственикът одобри финалната спецификация
+// след съгласуване с Жокера - "разширяваш съществуващия Task #22 (413e5c9),
+// без втори генератор на сигнали"; 20.12.2026 Жокер корекция т.1 - "трябва
+// да се оценява, докато кандидатът още чака свободен слот, независимо от
+// получаването на такъв"). ИЗВЛЕЧЕНА в самостоятелна функция, за да бъде
+// извиквана И от processMrPoolMember (ACTIVE членове, пълен scanSymbolSignals
+// `marketResult`) И от runMrFastLookBackstopForPool пътя за ОЩЕ ЧАКАЩИ
+// (queued, без активен слот) кандидати по-долу - преди тая поправка цялата
+// логика бе физически вътре в processMrPoolMember, което active-гейтваше
+// функционалността въпреки точно обратното ѝ предназначение ("улавя
+// възможности, докато чакат в опашката").
+//
+// marketResult е "result-подобен" обект - за ACTIVE членове това Е пълният
+// scanSymbolSignals резултат (atr1h/support/resistance/VP/liquidity, пълна
+// картина); за ОЩЕ queued членове (FastLook backstop, виж wiring-а по-долу)
+// е умишлено ПО-БЕДЕН обект, само от FastLook 5м/15м данните (ЧЕСТНО null
+// за atr1h/support/resistance/VP/liquidity - FastLook изрично НЕ ги смята,
+// за да остане евтин, виж коментара над fetchFastLookKlines - "FastLook НЕ
+// е заместител на scanSymbolSignals"). Практическа последица, ЧЕСТНО
+// разкрита, не скрита: при queued кандидат buildMrExperimentalSignal пада
+// на ATR fallback без ATR -> обикновено zoneUnusable/rrUnusable ->
+// queueImpulseNoEntry с конкретна причина, НЕ фабрикуван план - "нямаме
+// нужните данни, докато е в опашката" е честен резултат, не бъг.
+//
+// Връща true, ако нещо е записано на episode-а (queueShadowSignal ИЛИ
+// queueImpulseNoEntry), false иначе - processMrPoolMember-ският caller
+// игнорира връщаната стойност (вече пази episode еднократно в края си,
+// поведението там е БАЙТ-ИДЕНТИЧНО на преди рефакторинга); queued-пътя
+// ползва връщаната стойност да реши дали да пази episode-а сам (виж
+// wiring-а в runMrFastLookBackstopForPool по-долу).
+async function evaluateQueueImpulseForMember(env, episode, member, marketResult, now) {
+  if (!(episode && !episode.ss.entry && !episode.queueShadowSignal && !episode.queueImpulseNoEntry)) return false;
+  const qsImpulse = detectLocalImpulseMove(marketResult.c5Closed, now, { minMovePct: MR_MISSED_OPPORTUNITY_PCT_THRESHOLD });
+  if (!qsImpulse) return false;
+  const qsExperimental = buildMrExperimentalSignal({
+    matureEntry: { direction: qsImpulse.direction, mode: 'mr_queue_shadow', triggerClose: marketResult.price, structRef: null },
+    result: marketResult, mrEvent: null, now, liqRelayLiveState: null, mexcLivePrice: null, directionConfirmation: null,
+  });
+  let qsMrEvent = null;
+  try {
+    const rawEvent = await env.ALERT_STATE.get(`mrevent:${member.id}`);
+    if (rawEvent) { try { qsMrEvent = JSON.parse(rawEvent); } catch (e2) { qsMrEvent = null; } }
+  } catch (e) { qsMrEvent = null; }
+  const qsAnomalyContext = {
+    episodeId: episode.id, detectedAt: episode.mr?.detected ?? null, initialPrice: episode.mr?.price ?? null,
+    kind: episode.kind ?? null, level: episode.level ?? null, phase: qsMrEvent?.phase ?? null,
+    repeatSignalCount: member.repeatSignalCount ?? 0, lastRepeatSignalAt: member.lastRepeatSignalAt ?? null,
+    snapshot: buildMrEntrySnapshot({ result: marketResult, mrEvent: qsMrEvent, mexcLivePrice: null, now }),
+  };
+  if (qsExperimental && !qsExperimental.notificationSuppressed) {
+    const qsVolumeSupport = marketResult.sparkVolRatio == null ? null : marketResult.sparkVolRatio >= 1.3;
+    episode.queueShadowSignal = {
+      at: now, direction: qsImpulse.direction, movePctAtDetection: qsImpulse.movePct,
+      impulseStartAt: qsImpulse.impulseStartAt, volumeSupport: qsVolumeSupport,
+      anomalyContext: qsAnomalyContext, experimental: qsExperimental,
+    };
+    try {
+      if (env.ALERT_STATE) {
+        const qsRecord = buildTelemetryRecord({
+          symbol: member.symbol, direction: qsImpulse.direction, decision: 'shadow_queue_test', setupMode: 'mr_queue_shadow',
+          triggerClose: marketResult.price, setupAt: now,
+        });
+        const qsKey = `telemetry:${member.symbol}:${qsRecord.at}:mr_queue_shadow`;
+        await env.ALERT_STATE.put(qsKey, JSON.stringify(qsRecord));
+        await appendRecentTelemetryIndex(env, qsRecord);
+        const qsSigstate = await loadSymbolState(env, member.symbol, 'mrsigstate');
+        if (!qsSigstate.pendingOutcomes) qsSigstate.pendingOutcomes = [];
+        qsSigstate.pendingOutcomes.push({
+          key: qsKey, horizons: buildPendingOutcomeHorizons(qsRecord.at),
+          entryPrice: marketResult.price, direction: qsImpulse.direction, entryAt: qsRecord.at, atr5m: calcATR(marketResult.c5Closed, 14),
+        });
+        await saveSymbolState(env, member.symbol, qsSigstate, 'mrsigstate');
+      }
+    } catch (e) { /* никога не прекъсва останалата MR Pool логика - виж ERE прецедента другаде */ }
+  } else {
+    // БЕЗ ВАЛИДЕН ВХОД (т.2 от директивата на собственика - "запиши
+    // точната причина"). Реюзва notificationSuppressedReason 1:1 - НЕ нова
+    // класификация. ЕДНОКРАТНО, огледално на queueShadowSignal - НЕ пробваме
+    // пак на следващ тик (симетрично на "еднократен замразен план" принципа).
+    episode.queueImpulseNoEntry = {
+      at: now, direction: qsImpulse.direction, movePctAtDetection: qsImpulse.movePct,
+      reason: qsExperimental ? (qsExperimental.notificationSuppressedReason ?? 'notification_suppressed_unknown_reason') : 'experimental_signal_unavailable',
+      anomalyContext: qsAnomalyContext,
+    };
+  }
+  return true;
+}
+
 // ---- MR INTEGRATION - анализ на ЕДИН pool член (ENTRY ENGINE, mrsigstate) --
 // Вика scanSymbolSignals ДИРЕКТНО (НЕ processWatchlistSymbol) - MR кандидатите
 // НЕ минават през обичайния CORE WhatsApp batch/известия (виж спецификацията
@@ -15341,93 +15457,11 @@ async function processMrPoolMember(env, member, now) {
     const localImpulse = detectLocalImpulseMove(result.c5Closed, now);
     if (localImpulse) episode.localImpulseDetected = localImpulse;
   }
-  // QUEUE IMPULSE + TOP 5 POTENTIAL (20.12.2026, собственикът одобри
-  // финалната спецификация след съгласуване с Жокера - "разширяваш
-  // съществуващия Task #22 (413e5c9), без втори генератор на сигнали").
-  // РАЗШИРЕНИЕ на SHADOW блока от 20.12.2026 (ЕДНА и съща точка на засичане,
-  // ЕДИН и същ buildMrExperimentalSignal, СЪЩИЯТ 2% праг =
-  // MR_MISSED_OPPORTUNITY_PCT_THRESHOLD, СЪЩОТО "посоката никога от MR"
-  // извикване на detectLocalImpulseMove с собствен minMovePct override - виж
-  // оригиналния коментар на тая логика в git история) с три неща:
-  // (1) АКО няма валиден вход - episode.queueImpulseNoEntry пази точната
-  //     причина (experimental.notificationSuppressedReason - вече
-  //     изчислена вътре в buildMrExperimentalSignal, нищо ново) вместо
-  //     просто да мълчи.
-  // (2) Контекст на оригиналната MR аномалия: ID/час/начална цена/вид/ниво
-  //     вече налични на episode; phase - от mrevent:{id} (СЪЩИЯТ KV read
-  //     като при реален ENTRY, виж wiring-а по-долу за прецедента);
-  //     OI/funding/оборот - през buildMrEntrySnapshot (СЪЩАТА функция като
-  //     ENTRY SNAPSHOT-а по-долу) - ЧЕСТНО "текущи към момента на импулса",
-  //     НЕ оригинални числа на самата MR аномалия (mr-event-0.1 схемата
-  //     никога не носи сурови OI/funding/обем числа, само signs/score/
-  //     phase - липсата е честно отразена, не предположена); repeatSignalCount/
-  //     lastRepeatSignalAt - вече на member ("повторни аномалии").
-  // (3) volumeSupport (sparkVolRatio>=1.3, СЪЩИЯТ установен праг като
-  //     calcMrDirectionConfirmation.signals.volume - не нов коефициент) +
-  //     impulseStartAt записани ЕДНОКРАТНО (замразени, като целия план) -
-  //     нужни за TOP 5 ранкинга (runQueueImpulseTop5Ranking по-долу), БЕЗ да
-  //     се преизчисляват после - "оригиналният план остава непроменен".
-  // Все така ЕДНОКРАТНО (episode.queueShadowSignal ИЛИ queueImpulseNoEntry
-  // guard), ЧИСТО SHADOW/TEST, БЕЗ известие оттук (Telegram само от TOP 5
-  // ранкинга в runMrPoolAnalysis, отделно, само за избраните до 5), БЕЗ
-  // пипане на VETO/CONFIRM/ENTRY/приоритет/опашка.
-  if (episode && !episode.ss.entry && !episode.queueShadowSignal && !episode.queueImpulseNoEntry) {
-    const qsImpulse = detectLocalImpulseMove(result.c5Closed, now, { minMovePct: MR_MISSED_OPPORTUNITY_PCT_THRESHOLD });
-    if (qsImpulse) {
-      const qsExperimental = buildMrExperimentalSignal({
-        matureEntry: { direction: qsImpulse.direction, mode: 'mr_queue_shadow', triggerClose: result.price, structRef: null },
-        result, mrEvent: null, now, liqRelayLiveState: null, mexcLivePrice: null, directionConfirmation: null,
-      });
-      let qsMrEvent = null;
-      try {
-        const rawEvent = await env.ALERT_STATE.get(`mrevent:${member.id}`);
-        if (rawEvent) { try { qsMrEvent = JSON.parse(rawEvent); } catch (e2) { qsMrEvent = null; } }
-      } catch (e) { qsMrEvent = null; }
-      const qsAnomalyContext = {
-        episodeId: episode.id, detectedAt: episode.mr?.detected ?? null, initialPrice: episode.mr?.price ?? null,
-        kind: episode.kind ?? null, level: episode.level ?? null, phase: qsMrEvent?.phase ?? null,
-        repeatSignalCount: member.repeatSignalCount ?? 0, lastRepeatSignalAt: member.lastRepeatSignalAt ?? null,
-        snapshot: buildMrEntrySnapshot({ result, mrEvent: qsMrEvent, mexcLivePrice: null, now }),
-      };
-      if (qsExperimental && !qsExperimental.notificationSuppressed) {
-        const qsVolumeSupport = result.sparkVolRatio == null ? null : result.sparkVolRatio >= 1.3;
-        episode.queueShadowSignal = {
-          at: now, direction: qsImpulse.direction, movePctAtDetection: qsImpulse.movePct,
-          impulseStartAt: qsImpulse.impulseStartAt, volumeSupport: qsVolumeSupport,
-          anomalyContext: qsAnomalyContext, experimental: qsExperimental,
-        };
-        try {
-          if (env.ALERT_STATE) {
-            const qsRecord = buildTelemetryRecord({
-              symbol: member.symbol, direction: qsImpulse.direction, decision: 'shadow_queue_test', setupMode: 'mr_queue_shadow',
-              triggerClose: result.price, setupAt: now,
-            });
-            const qsKey = `telemetry:${member.symbol}:${qsRecord.at}:mr_queue_shadow`;
-            await env.ALERT_STATE.put(qsKey, JSON.stringify(qsRecord));
-            await appendRecentTelemetryIndex(env, qsRecord);
-            const qsSigstate = await loadSymbolState(env, member.symbol, 'mrsigstate');
-            if (!qsSigstate.pendingOutcomes) qsSigstate.pendingOutcomes = [];
-            qsSigstate.pendingOutcomes.push({
-              key: qsKey, horizons: buildPendingOutcomeHorizons(qsRecord.at),
-              entryPrice: result.price, direction: qsImpulse.direction, entryAt: qsRecord.at, atr5m: calcATR(result.c5Closed, 14),
-            });
-            await saveSymbolState(env, member.symbol, qsSigstate, 'mrsigstate');
-          }
-        } catch (e) { /* никога не прекъсва останалата MR Pool логика - виж ERE прецедента другаде */ }
-      } else {
-        // БЕЗ ВАЛИДЕН ВХОД (т.2 от директивата на собственика - "запиши
-        // точната причина"). Реюзва notificationSuppressedReason 1:1 - НЕ
-        // нова класификация. ЕДНОКРАТНО, огледално на queueShadowSignal -
-        // НЕ пробваме пак на следващ тик (симетрично на "еднократен
-        // замразен план" принципа).
-        episode.queueImpulseNoEntry = {
-          at: now, direction: qsImpulse.direction, movePctAtDetection: qsImpulse.movePct,
-          reason: qsExperimental ? (qsExperimental.notificationSuppressedReason ?? 'notification_suppressed_unknown_reason') : 'experimental_signal_unavailable',
-          anomalyContext: qsAnomalyContext,
-        };
-      }
-    }
-  }
+  // QUEUE IMPULSE (20.12.2026) - виж evaluateQueueImpulseForMember по-горе за
+  // пълния коментар/обосновка. Тук - само ACTIVE member-ския call site, СЪЩОТО
+  // поведение като преди рефакторинга (episode се пази еднократно в края на
+  // тая функция, виж по-долу - връщаната стойност тук не се ползва).
+  await evaluateQueueImpulseForMember(env, episode, member, result, now);
   // MR OUTCOME TRACKER (виж коментара над maybeResolveMrOutcome по-горе) - на
   // ВСЕКИ тик за episode с вече записан ENTRY (вкл. много тикове след самия
   // ENTRY, докато MATURE RUNNER SHADOW продължава да следи), резолвира due
@@ -15438,7 +15472,17 @@ async function processMrPoolMember(env, member, now) {
     // по-горе) - СЪЩИЯТ guard, СЪЩИЯТ вече изтеглен `result` - нулев нов fetch.
     await maybeRunMrRevaluation(env, episode, result, now);
   }
-  const updated = { ...member, lastPrice: result.price, lastCheckedAt: now };
+  // lastCandleHigh/lastCandleLow (20.12.2026, Жокер корекция т.4) - последната
+  // ЗАТВОРЕНА 5м свещ (result.c5Closed, нулев нов fetch) - нужни на
+  // runQueueImpulseTop5Ranking-ия candleHigh/candleLow TP/SL еднозначен
+  // ранг-чек по-долу (виж classifyMrDynamicRiskStatus). Чисто observability
+  // добавка към member-а - не пипа lastPrice/priority/опашка семантиката.
+  const lastClosed5mCandle = result.c5Closed && result.c5Closed.length ? result.c5Closed[result.c5Closed.length - 1] : null;
+  const updated = {
+    ...member, lastPrice: result.price, lastCheckedAt: now,
+    lastCandleHigh: lastClosed5mCandle ? lastClosed5mCandle.high : null,
+    lastCandleLow: lastClosed5mCandle ? lastClosed5mCandle.low : null,
+  };
   updated.lastScore = Math.max(result.longScore || 0, result.shortScore || 0);
   updated.weakStreak = updated.lastScore < MR_WEAK_SCORE_THRESHOLD ? (member.weakStreak || 0) + 1 : 0;
   if (updated.firstAnalysisPrice == null) {
@@ -15966,12 +16010,39 @@ async function maybeSendQueueImpulseTop5Notification(env, candidate, rank, now) 
   const episode = candidate.episode;
   const prevNotified = episode.queueImpulseTop5Notified;
   if (prevNotified && prevNotified.rank === rank && prevNotified.status === candidate.status) return;
+  // ОТДЕЛЕН канал (т.2 от Жокер корекцията, "действително отделен канал...
+  // а не стария чат") - env.MR_TOP5_TELEGRAM_CHAT_ID, НЕ подразбиращия се
+  // env.TELEGRAM_CHAT_ID (СЪЩИЯТ бот/токен, различна дестинация). ИЗРИЧЕН
+  // guard ТУК, не разчитаме на sendTelegram-ия default parameter (chatId
+  // подаден изрично като `undefined`, когато env var-ът липсва, СЪЩО
+  // задейства default-а - би изпратило тихо в стария чат, точно бъгът,
+  // който тая поправка затваря) - НИКОГА тих fallback.
+  if (!env.MR_TOP5_TELEGRAM_CHAT_ID) {
+    try {
+      episode.queueImpulseTop5LastFailure = {
+        rank, status: candidate.status, at: now,
+        delivery: { ok: false, error: 'MR_TOP5_TELEGRAM_CHAT_ID not set - отделният канал още не е конфигуриран' },
+      };
+      await saveMrEpisode(env, episode);
+    } catch (e) { /* best-effort, никога не чупи ранкинг цикъла */ }
+    return;
+  }
   try {
     const mexcLivePrice = await fetchMexcLivePrice(candidate.symbol);
     const mexcExecutionConfirmed = calcMexcExecutionConfirmed(mexcLivePrice);
     const text = buildQueueImpulseTop5Message({ candidate, rank, mexcLivePrice, mexcExecutionConfirmed, now });
-    const deliveryResult = await sendTelegram(env, text);
-    episode.queueImpulseTop5Notified = { rank, status: candidate.status, at: now, delivery: deliveryResult };
+    const deliveryResult = await sendTelegram(env, text, env.MR_TOP5_TELEGRAM_CHAT_ID);
+    // ПОТВЪРДЕНА ДОСТАВКА (т.3 от Жокер корекцията - "queueImpulseTop5Notified.at
+    // да се записва само при успешно публикуване... неуспешното изпращане да
+    // се отчита отделно и да не блокира повторния опит") - на успех пазим
+    // queueImpulseTop5Notified (дедуп guard-ът по-горе гледа ТОЧНО него); на
+    // неуспех пишем ОТДЕЛНО поле - guard-ът не го вижда, следващия цикъл пак
+    // пробва, докато не успее.
+    if (deliveryResult.ok) {
+      episode.queueImpulseTop5Notified = { rank, status: candidate.status, at: now, delivery: deliveryResult };
+    } else {
+      episode.queueImpulseTop5LastFailure = { rank, status: candidate.status, at: now, delivery: deliveryResult };
+    }
     await saveMrEpisode(env, episode);
   } catch (e) { /* best-effort известие - никога не чупи ранкинг цикъла, виж ERE прецедента другаде */ }
 }
@@ -15989,7 +16060,14 @@ async function runQueueImpulseTop5Ranking(env, pool, now) {
   if (!env.ALERT_STATE) return;
   const candidates = [];
   for (const member of pool) {
-    if (!member.active) continue;
+    // Жокер корекция т.1 - queued (ОЩЕ без активен слот) членове ВЕЧЕ не се
+    // пропускат тук (преди тая поправка "!member.active continue" изключваше
+    // ги от ранкинга дори ако evaluateQueueImpulseForQueuedMember по-горе
+    // вече им беше записал queueShadowSignal - симетрично на оная поправка,
+    // не отделна). На практика queued кандидатите почти никога не стигат
+    // валиден queueShadowSignal (FastLook няма ATR/структурни данни, виж
+    // коментара над evaluateQueueImpulseForMember) - това е ЧЕСТНО известена
+    // характеристика, не скрит бъг.
     const episode = await loadMrEpisode(env, member.id);
     if (!episode || !episode.queueShadowSignal || episode.ss?.entry) continue;
     const qs = episode.queueShadowSignal;
@@ -15997,9 +16075,15 @@ async function runQueueImpulseTop5Ranking(env, pool, now) {
     const currentPrice = member.lastPrice;
     if (currentPrice == null || !exp) continue;
     const expired = exp.validUntil != null && now >= exp.validUntil;
+    // candleHigh/candleLow (т.4 от Жокер корекцията) - от последната
+    // ЗАТВОРЕНА 5м свещ (member.lastCandleHigh/Low, записани в
+    // processMrPoolMember по-горе) - за queued членове тия полета са null
+    // (честно - нямат такава свещ записана там), ambiguity проверката в
+    // classifyMrDynamicRiskStatus просто се прескача (same as today).
     const statusInfo = classifyMrDynamicRiskStatus({
       direction: qs.direction, currentPrice, primarySl: exp.primarySl, invalidation: exp.invalidation ?? null,
       primaryTp: exp.primaryTp, maxChase: exp.maxChase ?? null,
+      candleHigh: member.lastCandleHigh ?? null, candleLow: member.lastCandleLow ?? null,
     });
     const status = expired ? 'expired' : statusInfo.status;
     candidates.push({
@@ -16430,7 +16514,15 @@ function mrFastLookLatencyFields(c, now) {
   const delayMs = detectedAt != null ? (now - detectedAt) : null;
   return { detectedAt, delayMs, late: delayMs != null ? delayMs > MR_FASTLOOK_LATE_THRESHOLD_MS : null };
 }
-async function runMrFastLook(env, candidates, now = Date.now()) {
+// onCandidateData (20.12.2026, Жокер корекция т.1 - виж evaluateQueueImpulseForMember
+// по-горе) - опционален callback(candidate, c5Candles), извикан САМО когато
+// имаме използваеми данни (hasData), ПРЕДИ saveMrFastLook - позволява на
+// runMrFastLookBackstopForPool по-долу да оцени QUEUE IMPULSE за ОЩЕ queued
+// кандидати със СЪЩИТЕ вече изтеглени 5м свещи (нулев допълнителен fetch).
+// Никога не чупи самия FastLook запис (собствен try/catch) - webhook fast
+// path-ът (другия caller) не подава callback -> поведението там е
+// БАЙТ-ИДЕНТИЧНО на преди тая промяна.
+async function runMrFastLook(env, candidates, now = Date.now(), onCandidateData = null) {
   const summary = {
     processed: candidates ? candidates.length : 0, kept: 0, skippedCapacity: 0,
     ok: 0, timeout: 0, error: 0, noData: 0,
@@ -16472,10 +16564,14 @@ async function runMrFastLook(env, candidates, now = Date.now()) {
         // без история) - различно от timeout/error, затова отделен статус/
         // брояч, не просто "ok" с празни полета.
         const hasData = shared.price != null;
-        await Promise.all(group.map(c => {
+        const c5Candles = hasData ? klinesToCandles(fetched.k5) : null;
+        await Promise.all(group.map(async (c) => {
           if (hasData) summary.ok++; else summary.noData++;
           summary.kvWrites++;
           const record = computeMrFastLookForCandidate(shared, c.lastPrice ?? null);
+          if (hasData && onCandidateData) {
+            try { await onCandidateData(c, c5Candles); } catch (e) { /* никога не чупи FastLook записа - виж ERE прецедента другаде */ }
+          }
           return saveMrFastLook(env, c.id, {
             status: hasData ? 'ok' : 'no_data', at: now, symbol, attempts: fetched.attempts,
             dedup: groupIds.length > 1 ? { sharedFetchWithIds: groupIds.filter(id => id !== c.id) } : null,
@@ -16544,13 +16640,44 @@ async function runMrFastLook(env, candidates, now = Date.now()) {
 // непроменени. Закъснението спрямо реалното засичане е честно видимо в
 // detectedAt/delayMs/late полетата на самия запис (виж mrFastLookLatencyFields
 // по-горе) - закъснял FastLook никога не изглежда "навременен".
+// QUEUE IMPULSE ЗА ОЩЕ ЧАКАЩИ (queued, firstAnalysisPrice==null по дефиниция
+// - НИКОГА не са минали през processMrPoolMember) КАНДИДАТИ (20.12.2026,
+// Жокер корекция т.1) - извиква се като onCandidateData callback на
+// runMrFastLook по-долу, СЪС СЪЩИТЕ вече изтеглени 5м свещи (нулев
+// допълнителен fetch). Строи "result-подобен" обект от честно наличните
+// FastLook полета (price/c5Closed) + ЧЕСТНО null за всичко, което FastLook
+// умишлено не смята (atr1h/support/resistance/VP/liquidity/sparkVolRatio) -
+// виж пълния коментар над evaluateQueueImpulseForMember за практическата
+// последица (обикновено queueImpulseNoEntry, не фабрикуван план). Никога не
+// пипа самия pool член (member/lastPrice/priority/опашка остават СТРОГО
+// непроменени - "без промяна в приоритета/опашката").
+async function evaluateQueueImpulseForQueuedMember(env, member, c5Candles, now) {
+  if (member.active) return; // защита - тук очакваме САМО still-queued членове
+  const episode = await loadMrEpisode(env, member.id);
+  if (!episode) return;
+  const marketResult = {
+    price: c5Candles.length ? c5Candles[c5Candles.length - 1].close : null,
+    c5Closed: c5Candles, sparkVolRatio: null, atr1h: null,
+    support: null, resistance: null, vpVal: null, vpVah: null,
+    targetDirection: null, targetPrice: null, targetMagnets: [],
+    liqGravityDirection: null, liqGravityClusterPrice: null, liqGravityClusterUsd: null,
+  };
+  if (marketResult.price == null) return;
+  const changed = await evaluateQueueImpulseForMember(env, episode, member, marketResult, now);
+  if (changed) await saveMrEpisode(env, episode);
+}
+
 async function runMrFastLookBackstopForPool(env, pool, now = Date.now()) {
   if (!env.ALERT_STATE || !pool || !pool.length) return { scanned: 0, attempted: 0 };
   const unanalyzed = pool.filter(m => m.firstAnalysisPrice == null);
   if (!unanalyzed.length) return { scanned: 0, attempted: 0 };
   const existing = await loadMrFastLookByIds(env, unanalyzed.map(m => m.id));
   const needsFastLook = unanalyzed.filter(m => !existing.has(m.id));
-  if (needsFastLook.length) await runMrFastLook(env, needsFastLook, now);
+  if (needsFastLook.length) {
+    await runMrFastLook(env, needsFastLook, now, async (c, c5Candles) => {
+      await evaluateQueueImpulseForQueuedMember(env, c, c5Candles, now);
+    });
+  }
   return { scanned: unanalyzed.length, attempted: needsFastLook.length };
 }
 

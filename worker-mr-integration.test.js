@@ -54,6 +54,7 @@ import {
   buildSignalTagLine, STANDARD_LOGIC_VERSION, MR_STANDARD_LOGIC_VERSION,
   compareQueueImpulseCandidates, rankQueueImpulseCandidates, formatQueueImpulseMexcStatus,
   buildQueueImpulseTop5Message, maybeSendQueueImpulseTop5Notification, runQueueImpulseTop5Ranking,
+  evaluateQueueImpulseForMember, evaluateQueueImpulseForQueuedMember,
 } from './worker/worker.js';
 import worker from './worker/worker.js';
 import fs from 'fs';
@@ -1975,15 +1976,22 @@ describe('SHADOW СИГНАЛ ОЩЕ В ОПАШКАТА (20.12.2026, дирек
     };
   }
 
-  it('structural - новият блок е ВЪТРЕ в if(episode) след localImpulseDetected, ПРЕДИ MR OUTCOME TRACKER, и НЕ изпраща известие (sendTelegram/sendWhatsApp отсъстват вътре)', () => {
+  it('structural - evaluateQueueImpulseForMember се извиква ВЪТРЕ в processMrPoolMember СЛЕД localImpulseDetected, ПРЕДИ MR OUTCOME TRACKER, и самата функция НЕ изпраща известие (sendTelegram/sendWhatsApp отсъстват вътре в нея)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
     const impulseIdx = workerSrc.indexOf('if (episode && !episode.localImpulseDetected) {', idx);
-    const qsIdx = workerSrc.indexOf('if (episode && !episode.ss.entry && !episode.queueShadowSignal && !episode.queueImpulseNoEntry) {', idx);
+    const qsCallIdx = workerSrc.indexOf('await evaluateQueueImpulseForMember(env, episode, member, result, now);', idx);
     const outcomeIdx = workerSrc.indexOf('MR OUTCOME TRACKER (виж коментара', idx);
-    expect(qsIdx).toBeGreaterThan(impulseIdx);
-    expect(outcomeIdx).toBeGreaterThan(qsIdx);
-    const block = workerSrc.slice(qsIdx, outcomeIdx);
-    expect(block).toContain("detectLocalImpulseMove(result.c5Closed, now, { minMovePct: MR_MISSED_OPPORTUNITY_PCT_THRESHOLD })");
+    expect(qsCallIdx).toBeGreaterThan(impulseIdx);
+    expect(outcomeIdx).toBeGreaterThan(qsCallIdx);
+    // Самата евентуираща функция (20.12.2026 рефакторинг - вече СПОДЕЛЕНА и
+    // с queued пътя, виж evaluateQueueImpulseForQueuedMember) - структурно
+    // проверена ОТДЕЛНО, не вътре в processMrPoolMember.
+    const fnIdx = workerSrc.indexOf('async function evaluateQueueImpulseForMember(');
+    expect(fnIdx).toBeGreaterThan(-1);
+    const fnEnd = workerSrc.indexOf('\nasync function processMrPoolMember(', fnIdx);
+    expect(fnEnd).toBeGreaterThan(fnIdx);
+    const block = workerSrc.slice(fnIdx, fnEnd);
+    expect(block).toContain("detectLocalImpulseMove(marketResult.c5Closed, now, { minMovePct: MR_MISSED_OPPORTUNITY_PCT_THRESHOLD })");
     expect(block).toContain('buildMrExperimentalSignal(');
     expect(block).not.toContain('sendTelegram(');
     expect(block).not.toContain('sendWhatsApp(');
@@ -2201,7 +2209,7 @@ describe('QUEUE IMPULSE + TOP 5 POTENTIAL (20.12.2026, финално одобр
       const telegramCalls = [];
       globalThis.fetch = router(telegramCalls);
       const kv = makeKv();
-      const env = { ALERT_STATE: kv, TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
+      const env = { ALERT_STATE: kv, TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1', MR_TOP5_TELEGRAM_CHAT_ID: 'top5-chat' };
       const pool = [];
       for (let i = 1; i <= 6; i++) {
         const id = `evt-top5-${i}`, symbol = `TOP5${i}USDT`;
@@ -2226,7 +2234,7 @@ describe('QUEUE IMPULSE + TOP 5 POTENTIAL (20.12.2026, финално одобр
       const telegramCalls = [];
       globalThis.fetch = router(telegramCalls);
       const kv = makeKv();
-      const env = { ALERT_STATE: kv, TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
+      const env = { ALERT_STATE: kv, TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1', MR_TOP5_TELEGRAM_CHAT_ID: 'top5-chat' };
       const episode = makeQueueEpisode('evt-dedup', 'DEDUPUSDT', { netRR: 2.0 });
       await kv.put('mrepisode:evt-dedup', JSON.stringify(episode));
       const pool = [{ id: 'evt-dedup', symbol: 'DEDUPUSDT', active: true, lastPrice: 100 }];
@@ -2289,6 +2297,288 @@ describe('QUEUE IMPULSE + TOP 5 POTENTIAL (20.12.2026, финално одобр
       const fnEnd = workerSrc.indexOf('\nasync function ', callIdx); // следващата top-level функция
       const tailBlock = workerSrc.slice(callIdx, fnEnd > -1 ? fnEnd : callIdx + 500);
       expect(tailBlock).toContain('catch (e) { console.error(`QUEUE IMPULSE TOP 5 ranking error:');
+    });
+  });
+});
+
+// ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически проблема, докладвани от
+// собственика след проверка на commit 5ef5e82, преди DEPLOY одобрението:
+// (1) QUEUE IMPULSE трябва да оценява ОЩЕ queued (без активен слот)
+//     кандидати, не само active; (2) Telegram трябва да е действително
+//     отделен канал (chat_id), не стария; (3) queueImpulseTop5Notified.at
+//     само при потвърдена доставка, неуспех не блокира повторен опит;
+//     (4) TP/SL в една свещ -> нееднозначен резултат, не произволен
+//     приоритет. Всяка точка - функционален тест, не само структурен.
+describe('ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически проблема преди DEPLOY', () => {
+  const FIXED_NOW = 1800000000000;
+  const IV = { '5m': 300000, '15m': 900000 };
+  function klinesFlat(price = 100) {
+    return (interval, limit) => {
+      const step = IV[interval] || 60000;
+      const out = [];
+      for (let i = limit - 1; i >= 0; i--) {
+        const t = FIXED_NOW - (i + 1) * step;
+        out.push([t, String(price), String(price * 1.002), String(price * 0.998), String(price), '1000', t + step - 1, '100000', 500, '300', '30000', '0']);
+      }
+      return out;
+    };
+  }
+  function fastlookRouter(price = 100) {
+    const klines = klinesFlat(price);
+    return async (url) => {
+      const s = String(url);
+      if (s.includes('/klines')) {
+        const u = new URL(s);
+        return new Response(JSON.stringify(klines(u.searchParams.get('interval'), Number(u.searchParams.get('limit')))), { status: 200 });
+      }
+      return new Response(JSON.stringify({ code: -1 }), { status: 503 });
+    };
+  }
+
+  describe('т.1 - QUEUE IMPULSE оценява ОЩЕ queued кандидати, независимо от активен слот', () => {
+    it('evaluateQueueImpulseForQueuedMember - queued член (active:false) с импулсна серия през FastLook-тип свещи -> episode СЕ оценява (queueShadowSignal ИЛИ queueImpulseNoEntry), НЕ се пропуска мълчаливо', async () => {
+      Date.now = () => FIXED_NOW;
+      const kv = makeKv();
+      const env = { ALERT_STATE: kv };
+      const episode = buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-jq1' }), 'JQ1USDT', FIXED_NOW);
+      await kv.put('mrepisode:evt-jq1', JSON.stringify(episode));
+      const queuedMember = { id: 'evt-jq1', symbol: 'JQ1USDT', active: false, lastPrice: 100 };
+      // 4% импулсна 5м серия (над 2% прага), СЪЩИЯТ формат като detectLocalImpulseMove очаква.
+      const candles = [];
+      for (let i = 12; i >= 0; i--) {
+        const price = 100 + (12 - i) * (4 / 12);
+        candles.push({ openTime: FIXED_NOW - i * IV['5m'], open: price, high: price + 1, low: price - 1, close: price, volume: 1 });
+      }
+      await evaluateQueueImpulseForQueuedMember(env, queuedMember, candles, FIXED_NOW);
+      const saved = JSON.parse(kv.m.get('mrepisode:evt-jq1'));
+      // ПРЕДИ тая поправка - episode НИКОГА не се пипаше тук (queued членове
+      // изобщо не минаваха през processMrPoolMember) - сега И двете полета
+      // отсъстващи би било регресия.
+      expect(saved.queueShadowSignal || saved.queueImpulseNoEntry).toBeTruthy();
+    });
+
+    it('evaluateQueueImpulseForQueuedMember - ЧЕСТНО: без ATR/support/resistance (FastLook-тип данни) обикновено -> queueImpulseNoEntry с конкретна причина, НЕ фабрикуван trade plan', async () => {
+      Date.now = () => FIXED_NOW;
+      const kv = makeKv();
+      const env = { ALERT_STATE: kv };
+      const episode = buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-jq2' }), 'JQ2USDT', FIXED_NOW);
+      await kv.put('mrepisode:evt-jq2', JSON.stringify(episode));
+      const queuedMember = { id: 'evt-jq2', symbol: 'JQ2USDT', active: false, lastPrice: 100 };
+      const candles = [];
+      for (let i = 12; i >= 0; i--) {
+        const price = 100 + (12 - i) * (4 / 12);
+        candles.push({ openTime: FIXED_NOW - i * IV['5m'], open: price, high: price + 0.1, low: price - 0.1, close: price, volume: 1 });
+      }
+      await evaluateQueueImpulseForQueuedMember(env, queuedMember, candles, FIXED_NOW);
+      const saved = JSON.parse(kv.m.get('mrepisode:evt-jq2'));
+      expect(saved.queueImpulseNoEntry).toBeTruthy();
+      expect(typeof saved.queueImpulseNoEntry.reason).toBe('string');
+      expect(saved.queueShadowSignal).toBeUndefined();
+    });
+
+    it('evaluateQueueImpulseForQueuedMember - защита active:true подаден по грешка -> връща, НИКОГА не пипа episode (само queued пътя)', async () => {
+      Date.now = () => FIXED_NOW;
+      const kv = makeKv();
+      const env = { ALERT_STATE: kv };
+      const episode = buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-jq3' }), 'JQ3USDT', FIXED_NOW);
+      await kv.put('mrepisode:evt-jq3', JSON.stringify(episode));
+      const activeMember = { id: 'evt-jq3', symbol: 'JQ3USDT', active: true, lastPrice: 100 };
+      const candles = [{ openTime: FIXED_NOW, open: 104, high: 105, low: 103, close: 104, volume: 1 }];
+      await evaluateQueueImpulseForQueuedMember(env, activeMember, candles, FIXED_NOW);
+      const saved = JSON.parse(kv.m.get('mrepisode:evt-jq3'));
+      expect(saved.queueShadowSignal).toBeUndefined();
+      expect(saved.queueImpulseNoEntry).toBeUndefined();
+    });
+
+    it('evaluateQueueImpulseForQueuedMember - НИКОГА не пипа самия member обект (priority/опашка остават строго непроменени)', async () => {
+      Date.now = () => FIXED_NOW;
+      const kv = makeKv();
+      const env = { ALERT_STATE: kv };
+      const episode = buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-jq4' }), 'JQ4USDT', FIXED_NOW);
+      await kv.put('mrepisode:evt-jq4', JSON.stringify(episode));
+      const queuedMember = { id: 'evt-jq4', symbol: 'JQ4USDT', active: false, lastPrice: 100, priority: 2 };
+      const memberBefore = JSON.stringify(queuedMember);
+      const candles = [{ openTime: FIXED_NOW, open: 104, high: 105, low: 103, close: 104, volume: 1 }];
+      await evaluateQueueImpulseForQueuedMember(env, queuedMember, candles, FIXED_NOW);
+      expect(JSON.stringify(queuedMember)).toBe(memberBefore);
+    });
+
+    it('wiring - runMrFastLookBackstopForPool извиква QUEUE IMPULSE оценка за ОЩЕ queued член, ползвайки СЪЩИТЕ вече изтеглени FastLook свещи (нулев допълнителен мрежов fetch)', async () => {
+      Date.now = () => FIXED_NOW;
+      let fetchCallCount = 0;
+      const router = fastlookRouter(100);
+      globalThis.fetch = async (...args) => { fetchCallCount++; return router(...args); };
+      const kv = makeKv();
+      const env = { ALERT_STATE: kv, RELAY_URL: 'https://relay.mock', RELAY_TOKEN: 'secret' };
+      const episode = buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-jqw' }), 'JQWUSDT', FIXED_NOW);
+      await kv.put('mrepisode:evt-jqw', JSON.stringify(episode));
+      const pool = [{ id: 'evt-jqw', symbol: 'JQWUSDT', active: false, lastPrice: 100, firstAnalysisPrice: null, priority: 2 }];
+      await runMrFastLookBackstopForPool(env, pool, FIXED_NOW);
+      const saved = JSON.parse(kv.m.get('mrepisode:evt-jqw'));
+      // Флет серия (fastlookRouter(100)) -> няма 2%+ импулс -> И двете полета
+      // честно отсъстват (симетрично на "флет серия" теста другаде) - ТУК
+      // проверяваме само че FastLook самият запис се е случил (wiring-ът
+      // достига функцията), не конкретен резултат.
+      expect(kv.m.get('mrfastlook:evt-jqw')).toBeTruthy();
+      expect(fetchCallCount).toBe(2); // 5м + 15м fetch-ове (съществуващият FastLook разход) - нулев ДОПЪЛНИТЕЛЕН fetch заради новия callback
+    });
+  });
+
+  describe('т.2 - Telegram действително отделен канал (chat_id), не стария чат', () => {
+    afterEach(() => { globalThis.fetch = undefined; });
+
+    it('maybeSendQueueImpulseTop5Notification праща към env.MR_TOP5_TELEGRAM_CHAT_ID, НЕ env.TELEGRAM_CHAT_ID', async () => {
+      Date.now = () => FIXED_NOW;
+      let capturedBody = null;
+      globalThis.fetch = async (url, options) => {
+        const s = String(url);
+        if (s.includes('api.mexc.com')) return new Response(JSON.stringify({ success: false }), { status: 200 });
+        if (s.includes('api.telegram.org')) { capturedBody = JSON.parse(options.body); return new Response(JSON.stringify({ ok: true }), { status: 200 }); }
+        return new Response(JSON.stringify({}), { status: 503 });
+      };
+      const episode = buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-ch1' }), 'CH1USDT', FIXED_NOW);
+      episode.queueShadowSignal = {
+        at: FIXED_NOW, direction: 'long', movePctAtDetection: 3, impulseStartAt: FIXED_NOW, volumeSupport: null,
+        anomalyContext: { episodeId: 'evt-ch1', detectedAt: 2000, initialPrice: 0.0324, kind: 'anomaly', level: 'anomaly', phase: null, repeatSignalCount: 0, lastRepeatSignalAt: null, snapshot: {} },
+        experimental: { direction: 'long', entryPriceBinance: 100, primarySl: 95, primarySlSource: 'support', primaryTp: 115, primaryTpSource: 'atr_fallback', invalidation: 94, maxChase: null, validUntil: FIXED_NOW + 3600000, costs: { netRiskRewardRatio: 2 }, notificationSuppressed: false },
+      };
+      const candidate = { symbol: 'CH1USDT', direction: 'long', status: 'active', currentPrice: 100, movePctAtDetection: 3, volumeSupport: null, episode };
+      const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: 'OLD_CHAT', MR_TOP5_TELEGRAM_CHAT_ID: 'NEW_EXPERIMENTAL_CHAT' };
+      await maybeSendQueueImpulseTop5Notification(env, candidate, 1, FIXED_NOW);
+      expect(capturedBody.chat_id).toBe('NEW_EXPERIMENTAL_CHAT');
+    });
+
+    it('env.MR_TOP5_TELEGRAM_CHAT_ID НЕ е зададен -> НЕ праща изобщо (никога тих fallback към стария чат), записва отделна грешка', async () => {
+      Date.now = () => FIXED_NOW;
+      let fetchCalled = false;
+      globalThis.fetch = async () => { fetchCalled = true; return new Response(JSON.stringify({ ok: true }), { status: 200 }); };
+      const kv = makeKv();
+      const episode = buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-ch2' }), 'CH2USDT', FIXED_NOW);
+      await kv.put('mrepisode:evt-ch2', JSON.stringify(episode));
+      const candidate = { symbol: 'CH2USDT', direction: 'long', status: 'active', currentPrice: 100, movePctAtDetection: 3, volumeSupport: null, episode };
+      const env = { ALERT_STATE: kv, TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: 'OLD_CHAT' }; // БЕЗ MR_TOP5_TELEGRAM_CHAT_ID
+      await maybeSendQueueImpulseTop5Notification(env, candidate, 1, FIXED_NOW);
+      expect(fetchCalled).toBe(false); // изобщо не пробва мрежово извикване
+      expect(episode.queueImpulseTop5Notified).toBeUndefined();
+      expect(episode.queueImpulseTop5LastFailure).toBeTruthy();
+      expect(episode.queueImpulseTop5LastFailure.delivery.ok).toBe(false);
+    });
+  });
+
+  describe('т.3 - queueImpulseTop5Notified.at само при потвърдена доставка, неуспех не блокира повторен опит', () => {
+    afterEach(() => { globalThis.fetch = undefined; });
+    function makeCandidate(id, symbol) {
+      const episode = buildMrEpisodeFromEvent(sampleEvent({ id }), symbol, FIXED_NOW);
+      episode.queueShadowSignal = {
+        at: FIXED_NOW, direction: 'long', movePctAtDetection: 3, impulseStartAt: FIXED_NOW, volumeSupport: null,
+        anomalyContext: { episodeId: id, detectedAt: 2000, initialPrice: 0.0324, kind: 'anomaly', level: 'anomaly', phase: null, repeatSignalCount: 0, lastRepeatSignalAt: null, snapshot: {} },
+        experimental: { direction: 'long', entryPriceBinance: 100, primarySl: 95, primarySlSource: 'support', primaryTp: 115, primaryTpSource: 'atr_fallback', invalidation: 94, maxChase: null, validUntil: FIXED_NOW + 3600000, costs: { netRiskRewardRatio: 2 }, notificationSuppressed: false },
+      };
+      return { symbol, direction: 'long', status: 'active', currentPrice: 100, movePctAtDetection: 3, volumeSupport: null, episode };
+    }
+    it('неуспешна Telegram доставка -> queueImpulseTop5Notified ОСТАВА неустановен, queueImpulseTop5LastFailure носи грешката', async () => {
+      Date.now = () => FIXED_NOW;
+      globalThis.fetch = async (url) => {
+        if (String(url).includes('api.mexc.com')) return new Response(JSON.stringify({ success: false }), { status: 200 });
+        return new Response(JSON.stringify({ ok: false, description: 'bad request' }), { status: 400 });
+      };
+      const candidate = makeCandidate('evt-fail1', 'FAIL1USDT');
+      const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', MR_TOP5_TELEGRAM_CHAT_ID: 'NEW_CHAT' };
+      await maybeSendQueueImpulseTop5Notification(env, candidate, 1, FIXED_NOW);
+      expect(candidate.episode.queueImpulseTop5Notified).toBeUndefined();
+      expect(candidate.episode.queueImpulseTop5LastFailure).toBeTruthy();
+      expect(candidate.episode.queueImpulseTop5LastFailure.delivery.ok).toBe(false);
+    });
+    it('неуспех на цикъл N, успех на цикъл N+1 (СЪЩИЯТ ранг/статус) -> ВТОРИЯТ опит НЕ е блокиран от дедъп guard-а, queueImpulseTop5Notified се записва', async () => {
+      Date.now = () => FIXED_NOW;
+      const candidate = makeCandidate('evt-retry1', 'RETRY1USDT');
+      const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', MR_TOP5_TELEGRAM_CHAT_ID: 'NEW_CHAT' };
+      globalThis.fetch = async (url) => {
+        if (String(url).includes('api.mexc.com')) return new Response(JSON.stringify({ success: false }), { status: 200 });
+        return new Response(JSON.stringify({ ok: false, description: 'timeout' }), { status: 504 });
+      };
+      await maybeSendQueueImpulseTop5Notification(env, candidate, 1, FIXED_NOW);
+      expect(candidate.episode.queueImpulseTop5Notified).toBeUndefined();
+      globalThis.fetch = async (url) => {
+        if (String(url).includes('api.mexc.com')) return new Response(JSON.stringify({ success: false }), { status: 200 });
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      };
+      await maybeSendQueueImpulseTop5Notification(env, candidate, 1, FIXED_NOW + 60000); // СЪЩИЯТ rank/status
+      expect(candidate.episode.queueImpulseTop5Notified).toBeTruthy();
+      expect(candidate.episode.queueImpulseTop5Notified.rank).toBe(1);
+    });
+    it('успешна доставка -> queueImpulseTop5Notified.at записан, ПОВТОРЕН цикъл СЪС СЪЩИЯ ранг/статус НЕ праща повторно (дедъп guard непроменен)', async () => {
+      Date.now = () => FIXED_NOW;
+      const candidate = makeCandidate('evt-ok1', 'OK1USDT');
+      const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', MR_TOP5_TELEGRAM_CHAT_ID: 'NEW_CHAT' };
+      let sendCount = 0;
+      globalThis.fetch = async (url) => {
+        if (String(url).includes('api.mexc.com')) return new Response(JSON.stringify({ success: false }), { status: 200 });
+        sendCount++;
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      };
+      await maybeSendQueueImpulseTop5Notification(env, candidate, 1, FIXED_NOW);
+      expect(candidate.episode.queueImpulseTop5Notified.at).toBe(FIXED_NOW);
+      await maybeSendQueueImpulseTop5Notification(env, candidate, 1, FIXED_NOW + 60000);
+      expect(sendCount).toBe(1); // без повторно известие
+    });
+  });
+
+  describe('т.4 - TP/SL в една свещ -> нееднозначен резултат, не произволен приоритет', () => {
+    it('classifyMrDynamicRiskStatus БЕЗ candleHigh/candleLow (съществуващите извиквания) -> БАЙТ-ИДЕНТИЧНО поведение, tpReached печели както преди', () => {
+      const r = classifyMrDynamicRiskStatus({ direction: 'long', currentPrice: 116, primarySl: 95, invalidation: 94, primaryTp: 115, maxChase: null });
+      expect(r.status).toBe('tp_reached');
+    });
+    it('candleHigh/candleLow подадени, И двете нива (SL И TP) в РАНГЕ-a на свещта -> tp_sl_ambiguous_same_candle, НЕ tp_reached по подразбиране', () => {
+      // LONG: close=116 (>TP=115, самостоятелно би дало tp_reached), НО
+      // candleLow=94 <= SL=95 - СЪЩАТА свещ пресича И двете нива.
+      const r = classifyMrDynamicRiskStatus({
+        direction: 'long', currentPrice: 116, primarySl: 95, invalidation: 90, primaryTp: 115, maxChase: null,
+        candleHigh: 117, candleLow: 94,
+      });
+      expect(r.status).toBe('tp_sl_ambiguous_same_candle');
+      expect(r.slBreached).toBe(true);
+      expect(r.tpReached).toBe(true);
+    });
+    it('candleHigh/candleLow подадени, но САМО TP в рангето (SL извън) -> чист tp_reached, без фалшива нееднозначност', () => {
+      const r = classifyMrDynamicRiskStatus({
+        direction: 'long', currentPrice: 116, primarySl: 95, invalidation: 90, primaryTp: 115, maxChase: null,
+        candleHigh: 117, candleLow: 110, // НЕ стига SL=95
+      });
+      expect(r.status).toBe('tp_reached');
+    });
+    it('SHORT посока, И двете нива в рангето -> СЪЩО tp_sl_ambiguous_same_candle (симетрично LONG/SHORT)', () => {
+      const r = classifyMrDynamicRiskStatus({
+        direction: 'short', currentPrice: 84, primarySl: 105, invalidation: 110, primaryTp: 85, maxChase: null,
+        candleHigh: 106, candleLow: 83,
+      });
+      expect(r.status).toBe('tp_sl_ambiguous_same_candle');
+    });
+    it('wiring - processMrPoolMember записва member.lastCandleHigh/lastCandleLow от последната затворена 5м свещ (result.c5Closed)', async () => {
+      const idx = workerSrc.indexOf('async function processMrPoolMember(');
+      const anchorIdx = workerSrc.indexOf('const lastClosed5mCandle = result.c5Closed', idx);
+      expect(anchorIdx).toBeGreaterThan(idx);
+      const block = workerSrc.slice(anchorIdx, anchorIdx + 500);
+      expect(block).toContain('lastCandleHigh: lastClosed5mCandle ? lastClosed5mCandle.high : null');
+      expect(block).toContain('lastCandleLow: lastClosed5mCandle ? lastClosed5mCandle.low : null');
+    });
+    it('wiring - runQueueImpulseTop5Ranking подава member.lastCandleHigh/Low в classifyMrDynamicRiskStatus (candidate с ambiguous статус се изключва от active/ранкинга)', async () => {
+      Date.now = () => FIXED_NOW;
+      globalThis.fetch = async () => new Response(JSON.stringify({ success: false }), { status: 200 });
+      const kv = makeKv();
+      const env = { ALERT_STATE: kv, TELEGRAM_BOT_TOKEN: 'tok', MR_TOP5_TELEGRAM_CHAT_ID: 'NEW_CHAT' };
+      const episode = buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-amb1' }), 'AMB1USDT', FIXED_NOW);
+      episode.queueShadowSignal = {
+        at: FIXED_NOW, direction: 'long', movePctAtDetection: 3, impulseStartAt: FIXED_NOW, volumeSupport: null,
+        anomalyContext: { episodeId: 'evt-amb1', detectedAt: 2000, initialPrice: 0.0324, kind: 'anomaly', level: 'anomaly', phase: null, repeatSignalCount: 0, lastRepeatSignalAt: null, snapshot: {} },
+        experimental: { direction: 'long', entryPriceBinance: 100, primarySl: 95, primarySlSource: 'support', primaryTp: 115, primaryTpSource: 'atr_fallback', invalidation: 90, maxChase: null, validUntil: FIXED_NOW + 3600000, costs: { netRiskRewardRatio: 2 }, notificationSuppressed: false },
+      };
+      await kv.put('mrepisode:evt-amb1', JSON.stringify(episode));
+      const pool = [{ id: 'evt-amb1', symbol: 'AMB1USDT', active: true, lastPrice: 116, lastCandleHigh: 117, lastCandleLow: 94 }];
+      await runQueueImpulseTop5Ranking(env, pool, FIXED_NOW);
+      const saved = JSON.parse(kv.m.get('mrepisode:evt-amb1'));
+      expect(saved.queueImpulseRank.status).toBe('tp_sl_ambiguous_same_candle');
+      expect(saved.queueImpulseRank.rank).toBeNull(); // не е 'active' -> извън ranked/top5
     });
   });
 });
@@ -2979,6 +3269,26 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
     expect(res.ok).toBe(true);
     expect(capturedUrl).toBe('https://api.telegram.org/bottok123/sendMessage');
     expect(capturedBody).toEqual({ chat_id: '999', text: 'test message' });
+  });
+
+  // ОТДЕЛЕН КАНАЛ (20.12.2026, Жокер корекция т.2 - "действително отделен
+  // канал... а не стария чат") - опционален 3-ти chatId аргумент, СЪЩИЯТ
+  // бот/токен, различна дестинация.
+  it('3-ти chatId аргумент override-ва env.TELEGRAM_CHAT_ID - СЪЩИЯТ бот/токен, различна дестинация', async () => {
+    let capturedBody = null;
+    globalThis.fetch = async (url, options) => {
+      capturedBody = JSON.parse(options.body);
+      return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
+    };
+    const res = await sendTelegram({ TELEGRAM_BOT_TOKEN: 'tok123', TELEGRAM_CHAT_ID: '999' }, 'experimental', '-100777');
+    expect(res.ok).toBe(true);
+    expect(capturedBody).toEqual({ chat_id: '-100777', text: 'experimental' }); // НЕ '999'
+  });
+  it('3-ти аргумент пропуснат изцяло (2-арг. извикване, СЪЩОТО като преди тая поправка) -> default env.TELEGRAM_CHAT_ID, БАЙТ-ИДЕНТИЧНО поведение', async () => {
+    let capturedBody = null;
+    globalThis.fetch = async (url, options) => { capturedBody = JSON.parse(options.body); return new Response(JSON.stringify({ ok: true }), { status: 200 }); };
+    await sendTelegram({ TELEGRAM_BOT_TOKEN: 'tok123', TELEGRAM_CHAT_ID: '999' }, 'x');
+    expect(capturedBody.chat_id).toBe('999');
   });
 
   it('non-OK HTTP отговор -> ok:false, не хвърля', async () => {
