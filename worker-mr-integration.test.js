@@ -1598,7 +1598,7 @@ describe('OI/PRICE CROSS SHADOW (2026-12-04, т.2 от директивата - 
 
   it('structural - полето се пише ВЪТРЕ в if (episode) блока, ПРЕДИ ARMED/SETUP guard-а, от result.oiCross', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 11000); // 19.12.2026 MR MAP wiring изтласка разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 14700); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал изтласкаха разстоянието допълнително - margin
     expect(block).toContain("if (result.oiCross != null) {");
     expect(block).toContain("episode.oiPriceCrossShadow = { value: result.oiCross, at: now };");
   });
@@ -1918,6 +1918,150 @@ describe('LOCAL IMPULSE WIRING В processMrPoolMember (12.12.2026, директ�
     await processMrPoolMember(env, freshMember('evt-noimpulse', 'NOIMPULSEUSDT'), FIXED_NOW);
     const episode = JSON.parse(kv.m.get('mrepisode:evt-noimpulse'));
     expect(episode.localImpulseDetected).toBeUndefined();
+  });
+});
+
+// SHADOW СИГНАЛ ОЩЕ В ОПАШКАТА (20.12.2026, изрично поискано от собственика -
+// "докато са в опашката... да излизат като сигнали, които да тестваме... в
+// началото може само да се записват"). Три одобрени параметъра: праг=2%
+// (MR_MISSED_OPPORTUNITY_PCT_THRESHOLD), пълен търговски план (entry zone/
+// SL/TP/R:R през buildMrExperimentalSignal), всички нива/приоритети докато
+// чакат. Собствен, по-нисък (2%) minMovePct override на detectLocalImpulseMove
+// - НЕ същото като episode.localImpulseDetected (5%, непипнато тук).
+describe('SHADOW СИГНАЛ ОЩЕ В ОПАШКАТА (20.12.2026, директива - "докато са в опашката... да излизат като сигнали... в началото може само да се записват")', () => {
+  const FIXED_NOW = 1800000000000;
+  const IV = { '5m': 300000, '15m': 900000, '1h': 3600000, '4h': 14400000, '1d': 86400000 };
+  // 5м серия с 3% покачване в последния час - НАД новия 2% праг, но ПОД
+  // съществуващия 5% праг на episode.localImpulseDetected (12.12.2026
+  // директивата) - доказва, че двата прага са НЕЗАВИСИМИ (не споделят гейта).
+  function klinesMove(pct) {
+    return (interval, limit) => {
+      const step = IV[interval] || 60000;
+      const out = [];
+      for (let i = limit - 1; i >= 0; i--) {
+        const t = FIXED_NOW - (i + 1) * step;
+        let base = 100;
+        if (interval === '5m') {
+          const minutesAgo = (i + 1) * 5;
+          base = minutesAgo <= 60 ? 100 + (60 - minutesAgo) / 60 * pct : 100;
+        }
+        out.push([t, String(base), String(base * 1.001), String(base * 0.999), String(base), '1234.5', t + step - 1, '123450000', 1000, '600', '60000000', '0']);
+      }
+      return out;
+    };
+  }
+  function router(pct) {
+    const klines = klinesMove(pct);
+    return async (url) => {
+      const s = String(url);
+      if (s.includes('/klines')) {
+        const u = new URL(s);
+        return new Response(JSON.stringify(klines(u.searchParams.get('interval'), Number(u.searchParams.get('limit')))), { status: 200 });
+      }
+      return new Response(JSON.stringify({ code: -1, msg: 'mock unavailable' }), { status: 503 });
+    };
+  }
+  function freshMember(id, symbol, overrides = {}) {
+    return {
+      id, symbol, priority: 2, kind: 'anomaly', enteredAt: FIXED_NOW, active: true,
+      lastScore: null, lastPrice: null, weakStreak: 0, everHadSetup: false, everHadEntry: false,
+      setupInvalidatedCount: 0, firstAnalysisPrice: null, firstAnalysisAtr1h: null,
+      lastCheckedAt: null, nextCheckAt: FIXED_NOW, ...overrides,
+    };
+  }
+
+  it('structural - новият блок е ВЪТРЕ в if(episode) след localImpulseDetected, ПРЕДИ MR OUTCOME TRACKER, и НЕ изпраща известие (sendTelegram/sendWhatsApp отсъстват вътре)', () => {
+    const idx = workerSrc.indexOf('async function processMrPoolMember(');
+    const impulseIdx = workerSrc.indexOf('if (episode && !episode.localImpulseDetected) {', idx);
+    const qsIdx = workerSrc.indexOf('if (episode && !episode.ss.entry && !episode.queueShadowSignal) {', idx);
+    const outcomeIdx = workerSrc.indexOf('MR OUTCOME TRACKER (виж коментара', idx);
+    expect(qsIdx).toBeGreaterThan(impulseIdx);
+    expect(outcomeIdx).toBeGreaterThan(qsIdx);
+    const block = workerSrc.slice(qsIdx, outcomeIdx);
+    expect(block).toContain("detectLocalImpulseMove(result.c5Closed, now, { minMovePct: MR_MISSED_OPPORTUNITY_PCT_THRESHOLD })");
+    expect(block).toContain('buildMrExperimentalSignal(');
+    expect(block).not.toContain('sendTelegram(');
+    expect(block).not.toContain('sendWhatsApp(');
+  });
+
+  it('3% локално движение (над 2% прага, под 5% localImpulseDetected прага) -> episode.queueShadowSignal се записва с пълен trade plan, episode.localImpulseDetected остава undefined', async () => {
+    Date.now = () => FIXED_NOW;
+    globalThis.fetch = router(3);
+    const kv = makeKv();
+    const env = { ALERT_STATE: kv, RELAY_URL: 'https://relay.mock', RELAY_TOKEN: 'secret' };
+    await kv.put('mrepisode:evt-qs', JSON.stringify(buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-qs' }), 'QSUSDT', FIXED_NOW)));
+    await processMrPoolMember(env, freshMember('evt-qs', 'QSUSDT'), FIXED_NOW);
+    const episode = JSON.parse(kv.m.get('mrepisode:evt-qs'));
+    expect(episode.localImpulseDetected).toBeUndefined(); // 3% < 5% - старият гейт не го хваща
+    expect(episode.queueShadowSignal).toBeTruthy();
+    expect(episode.queueShadowSignal.direction).toBe('long');
+    expect(episode.queueShadowSignal.movePctAtDetection).toBeGreaterThanOrEqual(MR_MISSED_OPPORTUNITY_PCT_THRESHOLD);
+    expect(episode.queueShadowSignal.experimental).toBeTruthy();
+    expect(episode.queueShadowSignal.experimental.direction).toBe('long');
+    expect(episode.status).not.toBe('mature'); // още в опашката, НЕ зрял сигнал
+  });
+
+  it('телеметрия - записва се telemetry: запис (decision=shadow_queue_test, setupMode=mr_queue_shadow) и влиза в mrsigstate.pendingOutcomes за бъдеща outcome резолюция', async () => {
+    Date.now = () => FIXED_NOW;
+    globalThis.fetch = router(3);
+    const kv = makeKv();
+    const env = { ALERT_STATE: kv, RELAY_URL: 'https://relay.mock', RELAY_TOKEN: 'secret' };
+    await kv.put('mrepisode:evt-qstel', JSON.stringify(buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-qstel' }), 'QSTELUSDT', FIXED_NOW)));
+    await processMrPoolMember(env, freshMember('evt-qstel', 'QSTELUSDT'), FIXED_NOW);
+    const telemetryKeys = [...kv.m.keys()].filter(k => k.startsWith('telemetry:QSTELUSDT:') && k.endsWith(':mr_queue_shadow'));
+    expect(telemetryKeys.length).toBe(1);
+    const record = JSON.parse(kv.m.get(telemetryKeys[0]));
+    expect(record.decision).toBe('shadow_queue_test');
+    expect(record.setupMode).toBe('mr_queue_shadow');
+    expect(record.direction).toBe('long');
+    const sigstate = JSON.parse(kv.m.get('mrsigstate:QSTELUSDT'));
+    expect(sigstate.pendingOutcomes).toBeTruthy();
+    expect(sigstate.pendingOutcomes.length).toBe(1);
+    expect(sigstate.pendingOutcomes[0].key).toBe(telemetryKeys[0]);
+    expect(sigstate.pendingOutcomes[0].direction).toBe('long');
+  });
+
+  it('МОНОТОННОСТ - веднъж записан, queueShadowSignal НЕ се презаписва/дублира на следващ тик', async () => {
+    Date.now = () => FIXED_NOW;
+    globalThis.fetch = router(3);
+    const kv = makeKv();
+    const env = { ALERT_STATE: kv, RELAY_URL: 'https://relay.mock', RELAY_TOKEN: 'secret' };
+    await kv.put('mrepisode:evt-qsmono', JSON.stringify(buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-qsmono' }), 'QSMONOUSDT', FIXED_NOW)));
+    await processMrPoolMember(env, freshMember('evt-qsmono', 'QSMONOUSDT'), FIXED_NOW);
+    const firstStamp = JSON.parse(kv.m.get('mrepisode:evt-qsmono')).queueShadowSignal;
+    expect(firstStamp).toBeTruthy();
+    await processMrPoolMember(env, freshMember('evt-qsmono', 'QSMONOUSDT'), FIXED_NOW + 60000);
+    const episode = JSON.parse(kv.m.get('mrepisode:evt-qsmono'));
+    expect(episode.queueShadowSignal).toEqual(firstStamp); // непипнато на втория тик
+    const telemetryKeys = [...kv.m.keys()].filter(k => k.startsWith('telemetry:QSMONOUSDT:') && k.endsWith(':mr_queue_shadow'));
+    expect(telemetryKeys.length).toBe(1); // не се дублира записът
+  });
+
+  it('флет серия (без 2%+ движение) -> episode.queueShadowSignal СИМЕТРИЧНО не се пише (не се фабрикува сигнал)', async () => {
+    Date.now = () => FIXED_NOW;
+    globalThis.fetch = router(0);
+    const kv = makeKv();
+    const env = { ALERT_STATE: kv, RELAY_URL: 'https://relay.mock', RELAY_TOKEN: 'secret' };
+    await kv.put('mrepisode:evt-qsflat', JSON.stringify(buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-qsflat' }), 'QSFLATUSDT', FIXED_NOW)));
+    await processMrPoolMember(env, freshMember('evt-qsflat', 'QSFLATUSDT'), FIXED_NOW);
+    const episode = JSON.parse(kv.m.get('mrepisode:evt-qsflat'));
+    expect(episode.queueShadowSignal).toBeUndefined();
+    const telemetryKeys = [...kv.m.keys()].filter(k => k.startsWith('telemetry:QSFLATUSDT:') && k.endsWith(':mr_queue_shadow'));
+    expect(telemetryKeys.length).toBe(0);
+  });
+
+  it('вече ЗРЯЛ episode (ss.entry вече зададен) -> queueShadowSignal НЕ се пише (вече не е "в опашката")', async () => {
+    Date.now = () => FIXED_NOW;
+    globalThis.fetch = router(3);
+    const kv = makeKv();
+    const env = { ALERT_STATE: kv, RELAY_URL: 'https://relay.mock', RELAY_TOKEN: 'secret' };
+    const episode = buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-qsmature' }), 'QSMATUREUSDT', FIXED_NOW);
+    episode.ss.entry = { direction: 'long', at: FIXED_NOW - 1000, price: 100, mode: 'mean_reversion' };
+    episode.status = 'mature';
+    await kv.put('mrepisode:evt-qsmature', JSON.stringify(episode));
+    await processMrPoolMember(env, freshMember('evt-qsmature', 'QSMATUREUSDT'), FIXED_NOW);
+    const saved = JSON.parse(kv.m.get('mrepisode:evt-qsmature'));
+    expect(saved.queueShadowSignal).toBeUndefined();
   });
 });
 
@@ -2255,14 +2399,14 @@ describe('(F) processMrPoolMember - sigstate изолация (mrsigstate:, НИ
 
   it('улавя VETO (ss.vetoCount/lastVeto) от entryResult/trendEntryResult, НЕ презаписва episode.status (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 16000); // 19.12.2026 MR MAP wiring изтласка разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 19700); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал изтласкаха разстоянието допълнително - margin
     expect(block).toContain("episode.ss.vetoCount = (episode.ss.vetoCount || 0) + 1;");
     expect(block).toContain("episode.ss.lastVeto = {");
   });
 
   it('episode.status никога не регресира от "mature" (GRVT регресия, поправка 29.11 - структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 15000); // 12.12 local impulse detection + 19.12 MR MAP wiring изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 18700); // 12.12 local impulse detection + 19.12 MR MAP wiring + 20.12 SHADOW queue-stage сигнал изтласкаха разстоянието допълнително - margin
     expect(block).toContain("if (!episode.ss.setup && ssSetup && episode.status !== 'mature') {");
     expect(block).toContain("if (!episode.ss.armed && ssArmed && episode.status !== 'mature') {");
     const idxShadow = workerSrc.indexOf('async function runMrShadowTracking(');
@@ -2580,7 +2724,7 @@ describe('(F) extractMrSetupArmed - улавя setup/armed и от mean_reversio
 
   it('processMrPoolMember/runMrShadowTracking извикват extractMrSetupArmed (структурна проверка - пази от регресия към директно четене на sigstate.setup/armed)', () => {
     const idxA = workerSrc.indexOf('async function processMrPoolMember(');
-    const blockA = workerSrc.slice(idxA, idxA + 13000); // 19.12.2026 MR MAP wiring изтласка разстоянието допълнително - margin
+    const blockA = workerSrc.slice(idxA, idxA + 16700); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал изтласкаха разстоянието допълнително - margin
     expect(blockA).toContain('extractMrSetupArmed(sigstate)');
     const idxB = workerSrc.indexOf('async function runMrShadowTracking(');
     const blockB = workerSrc.slice(idxB, idxB + 1600);
@@ -2623,7 +2767,7 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
   // в обратния случай, вместо просто да показва флага).
   it('sendTelegram е зад "if (!notificationSuppressed && !duplicateSuppression.suppressed)" guard (структурна проверка - гейтването реално блокира известието, не само го флагира)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 32400); // 19.12.2026 MR MAP wiring изтласка разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 36100); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал изтласкаха разстоянието допълнително - margin
     const guardIdx = block.indexOf('if (!notificationSuppressed && !duplicateSuppression.suppressed) {');
     const sendIdx = block.indexOf('await sendTelegram(env, text);');
     expect(guardIdx).toBeGreaterThan(-1);
@@ -2631,7 +2775,7 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
   });
   it('notificationSuppressed=true отваря REWATCH (buildRewatchEpisode/buildRewatchListEntry/addRewatchEntry) с origin "mr_signal_not_usable", зад "!episode.rewatchChildId" guard', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 35600);
+    const block = workerSrc.slice(idx, idx + 39300);
     const elseIdx = block.indexOf('} else if (!episode.rewatchChildId) {');
     expect(elseIdx).toBeGreaterThan(-1);
     const rewatchBlock = block.slice(elseIdx, elseIdx + 1800);
@@ -2643,7 +2787,7 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
   });
   it('processMrPoolMember вика sendTelegram (НЕ sendWhatsApp) за Ф3 известието (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 32400); // 19.12.2026 MR MAP wiring изтласка разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 36100); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал изтласкаха разстоянието допълнително - margin
     expect(block).toContain('await sendTelegram(env, text);');
     expect(block).not.toContain('await sendWhatsApp(env, text);');
   });
@@ -2653,7 +2797,7 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
   // sendTelegram гейт по-горе.
   it('"text" (Ф3 известието) съдържа buildSignalTagLine с MR-STANDARD/EXPERIMENTAL ПРЕДИ .join (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 32400); // 19.12.2026 MR MAP wiring изтласка разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 36100); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал изтласкаха разстоянието допълнително - margin
     const tagIdx = block.indexOf("buildSignalTagLine({ strategy: 'MR-STANDARD', status: 'EXPERIMENTAL', version: MR_STANDARD_LOGIC_VERSION, now }),");
     const joinIdx = block.indexOf("].join('\\n');");
     const sendIdx = block.indexOf('await sendTelegram(env, text);');
@@ -2709,7 +2853,7 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
     });
     it('wiring - processMrPoolMember извиква planMrDuplicateSymbolSuppression ПРЕДИ sendTelegram, резултатът гейтва изпращането', () => {
       const idx = workerSrc.indexOf('async function processMrPoolMember(');
-      const block = workerSrc.slice(idx, idx + 32400); // 19.12.2026 MR MAP wiring изтласка разстоянието допълнително - margin
+      const block = workerSrc.slice(idx, idx + 36100); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал изтласкаха разстоянието допълнително - margin
       const planIdx = block.indexOf('duplicateSuppression = planMrDuplicateSymbolSuppression({');
       const sendIdx = block.indexOf('await sendTelegram(env, text);');
       expect(planIdx).toBeGreaterThan(-1);
@@ -2725,25 +2869,25 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
   // изпълнимост безусловно щом имаше ЧИСЛО, независимо от venue.
   it('MEXC формулировка - винаги "референтна цена", НИКЪДЕ безусловно "изпълнима" (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 30500); // 19.12.2026 MR MAP wiring изтласка разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 34200); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал изтласкаха разстоянието допълнително - margin
     expect(block).toContain('MEXC референтна цена: ~$');
     expect(block).not.toContain('MEXC изпълнима цена:');
   });
   it('MEXC формулировка - SPOT venue явно маркиран като НЕ пряко изпълним за фючърсния контракт', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 30500); // 19.12.2026 MR MAP wiring изтласка разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 34200); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал изтласкаха разстоянието допълнително - margin
     expect(block).toContain("referenceVenue === 'mexc_spot'");
     expect(block).toContain('друг инструмент, НЕ пряко изпълнима за фючърсния контракт');
   });
   it('MEXC формулировка - futures venue явно маркиран като потвърден за контракта', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 30500); // 19.12.2026 MR MAP wiring изтласка разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 34200); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал изтласкаха разстоянието допълнително - margin
     expect(block).toContain("referenceVenue === 'mexc_futures'");
     expect(block).toContain('потвърдено за фючърсния контракт');
   });
   it('MEXC формулировка - спред/финансиране от стар snapshot изрично обозначени отделно от самата цена, с явна възраст в часове (12.12 т.5 follow-up)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 30500); // 19.12.2026 MR MAP wiring изтласка разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 34200); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал изтласкаха разстоянието допълнително - margin
     expect(block).toContain('experimental.mexc.dataAgeMs != null');
     expect(block).toContain('Спред/финансиране: отпреди');
     expect(block).toContain('ПО-СТАРИ ОТ ВАЛИДНОСТТА НА СИГНАЛА');
@@ -2755,29 +2899,29 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
   // ("риск от squeeze" без посока) е премахната изцяло, не само допълнена.
   it('SQUEEZE формулировка - старата посока-неутрална реплика е премахната изцяло', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 30500); // 19.12.2026 MR MAP wiring изтласка разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 34200); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал изтласкаха разстоянието допълнително - margin
     expect(block).not.toContain('Финансирането подсказва пренаселена позиция (риск от squeeze)');
   });
   it('SQUEEZE формулировка - SHORT вход сочи изрично SHORT SQUEEZE ↑ риск срещу SHORT ENTRY', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 30500); // 19.12.2026 MR MAP wiring изтласка разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 34200); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал изтласкаха разстоянието допълнително - margin
     expect(block).toContain('⚠️ Потенциален SHORT SQUEEZE ↑ · риск срещу SHORT ENTRY');
   });
   it('SQUEEZE формулировка - LONG вход сочи изрично LONG SQUEEZE ↓ риск срещу LONG ENTRY', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 30500); // 19.12.2026 MR MAP wiring изтласка разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 34200); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал изтласкаха разстоянието допълнително - margin
     expect(block).toContain('⚠️ Потенциален LONG SQUEEZE ↓ · риск срещу LONG ENTRY');
   });
   it('SQUEEZE формулировка - изрично уточнява, че оценката е по MR snapshot funding, не потвърдено движение (и за двете посоки)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 30500); // 19.12.2026 MR MAP wiring изтласка разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 34200); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал изтласкаха разстоянието допълнително - margin
     expect(block).toContain('(по финансиране от MR snapshot, не потвърдено движение)');
     const occurrences = block.split('по финансиране от MR snapshot, не потвърдено движение').length - 1;
     expect(occurrences).toBe(2); // и SHORT, и LONG клона
   });
   it('SQUEEZE формулировка - избира клона по experimental.direction, не по статичен текст (структурна проверка на ternary-а)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 30500); // 19.12.2026 MR MAP wiring изтласка разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 34200); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал изтласкаха разстоянието допълнително - margin
     // '⚠️ Потенциален' е уникален за самия message-array ternary (за разлика
     // от 'experimental.reversalRisk.fundingAgainstPosition', което СЪЩО се
     // среща по-рано в squeezeRisk изчислението, виж classifyMrSqueezeRisk
@@ -3862,14 +4006,14 @@ describe('(G) buildMrExperimentalSignal - Ф3 (SL/TP/invalidation/R:R/validity/c
 
   it('processMrPoolMember извиква buildMrExperimentalSignal и пази резултата в episode.experimental (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 19000); // 19.12.2026 MR MAP wiring изтласка разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 22700); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал изтласкаха разстоянието допълнително - margin
     expect(block).toContain('buildMrExperimentalSignal(');
     expect(block).toContain('episode.experimental = experimental;');
   });
 
   it('AKE находка (30.11) - episode.ss.entry.price е СЪЩАТА цена като experimental.entryPriceBinance (matureEntry.triggerClose), не отделен result.price (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 19000); // 19.12.2026 MR MAP wiring изтласка разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 22700); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал изтласкаха разстоянието допълнително - margin
     expect(block).toContain('episode.ss.entry = { at: now, price: matureEntry.triggerClose ?? result.price,');
   });
 });
@@ -4504,7 +4648,7 @@ describe('MR FASTLOOK POOL-SCAN BACKSTOP - runMrFastLookBackstopForPool', () => 
   it('wiring - runMrPoolAnalysis вика runMrFastLookBackstopForPool СЛЕД успешния saveMrPoolSafely (върху reconciled състоянието, не върху суровия newPool)', () => {
     const idx = workerSrc.indexOf('async function runMrPoolAnalysis(');
     expect(idx).toBeGreaterThan(-1);
-    const block = workerSrc.slice(idx, idx + 7200);
+    const block = workerSrc.slice(idx, idx + 10900);
     const saveIdx = block.indexOf('const savedPoolState = await saveMrPoolSafely(env, pool, newPoolProcessed);');
     const backstopIdx = block.indexOf('await runMrFastLookBackstopForPool(env, savedPoolState, now);');
     expect(saveIdx).toBeGreaterThan(-1);
@@ -5192,7 +5336,7 @@ describe('ENTRY SNAPSHOT wiring (2026-12-06) - пише се еднократн�
   it('structural - целият блок (experimental + entrySnapshot) е зад "!episode.ss.entry" - само ЕДНОКРАТНО, при реалния ENTRY момент', () => {
     const idx = workerSrc.indexOf('if (matureEntry && episode && !episode.ss.entry)');
     expect(idx).toBeGreaterThan(-1);
-    const block = workerSrc.slice(idx, idx + 3700);
+    const block = workerSrc.slice(idx, idx + 7400);
     expect(block).toContain('episode.entrySnapshot = buildMrEntrySnapshot');
   });
 
@@ -5220,7 +5364,7 @@ describe('ENTRY SNAPSHOT wiring (2026-12-06) - пише се еднократн�
 describe('POC lookback разкриване в известието (2026-12-06, т.3 от директивата) - показваме периода, не измисляме възраст на конкретния bucket', () => {
   it('структурно - TP от vp_poc_target/hvn_magnet носи реда с прозореца (MR_VOLUME_PROFILE_LOOKBACK_DAYS=30)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 30500); // 19.12.2026 MR MAP wiring изтласка разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 34200); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал изтласкаха разстоянието допълнително - margin
     expect(block).toContain("experimental.primaryTpSource === 'vp_poc_target' || experimental.primaryTpSource === 'hvn_magnet'");
     expect(block).toContain('TP база: исторически обемен профил');
     expect(block).toContain('${MR_VOLUME_PROFILE_LOOKBACK_DAYS}');

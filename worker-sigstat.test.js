@@ -204,7 +204,7 @@ describe('ПЕРМАНЕНТНА СТАТИСТИКА ПО СИГНАЛ (sigstat
     });
 
     it('ADAPTIVE SHORT (Telegram) - recordSigStat СЛЕД sendTelegram(buildAdaptiveShortMessage...), delivery резултата се подава на sigstat записа (17.12.2026 находка)', () => {
-      const block = workerSrc.slice(idxMrPool, idxMrPool + 30000);
+      const block = workerSrc.slice(idxMrPool, idxMrPool + 33700);
       const sendIdx = block.indexOf('const asDeliveryResult = await sendTelegram(env, buildAdaptiveShortMessage(');
       const recIdx = block.indexOf('SIGSTAT_STAGE.ADAPTIVE_SHORT', sendIdx);
       expect(sendIdx).toBeGreaterThan(-1);
@@ -215,7 +215,7 @@ describe('ПЕРМАНЕНТНА СТАТИСТИКА ПО СИГНАЛ (sigstat
     });
 
     it('ENTRY (Telegram MR experimental) - recordSigStat СЛЕД await sendTelegram(env, text), носи referenceLadder+individualTargets+delivery', () => {
-      const block = workerSrc.slice(idxMrPool, idxMrPool + 35000);
+      const block = workerSrc.slice(idxMrPool, idxMrPool + 38700);
       const sendIdx = block.indexOf('const mrDeliveryResult = await sendTelegram(env, text);');
       const recIdx = block.indexOf('SIGSTAT_STAGE.ENTRY', sendIdx);
       expect(sendIdx).toBeGreaterThan(-1);

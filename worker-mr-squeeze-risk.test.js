@@ -138,7 +138,7 @@ describe('(D) wiring - структурна проверка (разположе
 
   it('squeezeRisk НЕ влияе на notificationSuppressed (reused непроменено, винаги изчислено от buildMrExperimentalSignal)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 22000);
+    const block = workerSrc.slice(idx, idx + 25700);
     expect(block).toContain('const notificationSuppressed = !!(experimental && experimental.notificationSuppressed);');
     // squeezeRisk никъде не присъства в самата notificationSuppressed логика
     const nsIdx = block.indexOf('const notificationSuppressed = !!(experimental && experimental.notificationSuppressed);');

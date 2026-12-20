@@ -15338,6 +15338,60 @@ async function processMrPoolMember(env, member, now) {
     const localImpulse = detectLocalImpulseMove(result.c5Closed, now);
     if (localImpulse) episode.localImpulseDetected = localImpulse;
   }
+  // SHADOW СИГНАЛ ОЩЕ В ОПАШКАТА (20.12.2026, изрично поискано от собственика -
+  // "докато са в опашката... да излизат като сигнали, които да тестваме... в
+  // началото може само да се записват"). Три одобрени параметъра (structured
+  // въпроси): праг=2% (СЪЩИЯТ MR_MISSED_OPPORTUNITY_PCT_THRESHOLD, вече
+  // докладван като missedOpportunityCount в /mr-episodes - собственикът избра
+  // него пред по-строг 3-5%), пълен търговски план (entry zone/SL/TP/R:R през
+  // buildMrExperimentalSignal - СЪЩАТА функция като зрелите сигнали), всички
+  // нива/приоритети докато чакат. Собствено извикване на detectLocalImpulseMove
+  // с minMovePct override=2% (БЕЗ да пипа episode.localImpulseDetected по-горе
+  // или самия MR_IMPULSE_MIN_MOVE_PCT - тая отделна, вече съществуваща, 5%
+  // защита остава непроменена) - нулев нов fetch (СЪЩИТЕ result.c5Closed
+  // свещи). Посоката идва от тук (собствените 5-мин свещи на символа), НЕ от
+  // MR, НЕ от Entry Engine verdict, който на тоя ранен етап по дефиниция още
+  // липсва - запазва принципа "посоката никога от MR" (виж коментара над
+  // ЗРЯЛ ENTRY блока по-долу). ЧИСТО SHADOW/TEST - decision:'shadow_queue_test',
+  // НЕ изпраща известие (няма sendTelegram/sendWhatsapp тук), НЕ пипа
+  // VETO/CONFIRM/ENTRY логиката никъде. ЕДНОКРАТНО на episode
+  // (episode.queueShadowSignal guard). mrEvent/mexcLivePrice/liqRelayLiveState
+  // подадени null (нямаме ги на тоя ранен етап) - честно по-малко данни, НЕ
+  // изфабрикувани (buildMrExperimentalSignal вече е null-safe за тях). През
+  // pendingOutcomes в mrsigstate namespace-а (СЪЩАТА инфраструктура като
+  // ADAPTIVE SHORT по-горе) записът автоматично получава outcome5m/.../360m +
+  // MFE/MAE резолюция по-късно (resolvePendingOutcomeHorizons в
+  // scanSymbolSignals, нулево ново жичене).
+  if (episode && !episode.ss.entry && !episode.queueShadowSignal) {
+    const qsImpulse = detectLocalImpulseMove(result.c5Closed, now, { minMovePct: MR_MISSED_OPPORTUNITY_PCT_THRESHOLD });
+    if (qsImpulse) {
+      const qsExperimental = buildMrExperimentalSignal({
+        matureEntry: { direction: qsImpulse.direction, mode: 'mr_queue_shadow', triggerClose: result.price, structRef: null },
+        result, mrEvent: null, now, liqRelayLiveState: null, mexcLivePrice: null, directionConfirmation: null,
+      });
+      if (qsExperimental) {
+        episode.queueShadowSignal = { at: now, direction: qsImpulse.direction, movePctAtDetection: qsImpulse.movePct, experimental: qsExperimental };
+        try {
+          if (env.ALERT_STATE) {
+            const qsRecord = buildTelemetryRecord({
+              symbol: member.symbol, direction: qsImpulse.direction, decision: 'shadow_queue_test', setupMode: 'mr_queue_shadow',
+              triggerClose: result.price, setupAt: now,
+            });
+            const qsKey = `telemetry:${member.symbol}:${qsRecord.at}:mr_queue_shadow`;
+            await env.ALERT_STATE.put(qsKey, JSON.stringify(qsRecord));
+            await appendRecentTelemetryIndex(env, qsRecord);
+            const qsSigstate = await loadSymbolState(env, member.symbol, 'mrsigstate');
+            if (!qsSigstate.pendingOutcomes) qsSigstate.pendingOutcomes = [];
+            qsSigstate.pendingOutcomes.push({
+              key: qsKey, horizons: buildPendingOutcomeHorizons(qsRecord.at),
+              entryPrice: result.price, direction: qsImpulse.direction, entryAt: qsRecord.at, atr5m: calcATR(result.c5Closed, 14),
+            });
+            await saveSymbolState(env, member.symbol, qsSigstate, 'mrsigstate');
+          }
+        } catch (e) { /* никога не прекъсва останалата MR Pool логика - виж ERE прецедента другаде */ }
+      }
+    }
+  }
   // MR OUTCOME TRACKER (виж коментара над maybeResolveMrOutcome по-горе) - на
   // ВСЕКИ тик за episode с вече записан ENTRY (вкл. много тикове след самия
   // ENTRY, докато MATURE RUNNER SHADOW продължава да следи), резолвира due
