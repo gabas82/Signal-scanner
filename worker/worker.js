@@ -19300,6 +19300,7 @@ export default {
       const since = url.searchParams.get("since") ? Number(url.searchParams.get("since")) : null;
       const until = url.searchParams.get("until") ? Number(url.searchParams.get("until")) : null;
       const limit = Math.min(parseInt(url.searchParams.get("limit") || "100", 10) || 100, 500);
+      const offset = Math.max(0, parseInt(url.searchParams.get("offset") || "0", 10) || 0);
       const MAX_KEYS_SCANNED = 2000; // безопасен таван - предпазва от прекалено скъпа заявка
 
       // DAY-RANGE FIX (2026-12-04, собственик одобри - същия truncation бъг
@@ -19352,9 +19353,22 @@ export default {
         if (rawCounts) stageDirectionCounts = JSON.parse(rawCounts);
       } catch (e) { /* observability only */ }
 
+      // RESPONSE-LEVEL TRUNCATION FIX (2026-12-20, собственик - доказан
+      // дефект: 500 от 821 записа върнати в `records` с truncated:false).
+      // Старото `truncated` отразяваше САМО дали KV четенето (day-range/scan)
+      // е отрязано - не и дали `records.slice(0, limit)` по-долу реже
+      // допълнителни, вече филтрирани записи. `count` винаги е бил честен
+      // (пълният филтриран брой), но клиент, който чете само `truncated`,
+      // погрешно е заключавал "имам всичко". `offset` позволява реално
+      // извличане на пълната извадка на страници; `truncated` вече е true и
+      // когато отвъд тази страница има още записи.
+      const page = records.slice(offset, offset + limit);
+      const responseTruncated = truncated || (offset + page.length) < records.length;
+
       return new Response(JSON.stringify({
-        count: records.length, truncated,
-        records: records.slice(0, limit),
+        count: records.length, truncated: responseTruncated,
+        limit, offset, returnedCount: page.length,
+        records: page,
         summary: buildTelemetrySummary(records),
         // EPISODE-LEVEL AGGREGATION (виж buildEpisodeSummary по-горе) -
         // ДОПЪЛНИТЕЛЕН изглед, не заменя summary по-горе.
