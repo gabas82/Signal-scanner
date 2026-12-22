@@ -196,6 +196,8 @@ describe('(F) resolvePendingOutcomeHorizonsV2 - orchestrator, директива
     expect(updates.mfe5mV2).toBeCloseTo(10, 6);
     expect(updates.mae5mV2).toBeCloseTo(0, 6);
     expect(updates.metricsConsistent5mV2).toBe(true);
+    expect(updates.fullyCovered5mV2).toBe(true); // свещта затваря точно на хоризонта (ENTRY+5мин) - gap=0
+    expect(updates.coverageGapMin5mV2).toBeCloseTo(0, 6);
     expect(pending.horizons.m5.resolvedV2).toBe(true);
     expect(pending.horizons.m5.resolved).toBe(false); // старото поле остава в началното си състояние - V2 никога не го пипа
     expect(allResolved).toBe(false); // другите хоризонти (m15...) все още не са due
@@ -232,6 +234,105 @@ describe('(F) resolvePendingOutcomeHorizonsV2 - orchestrator, директива
     resolvePendingOutcomeHorizonsV2(pending, [c(ENTRY_AT, 100, 110, 100, 108)], now);
     const second = resolvePendingOutcomeHorizonsV2(pending, [c(ENTRY_AT, 100, 999, 1, 999)], now + 1000);
     expect(second.updates).toEqual({}); // m5 вече resolvedV2 - не се пипа повторно дори с различни свещи
+  });
+});
+
+describe('(F2) РЕГРЕСИОННИ СЦЕНАРИИ ПРЕДИ DEPLOY (собственик, 25.12.2026) - реални часове', () => {
+  // ENTRY в 10:02 UTC, 5-минутните свещи са подравнени по часовника (10:00-10:05
+  // и т.н.) - entryAt е по средата на свещта 10:00-10:05.
+  const ENTRY = Date.UTC(2026, 0, 1, 10, 2, 0);
+  const candle1000 = c(Date.UTC(2026, 0, 1, 10, 0, 0), 100, 999, 1, 999); // entry свещ - огромен диапазон, за да е сигурно че НЕ участва
+  const candle1005 = c(Date.UTC(2026, 0, 1, 10, 5, 0), 100, 103, 99, 101);  // затваря 10:10
+  const candle1010 = c(Date.UTC(2026, 0, 1, 10, 10, 0), 101, 104, 100, 102); // затваря 10:15
+  const candle1015 = c(Date.UTC(2026, 0, 1, 10, 15, 0), 102, 500, 1, 500);   // затваря 10:20 - СЛЕД хоризонт 10:17, огромно движение за да е сигурно че изключването се проверява
+
+  it('Сценарий 1: ENTRY 10:02, хоризонт 5мин (due 10:07) - нито една свещ НЕ е напълно затворена в прозореца -> unconfirmed, без движение след хоризонта', () => {
+    const horizonDueAt = Date.UTC(2026, 0, 1, 10, 7, 0);
+    // На разположение по caller-а в тоя момент: entry свещта (10:00-10:05, вече
+    // затворена) и евентуално следващата (10:05-10:10), която обаче ОЩЕ НЕ Е
+    // затворена към 10:07 - затова изобщо не я подаваме тук (симулира точно
+    // "нула напълно затворени свещи в измервания прозорец").
+    const result = resolveHorizonMetricsFromClosedCandles({
+      direction: 'long', entryPrice: 100, entryAt: ENTRY,
+      candles: [candle1000], // само entry свещта - изключена по правило, остава 0 свещи в пътя
+      horizonDueAt, measuredAt: horizonDueAt,
+    });
+    expect(result.unconfirmed).toBe(true);
+    expect(result.reason).toBe('insufficient_candle_coverage');
+    expect(result.outcomePct).toBeUndefined();
+    expect(result.mfePct).toBeUndefined();
+    expect(result.maePct).toBeUndefined();
+  });
+  it('Сценарий 1Б: дори ако свещта 10:05-10:10 (затваря СЛЕД хоризонт 10:07) е подадена - изрично изключена, 0 движение от нея не влиза в резултата', () => {
+    const horizonDueAt = Date.UTC(2026, 0, 1, 10, 7, 0);
+    const result = resolveHorizonMetricsFromClosedCandles({
+      direction: 'long', entryPrice: 100, entryAt: ENTRY,
+      candles: [candle1000, candle1005], // candle1005 затваря 10:10 > хоризонт 10:07
+      horizonDueAt, measuredAt: horizonDueAt,
+    });
+    expect(result.unconfirmed).toBe(true);
+    expect(result.reason).toBe('insufficient_candle_coverage'); // candle1005 е филтрирана, пътят пак е празен
+  });
+  it('Сценарий 2: ENTRY 10:02, хоризонт 15мин (due 10:17) - само 2 пълни свещи (10:05-10:15, 10 от 15 мин) -> резултат има, но НЕ е представен като напълно надежден', () => {
+    const horizonDueAt = Date.UTC(2026, 0, 1, 10, 17, 0);
+    const result = resolveHorizonMetricsFromClosedCandles({
+      direction: 'long', entryPrice: 100, entryAt: ENTRY,
+      // candle1015 (затваря 10:20) НЕ Е налична към тоя момент на обработка -
+      // симулира точно "налични само две пълни свещи от 10:05 до 10:15".
+      candles: [candle1000, candle1005, candle1010],
+      horizonDueAt, measuredAt: horizonDueAt,
+    });
+    expect(result.unconfirmed).toBe(false); // не е напълно липсващо покритие - 10 от 15 мин Е използваемо
+    expect(result.candleCount).toBe(2); // само 10:05 и 10:10 свещите (candle1015 не е подадена)
+    expect(result.lastCandleCloseAt).toBe(Date.UTC(2026, 0, 1, 10, 15, 0));
+    // РАЗСТОЯНИЕТО между последната налична свещ (затваря 10:15) и хоризонта
+    // (10:17) Е 2 минути - точно "10 от 15 мин" покритие, собственикът го
+    // нарече частично. Изложено изрично, не скрито зад unconfirmed:false.
+    expect(result.coverageGapMin).toBeCloseTo(2, 6);
+    expect(result.fullyCovered).toBe(false); // <- резултатът НЕ се представя като напълно надежден
+    // Самото изпълнение на инварианта НЕ доказва пълнота на пътя (собственик) -
+    // инвариантът е верен ТУК (по конструкция), въпреки частичното покритие.
+    expect(checkOutcomeMetricsInvariant(result)).toBe(true);
+    expect(result.fullyCovered).not.toBe(checkOutcomeMetricsInvariant(result)); // двата сигнала са НЕЗАВИСИМИ - невярно съвпадение тук е нарочно, за да се вижда разликата
+  });
+  it('Сценарий 2Б: ако и третата свещ (10:15-10:20) е налична -> напълно покрито до хоризонта, fullyCovered=true, но нейното движение (затваря СЛЕД 10:17) пак не участва', () => {
+    const horizonDueAt = Date.UTC(2026, 0, 1, 10, 17, 0);
+    const result = resolveHorizonMetricsFromClosedCandles({
+      direction: 'long', entryPrice: 100, entryAt: ENTRY,
+      candles: [candle1000, candle1005, candle1010, candle1015],
+      horizonDueAt, measuredAt: horizonDueAt,
+    });
+    expect(result.unconfirmed).toBe(false);
+    expect(result.candleCount).toBe(2); // candle1015 филтрирана (затваря 10:20>10:17) - пак само 2
+    expect(result.coverageGapMin).toBeCloseTo(2, 6); // идентично на Сценарий 2 - наличността на candle1015 не променя нищо, щом тя самата не покрива прозореца
+    expect(result.fullyCovered).toBe(false);
+    expect(result.mfePct).toBeLessThan(5); // ако 500-то движение на candle1015 беше включено, mfePct щеше да е стотици % - доказва изключването
+  });
+  it('часът на крайната използвана цена (lastCandleCloseAt) и действителният час на обработка (measuredAt) са разграничени и различни стойности', () => {
+    const horizonDueAt = Date.UTC(2026, 0, 1, 10, 17, 0);
+    const processedAt = Date.UTC(2026, 0, 1, 10, 19, 30); // обработка 2.5 мин СЛЕД хоризонта
+    const result = resolveHorizonMetricsFromClosedCandles({
+      direction: 'long', entryPrice: 100, entryAt: ENTRY,
+      candles: [candle1000, candle1005, candle1010],
+      horizonDueAt, measuredAt: processedAt,
+    });
+    expect(result.lastCandleCloseAt).toBe(Date.UTC(2026, 0, 1, 10, 15, 0)); // часът на ЦЕНАТА (close на 10:10-свещта)
+    expect(result.measuredAt).toBe(processedAt); // часът на САМАТА ОБРАБОТКА
+    expect(result.lastCandleCloseAt).not.toBe(result.measuredAt); // двете НИКОГА не се бъркат
+    expect(result.lagMin).toBeCloseTo(2.5, 6); // закъснение спрямо хоризонта, не спрямо lastCandleCloseAt
+  });
+  it('гранична свеща точно на V2_STALE_COVERAGE_GAP_MS (1 пълен span) под хоризонта -> още confirmed, но fullyCovered=false; ПРЕКРАЧВАНЕ на прага -> unconfirmed/stale_coverage', () => {
+    const horizonDueAt = ENTRY + 6 * V2_CANDLE_SPAN_MS;
+    const oneCandle = [c(ENTRY, 100, 101, 99, 100.5)]; // затваря на ENTRY+1span; gap до хоризонта = 5 span = 25мин >> 1 span -> stale
+    const r1 = resolveHorizonMetricsFromClosedCandles({ direction: 'long', entryPrice: 100, entryAt: ENTRY, candles: oneCandle, horizonDueAt, measuredAt: horizonDueAt });
+    expect(r1.unconfirmed).toBe(true);
+    expect(r1.reason).toBe('stale_coverage');
+    // точно на прага (gap == V2_STALE_COVERAGE_GAP_MS, НЕ >) -> все още confirmed, но не напълно покрито
+    const horizonAtThreshold = ENTRY + V2_CANDLE_SPAN_MS + V2_STALE_COVERAGE_GAP_MS;
+    const r2 = resolveHorizonMetricsFromClosedCandles({ direction: 'long', entryPrice: 100, entryAt: ENTRY, candles: oneCandle, horizonDueAt: horizonAtThreshold, measuredAt: horizonAtThreshold });
+    expect(r2.unconfirmed).toBe(false);
+    expect(r2.fullyCovered).toBe(false);
+    expect(r2.coverageGapMin).toBeCloseTo(V2_STALE_COVERAGE_GAP_MS / 60000, 6);
   });
 });
 

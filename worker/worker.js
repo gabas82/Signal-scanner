@@ -2797,11 +2797,15 @@ function resolvePendingOutcomeHorizons(pending, price, now = Date.now()) {
 // методологиите, без презаписване на историята). Observability-only, нулево
 // влияние върху ENTRY/VETO/гейт/параметри.
 const V2_CANDLE_SPAN_MS = 300000; // 5 мин - гранулацията на c5Closed навсякъде в проекта
-// Макс. приемливо закъснение между последната налична затворена свещ и
-// самия хоризонт, преди да маркираме "unconfirmed" (т.6 от директивата -
-// "при недостатъчно ценово покритие резултатът да се маркира като
-// непотвърден") - 2 свещи (10мин) запас за нормален tick jitter.
-const V2_STALE_COVERAGE_GAP_MS = 2 * V2_CANDLE_SPAN_MS;
+// Макс. приемлива разлика между последната налична затворена свещ и самия
+// хоризонт, ПРЕДИ да маркираме "unconfirmed" (т.6 от директивата). ТОЧНО 1
+// свещ (5мин), не повече - понеже ENTRY пада по средата на своята свещ
+// (директива т.3, виж по-долу), хоризонтът НИКОГА не съвпада точно с
+// затварянето на последна свещ - структурна разлика СТРОГО ПОД 1 span е
+// очаквана/нормална (не е липсващи данни, а резолюция), докато разлика >=1
+// span означава, че поне ЦЯЛА свеща, която е трябвало да е налична до
+// хоризонта, липсва - това Е реално закъсняло/непълно покритие.
+const V2_STALE_COVERAGE_GAP_MS = V2_CANDLE_SPAN_MS;
 
 // Автоматична проверка MAE<=outcome<=MFE (директива т.5). И трите стойности
 // вече са "в полза на позицията"-пресметнати (calcOutcomePct обръща знака за
@@ -2861,14 +2865,32 @@ function resolveHorizonMetricsFromClosedCandles({ direction, entryPrice, entryAt
   // горе - именно затова инвариантът (т.5) важи по конструкция, не по late
   // проверка.
   const outcomePct = calcOutcomePct(direction, entryPrice, lastCandle.close);
+  // ОТДЕЛЕН СИГНАЛ ЗА ЧАСТИЧНО ПОКРИТИЕ (собственик, 25.12.2026 - "ENTRY
+  // 10:02, хоризонт 15 мин до 10:17, налични само 2 свещи до 10:15 - 10 от
+  // 15 минути; резултатът не трябва да се представя като напълно
+  // надежден"). ВАЖНО: изпълнението на MAE<=outcome<=MFE (т.5) НЕ доказва
+  // пълнота на ценовия път - инвариантът е верен по конструкция дори при
+  // частично покритие (виж checkOutcomeMetricsInvariant по-горе), затова
+  // пълнотата на прозореца се сигнализира ТУК, отделно и изрично, не чрез
+  // инварианта. `coverageGapMin` е РАЗСТОЯНИЕТО между последната налична
+  // свещ и заявения хоризонт (0 само ако хоризонтът съвпада точно със
+  // затваряне на свещ - рядко, щом ENTRY е по средата на своята свещ);
+  // `fullyCovered` е explicit булев еквивалент за бързи проверки. Разлика
+  // СТРОГО ПОД 1 span е нормална резолюционна разлика (не прави резултата
+  // unconfirmed - виж прага по-горе), но и тя НЕ Е "напълно надеждна".
+  const coverageGapMin = (horizonDueAt - lastCandleCloseAt) / 60000;
   return {
     unconfirmed: false, outcomePct, mfePct, maePct,
     // Действителният час на измерването и закъснението спрямо дефинирания
     // хоризонт (директива т.4) - `measuredAt` е тик-часът (подаден от
-    // caller-а), НЕ самият horizonDueAt.
+    // caller-а), НЕ самият horizonDueAt. `lastCandleCloseAt` е часът на
+    // ЦЕНАТА, използвана за outcome (close на последната свещ в пътя) - ТРИТЕ
+    // часа (measuredAt/horizonDueAt/lastCandleCloseAt) са самостоятелни и
+    // НИКОГА не се бъркат един с друг.
     measuredAt: measuredAt ?? null,
     lagMin: measuredAt != null ? (measuredAt - horizonDueAt) / 60000 : null,
     candleCount: path.length, lastCandleCloseAt,
+    coverageGapMin, fullyCovered: coverageGapMin <= 0,
     metricsConsistent: checkOutcomeMetricsInvariant({ mfePct, maePct, outcomePct }),
   };
 }
@@ -2900,6 +2922,13 @@ function resolvePendingOutcomeHorizonsV2(pending, candles, now = Date.now()) {
       updates[`mae${suffix}mV2`] = metrics.unconfirmed ? null : metrics.maePct;
       updates[`lag${suffix}mMinV2`] = metrics.unconfirmed ? null : metrics.lagMin;
       updates[`metricsConsistent${suffix}mV2`] = metrics.unconfirmed ? null : metrics.metricsConsistent;
+      // ЧАСТИЧНО ПОКРИТИЕ (виж коментара над coverageGapMin в
+      // resolveHorizonMetricsFromClosedCandles) - изложено дори когато
+      // unconfirmed=false, за да НЕ се представя частичен резултат като
+      // напълно надежден само защото инвариантът МАЕ<=outcome<=MFE излиза
+      // верен (верен е по конструкция, независимо от пълнотата).
+      updates[`fullyCovered${suffix}mV2`] = metrics.unconfirmed ? null : metrics.fullyCovered;
+      updates[`coverageGapMin${suffix}mV2`] = metrics.unconfirmed ? null : metrics.coverageGapMin;
       updates[`unconfirmed${suffix}mV2`] = !!metrics.unconfirmed;
       updates[`unconfirmedReason${suffix}mV2`] = metrics.reason ?? null;
       h.resolvedV2 = true;
