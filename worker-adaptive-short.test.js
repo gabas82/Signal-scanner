@@ -328,11 +328,18 @@ describe('(H) classifyAdaptiveShortOutcomeR / buildAdaptiveShortComparison - с�
     const r = classifyAdaptiveShortOutcomeR(rec({ mfe360m: 1, mae360m: -1, maeBeforeMfePct: -0.5, outcome360m: 0.9 }), 1.5, 2.0);
     expect(r).toBeCloseTo(0.9 / 3, 5);
   });
-  it('недостатъчни данни (липсва timeToMfeMin/atr5m/triggerClose) -> null, никога не хвърля', () => {
-    expect(classifyAdaptiveShortOutcomeR(rec({ timeToMfeMin: null }), 1.5, 2.0)).toBeNull();
+  it('недостатъчни фундаментални данни (atr5m/triggerClose) -> null, никога не хвърля', () => {
     expect(classifyAdaptiveShortOutcomeR(rec({ atr5m: 0 }), 1.5, 2.0)).toBeNull();
     expect(classifyAdaptiveShortOutcomeR(rec({ triggerClose: null }), 1.5, 2.0)).toBeNull();
     expect(classifyAdaptiveShortOutcomeR(null, 1.5, 2.0)).toBeNull();
+  });
+  it('наистина НЕрезолвнат запис (outcome360m/mfe360m още липсват) -> null', () => {
+    expect(classifyAdaptiveShortOutcomeR(rec({ outcome360m: null, mfe360m: null, timeToMfeMin: null, timeToMaeMin: null }), 1.5, 2.0)).toBeNull();
+  });
+  it('КОРЕКЦИЯ (22.12.2026, GUAUSDT/SKYAIUSDT/MIRAUSDT реални случаи) - липсва САМО timeToMfeMin (легитимно никога нямало MFE-екскурзия), но outcome360m/mfe360m са ПЪЛНИ -> ВЕЧЕ резолвнат, класифицира директно по mfe360m/mae360m, НЕ null', () => {
+    // slPct=3, tpPct=4, mfe360m=4>=tpPct -> TP
+    const r = classifyAdaptiveShortOutcomeR(rec({ timeToMfeMin: null, timeToMaeMin: null }), 1.5, 2.0);
+    expect(r).toBeCloseTo(4 / 3, 5);
   });
   it('голям MAE далеч отвъд SL разстоянието, но достигнат ПОСЛЕ TP прага по timeToMfe/timeToMae -> R все пак положителен (SL-то дошло по-късно, не променя вече случилия се TP)', () => {
     // Реален случай от живите данни (AIAUSDT telegram_mr, 14.12.2026) - mae360m=-22%
@@ -361,6 +368,7 @@ describe('(H) classifyAdaptiveShortOutcomeR / buildAdaptiveShortComparison - с�
   it('buildAdaptiveShortComparison - празна/недостатъчна група -> n=0, никога не хвърля', () => {
     expect(buildAdaptiveShortComparison([], { slAtrMult: 1.5, tpAtrMult: 2.0, label: 'empty' })).toEqual({
       label: 'empty', n: 0, winRatePct: null, profitFactor: null, expectancyR: null, maxDrawdownR: null, totalR: null,
+      wins: 0, losses: 0, unresolvedCount: 0,
     });
     expect(buildAdaptiveShortComparison(null, { slAtrMult: 1.5, tpAtrMult: 2.0, label: 'null' }).n).toBe(0);
   });
@@ -660,7 +668,7 @@ describe('(G) Структурна проверка на wiring-а в РЕАЛН
   it('/adaptive-short-diagnostics ендпойнт съществува, същата auth конвенция (TELEMETRY_TOKEN)', () => {
     const idx = workerSrc.indexOf('path === "/adaptive-short-diagnostics"');
     expect(idx).toBeGreaterThan(-1);
-    const block = workerSrc.slice(idx, idx + 4000);
+    const block = workerSrc.slice(idx, idx + 7600);
     expect(block).toMatch(/getSuppliedTelemetryToken/);
     expect(block).toMatch(/loadTelemetryRecordsByDayRange/);
     expect(block).toMatch(/buildAdaptiveShortComparison/);

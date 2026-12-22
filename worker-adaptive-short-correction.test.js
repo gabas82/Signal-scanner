@@ -1,0 +1,417 @@
+// КОРЕКЦИЯ НА ADAPTIVE SHORT ИЗМЕРВАНЕТО (22.12.2026, директива на
+// собственика след индивидуалния анализ на 22-та исторически сигнала) -
+// РЕГРЕСИОННИ ТЕСТОВЕ с РЕАЛНИ данни от /adaptive-short-records (AIAUSDT
+// 14.12/GUAUSDT 16.12/SKYAIUSDT 21.12/MIRAUSDT 15.12/BTWUSDT 21.12). Покрива:
+// (1) коригирания "резолвнат" критерий + класификатор (GUA/SKYAI/MIRA вече
+// се броят), (2) дедупликация на уникални пазарни възможности (AIA двоен
+// канал), (3) реалния ред на достигане TP/SL (resolveAdaptiveShortFirstTouch),
+// (4) независимия orphan sweep след отпадане от пула/watchlist-а. BTW
+// остава САМО контролен фикстурен случай (без промяна на логика, обвързана
+// с него) - потвърждава cooldown спазен + ценовата посока срещу шорта.
+import { describe, it, expect, afterEach } from 'vitest';
+import worker, {
+  classifyAdaptiveShortOutcomeR, classifyAdaptiveShortOutcomeRLegacy, isAdaptiveShortRecordResolved,
+  buildAdaptiveShortComparison, dedupAdaptiveShortOpportunities, resolveAdaptiveShortFirstTouch,
+  adaptiveShortChannelToStateKvPrefix, planAdaptiveShortOrphanSweep, sweepOrphanedAdaptiveShortOutcomes,
+  buildPendingOutcomeHorizons, ADAPTIVE_SHORT_SL_ATR_MULT, ADAPTIVE_SHORT_TP_ATR_MULT, ADAPTIVE_SHORT_COOLDOWN_MIN,
+  resolveOrphanSymbolPendingOutcomes, planMrQueueShadowOrphanSweep, sweepOrphanedMrPoolPendingOutcomes,
+} from './worker/worker.js';
+
+const origFetch = global.fetch;
+afterEach(() => { global.fetch = origFetch; });
+
+function makeKv(seed = {}) {
+  const m = new Map(Object.entries(seed));
+  return {
+    m,
+    get: async (k) => (m.has(k) ? m.get(k) : null),
+    put: async (k, v) => { m.set(k, v); },
+    delete: async (k) => { m.delete(k); },
+    list: async ({ prefix = '', cursor, limit = 1000 } = {}) => {
+      const allKeys = [...m.keys()].filter(k => k.startsWith(prefix)).sort();
+      const start = cursor ? parseInt(cursor, 10) : 0;
+      const page = allKeys.slice(start, start + limit);
+      const list_complete = start + limit >= allKeys.length;
+      return { keys: page.map(name => ({ name })), list_complete, cursor: list_complete ? undefined : String(start + limit) };
+    },
+  };
+}
+
+// ═══ (A) РЕАЛНИ GUAUSDT/SKYAIUSDT/MIRAUSDT записи - коригиран класификатор ═══
+describe('(A) GUAUSDT/SKYAIUSDT/MIRAUSDT - реални записи от /adaptive-short-records (22.12.2026 анализ)', () => {
+  // Точните стойности, върнати от живия /adaptive-short-records ендпойнт -
+  // не фабрикувани. И трите имаха ПЪЛНИ outcome{N}m/mfe{N}m полета (реална
+  // голяма печалба), но timeToMaeMin==null (никога adverse екскурзия - цената
+  // никога не се е качила над входа за SHORT).
+  const guaUsdt = {
+    symbol: 'GUAUSDT', channel: 'telegram_mr', triggerClose: 0.0055, atr5m: 0.00015861594972193748,
+    outcome360m: 68.9090909090909, mfe360m: 74.90909090909091, mae360m: 0,
+    timeToMfeMin: 334.3986, timeToMaeMin: null, maeBeforeMfePct: null, mfeBeforeMaePct: null,
+  };
+  const skyaiUsdt = {
+    symbol: 'SKYAIUSDT', channel: 'whatsapp', triggerClose: 0.06852, atr5m: 0.0025916602910780787,
+    outcome360m: 13.98131932282545, mfe360m: 38.529014, mae360m: 0,
+    timeToMfeMin: 309.6261333333333, timeToMaeMin: null, maeBeforeMfePct: null, mfeBeforeMaePct: null,
+  };
+  const miraUsdt = {
+    symbol: 'MIRAUSDT', channel: 'telegram_mr', triggerClose: 0.03036, atr5m: 0.0006211396189882026,
+    outcome360m: 11.923583662714101, mfe360m: 15.41501976284585, mae360m: 0,
+    timeToMfeMin: 5053.268116666667, timeToMaeMin: null, maeBeforeMfePct: 0, mfeBeforeMaePct: null,
+  };
+
+  it('старият (бъгнат) класификатор ги изключва -> null, въпреки пълните outcome/mfe полета', () => {
+    expect(classifyAdaptiveShortOutcomeRLegacy(guaUsdt, ADAPTIVE_SHORT_SL_ATR_MULT, ADAPTIVE_SHORT_TP_ATR_MULT)).toBeNull();
+    expect(classifyAdaptiveShortOutcomeRLegacy(skyaiUsdt, ADAPTIVE_SHORT_SL_ATR_MULT, ADAPTIVE_SHORT_TP_ATR_MULT)).toBeNull();
+    expect(classifyAdaptiveShortOutcomeRLegacy(miraUsdt, ADAPTIVE_SHORT_SL_ATR_MULT, ADAPTIVE_SHORT_TP_ATR_MULT)).toBeNull();
+  });
+  it('isAdaptiveShortRecordResolved() ги разпознава като ВЕЧЕ резолвнати', () => {
+    expect(isAdaptiveShortRecordResolved(guaUsdt)).toBe(true);
+    expect(isAdaptiveShortRecordResolved(skyaiUsdt)).toBe(true);
+    expect(isAdaptiveShortRecordResolved(miraUsdt)).toBe(true);
+  });
+  it('коригираният класификатор ги брои като TP печалби (R=tpPct/slPct=4/3≈1.33), не null', () => {
+    const rGua = classifyAdaptiveShortOutcomeR(guaUsdt, ADAPTIVE_SHORT_SL_ATR_MULT, ADAPTIVE_SHORT_TP_ATR_MULT);
+    const rSkyai = classifyAdaptiveShortOutcomeR(skyaiUsdt, ADAPTIVE_SHORT_SL_ATR_MULT, ADAPTIVE_SHORT_TP_ATR_MULT);
+    const rMira = classifyAdaptiveShortOutcomeR(miraUsdt, ADAPTIVE_SHORT_SL_ATR_MULT, ADAPTIVE_SHORT_TP_ATR_MULT);
+    const expectedR = ADAPTIVE_SHORT_TP_ATR_MULT / ADAPTIVE_SHORT_SL_ATR_MULT; // 2.0/1.5
+    expect(rGua).toBeCloseTo(expectedR, 3);
+    expect(rSkyai).toBeCloseTo(expectedR, 3);
+    expect(rMira).toBeCloseTo(expectedR, 3);
+  });
+  it('buildAdaptiveShortComparison - старите 16 срещу коригираните 19 (n се качва, PF се подобрява)', () => {
+    // 16 стари резолвнати (опростена фикстура - 4 печеливши/12 губещи, R=4/3 и -1) + трите нови.
+    const oldResolved = [
+      ...Array.from({ length: 4 }, () => ({ atr5m: 2, triggerClose: 100, timeToMfeMin: 10, timeToMaeMin: 20, mfe360m: 5, mae360m: -1, outcome360m: 4, maeBeforeMfePct: -1, mfeBeforeMaePct: 5 })),
+      ...Array.from({ length: 12 }, () => ({ atr5m: 2, triggerClose: 100, timeToMfeMin: 20, timeToMaeMin: 10, mfe360m: 1, mae360m: -5, outcome360m: -3, maeBeforeMfePct: -5, mfeBeforeMaePct: 1 })),
+    ];
+    const legacySummary = buildAdaptiveShortComparison(oldResolved, { slAtrMult: 1.5, tpAtrMult: 2.0, label: 'legacy', classifyFn: classifyAdaptiveShortOutcomeRLegacy });
+    expect(legacySummary.n).toBe(16);
+    const correctedAll = [...oldResolved, guaUsdt, skyaiUsdt, miraUsdt];
+    const correctedSummary = buildAdaptiveShortComparison(correctedAll, { slAtrMult: ADAPTIVE_SHORT_SL_ATR_MULT, tpAtrMult: ADAPTIVE_SHORT_TP_ATR_MULT, label: 'corrected' });
+    expect(correctedSummary.n).toBe(19);
+    expect(correctedSummary.wins).toBe(7); // 4 стари + 3 нови
+    expect(correctedSummary.losses).toBe(12);
+    expect(correctedSummary.profitFactor).toBeGreaterThan(legacySummary.profitFactor ?? 0);
+    expect(correctedSummary.totalR).toBeGreaterThan(legacySummary.totalR ?? -Infinity);
+  });
+});
+
+// ═══ (B) РЕАЛЕН AIAUSDT двоен канал - уникална пазарна възможност ═══
+describe('(B) AIAUSDT 14.12.2026 18:35 - реален WhatsApp/Telegram двоен запис (36 сек разлика, идентичен triggerClose/atr5m)', () => {
+  const aiaWhatsapp = { symbol: 'AIAUSDT', at: 1797273321785, channel: 'whatsapp', triggerClose: 0.03877, atr5m: 0.0014610208115003957 };
+  const aiaTelegram = { symbol: 'AIAUSDT', at: 1797273357908, channel: 'telegram_mr', triggerClose: 0.03877, atr5m: 0.0014610208115003957 };
+  it('и двата падат в СЪЩИЯ 5-мин bucket (една реална пазарна възможност)', () => {
+    const V2_CANDLE_SPAN_MS = 300000;
+    expect(Math.floor(aiaWhatsapp.at / V2_CANDLE_SPAN_MS)).toBe(Math.floor(aiaTelegram.at / V2_CANDLE_SPAN_MS));
+  });
+  it('dedupAdaptiveShortOpportunities - пази ПЪРВИЯ (whatsapp, по-ранен at), маркира telegram записа като duplicateOfOpportunity', () => {
+    const { unique, duplicates } = dedupAdaptiveShortOpportunities([aiaTelegram, aiaWhatsapp]); // нарочно подадени в обратен ред
+    expect(unique).toHaveLength(1);
+    expect(unique[0].channel).toBe('whatsapp');
+    expect(duplicates).toHaveLength(1);
+    expect(duplicates[0].channel).toBe('telegram_mr');
+    expect(duplicates[0].duplicateOfOpportunity).toEqual({ symbol: 'AIAUSDT', at: aiaWhatsapp.at, channel: 'whatsapp' });
+  });
+  it('различен символ/bucket -> НЕ се третират като дубликат', () => {
+    const other = { symbol: 'AIAUSDT', at: aiaWhatsapp.at + 20 * 60000, channel: 'telegram_mr' };
+    const { unique, duplicates } = dedupAdaptiveShortOpportunities([aiaWhatsapp, other]);
+    expect(unique).toHaveLength(2);
+    expect(duplicates).toHaveLength(0);
+  });
+  it('индивидуалните канални записи (byChannel) остават НЕПИПНАТИ от дедупликацията - само отделна unique-opportunities гледна точка', () => {
+    const records = [aiaWhatsapp, aiaTelegram].map(r => ({ ...r, timeToMfeMin: 10, timeToMaeMin: 300, mfe360m: 1, mae360m: -1, outcome360m: -1, maeBeforeMfePct: -1 }));
+    const whatsappOnly = buildAdaptiveShortComparison(records.filter(r => r.channel === 'whatsapp'), { slAtrMult: 1.5, tpAtrMult: 2.0, label: 'wa' });
+    const telegramOnly = buildAdaptiveShortComparison(records.filter(r => r.channel === 'telegram_mr'), { slAtrMult: 1.5, tpAtrMult: 2.0, label: 'tg' });
+    expect(whatsappOnly.n).toBe(1);
+    expect(telegramOnly.n).toBe(1); // и двата канала пазят своя отделен запис
+    const { unique } = dedupAdaptiveShortOpportunities(records);
+    expect(unique).toHaveLength(1); // но общата статистика брои възможността само веднъж
+  });
+});
+
+// ═══ (C) РЕД НА ДОСТИГАНЕ - resolveAdaptiveShortFirstTouch ═══
+describe('(C) resolveAdaptiveShortFirstTouch - реален ред на достигане TP/SL, вкл. нееднозначни/недостатъчни случаи', () => {
+  const entryAt = 1800000000000;
+  const entryPrice = 100, atr5m = 2; // slPct=3% -> SL=103 (short), tpPct=4% -> TP=96
+  function candle(minutesAfterEntry, high, low) {
+    return { openTime: entryAt + minutesAfterEntry * 60000, high, low, open: (high + low) / 2, close: (high + low) / 2 };
+  }
+  it('TP достигнат първо (цената пада под 96 преди да се качи над 103) -> tp_reached, reliable', () => {
+    const candles = [candle(0, 100, 99), candle(5, 99, 94), candle(355, 95, 90)]; // лек буфер покрива до due (360мин)
+    const pending = { entryPrice, atr5m, entryAt, direction: 'short' };
+    const r = resolveAdaptiveShortFirstTouch(pending, candles);
+    expect(r.firstTouch).toBe('tp_reached');
+    expect(r.firstTouchAt).toBe(candle(5, 99, 94).openTime);
+    expect(r.firstTouchReliable).toBe(true);
+    expect(r.firstTouchGapReason).toBeNull();
+  });
+  it('SL пробит първо (цената се качва над 103 преди да падне под 96) -> sl_breached_needs_reassessment, reliable', () => {
+    const candles = [candle(0, 101, 99), candle(5, 104, 100), candle(355, 95, 90)];
+    const pending = { entryPrice, atr5m, entryAt, direction: 'short' };
+    const r = resolveAdaptiveShortFirstTouch(pending, candles);
+    expect(r.firstTouch).toBe('sl_breached_needs_reassessment');
+    expect(r.firstTouchAt).toBe(candle(5, 104, 100).openTime);
+    expect(r.firstTouchReliable).toBe(true);
+  });
+  it('И SL, И TP докоснати В ЕДНА И СЪЩА свещ -> unconfirmed_sequence, НЕ reliable (честно "не знаем кое е първо")', () => {
+    const candles = [candle(0, 104, 95), candle(355, 95, 90)]; // high>=103 И low<=96 в СЪЩАТА свещ
+    const pending = { entryPrice, atr5m, entryAt, direction: 'short' };
+    const r = resolveAdaptiveShortFirstTouch(pending, candles);
+    expect(r.firstTouch).toBe('unconfirmed_sequence');
+    expect(r.firstTouchReliable).toBe(false);
+  });
+  it('липсва ранно покритие (най-ранната свещ е >1 span след entryAt) -> insufficient_candle_history, никога не отгатва', () => {
+    const V2_CANDLE_SPAN_MS = 300000;
+    const candles = [{ openTime: entryAt + V2_CANDLE_SPAN_MS * 3, high: 101, low: 99 }, candle(355, 95, 90)];
+    const pending = { entryPrice, atr5m, entryAt, direction: 'short' };
+    const r = resolveAdaptiveShortFirstTouch(pending, candles);
+    expect(r.firstTouch).toBeNull();
+    expect(r.firstTouchReliable).toBe(false);
+    expect(r.firstTouchGapReason).toBe('insufficient_candle_history');
+  });
+  it('покритието спира преди due хоризонта (360мин), нищо докоснато дотогава -> insufficient_candle_history, НЕ "active"', () => {
+    const candles = [candle(0, 100, 99), candle(5, 101, 99)]; // спира на 5-ата минута, далеч преди 360мин due
+    const pending = { entryPrice, atr5m, entryAt, direction: 'short' };
+    const r = resolveAdaptiveShortFirstTouch(pending, candles);
+    expect(r.firstTouch).toBeNull();
+    expect(r.firstTouchGapReason).toBe('insufficient_candle_history');
+  });
+  it('пълно покритие до due хоризонта, нищо никога докоснато -> active, reliable (истинско "нито TP, нито SL")', () => {
+    const candles = [candle(0, 100, 99), candle(355, 101, 98)];
+    const pending = { entryPrice, atr5m, entryAt, direction: 'short' };
+    const r = resolveAdaptiveShortFirstTouch(pending, candles);
+    expect(r.firstTouch).toBe('active');
+    expect(r.firstTouchReliable).toBe(true);
+    expect(r.firstTouchGapReason).toBeNull();
+  });
+  it('липсващи основни полета (entryPrice/atr5m/entryAt) -> null с missing_pending_fields, никога не хвърля', () => {
+    expect(resolveAdaptiveShortFirstTouch({}, [])).toMatchObject({ firstTouch: null, firstTouchReliable: false, firstTouchGapReason: 'missing_pending_fields' });
+    expect(resolveAdaptiveShortFirstTouch(null, [])).toMatchObject({ firstTouch: null, firstTouchGapReason: 'missing_pending_fields' });
+  });
+});
+
+// ═══ (D) BTWUSDT 21.12.2026 - КОНТРОЛЕН СЛУЧАЙ (без промяна на логика) ═══
+describe('(D) BTWUSDT 21.12.2026 - трите реални последователни SL загуби, контролен фикстурен случай', () => {
+  // Реални записи - триггерЦени растат монотонно (посока срещу шорта), и
+  // двата интервала >90мин (ADAPTIVE_SHORT_COOLDOWN_MIN) - потвърждава, че
+  // хистерезисът е спазен и трите са отделни, валидни по правилата решения
+  // (устойчив тренд нагоре, не повторен/дублиран сигнал). Фиксира текущото,
+  // вярно поведение - не въвежда нова логика, обвързана с тоя символ.
+  const btw1 = { symbol: 'BTWUSDT', at: 1797851439993, triggerClose: 1.1826, atr5m: 0.07823210315118774, mae360m: -38.67749027566377, timeToMaeMin: 354.33345 };
+  const btw2 = { symbol: 'BTWUSDT', at: 1797858963186, triggerClose: 1.4118, atr5m: 0.07578669816580187, mae360m: -18.36662416772915, timeToMaeMin: 253.9469 };
+  const btw3 = { symbol: 'BTWUSDT', at: 1797866768855, triggerClose: 1.4355, atr5m: 0.05745226809167753, mae360m: -16.412399860675723, timeToMaeMin: 123.85241666666667 };
+  it('и двата gap-а между сигналите надвишават ADAPTIVE_SHORT_COOLDOWN_MIN (90мин) - хистерезисът е спазен, не е бъг', () => {
+    expect((btw2.at - btw1.at) / 60000).toBeGreaterThan(ADAPTIVE_SHORT_COOLDOWN_MIN);
+    expect((btw3.at - btw2.at) / 60000).toBeGreaterThan(ADAPTIVE_SHORT_COOLDOWN_MIN);
+  });
+  it('triggerClose расте монотонно през трите сигнала - цената е вървяла СРЕЩУ шорта цялото време (устойчив тренд, не mean-reversion)', () => {
+    expect(btw2.triggerClose).toBeGreaterThan(btw1.triggerClose);
+    expect(btw3.triggerClose).toBeGreaterThan(btw2.triggerClose);
+  });
+});
+
+// ═══ (E) НЕЗАВИСИМА РЕЗОЛЮЦИЯ СЛЕД ОТПАДАНЕ ОТ ПУЛА - sweepOrphanedAdaptiveShortOutcomes ═══
+describe('(E) sweepOrphanedAdaptiveShortOutcomes - резолюция продължава и след отпадане от пула/watchlist-а', () => {
+  const ADAPTIVE_SHORT_TELEMETRY_INDEX_KEY = 'adaptiveShortTelemetryIndex';
+  const now = Date.now();
+  const entryAt = now - 10 * 24 * 3600000; // 10 дни - вече далеч отвъд 360мин due, и отвъд ~16.7ч свещен lookback
+
+  it('adaptiveShortChannelToStateKvPrefix - правилният mapping (whatsapp->sigstate, telegram_mr->mrsigstate)', () => {
+    expect(adaptiveShortChannelToStateKvPrefix('whatsapp')).toBe('sigstate');
+    expect(adaptiveShortChannelToStateKvPrefix('telegram_mr')).toBe('mrsigstate');
+  });
+
+  it('planAdaptiveShortOrphanSweep - чиста функция, групира ПРОСРОЧЕНИТЕ нерезолвнати записи по (kvPrefix, symbol), пропуска вече резолвнати и все още нормално-pending', () => {
+    const records = [
+      { symbol: 'ORPHANUSDT', channel: 'telegram_mr', at: entryAt, outcome360m: null, mfe360m: null },
+      { symbol: 'RECENTUSDT', channel: 'whatsapp', at: now - 60000, outcome360m: null, mfe360m: null }, // все още в нормалния 360мин прозорец
+      { symbol: 'DONEUSDT', channel: 'whatsapp', at: entryAt, outcome360m: 5, mfe360m: 5 }, // вече резолвнат
+    ];
+    const groups = planAdaptiveShortOrphanSweep(records, now);
+    expect(groups).toHaveLength(1);
+    expect(groups[0]).toMatchObject({ symbol: 'ORPHANUSDT', kvPrefix: 'mrsigstate' });
+    expect(groups[0].keys).toEqual([`telemetry:ORPHANUSDT:${entryAt}:adaptive_short`]);
+  });
+
+  it('пълен sweep - символ отпаднал от MR пула (mrsigstate), pendingOutcomes вече НЕ се тиктака никъде другаде - sweep-ът го резолвва самостоятелно, БЕЗ нови пазарни разходи отвъд съществуващия klines fetch', async () => {
+    const telemetryKey = `telemetry:ORPHANUSDT:${entryAt}:adaptive_short`;
+    const flatRecord = {
+      symbol: 'ORPHANUSDT', direction: 'short', decision: 'confirmed', setupMode: 'adaptive_short', channel: 'telegram_mr',
+      at: entryAt, triggerClose: 100, atr5m: 2,
+    };
+    const pendingTracker = {
+      key: telemetryKey, horizons: buildPendingOutcomeHorizons(entryAt),
+      entryPrice: 100, direction: 'short', entryAt, atr5m: 2, setupMode: 'adaptive_short',
+    };
+    const kv = makeKv({
+      [telemetryKey]: JSON.stringify(flatRecord),
+      [ADAPTIVE_SHORT_TELEMETRY_INDEX_KEY]: JSON.stringify([telemetryKey]),
+      'mrsigstate:ORPHANUSDT': JSON.stringify({ pendingOutcomes: [pendingTracker] }),
+    });
+    const env = { ALERT_STATE: kv, ADAPTIVE_SHORT_ENABLED: '1', RELAY_URL: 'https://relay.test', RELAY_TOKEN: 'tok' };
+
+    // Символът вече не е в пула - нищо друго вика scanSymbolSignals/
+    // processMrPoolMember за него. Мокваме САМО 5м klines (единственият
+    // интервал, реално ползван от sweep-а) - останалите (15м/1ч/4ч/1д) се
+    // връщат празни, без значение за тоя тест.
+    global.fetch = async (url) => {
+      const u = String(url);
+      const nowCandleOpen = Math.floor(now / 300000) * 300000;
+      const k5 = u.includes('interval=5m')
+        ? Array.from({ length: 5 }, (_, i) => {
+            const openTime = nowCandleOpen - (4 - i) * 300000;
+            return [openTime, '95', '96', '94', '95', '10']; // цената е далеч под входа 100 (благоприятно за SHORT)
+          })
+        : [];
+      return { ok: true, status: 200, text: async () => JSON.stringify(k5) };
+    };
+
+    const result = await sweepOrphanedAdaptiveShortOutcomes(env, now);
+    expect(result.checkedSymbols).toBe(1);
+    expect(result.resolvedNow).toBe(1);
+
+    const updatedRaw = await kv.get(telemetryKey);
+    const updated = JSON.parse(updatedRaw);
+    expect(updated.outcome360m).not.toBeNull(); // хоризонтите вече са попълнени, въпреки че никой pool/watchlist тик не го е обработвал
+    expect(updated.mfe360m).not.toBeNull();
+    expect(isAdaptiveShortRecordResolved(updated)).toBe(true);
+    // entryAt е 10 дни стар, изтеглените свещи покриват само последните ~25мин -
+    // честно "недостатъчна история" за реалния ред на достигане, НЕ отгатнато.
+    expect(updated.firstTouchGapReason).toBe('insufficient_candle_history');
+
+    const updatedState = JSON.parse(await kv.get('mrsigstate:ORPHANUSDT'));
+    expect(updatedState.pendingOutcomes).toHaveLength(0); // напълно резолвнат - изваден от pendingOutcomes
+  });
+
+  it('изключен ADAPTIVE_SHORT_ENABLED флаг -> нулево добавено поведение (skipped), не докосва KV', async () => {
+    const kv = makeKv({ [ADAPTIVE_SHORT_TELEMETRY_INDEX_KEY]: JSON.stringify([]) });
+    const env = { ALERT_STATE: kv }; // без ADAPTIVE_SHORT_ENABLED
+    const result = await sweepOrphanedAdaptiveShortOutcomes(env, now);
+    expect(result).toEqual({ skipped: 'adaptive_short_disabled' });
+  });
+
+  it('липсва env.ALERT_STATE -> безопасно skipped, никога не хвърля', async () => {
+    const result = await sweepOrphanedAdaptiveShortOutcomes({}, now);
+    expect(result).toEqual({ skipped: 'no_kv' });
+  });
+
+  it('throttle - повторен sweep веднага след предходния е skipped (not_due), пази ADAPTIVE_SHORT_ORPHAN_SWEEP_INTERVAL_MIN', async () => {
+    const kv = makeKv({ [ADAPTIVE_SHORT_TELEMETRY_INDEX_KEY]: JSON.stringify([]) });
+    const env = { ALERT_STATE: kv, ADAPTIVE_SHORT_ENABLED: '1' };
+    const first = await sweepOrphanedAdaptiveShortOutcomes(env, now);
+    expect(first.skipped).toBeUndefined();
+    const second = await sweepOrphanedAdaptiveShortOutcomes(env, now + 1000); // веднага след
+    expect(second).toEqual({ skipped: 'not_due' });
+  });
+});
+
+// ═══ (F) ЕДИНЕН МЕХАНИЗЪМ - MR QUEUE SHADOW/TOP 5 (т.5) ═══
+describe('(F) sweepOrphanedMrPoolPendingOutcomes - СЪЩИЯТ механизъм разширен и за TOP 5/MR QUEUE SHADOW', () => {
+  const now = Date.now();
+  const MR_EPISODE_DAY_INDEX_PREFIX = 'mrepdayidx:';
+
+  it('planMrQueueShadowOrphanSweep - чиста функция, връща символите на епизоди, чийто id вече НЕ е в живия пул', () => {
+    const episodes = [
+      { id: 'ep1', symbol: 'QSUSDT' }, // излязъл от пула
+      { id: 'ep2', symbol: 'STILLUSDT' }, // все още жив
+      { id: 'ep3', symbol: 'QSUSDT' }, // друг епизод, същия символ - дедуп
+    ];
+    const livePoolIds = new Set(['ep2']);
+    const symbols = planMrQueueShadowOrphanSweep(episodes, livePoolIds);
+    expect(symbols).toEqual(['QSUSDT']);
+  });
+
+  it('resolveOrphanSymbolPendingOutcomes - довършва ЦЕЛИЯ pendingOutcomes списък на орфан символ (mr_queue_shadow И adaptive_short едновременно), без филтриране по setupMode', async () => {
+    const entryAt = now - 10 * 24 * 3600000;
+    const qsKey = `telemetry:QSUSDT:${entryAt}:mr_queue_shadow`;
+    const asKey = `telemetry:QSUSDT:${entryAt + 60000}:adaptive_short`;
+    const kv = makeKv({
+      [qsKey]: JSON.stringify({ symbol: 'QSUSDT', setupMode: 'mr_queue_shadow', direction: 'long', at: entryAt }),
+      [asKey]: JSON.stringify({ symbol: 'QSUSDT', setupMode: 'adaptive_short', direction: 'short', at: entryAt + 60000, atr5m: 2, triggerClose: 100 }),
+      'mrsigstate:QSUSDT': JSON.stringify({
+        pendingOutcomes: [
+          { key: qsKey, horizons: buildPendingOutcomeHorizons(entryAt), entryPrice: 50, direction: 'long', entryAt, atr5m: 1, setupMode: 'mr_queue_shadow' },
+          { key: asKey, horizons: buildPendingOutcomeHorizons(entryAt + 60000), entryPrice: 100, direction: 'short', entryAt: entryAt + 60000, atr5m: 2, setupMode: 'adaptive_short' },
+        ],
+      }),
+    });
+    const env = { ALERT_STATE: kv, RELAY_URL: 'https://relay.test', RELAY_TOKEN: 'tok' };
+    const origFetchLocal = global.fetch;
+    global.fetch = async (url) => {
+      const u = String(url);
+      const nowCandleOpen = Math.floor(now / 300000) * 300000;
+      const k5 = u.includes('interval=5m')
+        ? Array.from({ length: 5 }, (_, i) => [nowCandleOpen - (4 - i) * 300000, '95', '96', '94', '95', '10'])
+        : [];
+      return { ok: true, status: 200, text: async () => JSON.stringify(k5) };
+    };
+    const result = await resolveOrphanSymbolPendingOutcomes(env, 'QSUSDT', 'mrsigstate', now);
+    global.fetch = origFetchLocal;
+    expect(result.hadPending).toBe(true);
+    expect(result.resolvedNow).toBe(2); // и двата се резолвнаха - mr_queue_shadow НЕ е филтриран/пропуснат
+    const updatedQs = JSON.parse(await kv.get(qsKey));
+    const updatedAs = JSON.parse(await kv.get(asKey));
+    expect(updatedQs.outcome360m).not.toBeNull();
+    expect(updatedAs.outcome360m).not.toBeNull();
+    expect(updatedAs.firstTouchGapReason).toBe('insufficient_candle_history'); // firstTouch логиката продължава да важи само за adaptive_short
+    expect(updatedQs.firstTouch).toBeUndefined(); // mr_queue_shadow няма firstTouch поле - само adaptive_short-специфично
+    const updatedState = JSON.parse(await kv.get('mrsigstate:QSUSDT'));
+    expect(updatedState.pendingOutcomes).toHaveLength(0);
+  });
+
+  it('символ БЕЗ pendingOutcomes -> hadPending:false, нулев fetch (без разход)', async () => {
+    const kv = makeKv({ 'mrsigstate:EMPTYUSDT': JSON.stringify({ pendingOutcomes: [] }) });
+    let fetchCalled = false;
+    const origFetchLocal = global.fetch;
+    global.fetch = async () => { fetchCalled = true; return { ok: true, status: 200, text: async () => '[]' }; };
+    const result = await resolveOrphanSymbolPendingOutcomes({ ALERT_STATE: kv }, 'EMPTYUSDT', 'mrsigstate', now);
+    global.fetch = origFetchLocal;
+    expect(result).toEqual({ touched: 0, resolvedNow: 0, hadPending: false });
+    expect(fetchCalled).toBe(false);
+  });
+
+  it('пълна интеграция - mrpool празен (символът вече излязъл), mrepisode:/ден-индекс сочат към него -> sweep-ът го намира и резолвва самостоятелно', async () => {
+    const entryAt = now - 10 * 24 * 3600000;
+    const qsKey = `telemetry:TOP5USDT:${entryAt}:mr_queue_shadow`;
+    const todayKey = `${MR_EPISODE_DAY_INDEX_PREFIX}${new Date(now).toISOString().slice(0, 10)}`;
+    const kv = makeKv({
+      'mrpool': JSON.stringify([]), // символът вече не е в живия пул
+      [todayKey]: JSON.stringify(['ep_top5']),
+      'mrepisode:ep_top5': JSON.stringify({ id: 'ep_top5', symbol: 'TOP5USDT' }),
+      [qsKey]: JSON.stringify({ symbol: 'TOP5USDT', setupMode: 'mr_queue_shadow', direction: 'long', at: entryAt }),
+      'mrsigstate:TOP5USDT': JSON.stringify({
+        pendingOutcomes: [{ key: qsKey, horizons: buildPendingOutcomeHorizons(entryAt), entryPrice: 50, direction: 'long', entryAt, atr5m: 1, setupMode: 'mr_queue_shadow' }],
+      }),
+    });
+    const env = { ALERT_STATE: kv, RELAY_URL: 'https://relay.test', RELAY_TOKEN: 'tok' };
+    const origFetchLocal = global.fetch;
+    global.fetch = async (url) => {
+      const u = String(url);
+      const nowCandleOpen = Math.floor(now / 300000) * 300000;
+      const k5 = u.includes('interval=5m')
+        ? Array.from({ length: 5 }, (_, i) => [nowCandleOpen - (4 - i) * 300000, '55', '56', '54', '55', '10'])
+        : [];
+      return { ok: true, status: 200, text: async () => JSON.stringify(k5) };
+    };
+    const result = await sweepOrphanedMrPoolPendingOutcomes(env, now);
+    global.fetch = origFetchLocal;
+    expect(result.checkedSymbols).toBe(1);
+    expect(result.resolvedNow).toBe(1);
+    const updated = JSON.parse(await kv.get(qsKey));
+    expect(updated.outcome360m).not.toBeNull();
+  });
+
+  it('throttle - повторен sweep веднага след предходния е skipped (not_due)', async () => {
+    const kv = makeKv({ 'mrpool': JSON.stringify([]) });
+    const env = { ALERT_STATE: kv };
+    const first = await sweepOrphanedMrPoolPendingOutcomes(env, now);
+    expect(first.skipped).toBeUndefined();
+    const second = await sweepOrphanedMrPoolPendingOutcomes(env, now + 1000);
+    expect(second).toEqual({ skipped: 'not_due' });
+  });
+
+  it('липсва env.ALERT_STATE -> безопасно skipped, никога не хвърля', async () => {
+    const result = await sweepOrphanedMrPoolPendingOutcomes({}, now);
+    expect(result).toEqual({ skipped: 'no_kv' });
+  });
+});

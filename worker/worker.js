@@ -8420,6 +8420,19 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
       // SHADOW (всички минават през тоя generic блок, само с друг stateKey).
       const { updates: updatesV2, allResolved: allResolvedV2 } = resolvePendingOutcomeHorizonsV2(p, c5Closed);
       Object.assign(updates, updatesV2);
+      // РЕД НА ДОСТИГАНЕ (22.12.2026, т.2/т.3 от директивата) - САМО за
+      // setupMode==='adaptive_short' (виж pendingOutcomes.push site-овете) и
+      // САМО щом хоризонтите реално се резолвнат тоя тик - реюзва ТОЧНО
+      // същия c5Closed, вече изтеглен по-горе, нулева нова мрежова заявка.
+      // Останалите pendingOutcomes типове (ENTRY/MISSED/VETO/LIQ SHADOW/MR
+      // QUEUE SHADOW), които делят тоя generic блок, са напълно незасегнати.
+      if (p.setupMode === 'adaptive_short' && allResolved) {
+        const firstTouch = resolveAdaptiveShortFirstTouch(p, c5Closed);
+        updates.firstTouch = firstTouch.firstTouch;
+        updates.firstTouchAt = firstTouch.firstTouchAt;
+        updates.firstTouchReliable = firstTouch.firstTouchReliable;
+        updates.firstTouchGapReason = firstTouch.firstTouchGapReason;
+      }
       if (Object.keys(updates).length) {
         const raw = await env.ALERT_STATE.get(p.key);
         if (raw) {
@@ -8881,6 +8894,7 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
                   asSigstate.pendingOutcomes.push({
                     key: asTelemetryKey, horizons: buildPendingOutcomeHorizons(asRecord.at),
                     entryPrice: asTrigger.price, direction: 'short', entryAt: asRecord.at, atr5m: asAtr5m,
+                    setupMode: 'adaptive_short', // за resolveAdaptiveShortFirstTouch в generic resolution loop-а по-горе
                   });
                 }
                 await saveSymbolState(env, pos.symbol, asSigstate, 'sigstate');
@@ -10984,11 +10998,19 @@ export {
   ADAPTIVE_SHORT_REGIME_LOOKBACK_DAYS, ADAPTIVE_SHORT_REGIME_PERCENTILE_MIN, ADAPTIVE_SHORT_REGIME_MIN_HISTORY_DAYS,
   buildAdaptiveShortSignal, buildAdaptiveShortMessage,
   ADAPTIVE_SHORT_SL_ATR_MULT, ADAPTIVE_SHORT_TP_ATR_MULT, ADAPTIVE_SHORT_VALID_HOURS, ADAPTIVE_SHORT_COOLDOWN_MIN,
-  classifyAdaptiveShortOutcomeR, buildAdaptiveShortComparison,
+  classifyAdaptiveShortOutcomeR, classifyAdaptiveShortOutcomeRLegacy, isAdaptiveShortRecordResolved, buildAdaptiveShortComparison,
   evaluateAdaptiveShortCandidate, recordAdaptiveShortFunnelEvent, loadAdaptiveShortFunnelEvents, buildAdaptiveShortFunnelSummary,
   ADAPTIVE_SHORT_FUNNEL_INDEX_KEY, ADAPTIVE_SHORT_FUNNEL_INDEX_MAX,
   ADAPTIVE_SHORT_TELEMETRY_INDEX_KEY, ADAPTIVE_SHORT_TELEMETRY_INDEX_MAX,
   recordAdaptiveShortTelemetryKey, loadAdaptiveShortTelemetryRecords,
+  // РЕЗОЛЮЦИЯ СЛЕД ОТПАДАНЕ ОТ ПУЛА + КОРИГИРАНА КЛАСИФИКАЦИЯ (22.12.2026) -
+  // изложени само за unit тестове.
+  resolveAdaptiveShortFirstTouch, dedupAdaptiveShortOpportunities,
+  adaptiveShortChannelToStateKvPrefix, planAdaptiveShortOrphanSweep, sweepOrphanedAdaptiveShortOutcomes,
+  ADAPTIVE_SHORT_ORPHAN_SWEEP_STATE_KEY, ADAPTIVE_SHORT_ORPHAN_SWEEP_INTERVAL_MIN, ADAPTIVE_SHORT_ORPHAN_SWEEP_MAX_SYMBOLS_PER_TICK,
+  // ЕДИНЕН МЕХАНИЗЪМ - MR QUEUE SHADOW/TOP 5 (22.12.2026) - изложени само за unit тестове.
+  resolveOrphanSymbolPendingOutcomes, planMrQueueShadowOrphanSweep, sweepOrphanedMrPoolPendingOutcomes,
+  MR_QUEUE_SHADOW_ORPHAN_SWEEP_STATE_KEY, MR_QUEUE_SHADOW_ORPHAN_SWEEP_INTERVAL_MIN, MR_QUEUE_SHADOW_ORPHAN_SWEEP_MAX_SYMBOLS_PER_TICK,
   // MR POOL ADMISSION RACE FIX (06.12) - изложени само за unit тестове.
   mrPoolPendingKey, writeMrPoolPending, drainMrPoolPending, mergeMissingPoolMembers, saveMrPoolSafely,
   planMrPoolOrphanRecovery, applyMrPoolOrphanRecoveryPlan, MR_POOL_ORPHAN_SWEEP_INTERVAL_MIN, runMrPoolOrphanRecoverySweep,
@@ -13458,9 +13480,69 @@ function buildAdaptiveShortFunnelSummary(events, since, until) {
 // бяха самосъгласувани с грешната конвенция (mae360m подадено положително
 // във фикстурите) - коригирани заедно с тоя фикс. Връща R-multiple (риск =
 // 1 единица = slAtrMult*ATR) или null при недостатъчни данни - НИКОГА не хвърля.
+//
+// "РЕЗОЛВНАТ" КРИТЕРИЙ (22.12.2026, собственик - индивидуален анализ на
+// 22-та ADAPTIVE SHORT сигнала, GUAUSDT/SKYAIUSDT/MIRAUSDT случаите) -
+// истинският сигнал за завършена резолюция е дали ПОСЛЕДНИЯТ (360мин)
+// хоризонт въобще е бил попълнен от resolvePendingOutcomeHorizons - той се
+// пише БЕЗУСЛОВНО щом now>=dueAt, независимо дали maeAt/mfeAt някога са се
+// задействали (виж updateExcursion - maeAt/mfeAt остават null, ако цената
+// НИКОГА не е мръднала в съответната посока спрямо входа, какъвто е
+// легитимният случай при монотонно движение). Старата проверка по-долу
+// (isAdaptiveShortRecordResolved) заменя предишната
+// `timeToMfeMin==null||timeToMaeMin==null` - реалните GUAUSDT 16.12 03:25,
+// SKYAIUSDT 21.12 19:55 и MIRAUSDT 15.12 00:06 записи имаха ПЪЛНИ
+// outcome{N}m/mfe{N}m полета (мащабни печалби, mfe360m 74.9%/38.5%/15.4%),
+// но timeToMaeMin==null (никога adverse екскурзия) - старата проверка ги
+// изключваше тихо от n=16 статистиката, третирайки легитимно "нямаше MAE"
+// като "още чакащо".
+function isAdaptiveShortRecordResolved(record) {
+  return !!(record && record.outcome360m != null && record.mfe360m != null);
+}
+// Връща R-multiple спрямо дадените прагове, с коригираната логика по-горе.
+// Трите case-а на наличност на timeToMfeMin/timeToMaeMin (и двата, само
+// единия, никой) се третират СИМЕТРИЧНО - реда на достигане се ползва само
+// когато е реално известен; иначе класификацията пада директно на
+// mfe360m/mae360m спрямо tpPct/slPct (same резултат, каквато би дала
+// подредбата, ако липсващата страна просто никога не се е случила).
 function classifyAdaptiveShortOutcomeR(record, slAtrMult, tpAtrMult) {
   if (!record || !(record.atr5m > 0) || !(record.triggerClose > 0)) return null;
-  if (record.timeToMfeMin == null || record.timeToMaeMin == null) return null; // още не напълно резолвнат
+  if (!isAdaptiveShortRecordResolved(record)) return null; // още не напълно резолвнат
+  const slPct = slAtrMult * record.atr5m / record.triggerClose * 100;
+  const tpPct = tpAtrMult * record.atr5m / record.triggerClose * 100;
+  if (!(slPct > 0)) return null;
+  const mfe = record.mfe360m ?? 0, mae = record.mae360m ?? 0;
+  const outcome = record.outcome360m ?? 0;
+  const haveOrder = record.timeToMfeMin != null && record.timeToMaeMin != null;
+  if (haveOrder && record.timeToMfeMin <= record.timeToMaeMin) {
+    const maeBefore = record.maeBeforeMfePct ?? 0;
+    if (maeBefore <= -slPct) return -1;
+    if (mfe >= tpPct) return tpPct / slPct;
+    if (mae <= -slPct) return -1;
+    return outcome / slPct;
+  }
+  if (haveOrder) {
+    const mfeBefore = record.mfeBeforeMaePct ?? 0;
+    if (mfeBefore >= tpPct) return tpPct / slPct;
+    if (mae <= -slPct) return -1;
+    if (mfe >= tpPct) return tpPct / slPct;
+    return outcome / slPct;
+  }
+  // Нито timeToMfeMin, нито timeToMaeMin (или само единият) е наличен -
+  // редът на достигане е неизвестен, но резолюцията Е пълна (виж
+  // isAdaptiveShortRecordResolved по-горе) - падаме директно на пълния
+  // прозорец mfe360m/mae360m, без да отгатваме подредба.
+  if (mfe >= tpPct) return tpPct / slPct;
+  if (mae <= -slPct) return -1;
+  return outcome / slPct;
+}
+// СТАРАТА (БЪГНАТА) ВЕРСИЯ - запазена САМО за прозрачно "старо срещу
+// коригирано" сравнение в /adaptive-short-diagnostics (т.3, 22.12.2026 -
+// "коригираните резултати се представят отделно, с обозначена
+// надеждност") - НЕ се ползва никъде в live resolution/alerting пътя.
+function classifyAdaptiveShortOutcomeRLegacy(record, slAtrMult, tpAtrMult) {
+  if (!record || !(record.atr5m > 0) || !(record.triggerClose > 0)) return null;
+  if (record.timeToMfeMin == null || record.timeToMaeMin == null) return null;
   const slPct = slAtrMult * record.atr5m / record.triggerClose * 100;
   const tpPct = tpAtrMult * record.atr5m / record.triggerClose * 100;
   if (!(slPct > 0)) return null;
@@ -13480,29 +13562,346 @@ function classifyAdaptiveShortOutcomeR(record, slAtrMult, tpAtrMult) {
   return outcome / slPct;
 }
 
+// РЕД НА ДОСТИГАНЕ ЗА ADAPTIVE SHORT (т.2, 22.12.2026, собственик -
+// "установяване на първото достигане на TP/SL, с изрично обозначаване на
+// нееднозначните случаи" - "само MFE/MAE не доказват кое ниво е достигнато
+// първо") - РЕЮЗВА 1:1 classifyMrPathStatus (вече построена/тествана за MR
+// episodes - виж коментара там за "unconfirmed_sequence" same-candle
+// случая), само с invalidation:null (ADAPTIVE SHORT няма отделно
+// invalidation ниво - само SL/TP). Приема СЪЩИТЕ c5Closed свещи, вече
+// изтеглени за updateExcursion от caller-а - НУЛЕВА нова мрежова заявка.
+//
+// ЧЕСТНА ГРАНИЦА (потвърдена в кода на fetchKlinesWorker/relay-я "/klines" -
+// поддържа само `limit` - последните N свещи, БЕЗ startTime/endTime за
+// произволен исторически диапазон): за запис, чийто entryAt е вече извън
+// покрития от текущо наличните свещи прозорец (типично ~16.7ч = 200×5мин),
+// НЕ можем да възстановим истинския ред на достигане - връщаме изрично
+// 'insufficient_candle_history', НЕ отгатваме и НЕ мълчаливо подаваме
+// частично покрита "active"/"tp_reached" присъда.
+function resolveAdaptiveShortFirstTouch(pending, c5Closed) {
+  if (!pending || pending.entryPrice == null || pending.atr5m == null || pending.entryAt == null) {
+    return { firstTouch: null, firstTouchAt: null, firstTouchReliable: false, firstTouchGapReason: 'missing_pending_fields' };
+  }
+  const relevant = (Array.isArray(c5Closed) ? c5Closed : []).filter((c) => c && c.openTime != null && c.openTime >= pending.entryAt);
+  if (!relevant.length) {
+    return { firstTouch: null, firstTouchAt: null, firstTouchReliable: false, firstTouchGapReason: 'no_candles_in_window' };
+  }
+  // Покритие в НАЧАЛОТО - най-ранната налична свещ трябва да е в рамките на
+  // точно един свещен интервал от entryAt (same принцип като V2_STALE_
+  // COVERAGE_GAP_MS - над 1 span е вече реална дупка, не само ENTRY-candle
+  // мисаланмънт), иначе по-ранно докосване в непокрития период може да е
+  // пропуснато мълчаливо.
+  if (relevant[0].openTime - pending.entryAt > V2_CANDLE_SPAN_MS) {
+    return { firstTouch: null, firstTouchAt: null, firstTouchReliable: false, firstTouchGapReason: 'insufficient_candle_history' };
+  }
+  const direction = pending.direction || 'short';
+  const sign = direction === 'long' ? 1 : -1;
+  const primarySl = pending.entryPrice - sign * ADAPTIVE_SHORT_SL_ATR_MULT * pending.atr5m;
+  const primaryTp = pending.entryPrice + sign * ADAPTIVE_SHORT_TP_ATR_MULT * pending.atr5m;
+  const result = classifyMrPathStatus({ direction, candles: relevant, entryAt: pending.entryAt, primarySl, invalidation: null, primaryTp });
+  if (result.status === 'active') {
+    // "active" тук значи "нищо докоснато В ПОКРИТИТЕ свещи" - ако
+    // покритието не стига до due хоризонта (360мин), това е "недостатъчно
+    // покритие", не истинско "нищо достигнато до края".
+    const horizonDueAt = pending.entryAt + 360 * 60000;
+    const lastCandleCloseAt = relevant[relevant.length - 1].openTime + V2_CANDLE_SPAN_MS;
+    if (lastCandleCloseAt < horizonDueAt) {
+      return { firstTouch: null, firstTouchAt: null, firstTouchReliable: false, firstTouchGapReason: 'insufficient_candle_history' };
+    }
+  }
+  return {
+    firstTouch: result.status, // 'tp_reached' | 'sl_breached_needs_reassessment' | 'unconfirmed_sequence' | 'active'
+    firstTouchAt: result.firstHitAt,
+    firstTouchReliable: result.status !== 'unconfirmed_sequence',
+    firstTouchGapReason: null,
+  };
+}
+
+// УНИКАЛНА ПАЗАРНА ВЪЗМОЖНОСТ (т.4, 22.12.2026, собственик - "премахване на
+// двойното броене в общата статистика, със запазване на индивидуалните
+// канални записи" - реалният AIAUSDT 14.12 18:35:21(whatsapp)/18:35:57
+// (telegram_mr) случай, 36 сек разлика, идентичен triggerClose/atr5m).
+// СЪЩИЯТ bucket принцип като funnel-ния uniqueOpportunities
+// (buildAdaptiveShortFunnelSummary по-горе, Math.floor(at/300000)) - сега
+// приложен и към самите PF/E[R] статистики, не само funnel display.
+// Политика: пази ПЪРВИЯ (най-ранен `at`) запис на всяка уникална
+// symbol+5мин-bucket възможност за дедупираната статистика, маркира
+// останалите с duplicateOfOpportunity - прост, детерминистичен избор, НЕ
+// осредняване/отгатване "кой резултат е истинският" (двата канала виждат
+// практически идентично движение). Индивидуалните канални записи
+// (byChannel) остават НЕПРОМЕНЕНИ - само отделна, ясно обозначена
+// "unique opportunities" гледна точка се добавя.
+function dedupAdaptiveShortOpportunities(records) {
+  const sorted = [...(records || [])].sort((a, b) => (a.at ?? 0) - (b.at ?? 0));
+  const seenBy = new Map();
+  const unique = [];
+  const duplicates = [];
+  for (const r of sorted) {
+    const bucket = Math.floor((r.at ?? 0) / V2_CANDLE_SPAN_MS);
+    const key = `${r.symbol}|${bucket}`;
+    if (seenBy.has(key)) {
+      duplicates.push({ ...r, duplicateOfOpportunity: seenBy.get(key) });
+    } else {
+      seenBy.set(key, { symbol: r.symbol, at: r.at, channel: r.channel });
+      unique.push(r);
+    }
+  }
+  return { unique, duplicates };
+}
+
 // Агрегира PF/E[R]/MaxDD(R)/win rate за ЕДНА група records - виж wiring-а в
 // /adaptive-short-diagnostics по-горе. n=0 при празна/недостатъчна група -
 // честно, не изфабрикувани нули.
-function buildAdaptiveShortComparison(records, { slAtrMult, tpAtrMult, label }) {
+// `classifyFn` (22.12.2026, собственик - "сравнение между старата и
+// коригираната статистика") - по подразбиране коригираната
+// classifyAdaptiveShortOutcomeR; подавай classifyAdaptiveShortOutcomeRLegacy
+// за старата, бъгната версия, САМО за прозрачно сравнение в диагностиката.
+function buildAdaptiveShortComparison(records, { slAtrMult, tpAtrMult, label, classifyFn = classifyAdaptiveShortOutcomeR }) {
   const rs = [];
+  let unresolvedCount = 0;
   for (const r of (records || [])) {
-    const v = classifyAdaptiveShortOutcomeR(r, slAtrMult, tpAtrMult);
+    const v = classifyFn(r, slAtrMult, tpAtrMult);
     if (v != null) rs.push(v);
+    else if (!isAdaptiveShortRecordResolved(r)) unresolvedCount++;
   }
-  if (!rs.length) return { label, n: 0, winRatePct: null, profitFactor: null, expectancyR: null, maxDrawdownR: null, totalR: null };
+  if (!rs.length) return { label, n: 0, winRatePct: null, profitFactor: null, expectancyR: null, maxDrawdownR: null, totalR: null, wins: 0, losses: 0, unresolvedCount };
   const wins = rs.filter(v => v > 0).length;
+  const losses = rs.filter(v => v < 0).length;
   const gp = rs.filter(v => v > 0).reduce((a, b) => a + b, 0);
   const gl = rs.filter(v => v < 0).reduce((a, b) => a + Math.abs(b), 0);
   let cum = 0, peak = 0, maxDd = 0;
   for (const v of rs) { cum += v; peak = Math.max(peak, cum); maxDd = Math.max(maxDd, peak - cum); }
   return {
-    label, n: rs.length,
+    label, n: rs.length, wins, losses, unresolvedCount,
     winRatePct: Math.round((wins / rs.length) * 1000) / 10,
     profitFactor: gl > 0 ? Math.round((gp / gl) * 1000) / 1000 : null,
     expectancyR: Math.round((rs.reduce((a, b) => a + b, 0) / rs.length) * 1000) / 1000,
     maxDrawdownR: Math.round(maxDd * 100) / 100,
     totalR: Math.round(cum * 100) / 100,
   };
+}
+
+// ═══ НЕЗАВИСИМА РЕЗОЛЮЦИЯ СЛЕД ОТПАДАНЕ ОТ ПУЛА (т.1, 22.12.2026, собственик -
+// "коректна и независима резолюция на сигналите, включително след отпадане
+// от активния пул") ═══════════════════════════════════════════════════════
+// КОРЕННА ПРИЧИНА (потвърдена с реални GUAUSDT/LYNUSDT записи) -
+// state.pendingOutcomes за ADAPTIVE SHORT живее в 'sigstate' (whatsapp,
+// виж processWatchlistSymbol) или 'mrsigstate' (telegram_mr, виж
+// processMrPoolMember) - ЧИСТО символно KV състояние, което обаче се
+// чете/пише САМО вътре в scanSymbolSignals(env, symbol, kvPrefix) (виж
+// генеричния resolution loop по-горе), а тя се вика САМО за активни
+// членове на MR пула/watchlist-а. Щом символът излезе от пула/watchlist-а,
+// нищо вече не вика scanSymbolSignals за него -> pendingOutcomes замръзва
+// завинаги, дори due хоризонтите отдавна да са минали (MIRAUSDT/SKYAIUSDT/
+// GUAUSDT - виж доклада).
+// НЕ викаме цялата scanSymbolSignals тук нарочно - тя тежи ЦЕЛИЯ detection
+// pipeline (FLUSH/BASE/SHIFT/IMPULSE/BUILD-UP/...) и част от детекторите
+// (flushCanFire/baseCanFire) НЕ са заключени зад pool/watchlist членство -
+// викането ѝ за произволен orphaned символ би рискувало СТРАНИЧНИ известия
+// за символи, които собственикът вече не следи активно ("без промяна на
+// търговската логика"). Вместо това - минимален, изолиран sweep: СЪЩИТЕ pure
+// extractor-и (updateExcursion/resolvePendingOutcomeHorizons[V2]/
+// resolveAdaptiveShortFirstTouch, вече ползвани идентично в генеричния
+// resolution loop по-горе) върху СЪЩИТЕ candles (fetchAllKlinesForSymbol -
+// БЕЗ нов API/доставчик, СЪЩИЯТ безплатен Binance/MEXC fallback вече викан
+// навсякъде другаде - "без нови разходи"), прилагани САМО върху вече
+// съществуващите pendingOutcomes записи на символа. Нулево ENTRY/VETO/
+// detection поведение.
+// Throttle/batch по образеца на runMrPoolOrphanRecoverySweep по-горе (KV
+// `{at}` lastRun state, бюджетиран брой символи на тик) - малък, ограничен
+// обхват (реално очакваме само неколцина orphaned символа едновременно).
+const ADAPTIVE_SHORT_ORPHAN_SWEEP_STATE_KEY = 'adaptiveshortorphansweep';
+const ADAPTIVE_SHORT_ORPHAN_SWEEP_INTERVAL_MIN = 20; // СЪЩИЯТ интервал като MR_POOL_ORPHAN_SWEEP_INTERVAL_MIN - без нов magic number
+const ADAPTIVE_SHORT_ORPHAN_SWEEP_MAX_SYMBOLS_PER_TICK = 5;
+function adaptiveShortChannelToStateKvPrefix(channel) {
+  return channel === 'whatsapp' ? 'sigstate' : 'mrsigstate';
+}
+// Чиста (без KV) планираща функция - за unit тестовете по-долу. Връща
+// групираните по (kvPrefix, symbol) overdue ключове, БЕЗ да прави мрежови/KV
+// извиквания.
+function planAdaptiveShortOrphanSweep(records, now) {
+  const groups = new Map();
+  for (const r of (records || [])) {
+    if (isAdaptiveShortRecordResolved(r)) continue;
+    const lastDueAt = (r.at ?? 0) + 360 * 60000;
+    if (now < lastDueAt) continue; // все още нормално pending, не "заседнало"
+    const kvPrefix = adaptiveShortChannelToStateKvPrefix(r.channel);
+    const groupKey = `${kvPrefix}:${r.symbol}`;
+    if (!groups.has(groupKey)) groups.set(groupKey, { symbol: r.symbol, kvPrefix, keys: [] });
+    groups.get(groupKey).keys.push(`telemetry:${r.symbol}:${r.at}:adaptive_short`);
+  }
+  return Array.from(groups.values());
+}
+async function sweepOrphanedAdaptiveShortOutcomes(env, now = Date.now()) {
+  if (!env.ALERT_STATE) return { skipped: 'no_kv' };
+  if (!isAdaptiveShortEnabled(env)) return { skipped: 'adaptive_short_disabled' }; // изключен флаг = нулево добавено поведение, виж конвенцията при останалите ADAPTIVE SHORT проверки
+  try {
+    const rawState = await env.ALERT_STATE.get(ADAPTIVE_SHORT_ORPHAN_SWEEP_STATE_KEY);
+    const sweepState = rawState ? JSON.parse(rawState) : { at: 0 };
+    if (now - sweepState.at < ADAPTIVE_SHORT_ORPHAN_SWEEP_INTERVAL_MIN * 60000) return { skipped: 'not_due' };
+    await env.ALERT_STATE.put(ADAPTIVE_SHORT_ORPHAN_SWEEP_STATE_KEY, JSON.stringify({ at: now }));
+
+    const records = await loadAdaptiveShortTelemetryRecords(env, now - 30 * 24 * 3600000, now);
+    const groups = planAdaptiveShortOrphanSweep(records, now);
+    let checkedSymbols = 0, resolvedNow = 0, touchedKeys = 0;
+    for (const { symbol, kvPrefix, keys } of groups.slice(0, ADAPTIVE_SHORT_ORPHAN_SWEEP_MAX_SYMBOLS_PER_TICK)) {
+      checkedSymbols++;
+      try {
+        const { k5 } = await fetchAllKlinesForSymbol(env, symbol);
+        const c5 = klinesToCandles(k5);
+        if (!c5.length) continue;
+        const c5Closed = c5.slice(0, -1);
+        const price = c5[c5.length - 1].close;
+        const state = await loadSymbolState(env, symbol, kvPrefix);
+        if (!state.pendingOutcomes || !state.pendingOutcomes.length) continue;
+        const stillPending = [];
+        for (const p of state.pendingOutcomes) {
+          if (!keys.includes(p.key)) { stillPending.push(p); continue; } // не наш orphan batch - пипаме само него
+          updateExcursion(p, c5Closed, now);
+          const { updates, allResolved } = resolvePendingOutcomeHorizons(p, price, now);
+          const { updates: updatesV2, allResolved: allResolvedV2 } = resolvePendingOutcomeHorizonsV2(p, c5Closed, now);
+          Object.assign(updates, updatesV2);
+          if (p.setupMode === 'adaptive_short' && allResolved) {
+            const firstTouch = resolveAdaptiveShortFirstTouch(p, c5Closed);
+            updates.firstTouch = firstTouch.firstTouch;
+            updates.firstTouchAt = firstTouch.firstTouchAt;
+            updates.firstTouchReliable = firstTouch.firstTouchReliable;
+            updates.firstTouchGapReason = firstTouch.firstTouchGapReason;
+          }
+          if (Object.keys(updates).length) {
+            const raw = await env.ALERT_STATE.get(p.key);
+            if (raw) {
+              const rec = JSON.parse(raw);
+              Object.assign(rec, updates);
+              await env.ALERT_STATE.put(p.key, JSON.stringify(rec));
+              touchedKeys++;
+            }
+          }
+          if (allResolved && allResolvedV2) resolvedNow++;
+          if (!allResolved || !allResolvedV2) stillPending.push(p);
+        }
+        state.pendingOutcomes = stillPending;
+        await saveSymbolState(env, symbol, state, kvPrefix);
+      } catch (symbolErr) {
+        console.error(`ADAPTIVE SHORT ORPHAN SWEEP ${symbol} error: ${symbolErr.message}`); // best-effort - следващия sweep пак ще пробва тоя символ
+      }
+    }
+    if (checkedSymbols || resolvedNow) {
+      console.log(`ADAPTIVE SHORT ORPHAN SWEEP: checkedSymbols=${checkedSymbols} resolvedNow=${resolvedNow} touchedKeys=${touchedKeys} (overdueGroups=${groups.length})`);
+    }
+    return { checkedSymbols, resolvedNow, touchedKeys, totalOverdueGroups: groups.length };
+  } catch (e) { console.error(`ADAPTIVE SHORT ORPHAN SWEEP error: ${e.message}`); return { error: e.message }; }
+}
+
+// ═══ ЕДИНЕН МЕХАНИЗЪМ - MR QUEUE SHADOW/TOP 5 (т.5, 22.12.2026, собственик -
+// "единен механизъм за проследяване на ADAPTIVE SHORT и TOP 5, без
+// допълнителни неодобрени разходи") ═══════════════════════════════════════
+// СЪЩАТА коренна причина като ADAPTIVE SHORT по-горе важи и за MR QUEUE
+// SHADOW (TOP 5/QUEUE IMPULSE, setupMode:'mr_queue_shadow', виж
+// episode.queueShadowSignal wiring-а) - неговите pendingOutcomes ЖИВЕЯТ в
+// СЪЩОТО 'mrsigstate' символно състояние, обработвано САМО вътре в
+// processMrPoolMember - щом символът излезе от пула, замръзва по СЪЩИЯ
+// начин. За разлика от ADAPTIVE SHORT, MR QUEUE SHADOW НЯМА собствен тесен
+// индекс (пише в споделения appendRecentTelemetryIndex, не ADAPTIVE_SHORT_
+// TELEMETRY_INDEX_KEY) - затова не можем да го открием по телеметричен
+// ключ по СЪЩИЯ начин.
+// "БЕЗ ДОПЪЛНИТЕЛНИ РАЗХОДИ" - вместо нова индексираща инфраструктура (нов
+// KV запис, нова поддръжка), РЕЮЗВАМЕ 1:1 СЪЩИТЕ, вече съществуващи данни
+// като runMrPoolOrphanRecoverySweep по-горе (loadMrEpisodesByDayRange +
+// loadMrPool) - "епизод, вече не в живия пул" = точно кандидатът за
+// орфанирал pendingOutcomes, независимо от setupMode-а му. Резолюцията е
+// ОБЩА за ЦЕЛИЯ state.pendingOutcomes списък на символа (не филтрирана по
+// setupMode, за разлика от sweepOrphanedAdaptiveShortOutcomes по-горе) -
+// безопасно само защото символът е ПОТВЪРДЕН орфан (вече излязъл от пула) -
+// никой друг процес не го тиктака в момента, затова е безопасно да довършим
+// ВСИЧКО, каквото намерим в pendingOutcomes му (ENTRY/MISSED/VETO/mr_queue_
+// shadow/adaptive_short-telegram_mr еднакво - последното просто дублира
+// sweepOrphanedAdaptiveShortOutcomes безвредно за тоя символ).
+const MR_QUEUE_SHADOW_ORPHAN_SWEEP_STATE_KEY = 'mrqueueshadoworphansweep';
+const MR_QUEUE_SHADOW_ORPHAN_SWEEP_INTERVAL_MIN = 20; // СЪЩИЯТ интервал като останалите orphan sweep-ове
+const MR_QUEUE_SHADOW_ORPHAN_SWEEP_MAX_SYMBOLS_PER_TICK = 5;
+// Чист helper - довършва ЦЕЛИЯ pendingOutcomes списък на ЕДИН символ, вече
+// потвърден като орфан от caller-а. Споделя точно СЪЩИТЕ extractor-и
+// (updateExcursion/resolvePendingOutcomeHorizons[V2]/resolveAdaptiveShortFirstTouch)
+// като генеричния resolution loop/sweepOrphanedAdaptiveShortOutcomes по-горе.
+async function resolveOrphanSymbolPendingOutcomes(env, symbol, kvPrefix, now) {
+  const state = await loadSymbolState(env, symbol, kvPrefix);
+  if (!state.pendingOutcomes || !state.pendingOutcomes.length) return { touched: 0, resolvedNow: 0, hadPending: false };
+  const { k5 } = await fetchAllKlinesForSymbol(env, symbol);
+  const c5 = klinesToCandles(k5);
+  if (!c5.length) return { touched: 0, resolvedNow: 0, hadPending: true };
+  const c5Closed = c5.slice(0, -1);
+  const price = c5[c5.length - 1].close;
+  const stillPending = [];
+  let touched = 0, resolvedNow = 0;
+  for (const p of state.pendingOutcomes) {
+    updateExcursion(p, c5Closed, now);
+    const { updates, allResolved } = resolvePendingOutcomeHorizons(p, price, now);
+    const { updates: updatesV2, allResolved: allResolvedV2 } = resolvePendingOutcomeHorizonsV2(p, c5Closed, now);
+    Object.assign(updates, updatesV2);
+    if (p.setupMode === 'adaptive_short' && allResolved) {
+      const firstTouch = resolveAdaptiveShortFirstTouch(p, c5Closed);
+      updates.firstTouch = firstTouch.firstTouch;
+      updates.firstTouchAt = firstTouch.firstTouchAt;
+      updates.firstTouchReliable = firstTouch.firstTouchReliable;
+      updates.firstTouchGapReason = firstTouch.firstTouchGapReason;
+    }
+    if (Object.keys(updates).length) {
+      const raw = await env.ALERT_STATE.get(p.key);
+      if (raw) {
+        const rec = JSON.parse(raw);
+        Object.assign(rec, updates);
+        await env.ALERT_STATE.put(p.key, JSON.stringify(rec));
+        touched++;
+      }
+    }
+    if (allResolved && allResolvedV2) resolvedNow++;
+    if (!allResolved || !allResolvedV2) stillPending.push(p);
+  }
+  state.pendingOutcomes = stillPending;
+  await saveSymbolState(env, symbol, state, kvPrefix);
+  return { touched, resolvedNow, hadPending: true };
+}
+// Чиста планираща функция (без KV/мрежа) - символите на епизоди от
+// подадения диапазон, чийто `id` вече НЕ е в живия пул - за unit тестовете.
+function planMrQueueShadowOrphanSweep(episodes, livePoolIds) {
+  const symbols = new Set();
+  for (const ep of (episodes || [])) {
+    if (!ep || !ep.symbol) continue;
+    if (livePoolIds.has(ep.id)) continue; // още жив в пула - не е орфан
+    symbols.add(ep.symbol);
+  }
+  return Array.from(symbols);
+}
+async function sweepOrphanedMrPoolPendingOutcomes(env, now = Date.now()) {
+  if (!env.ALERT_STATE) return { skipped: 'no_kv' };
+  try {
+    const rawState = await env.ALERT_STATE.get(MR_QUEUE_SHADOW_ORPHAN_SWEEP_STATE_KEY);
+    const sweepState = rawState ? JSON.parse(rawState) : { at: 0 };
+    if (now - sweepState.at < MR_QUEUE_SHADOW_ORPHAN_SWEEP_INTERVAL_MIN * 60000) return { skipped: 'not_due' };
+    await env.ALERT_STATE.put(MR_QUEUE_SHADOW_ORPHAN_SWEEP_STATE_KEY, JSON.stringify({ at: now }));
+
+    const since = now - 4 * 24 * 3600000; // СЪЩИЯТ прозорец като runMrPoolOrphanRecoverySweep по-горе
+    const byRange = await loadMrEpisodesByDayRange(env, since, now);
+    const pool = await loadMrPool(env);
+    const livePoolIds = new Set(pool.map(m => m.id));
+    const orphanSymbols = planMrQueueShadowOrphanSweep(byRange.records, livePoolIds);
+    let checkedSymbols = 0, resolvedNow = 0, touchedKeys = 0;
+    for (const symbol of orphanSymbols.slice(0, MR_QUEUE_SHADOW_ORPHAN_SWEEP_MAX_SYMBOLS_PER_TICK)) {
+      checkedSymbols++;
+      try {
+        const r = await resolveOrphanSymbolPendingOutcomes(env, symbol, 'mrsigstate', now);
+        resolvedNow += r.resolvedNow;
+        touchedKeys += r.touched;
+      } catch (symbolErr) {
+        console.error(`MR QUEUE SHADOW ORPHAN SWEEP ${symbol} error: ${symbolErr.message}`); // best-effort - следващия sweep пак ще пробва тоя символ
+      }
+    }
+    if (checkedSymbols || resolvedNow) {
+      console.log(`MR QUEUE SHADOW ORPHAN SWEEP: checkedSymbols=${checkedSymbols} resolvedNow=${resolvedNow} touchedKeys=${touchedKeys} (totalOrphanSymbols=${orphanSymbols.length})`);
+    }
+    return { checkedSymbols, resolvedNow, touchedKeys, totalOrphanSymbols: orphanSymbols.length };
+  } catch (e) { console.error(`MR QUEUE SHADOW ORPHAN SWEEP error: ${e.message}`); return { error: e.message }; }
 }
 
 // ═══ ПЕРМАНЕНТНА СТАТИСТИКА ПО СИГНАЛ (13.12.2026, т.7-8 от директивата -
@@ -15666,6 +16065,7 @@ async function processMrPoolMember(env, member, now) {
               asSigstate.pendingOutcomes.push({
                 key: asTelemetryKey, horizons: buildPendingOutcomeHorizons(asRecord.at),
                 entryPrice: asTrigger.price, direction: 'short', entryAt: asRecord.at, atr5m: asAtr5m,
+                setupMode: 'adaptive_short', // виж коментара при whatsapp pendingOutcomes.push-а по-горе
               });
             }
             await saveSymbolState(env, member.symbol, asSigstate, 'mrsigstate');
@@ -18736,6 +19136,24 @@ export default {
         whatsapp: buildAdaptiveShortComparison(whatsappRecords, { slAtrMult: ADAPTIVE_SHORT_SL_ATR_MULT, tpAtrMult: ADAPTIVE_SHORT_TP_ATR_MULT, label: 'adaptive_short_whatsapp' }),
         telegram_mr: buildAdaptiveShortComparison(telegramRecords, { slAtrMult: ADAPTIVE_SHORT_SL_ATR_MULT, tpAtrMult: ADAPTIVE_SHORT_TP_ATR_MULT, label: 'adaptive_short_telegram_mr' }),
       };
+      // СТАРО СРЕЩУ КОРИГИРАНО (22.12.2026, собственик - "сравнение между
+      // старата и коригираната статистика", "поправка на класификатора без
+      // изключване на завършени сигнали поради легитимно null MAE време") -
+      // ИСТОРИЧЕСКИТЕ ЗАПИСИ (adaptiveRecords) са напълно непипнати - само
+      // двете класификации се прилагат паралелно за прозрачно сравнение.
+      // adaptiveShort по-горе вече ползва коригираната (по подразбиране)
+      // класификация - adaptiveShortLegacy пресмята СЪЩИТЕ записи със
+      // старата, бъгната логика, за да се вижда точно какво е променено.
+      const adaptiveShortLegacy = buildAdaptiveShortComparison(adaptiveRecords, { slAtrMult: ADAPTIVE_SHORT_SL_ATR_MULT, tpAtrMult: ADAPTIVE_SHORT_TP_ATR_MULT, label: 'adaptive_short_legacy_classifier', classifyFn: classifyAdaptiveShortOutcomeRLegacy });
+      // УНИКАЛНИ ПАЗАРНИ ВЪЗМОЖНОСТИ (т.4 - "премахване на двойното броене в
+      // общата статистика, със запазване на индивидуалните канални записи") -
+      // adaptiveShortByChannel по-горе остава НЕПРОМЕНЕН (индивидуални
+      // канални записи); adaptiveShortUniqueOpportunities е ОТДЕЛНА,
+      // дедуплицирана по symbol+5мин bucket гледна точка върху ОБЩАТА
+      // статистика (виж dedupAdaptiveShortOpportunities по-горе).
+      const { unique: uniqueOppRecords, duplicates: duplicateOppRecords } = dedupAdaptiveShortOpportunities(adaptiveRecords);
+      const adaptiveShortUniqueOpportunities = buildAdaptiveShortComparison(uniqueOppRecords, { slAtrMult: ADAPTIVE_SHORT_SL_ATR_MULT, tpAtrMult: ADAPTIVE_SHORT_TP_ATR_MULT, label: 'adaptive_short_unique_opportunities' });
+      const duplicateOpportunities = duplicateOppRecords.map(d => ({ symbol: d.symbol, at: d.at, channel: d.channel, duplicateOfOpportunity: d.duplicateOfOpportunity }));
       // ФУНИЛ (т.1 от наблюдателната директива - "брой засечени импулси,
       // потвърдени, блокирани и пропуснати") + уникални пазарни възможности
       // (т.7 - "без двойно отчитане") - виж buildAdaptiveShortFunnelSummary
@@ -18744,6 +19162,16 @@ export default {
       const funnel = buildAdaptiveShortFunnelSummary(funnelEvents, since, until);
       return new Response(JSON.stringify({
         since, until, truncated, adaptiveShort, baselineShort, adaptiveShortByChannel, funnel,
+        adaptiveShortLegacy, adaptiveShortUniqueOpportunities, duplicateOpportunities,
+        correctionSummary: {
+          note: 'adaptiveShort използва коригирания класификатор (22.12.2026) - adaptiveShortLegacy пресмята СЪЩИТЕ непипнати исторически записи със старата, бъгната логика (изключваше завършени сигнали с легитимно null MAE време). adaptiveShortUniqueOpportunities премахва двойното преброяване на една и съща пазарна възможност, засечена едновременно от два канала (symbol+5мин bucket) - adaptiveShortByChannel остава непроменен за индивидуалните канални записи.',
+          legacyN: adaptiveShortLegacy.n, correctedN: adaptiveShort.n,
+          legacyTotalR: adaptiveShortLegacy.totalR, correctedTotalR: adaptiveShort.totalR,
+          legacyWinRatePct: adaptiveShortLegacy.winRatePct, correctedWinRatePct: adaptiveShort.winRatePct,
+          legacyProfitFactor: adaptiveShortLegacy.profitFactor, correctedProfitFactor: adaptiveShort.profitFactor,
+          duplicateOpportunitiesCount: duplicateOpportunities.length,
+          uniqueOpportunitiesN: adaptiveShortUniqueOpportunities.n,
+        },
         // ИЗЯСНЕНА СЕМАНТИКА НА truncated (24.12.2026, Жокер - виж коментара
         // над loadTelemetryRecordsByDayRangeDetectPerDayCap) - касае САМО
         // baselineShort/baselineRecords (четени през споделения day-range
@@ -20609,6 +21037,6 @@ export default {
     whatsAppChain = Promise.resolve();
     // Огледално на whatsAppChain по-горе - виж appendRecentTelemetryIndex.
     telemetryRecentIndexChain = Promise.resolve();
-    ctx.waitUntil(Promise.all([checkDcaLevels(env), checkMarketSignals(env), checkMacroSqueeze(env), checkPriceLevels(env), updateDiscoverySnapshotState(env), runDiscoveryFullAnalysis(env), trackCoinRotation(env).then(() => maybeSendDailyRotationDigest(env)), runMrPoolAnalysis(env), runMrShadowTracking(env), checkLiqRelayHealth(env), runMrRewatchAnalysis(env), runMrPoolOrphanRecoverySweep(env)]));
+    ctx.waitUntil(Promise.all([checkDcaLevels(env), checkMarketSignals(env), checkMacroSqueeze(env), checkPriceLevels(env), updateDiscoverySnapshotState(env), runDiscoveryFullAnalysis(env), trackCoinRotation(env).then(() => maybeSendDailyRotationDigest(env)), runMrPoolAnalysis(env), runMrShadowTracking(env), checkLiqRelayHealth(env), runMrRewatchAnalysis(env), runMrPoolOrphanRecoverySweep(env), sweepOrphanedAdaptiveShortOutcomes(env), sweepOrphanedMrPoolPendingOutcomes(env)]));
   }
 };
