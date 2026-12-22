@@ -20096,6 +20096,70 @@ export default {
       }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
     }
 
+    // ADAPTIVE SHORT - ИНДИВИДУАЛНИ ЗАПИСИ (25.12.2026, собственик - "искам
+    // индивидуален анализ на 16-те завършени сигнала и статуса на
+    // останалите 6"). /adaptive-short-diagnostics връща САМО агрегат -
+    // индивидуалните записи съществуват в ADAPTIVE_SHORT_TELEMETRY_INDEX_KEY
+    // (виж коментара над loadAdaptiveShortTelemetryRecords по-горе) и вече се
+    // ползват вътрешно за тая агрегация, но до момента нямаше HTTP път,
+    // който да ги върне суровo. Тоя ендпойнт чете ИЗЦЯЛО вече съществуващи
+    // записи - НУЛЕВИ нови пазарни/мрежови заявки, нулева промяна по ENTRY/
+    // VETO/режимния филтър/параметрите (observability-only, read-only GET).
+    if (path === "/adaptive-short-records" && request.method === "GET") {
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      if (!expectedToken || suppliedToken !== expectedToken) {
+        return new Response(JSON.stringify({ error: "Unauthorized" }), {
+          status: 401, headers: { "Content-Type": "application/json" }
+        });
+      }
+      if (!env.ALERT_STATE) {
+        return new Response(JSON.stringify({ error: "ALERT_STATE not configured" }), {
+          status: 500, headers: { "Content-Type": "application/json" }
+        });
+      }
+      const channelFilter = url.searchParams.get("channel"); // whatsapp|telegram_mr
+      // resolvedFilter: "true" - само записи с timeToMfeMin/timeToMaeMin
+      // попълнени (т.е. вече в adaptiveShort n по /adaptive-short-diagnostics,
+      // виж classifyAdaptiveShortOutcomeR); "false" - обратното, точно
+      // "останалите 6" от директивата на собственика.
+      const resolvedFilter = url.searchParams.get("resolved"); // 'true'|'false'|null
+      const until = url.searchParams.get("until") ? Number(url.searchParams.get("until")) : Date.now();
+      const since = url.searchParams.get("since") ? Number(url.searchParams.get("since")) : (until - 30 * 86400000);
+      const limit = Math.min(parseInt(url.searchParams.get("limit") || "100", 10) || 100, 500);
+      const offset = Math.max(0, parseInt(url.searchParams.get("offset") || "0", 10) || 0);
+      const now = Date.now();
+      // Собственият, тесен индекс (НЕ споделения day-range четец) - вижда
+      // се в целия период, без 3000-записов общ капак (виж коментара над
+      // ADAPTIVE_SHORT_TELEMETRY_INDEX_KEY по-горе).
+      let records = (await loadAdaptiveShortTelemetryRecords(env, since, until))
+        .filter(r => r.decision === 'confirmed' && r.direction === 'short');
+      if (channelFilter) records = records.filter(r => r.channel === channelFilter);
+      // ПРЕЗ СЪЩИЯ КЛАСИФИКАТОР като /adaptive-short-diagnostics (НЕ нова
+      // логика/праг) - rMultiple е null, докато записът не е резолвнат
+      // (timeToMfeMin/timeToMaeMin липсват), точно сигналът за "все още
+      // недовършен" (директива - "установяване на статуса на останалите 6").
+      records = records.map(r => {
+        const ageMin = (now - r.at) / 60000;
+        const resolved = r.timeToMfeMin != null && r.timeToMaeMin != null;
+        return {
+          ...r, ageMin,
+          resolved,
+          rMultiple: resolved ? classifyAdaptiveShortOutcomeR(r, ADAPTIVE_SHORT_SL_ATR_MULT, ADAPTIVE_SHORT_TP_ATR_MULT) : null,
+        };
+      });
+      if (resolvedFilter === 'true') records = records.filter(r => r.resolved);
+      else if (resolvedFilter === 'false') records = records.filter(r => !r.resolved);
+      records.sort((a, b) => b.at - a.at); // най-новите първи, огледално на /telemetry
+      const page = records.slice(offset, offset + limit);
+      const truncated = (offset + page.length) < records.length;
+      return new Response(JSON.stringify({
+        since, until, count: records.length, truncated, limit, offset, returnedCount: page.length,
+        records: page,
+        note: 'Суровите adaptive_short записи от собствения, тесен индекс (ADAPTIVE_SHORT_TELEMETRY_INDEX_KEY, капак 2000, независим от споделения 3000-записов day-range капак) - НЕ е засегнат от truncated-от-най-стар-ден бъга на baselineShort (виж /adaptive-short-diagnostics -> baselineReaderDiagnostics). rMultiple е изчислен през СЪЩИЯ classifyAdaptiveShortOutcomeR, ползван от /adaptive-short-diagnostics - null, докато записът не е напълно резолвнат (resolved:false). Нулеви нови пазарни заявки - изцяло от вече съхранени данни.',
+      }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
+    }
+
     // TELEMETRY RECENT INDEX (виж appendRecentTelemetryIndex по-горе) - бърз
     // path за "последните N записа" без пълно KV сканиране (решава timeout-а,
     // установен при опит да се провери /telemetry?since=... след тазвечерния
