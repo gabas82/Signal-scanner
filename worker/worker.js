@@ -2781,6 +2781,135 @@ function resolvePendingOutcomeHorizons(pending, price, now = Date.now()) {
   return { updates, allResolved };
 }
 
+// ЕДИННО ИЗМЕРВАНЕ НА РЕЗУЛТАТА (outcome/MFE/MAE) - V2 (24.12.2026, Жокер -
+// "крайният резултат излиза извън отчетения диапазон при 563/1079 записа на
+// 5мин (52%) и 125/1067 на 15мин (12%)"). Коренна причина (намерена в кода):
+// resolvePendingOutcomeHorizons по-горе смята outcome{N}m от ЖИВАТА `price`
+// на тика, докато mfe{N}m/mae{N}m идват САМО от вече ЗАТВОРЕНИ 5м свещи
+// (updateExcursion) - два различни ценови източника за три свързани числа,
+// затова "крайният резултат" може легитимно да падне извън MFE/MAE диапазона
+// (текущата, още незатворена свещ вече е отишла по-далеч, отколкото показва
+// последната затворена). V2 смята и трите от ЕДИН и същ набор затворени
+// свещи, в прозореца (entryAt, horizonDueAt] - MAE<=outcome<=MFE е верен ПО
+// КОНСТРУКЦИЯ (outcome е close на свещ, вече обходена за MFE/MAE), не просто
+// late-проверка. Пише САМО нови полета (...V2 суфикс) - старите outcome{N}m/
+// mfe{N}m/mae{N}m НИКОГА не се пипат (директива т.7 - разграничение на
+// методологиите, без презаписване на историята). Observability-only, нулево
+// влияние върху ENTRY/VETO/гейт/параметри.
+const V2_CANDLE_SPAN_MS = 300000; // 5 мин - гранулацията на c5Closed навсякъде в проекта
+// Макс. приемливо закъснение между последната налична затворена свещ и
+// самия хоризонт, преди да маркираме "unconfirmed" (т.6 от директивата -
+// "при недостатъчно ценово покритие резултатът да се маркира като
+// непотвърден") - 2 свещи (10мин) запас за нормален tick jitter.
+const V2_STALE_COVERAGE_GAP_MS = 2 * V2_CANDLE_SPAN_MS;
+
+// Автоматична проверка MAE<=outcome<=MFE (директива т.5). И трите стойности
+// вече са "в полза на позицията"-пресметнати (calcOutcomePct обръща знака за
+// SHORT) - затова проверката е ЕДНАКВА за LONG и SHORT, без отделна посочна
+// логика тук. null при липсващи данни (никога не твърди съответствие/
+// несъответствие без число).
+function checkOutcomeMetricsInvariant({ mfePct, maePct, outcomePct }) {
+  if (mfePct == null || maePct == null || outcomePct == null) return null;
+  return maePct <= outcomePct + 1e-9 && outcomePct <= mfePct + 1e-9;
+}
+
+// Смята outcome/MFE/MAE за ЕДИН хоризонт от ЕДИН и същ набор затворени свещи
+// (директива т.1 - "еднаква референтна цена, ценови източник и времеви
+// прозорец за трите"). entryAt по средата на свещ (т.3) - свещта, в която
+// пада ENTRY (openTime < entryAt), НЕ участва изобщо: движението ѝ не може
+// да се отдели на "преди"/"след" вход само от OHLC (high/low), затова
+// консервативно я пропускаме целосно - огледално на вече установеното
+// поведение в updateExcursion, сега приложено еднакво и към outcome.
+function resolveHorizonMetricsFromClosedCandles({ direction, entryPrice, entryAt, candles, horizonDueAt, measuredAt }) {
+  if (entryPrice == null || !(entryPrice > 0) || entryAt == null || horizonDueAt == null) {
+    return { unconfirmed: true, reason: 'missing_reference_data' };
+  }
+  const list = Array.isArray(candles) ? candles : [];
+  // Само напълно затворени свещи ЦЯЛОСТНО вътре в (entryAt, horizonDueAt] -
+  // (openTime+span)<=horizonDueAt гарантира, че не ползваме свещ, която се
+  // затваря СЛЕД хоризонта (би било поглед напред отвъд заявения момент;
+  // директива т.2 - "коректно отчитане на екстремумите СЛЕД ENTRY ДО
+  // съответния хоризонт", не отвъд него).
+  const path = list
+    .filter(c => c && c.openTime != null && c.high != null && c.low != null && c.close != null)
+    .filter(c => c.openTime >= entryAt && (c.openTime + V2_CANDLE_SPAN_MS) <= horizonDueAt)
+    .sort((a, b) => a.openTime - b.openTime);
+  if (!path.length) return { unconfirmed: true, reason: 'insufficient_candle_coverage' };
+  // c5Closed е ограничен прозорец назад във времето (виж коментара при
+  // updateExcursion) - ако НАЙ-РАННАТА налична свещ вече започва СЛЕД
+  // ENTRY+1 span, по-ранната част от пътя вече е "изтъркаляна" извън
+  // прозореца, преди да сме я обходили - честно "непотвърдено" (директива
+  // т.6), не частичен (подвеждащ) резултат от непълен път.
+  if (path[0].openTime > entryAt + V2_CANDLE_SPAN_MS) {
+    return { unconfirmed: true, reason: 'window_rolled_past_entry' };
+  }
+  const lastCandle = path[path.length - 1];
+  const lastCandleCloseAt = lastCandle.openTime + V2_CANDLE_SPAN_MS;
+  if (horizonDueAt - lastCandleCloseAt > V2_STALE_COVERAGE_GAP_MS) {
+    return { unconfirmed: true, reason: 'stale_coverage' };
+  }
+  let mfePct = 0, maePct = 0;
+  for (const c of path) {
+    const favorablePrice = direction === 'short' ? c.low : c.high;
+    const adversePrice = direction === 'short' ? c.high : c.low;
+    const fPct = calcOutcomePct(direction, entryPrice, favorablePrice);
+    const aPct = calcOutcomePct(direction, entryPrice, adversePrice);
+    if (fPct != null && fPct > mfePct) mfePct = fPct;
+    if (aPct != null && aPct < maePct) maePct = aPct;
+  }
+  // outcome = close на ПОСЛЕДНАТА свещ в ПЪТЯ, вече обходен за MFE/MAE по-
+  // горе - именно затова инвариантът (т.5) важи по конструкция, не по late
+  // проверка.
+  const outcomePct = calcOutcomePct(direction, entryPrice, lastCandle.close);
+  return {
+    unconfirmed: false, outcomePct, mfePct, maePct,
+    // Действителният час на измерването и закъснението спрямо дефинирания
+    // хоризонт (директива т.4) - `measuredAt` е тик-часът (подаден от
+    // caller-а), НЕ самият horizonDueAt.
+    measuredAt: measuredAt ?? null,
+    lagMin: measuredAt != null ? (measuredAt - horizonDueAt) / 60000 : null,
+    candleCount: path.length, lastCandleCloseAt,
+    metricsConsistent: checkOutcomeMetricsInvariant({ mfePct, maePct, outcomePct }),
+  };
+}
+
+// Огледално на resolvePendingOutcomeHorizons по-горе, но смята V2 метриките.
+// СЪЩИЯТ pending.horizons обект (споделя dueAt-овете) - собствено
+// `resolvedV2` поле на всеки хоризонт, НИКОГА не пипа старото `resolved`
+// (двете методологии се резолвират независимо - директива т.7). Еднократна
+// резолюция при `now>=dueAt` (огледално на старата функция - тук няма
+// retry-логика по дизайн, за да не държи pending записи безкрайно живи);
+// "unconfirmed" при тоя единствен опит се пази като краен резултат за тоя
+// хоризонт, не блокира стария pending lifecycle. `candles` - СЪЩИЯТ вече
+// изтеглен c5Closed масив, подаден от caller-а (нулев нов мрежов разход).
+function resolvePendingOutcomeHorizonsV2(pending, candles, now = Date.now()) {
+  const updates = {};
+  let allResolved = true;
+  if (!pending.horizons || typeof pending.horizons !== 'object') return { updates, allResolved };
+  for (const field of Object.keys(pending.horizons)) {
+    const h = pending.horizons[field];
+    if (h.resolvedV2) continue;
+    if (now >= h.dueAt) {
+      const suffix = field.slice(1);
+      const metrics = resolveHorizonMetricsFromClosedCandles({
+        direction: pending.direction, entryPrice: pending.entryPrice, entryAt: pending.entryAt,
+        candles, horizonDueAt: h.dueAt, measuredAt: now,
+      });
+      updates[`outcome${suffix}mV2`] = metrics.unconfirmed ? null : metrics.outcomePct;
+      updates[`mfe${suffix}mV2`] = metrics.unconfirmed ? null : metrics.mfePct;
+      updates[`mae${suffix}mV2`] = metrics.unconfirmed ? null : metrics.maePct;
+      updates[`lag${suffix}mMinV2`] = metrics.unconfirmed ? null : metrics.lagMin;
+      updates[`metricsConsistent${suffix}mV2`] = metrics.unconfirmed ? null : metrics.metricsConsistent;
+      updates[`unconfirmed${suffix}mV2`] = !!metrics.unconfirmed;
+      updates[`unconfirmedReason${suffix}mV2`] = metrics.reason ?? null;
+      h.resolvedV2 = true;
+    } else {
+      allResolved = false;
+    }
+  }
+  return { updates, allResolved };
+}
+
 function calcFlowState(flowVeto, flowBoost) {
   if (flowVeto) return 'opposing';
   if (flowBoost) return 'supportive';
@@ -4175,10 +4304,38 @@ async function fetchKeysBatched(env, keys, batchSize = TELEMETRY_DAY_RANGE_BATCH
   }
   return out;
 }
+// ИЗЯСНЕНА СЕМАНТИКА НА truncated (24.12.2026, Жокер - "truncated:true е
+// отделен проблем: може да се задейства заради дневния индекс, без точно
+// този прозорец да е непълен. Самият флаг не доказва и обратното, че
+// прозорецът е пълен."). Два НЕЗАВИСИМИ капака съществуват тук:
+// 1) `truncated` (вече съществуващ) - ОБЩИЯТ range капак (maxRecords,
+//    типично TELEMETRY_DAY_RANGE_READ_MAX=3000) отряза най-СТАРИТЕ дни от
+//    поискания диапазон, когато ОБЩО индексираните ключове (за ВСИЧКИ
+//    setupMode-ове в диапазона) го надхвърлят. true тук е надежден сигнал
+//    за непълнота; false НЕ гарантира пълнота сам по себе си - виж т.2.
+// 2) `possiblePerDayCap` (ново) - ОТДЕЛЕН, ПО-РАНЕН капак: ВСЕКИ ден пази
+//    най-много TELEMETRY_DAY_INDEX_MAX_PER_DAY ключа (виж appendTelemetryDayIndex
+//    по-горе) - ако реалният обем за тоя ден го надхвърли, по-старите записи
+//    в деня СА ВЕЧЕ отрязани ПРЕДИ да стигнат до тук, независимо от
+//    `truncated`/maxRecords. true, когато НЯКОЙ ден в диапазона е ударил
+//    точно тоя капак (practically - не доказва 100%, но е силен сигнал, а
+//    отсъствието му не доказва пълнота на по-ранни периоди отпреди тоя
+//    read, ако капакът е бил друг тогава).
+function loadTelemetryRecordsByDayRangeDetectPerDayCap(bucketRaws) {
+  for (const raw of bucketRaws) {
+    if (!raw) continue;
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.length >= TELEMETRY_DAY_INDEX_MAX_PER_DAY) return true;
+    } catch (e) { /* damaged bucket - skip, не участва в проверката */ }
+  }
+  return false;
+}
 async function loadTelemetryRecordsByDayRange(env, sinceMs, untilMs, maxRecords = TELEMETRY_DAY_RANGE_READ_MAX) {
-  if (!env?.ALERT_STATE || sinceMs == null || untilMs == null) return { records: [], truncated: false, totalIndexed: 0 };
+  if (!env?.ALERT_STATE || sinceMs == null || untilMs == null) return { records: [], truncated: false, totalIndexed: 0, possiblePerDayCap: false };
   const bucketKeys = telemetryDayBucketKeysInRange(sinceMs, untilMs);
   const bucketRaws = await fetchKeysBatched(env, bucketKeys);
+  const possiblePerDayCap = loadTelemetryRecordsByDayRangeDetectPerDayCap(bucketRaws);
   let allKeys = [];
   for (const raw of bucketRaws) {
     if (!raw) continue;
@@ -4196,7 +4353,7 @@ async function loadTelemetryRecordsByDayRange(env, sinceMs, untilMs, maxRecords 
       if (rec.at >= sinceMs && rec.at <= untilMs) records.push(rec);
     } catch (e) { /* damaged record - skip */ }
   }
-  return { records, truncated, totalIndexed };
+  return { records, truncated, totalIndexed, possiblePerDayCap };
 }
 
 // СЕРИАЛИЗАЦИЯ (30.11, проверка по директива на собственика - "загубени
@@ -8227,6 +8384,13 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
     for (const p of state.pendingOutcomes) {
       updateExcursion(p, c5Closed);
       const { updates, allResolved } = resolvePendingOutcomeHorizons(p, price);
+      // ИЗМЕРВАНЕ V2 (24.12.2026, виж коментара над resolvePendingOutcomeHorizonsV2
+      // по-горе) - СЪЩИЯ c5Closed, допълнителни ...V2 полета, старите по-горе
+      // не се пипат. Покрива ENTRY telemetry (CONFIRMED/MISSED/VETO, вкл. LIQ
+      // SHADOW - дели СЪЩИЯ pendingOutcomes запис), ADAPTIVE SHORT и MR QUEUE
+      // SHADOW (всички минават през тоя generic блок, само с друг stateKey).
+      const { updates: updatesV2, allResolved: allResolvedV2 } = resolvePendingOutcomeHorizonsV2(p, c5Closed);
+      Object.assign(updates, updatesV2);
       if (Object.keys(updates).length) {
         const raw = await env.ALERT_STATE.get(p.key);
         if (raw) {
@@ -8235,7 +8399,7 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
           await env.ALERT_STATE.put(p.key, JSON.stringify(rec));
         }
       }
-      if (!allResolved) stillPending.push(p);
+      if (!allResolved || !allResolvedV2) stillPending.push(p);
     }
     state.pendingOutcomes = stillPending;
   }
@@ -8248,6 +8412,9 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
     for (const p of state.pendingTagOutcomes) {
       updateExcursion(p, c5Closed);
       const { updates, allResolved } = resolvePendingOutcomeHorizons(p, price);
+      // ИЗМЕРВАНЕ V2 - виж коментара в pendingOutcomes блока точно по-горе.
+      const { updates: updatesV2, allResolved: allResolvedV2 } = resolvePendingOutcomeHorizonsV2(p, c5Closed);
+      Object.assign(updates, updatesV2);
       if (Object.keys(updates).length) {
         const raw = await env.ALERT_STATE.get(p.key);
         if (raw) {
@@ -8256,7 +8423,7 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
           await env.ALERT_STATE.put(p.key, JSON.stringify(rec));
         }
       }
-      if (!allResolved) stillPendingTags.push(p);
+      if (!allResolved || !allResolvedV2) stillPendingTags.push(p);
     }
     state.pendingTagOutcomes = stillPendingTags;
   }
@@ -8283,6 +8450,9 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
           // изгубим "удар" на ниво, станал в свещ от пропуснат/забавен tick.
           for (const candle of c5Closed) resolveTargetHits(p, candle);
           const { updates, allResolved } = resolvePendingOutcomeHorizons(p, price);
+          // ИЗМЕРВАНЕ V2 - виж коментара в pendingOutcomes блока по-горе.
+          const { updates: updatesV2, allResolved: allResolvedV2 } = resolvePendingOutcomeHorizonsV2(p, c5Closed);
+          Object.assign(updates, updatesV2);
           if (!wasTrendTargetHit && p.trendTargetHit) { updates.trendTargetHit = true; updates.trendTargetHitAt = p.trendTargetHitAt; }
           if (!wasHistoricalPocHit && p.historicalPocHit) { updates.historicalPocHit = true; updates.historicalPocHitAt = p.historicalPocHitAt; }
           if (Object.keys(updates).length) {
@@ -8295,7 +8465,7 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
               } catch (e) { /* повреден KV запис - пропускаме записа, pending-а остава за следващ опит */ }
             }
           }
-          if (!allResolved) stillPendingTrendObs.push(p);
+          if (!allResolved || !allResolvedV2) stillPendingTrendObs.push(p);
         } catch (e) {
           stillPendingTrendObs.push(p); // не изхвърляме pending-а заради неочаквана грешка
         }
@@ -10635,6 +10805,9 @@ export {
   buildTelemetryRecord, buildTcSetupCreatedRecord, buildTcArmedCreatedRecord, buildTcArmedResetRecord,
   // VETO RETROSPECTIVE STAGE 2 (2026-11-26) - изложени само за unit тестове.
   OUTCOME_HORIZONS_MIN, buildPendingOutcomeHorizons, resolvePendingOutcomeHorizons, updateExcursion,
+  // ИЗМЕРВАНЕ V2 (24.12.2026) - изложени само за unit тестове.
+  resolveHorizonMetricsFromClosedCandles, checkOutcomeMetricsInvariant, resolvePendingOutcomeHorizonsV2,
+  V2_CANDLE_SPAN_MS, V2_STALE_COVERAGE_GAP_MS, loadTelemetryRecordsByDayRangeDetectPerDayCap,
   // MEXC ДИАГНОСТИКА (2026-11-26) - изложени само за unit тестове.
   fetchMexcDiagEndpoint, runMexcDiagProbe, MEXC_DIAG_SPOT_URL, MEXC_DIAG_FUTURES_CANDIDATES,
   MEXC_DIAG_SPOT_KLINE_URL, MEXC_DIAG_FUTURES_KLINE_CANDIDATES,
@@ -15512,7 +15685,7 @@ async function processMrPoolMember(env, member, now) {
   // ENTRY, докато MATURE RUNNER SHADOW продължава да следи), резолвира due
   // хоризонтите срещу ТОЧНО тая вече изтеглена result.price - нулев нов fetch.
   if (episode && episode.ss && episode.ss.entry) {
-    await maybeResolveMrOutcome(env, member.id, result.price, now);
+    await maybeResolveMrOutcome(env, member.id, result.price, now, result.c5Closed);
     // MR СИГНАЛНА ПРЕОЦЕНКА (т.9, виж коментара над maybeRunMrRevaluation
     // по-горе) - СЪЩИЯТ guard, СЪЩИЯТ вече изтеглен `result` - нулев нов fetch.
     await maybeRunMrRevaluation(env, episode, result, now);
@@ -17405,14 +17578,27 @@ async function maybeRecordMrOutcomePending(env, { id, symbol, direction, mode, e
 // ss.entry (вкл. тикове дълго след самия ENTRY - "MATURE RUNNER SHADOW"
 // members продължават да се проверяват, виж коментара там) - price е вече
 // изтеглена от caller-а (result.price), нулев нов мрежов разход.
-async function maybeResolveMrOutcome(env, id, price, now = Date.now()) {
+// ЗАБЕЛЕЖКА (24.12.2026, намерено при V2 измерването) - тоя tracker НИКОГА
+// не е викал updateExcursion, затова старите mfe{N}m/mae{N}m в pending.results
+// са ВИНАГИ null тук (не просто понякога несъгласувани с outcome - отделен,
+// по-стар пропуск от LIQ/ADAPTIVE SHORT/TAG OUTCOME казуса). Старото
+// поведение НЕ се пипа (директива т.7) - само V2 полетата по-долу, от СЪЩИЯ
+// вече изтеглен c5Closed на caller-а (опционален параметър, нулев нов fetch;
+// без него V2 просто не се резолвира тоя тик, безопасно no-op).
+async function maybeResolveMrOutcome(env, id, price, now = Date.now(), candles = null) {
   try {
     if (!env.ALERT_STATE) return;
     const pending = await loadMrOutcome(env, id);
     if (!pending) return;
     const { updates, allResolved } = resolvePendingOutcomeHorizons(pending, price, now);
+    let allResolvedV2 = true;
+    if (candles) {
+      const v2 = resolvePendingOutcomeHorizonsV2(pending, candles, now);
+      Object.assign(updates, v2.updates);
+      allResolvedV2 = v2.allResolved;
+    }
     Object.assign(pending.results, updates);
-    if (allResolved) pending.closedAt = now;
+    if (allResolved && allResolvedV2) pending.closedAt = now;
     await saveMrOutcome(env, id, pending);
   } catch (e) { console.error(`MR OUTCOME TRACKER resolve error: ${e.message}`); }
 }
@@ -18499,7 +18685,7 @@ export default {
       }
       const until = url.searchParams.get("until") ? Number(url.searchParams.get("until")) : Date.now();
       const since = url.searchParams.get("since") ? Number(url.searchParams.get("since")) : (until - 30 * 86400000);
-      const { records, truncated } = await loadTelemetryRecordsByDayRange(env, since, until);
+      const { records, truncated, totalIndexed, possiblePerDayCap } = await loadTelemetryRecordsByDayRange(env, since, until);
       // БЪГ-ФИКС (17.12.2026, виж коментара над ADAPTIVE_SHORT_TELEMETRY_INDEX_KEY) -
       // adaptive_short записите вече идват от собствения тесен индекс, НЕ от
       // споделения day-range четец (3000 общ капак за ВСИЧКИ setupMode-ове,
@@ -18529,6 +18715,20 @@ export default {
       const funnel = buildAdaptiveShortFunnelSummary(funnelEvents, since, until);
       return new Response(JSON.stringify({
         since, until, truncated, adaptiveShort, baselineShort, adaptiveShortByChannel, funnel,
+        // ИЗЯСНЕНА СЕМАНТИКА НА truncated (24.12.2026, Жокер - виж коментара
+        // над loadTelemetryRecordsByDayRangeDetectPerDayCap) - касае САМО
+        // baselineShort/baselineRecords (четени през споделения day-range
+        // четец); adaptiveShort има собствен, отделен индекс и не е засегнат.
+        // `truncated:true` тук е надежден сигнал за непълнота на baseline
+        // прозореца (общият 3000-капак е отрязал най-старите дни). `truncated:
+        // false` НЕ доказва пълнота - виж `possiblePerDayCap` (ОТДЕЛЕН, по-
+        // ранен капак: 5000 записа/ден, независим от общия); `totalIndexed`
+        // е суровият брой намерени ключове ПРЕДИ двата капака, за собствена
+        // преценка.
+        baselineReaderDiagnostics: {
+          truncated, totalIndexed, possiblePerDayCap,
+          note: 'truncated=true -> baselineShort/baselineRecords НЕ покрива целия поискан период (отрязани най-старите дни от диапазона). truncated=false -> общият 3000-капак не е удари, но possiblePerDayCap=true означава, че ПОНЕ един ден в диапазона е ударил СВОЯ отделен 5000/ден капак - възможна непълнота дори при truncated=false. adaptiveShort/adaptiveShortByChannel четат от собствен, тесен индекс и не носят нито един от тези два риска.',
+        },
         note: 'И двата канала изпращат известие в СЪЩИЯ тик като детекцията (нулево допълнително закъснение на входа) - виж wiring-а в processWatchlistSymbol/processMrPoolMember. Само ПЪЛНО резолвнати (>=360мин стари) записи влизат в adaptiveShort/baselineShort/adaptiveShortByChannel. funnel е от bounded recent index (ADAPTIVE_SHORT_FUNNEL_INDEX_MAX записа) - ако твърде стар период не се покрива напълно, увеличи честотата на справките.',
       }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
     }

@@ -617,7 +617,7 @@ describe('(K) wiring - структурна проверка (разположе
     const guardIdx = workerSrc.indexOf('if (episode && episode.ss && episode.ss.entry) {', idx);
     expect(guardIdx).toBeGreaterThan(idx);
     const block = workerSrc.slice(guardIdx, guardIdx + 400);
-    expect(block).toContain('await maybeResolveMrOutcome(env, member.id, result.price, now);');
+    expect(block).toContain('await maybeResolveMrOutcome(env, member.id, result.price, now, result.c5Closed);');
     expect(block).toContain('await maybeRunMrRevaluation(env, episode, result, now);');
     expect(block.indexOf('maybeResolveMrOutcome')).toBeLessThan(block.indexOf('maybeRunMrRevaluation'));
   });

@@ -120,7 +120,7 @@ describe('(A) appendTelemetryDayIndex / loadTelemetryRecordsByDayRange', () => {
     expect(records).toHaveLength(TELEMETRY_DAY_RANGE_READ_MAX);
   });
   it('липсващ env.ALERT_STATE/since/until -> празен резултат, не хвърля', async () => {
-    expect(await loadTelemetryRecordsByDayRange({}, 1, 2)).toEqual({ records: [], truncated: false, totalIndexed: 0 });
+    expect(await loadTelemetryRecordsByDayRange({}, 1, 2)).toEqual({ records: [], truncated: false, totalIndexed: 0, possiblePerDayCap: false });
   });
   it('КОНКУРЕНТНОСТ (2026-12-04, открито при живо 502 след 300с) - get() се извикват НАВЕДНЪЖ по батч, не последователно едно по едно', async () => {
     const at = Date.UTC(2026, 11, 3);
