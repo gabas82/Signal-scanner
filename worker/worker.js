@@ -10972,6 +10972,11 @@ export {
   compareQueueImpulseCandidates, rankQueueImpulseCandidates, formatQueueImpulseMexcStatus,
   buildQueueImpulseTop5Message, maybeSendQueueImpulseTop5Notification, runQueueImpulseTop5Ranking,
   evaluateQueueImpulseForMember, evaluateQueueImpulseForQueuedMember,
+  // QUEUE TIMELY ENTRY (23.12.2026, 5-точкова директива на собственика) -
+  // изложени само за unit тестове.
+  QUEUE_TIMELY_ENTRY_WINDOW_MIN, QUEUE_TIMELY_ENTRY_NET_RR_VARIANTS, QUEUE_TIMELY_ENTRY_PULLBACK_ATR_MULT,
+  classifyQueueTimelyEntryPlanType, buildQueueTimelyEntrySlTp, evaluateQueueTimelyEntry,
+  findAlternativeQueueEntry, simulateQueueEntryMechanismComparison,
   resolveMrPriceScale, MR_PRICE_SCALE_CANDIDATES, MR_PRICE_SCALE_SANE_PCT_BOUND,
   rankMrShadowF, rankMrShadowFBounded, MR_SHADOW_RANK_VARIANTS, computeMrPoolShadowDiff,
   MR_SHADOW_RANK_KV_KEY, MR_SHADOW_RANK_LOG_MAX, loadMrShadowRank, saveMrShadowRank,
@@ -10985,6 +10990,7 @@ export {
   summarizeMrShadowRankEntryOutcomes,
   addMrShadowEntry, runMrShadowTracking, buildMrEpisodeSummary, MR_MISSED_OPPORTUNITY_PCT_THRESHOLD,
   extractMrSetupArmed, buildMrExperimentalSignal, fetchMexcLivePrice, calcMexcExecutionConfirmed, formatPrice, calcPracticalEntryZone, calcDynamicMrRiskReward,
+  buildQueueFastLookMarketResult,
   classifyMrDynamicRiskStatus, buildMrEntrySnapshot, MR_VOLUME_PROFILE_LOOKBACK_DAYS, formatPracticalZoneText,
   MR_SIGNAL_SL_ATR_MULT, MR_SIGNAL_TP_ATR_MULT, MR_SIGNAL_ENTRY_ZONE_ATR_MULT,
   MR_SIGNAL_VALID_HOURS, MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE, MR_SIGNAL_MIN_NET_RR,
@@ -16081,6 +16087,273 @@ async function evaluateQueueImpulseForMember(env, episode, member, marketResult,
     };
   }
   return true;
+}
+
+// ═══ QUEUE TIMELY ENTRY - ЕКСПЕРИМЕНТАЛЕН механизъм (23.12.2026, директива
+// на собственика - "Достатъчно наблюдавахме. Сега подобряваме.") ═══════════
+// ЧИСТО ЕКСПЕРИМЕНТАЛНО/SHADOW - НЕ заменя/променя ADAPTIVE SHORT, НЕ
+// изпълнява сделки автоматично, НЕ гейтва/блокира съществуващия QUEUE
+// IMPULSE SHADOW (evaluateQueueImpulseForMember по-горе) - паралелна,
+// допълнителна, изцяло PURE оценка върху ВЕЧЕ изтеглени FastLook данни
+// (buildQueueFastLookMarketResult/runMrFastLookBackstopForPool, нулев нов
+// мрежови разход) + вече съществуващите MEXC/R:R helper-и
+// (calcMexcExecutionConfirmed/calcMrRevaluationRiskReward, реюз, не
+// дублиране). 5-те точки от директивата:
+// (1) НАВРЕМЕННОСТ - "обоснован виртуален ENTRY до 15-20 минути от
+//     установеното начало на импулса", БЕЗ да чака активен слот - FastLook
+//     backstop-ът (runMrFastLookBackstopForPool) вече работи за queued
+//     членове; тук само добавяме честна timely/not-timely оценка.
+// (2) АКТУАЛНОСТ НА ВХОДА - "план при корекция" срещу "план при потвърдено
+//     продължение" - виж classifyQueueTimelyEntryPlanType по-долу;
+//     'continuation' планът ВИНАГИ ползва ТЕКУЩАТА изпълнима цена за вход
+//     (никога старата impulseStartPrice/отдалечено ниво).
+// (3) РЕАЛНА ИЗПЪЛНИМОСТ - MEXC котировка + нетно R:R спрямо реалистични
+//     разходи (такси+половин спред, установения прецедент другаде в тоя
+//     файл) - сравнение на 1.3/1.5/2.0 варианти, НЕ един твърд праг
+//     (собственикът изрично - "начални тестови настройки, не доказано
+//     оптимални прагове").
+// (4) АЛТЕРНАТИВЕН ВХОД - findAlternativeQueueEntry по-долу, НОВ план от
+//     ТЕКУЩИ структурни нива при пропуснат/неактуален вход - никога
+//     механично изместване на старите ENTRY/SL.
+// (5) ИЗМЕРВАНЕ - simulateQueueEntryMechanismComparison по-долу, стар срещу
+//     нов механизъм върху ЕДНИ И СЪЩИ исторически свещи, без бъдещи спрямо
+//     входа данни (виж коментара там).
+const QUEUE_TIMELY_ENTRY_WINDOW_MIN = 20; // "обоснован виртуален ENTRY до 15-20 минути" - горна граница
+const QUEUE_TIMELY_ENTRY_NET_RR_VARIANTS = [1.3, 1.5, 2.0]; // ЕКСПЕРИМЕНТАЛНИ сравнителни варианти, не един "верен" праг
+const QUEUE_TIMELY_ENTRY_PULLBACK_ATR_MULT = 0.5; // "близо до структурно ниво" за pullback разпознаване - established ATR-мащабиране принцип (виж MR_NO_CHASE_ATR_MULT/entryZone другаде), не нов изфабрикуван %
+
+// Т.2 - РАЗГРАНИЧЕНИЕ НА ПЛАНА. 'pullback' - текущата цена вече се е
+// върнала БЛИЗО (<= QUEUE_TIMELY_ENTRY_PULLBACK_ATR_MULT * ATR) до
+// структурно ниво (support/VAL за LONG, resistance/VAH за SHORT) -
+// ЕКСПЛИЦИТНО УСЛОВЕН бъдещ план, не текущ изпълним вход. 'continuation' -
+// цената Е вече отвъд началото на импулса, ПО ПОСОКА - вход = текущата
+// цена, не историческо ниво. Нито едното, нито другото -> null (честно
+// "няма обоснован план"), никога не отгатваме.
+function classifyQueueTimelyEntryPlanType({ direction, currentPrice, impulseStartPrice, support, resistance, vpVal, vpVah, atr }) {
+  if (currentPrice == null || impulseStartPrice == null) return { planType: null, reason: 'insufficient_data' };
+  if (!(atr > 0)) return { planType: null, reason: 'no_atr' };
+  const pullbackRef = direction === 'long' ? (support ?? vpVal) : (resistance ?? vpVah);
+  if (pullbackRef != null) {
+    const distanceAtr = Math.abs(currentPrice - pullbackRef) / atr;
+    if (distanceAtr <= QUEUE_TIMELY_ENTRY_PULLBACK_ATR_MULT) {
+      return { planType: 'pullback', reason: null, pullbackRef, distanceAtr };
+    }
+  }
+  const sign = direction === 'long' ? 1 : -1;
+  const movedBeyondStart = sign * (currentPrice - impulseStartPrice) > 0;
+  if (movedBeyondStart) return { planType: 'continuation', reason: null };
+  return { planType: null, reason: 'neither_pullback_nor_continuation' };
+}
+
+// Структурен SL/TP от FastLook данни - СЪЩИЯТ принцип като
+// buildMrExperimentalSignal по-горе (support/resistance/VAL/VAH срещу
+// посоката за SL, VP POC/HVN магнити по посока за TP, ATR fallback винаги
+// наличен) - НЕ дублирана математика, само приложена към `entryPrice`,
+// който тук може да е pullbackRef (бъдещ план), не само текущата цена.
+function buildQueueTimelyEntrySlTp({ direction, entryPrice, atr, support, resistance, vpVal, vpVah, targetDirection, targetPrice, targetMagnets }) {
+  const sign = direction === 'long' ? 1 : -1;
+  const slCandidates = [];
+  const pushSl = (p) => { if (p != null && Number.isFinite(p) && sign * (entryPrice - p) > 0) slCandidates.push(p); };
+  if (direction === 'long') { pushSl(support); pushSl(vpVal); } else { pushSl(resistance); pushSl(vpVah); }
+  if (atr > 0) pushSl(entryPrice - sign * MR_SIGNAL_SL_ATR_MULT * atr);
+  const primarySl = slCandidates.sort((a, b) => sign * (b - a))[0] ?? null;
+
+  const tpCandidates = [];
+  const pushTp = (p) => { if (p != null && Number.isFinite(p) && sign * (p - entryPrice) > 0) tpCandidates.push(p); };
+  if (targetDirection === direction) pushTp(targetPrice);
+  for (const m of (targetMagnets || [])) pushTp(m.price);
+  if (atr > 0) pushTp(entryPrice + sign * MR_SIGNAL_TP_ATR_MULT * atr);
+  const primaryTp = tpCandidates.sort((a, b) => sign * (a - b))[0] ?? null;
+
+  return { primarySl, primaryTp };
+}
+
+// Главен оценител - PURE, нулев I/O (marketResult/mexcLivePrice/impulse се
+// подават ВЕЧЕ изтеглени от caller-а). Връща честен, структуриран резултат -
+// eligible:false с конкретна причина при недостатъчни данни, никога не
+// отгатва SL/TP/посока.
+function evaluateQueueTimelyEntry({ direction, impulse, marketResult, mexcLivePrice, now, netRRVariants = QUEUE_TIMELY_ENTRY_NET_RR_VARIANTS }) {
+  if (!impulse || !marketResult || marketResult.price == null) {
+    return { eligible: false, reason: 'insufficient_data', planType: null };
+  }
+  const minutesSinceImpulseStart = impulse.impulseStartAt != null ? (now - impulse.impulseStartAt) / 60000 : null;
+  const withinTimelyWindow = minutesSinceImpulseStart != null && minutesSinceImpulseStart <= QUEUE_TIMELY_ENTRY_WINDOW_MIN;
+
+  const planClass = classifyQueueTimelyEntryPlanType({
+    direction, currentPrice: marketResult.price, impulseStartPrice: impulse.startPrice,
+    support: marketResult.support, resistance: marketResult.resistance,
+    vpVal: marketResult.vpVal, vpVah: marketResult.vpVah, atr: marketResult.atr1h,
+  });
+  if (!planClass.planType) {
+    return { eligible: false, reason: planClass.reason, planType: null, withinTimelyWindow, minutesSinceImpulseStart };
+  }
+
+  // ВХОДНА ЦЕНА (т.2 - "не представяй отдалечена цена за актуален ENTRY") -
+  // 'continuation' -> ТЕКУЩАТА изпълнима цена, никога историческо ниво;
+  // 'pullback' -> самото структурно ниво, ЯВНО обозначено по-долу (isActionableNow:false)
+  // като условен бъдещ план, не моментален вход.
+  const entryPrice = planClass.planType === 'continuation' ? marketResult.price : planClass.pullbackRef;
+  const { primarySl, primaryTp } = buildQueueTimelyEntrySlTp({
+    direction, entryPrice, atr: marketResult.atr1h,
+    support: marketResult.support, resistance: marketResult.resistance,
+    vpVal: marketResult.vpVal, vpVah: marketResult.vpVah,
+    targetDirection: marketResult.targetDirection, targetPrice: marketResult.targetPrice, targetMagnets: marketResult.targetMagnets,
+  });
+  if (primarySl == null || primaryTp == null) {
+    return { eligible: false, reason: 'no_valid_sl_or_tp', planType: planClass.planType, withinTimelyWindow, minutesSinceImpulseStart };
+  }
+
+  // Т.3 - РЕАЛНА ИЗПЪЛНИМОСТ + НЕТНО R:R - реюз на calcMexcExecutionConfirmed/
+  // calcMrRevaluationRiskReward (established helper-и, виж по-горе), НЕ нова
+  // математика за самата изпълнимост/разходи.
+  const executionConfirmed = calcMexcExecutionConfirmed(mexcLivePrice);
+  const executableRefPrice = executionConfirmed ? (direction === 'long' ? mexcLivePrice.ask : mexcLivePrice.bid) : null;
+  const slippagePctEstimate = (executionConfirmed && mexcLivePrice.bid != null && mexcLivePrice.ask != null && mexcLivePrice.price > 0)
+    ? ((mexcLivePrice.ask - mexcLivePrice.bid) / mexcLivePrice.price * 100) / 2 : null;
+  const totalCostPct = MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE * 2 + (slippagePctEstimate ?? 0);
+  const riskReward = calcMrRevaluationRiskReward({
+    direction, currentPrice: marketResult.price, primarySl, primaryTp, totalCostPct,
+    executableRefPrice, executionConfirmed,
+  });
+
+  const netRRByVariant = {};
+  for (const v of netRRVariants) {
+    netRRByVariant[v] = riskReward.netRiskRewardRatio != null ? riskReward.netRiskRewardRatio >= v : null;
+  }
+
+  return {
+    eligible: true, planType: planClass.planType, withinTimelyWindow, minutesSinceImpulseStart,
+    isActionableNow: planClass.planType === 'continuation', // 'pullback' е условен бъдещ план, НЕ текущ вход
+    entryPrice, primarySl, primaryTp,
+    executionConfirmed: riskReward.executionConfirmed, priceBasis: riskReward.priceBasis,
+    netRiskRewardRatio: riskReward.netRiskRewardRatio, netRRByVariant,
+    totalCostPct,
+  };
+}
+
+// Т.4 - АЛТЕРНАТИВЕН ВХОД СЛЕД ПРОПУСНАТ/НЕАКТУАЛЕН ПЪРВОНАЧАЛЕН (собственик
+// - "не премествай механично стария ENTRY и SL") - търси ИЗЦЯЛО НОВ,
+// обоснован план (потвърдена корекция ИЛИ повторно ускорение) от ТЕКУЩИТЕ
+// структурни нива, реюзвайки СЪЩИЯ detectLocalImpulseMove (кратък lookback -
+// "повторно ускорение", различно от първоначалния по-широк импулс
+// прозорец) + СЪЩИЯ evaluateQueueTimelyEntry оценител - нулева нова
+// логика/константа за самата преценка. Връща found:false (честно), ако
+// нищо обосновано не се открие - НИКОГА не форсира алтернатива.
+function findAlternativeQueueEntry({ direction, marketResult, mexcLivePrice, now, netRRVariants = QUEUE_TIMELY_ENTRY_NET_RR_VARIANTS }) {
+  if (!marketResult || marketResult.price == null) return { found: false, reason: 'insufficient_data' };
+  const reImpulse = detectLocalImpulseMove(marketResult.c5Closed, now, { lookbackMin: QUEUE_TIMELY_ENTRY_WINDOW_MIN, minMovePct: MR_MISSED_OPPORTUNITY_PCT_THRESHOLD });
+  if (!reImpulse || reImpulse.direction !== direction) {
+    return { found: false, reason: 'no_confirmed_reacceleration_or_pullback' };
+  }
+  const evalResult = evaluateQueueTimelyEntry({ direction, impulse: reImpulse, marketResult, mexcLivePrice, now, netRRVariants });
+  if (!evalResult.eligible) return { found: false, reason: evalResult.reason };
+  return { found: true, basedOnReacceleration: true, reImpulseStartAt: reImpulse.impulseStartAt, ...evalResult };
+}
+
+// Т.5 - СРАВНЕНИЕ СТАР СРЕЩУ НОВ МЕХАНИЗЪМ ВЪРХУ ЕДНИ И СЪЩИ ИСТОРИЧЕСКИ
+// ДАННИ (собственик - "без използване на бъдещи спрямо входа данни").
+// ЧИСТА, детерминистична функция - НЕ прави мрежови заявки, работи само с
+// ВЕЧЕ предоставени свещи (candles, пълна 5-мин история, покриваща от
+// impulseStartAt насам).
+// СТАР МЕХАНИЗЪМ (симулиран) - сегашното реално поведение: входът се
+// преценява ЕДНОКРАТНО, в момента `oldMechanismDelayMin` минути след
+// impulseStartAt (симулира изчакване на свободен active слот/по-бавен
+// FastLook цикъл) - СЪЩАТА структурна SL/TP логика, БЕЗ timely/pullback-
+// continuation разграничение и БЕЗ alternative entry.
+// НОВ МЕХАНИЗЪМ - оценява веднага при impulseStartAt (симулира FastLook без
+// чакане), с evaluateQueueTimelyEntry + findAlternativeQueueEntry fallback,
+// ако първоначалният е извън timely прозореца или неактуален.
+// И двата механизма гледат САМО candles[0..decisionIdx] за собствената си
+// преценка (никога бъдещи данни); резултатът (TP/SL first-touch) се
+// извлича ОТДЕЛНО, чрез classifyMrPathStatus върху candles СЛЕД entryAt -
+// established, реюзван принцип (виж ADAPTIVE SHORT firstTouch, 23.12.2026).
+function simulateQueueEntryMechanismComparison({ symbol, direction, candles, impulseStartAt, oldMechanismDelayMin, netRRThreshold = 1.5 }) {
+  const list = (Array.isArray(candles) ? candles : []).filter(c => c && c.openTime != null).sort((a, b) => a.openTime - b.openTime);
+  if (!list.length || impulseStartAt == null) {
+    return { symbol, direction, error: 'insufficient_data' };
+  }
+  const impulseStartIdx = list.findIndex(c => c.openTime >= impulseStartAt);
+  if (impulseStartIdx < 0) return { symbol, direction, error: 'impulse_start_not_in_candles' };
+  const startPrice = list[impulseStartIdx].low != null && direction === 'long' ? list[impulseStartIdx].low : list[impulseStartIdx].high;
+
+  function decisionAt(decisionIdx) {
+    const upto = list.slice(0, decisionIdx + 1);
+    if (!upto.length) return null;
+    const window = upto.slice(-60); // синтетичен "вече изтеглен" 5ч прозорец, established конвенция другаде (FastLook c5/c15)
+    const marketResult = buildQueueFastLookMarketResult(window, window);
+    return { marketResult, now: upto[upto.length - 1].openTime + V2_CANDLE_SPAN_MS };
+  }
+
+  function resolveOutcome(entryAt, entryPrice, primarySl, primaryTp) {
+    const future = list.filter(c => c.openTime >= entryAt);
+    const path = classifyMrPathStatus({ direction, candles: future, entryAt, primarySl, invalidation: null, primaryTp });
+    const sign = direction === 'long' ? 1 : -1;
+    const riskPct = Math.abs(entryPrice - primarySl) / entryPrice * 100;
+    const rewardPct = Math.abs(primaryTp - entryPrice) / entryPrice * 100;
+    const rrRatio = riskPct > 0 ? rewardPct / riskPct : null;
+    let r = null;
+    if (path.status === 'tp_reached') r = rrRatio;
+    else if (path.status === 'sl_breached_needs_reassessment' || path.status === 'invalidation_breached') r = -1;
+    // 'unconfirmed_sequence'/'active' -> r остава null (честно непотвърден/незавършен), не отгатваме.
+    return { status: path.status, r, tpBeforeSl: path.status === 'tp_reached' };
+  }
+
+  // СТАР - преценка at oldMechanismDelayMin минути след началото, СЪЩАТА
+  // структурна логика (buildQueueTimelyEntrySlTp), БЕЗ timely/pullback
+  // разграничение - входът е ПРОСТО текущата цена в тоя по-късен момент.
+  const oldDecisionAt = impulseStartAt + oldMechanismDelayMin * 60000;
+  const oldIdx = list.findIndex(c => c.openTime >= oldDecisionAt);
+  let oldResult = { timely: false, executed: false, missed: true, reason: 'decision_point_beyond_available_candles' };
+  if (oldIdx >= 0) {
+    const { marketResult } = decisionAt(oldIdx);
+    if (marketResult.price != null && marketResult.atr1h > 0) {
+      const { primarySl, primaryTp } = buildQueueTimelyEntrySlTp({
+        direction, entryPrice: marketResult.price, atr: marketResult.atr1h,
+        support: marketResult.support, resistance: marketResult.resistance, vpVal: marketResult.vpVal, vpVah: marketResult.vpVah,
+        targetDirection: marketResult.targetDirection, targetPrice: marketResult.targetPrice, targetMagnets: marketResult.targetMagnets,
+      });
+      if (primarySl != null && primaryTp != null) {
+        const outcome = resolveOutcome(list[oldIdx].openTime, marketResult.price, primarySl, primaryTp);
+        oldResult = {
+          timely: false, executed: true, missed: false,
+          minutesSinceImpulseStart: oldMechanismDelayMin, entryPrice: marketResult.price, primarySl, primaryTp, ...outcome,
+        };
+      } else {
+        oldResult = { timely: false, executed: false, missed: true, reason: 'no_valid_sl_or_tp' };
+      }
+    } else {
+      oldResult = { timely: false, executed: false, missed: true, reason: 'insufficient_data_at_decision' };
+    }
+  }
+
+  // НОВ - преценка ВЕДНАГА при impulseStartAt (симулира FastLook без чакане
+  // на active слот) - evaluateQueueTimelyEntry, с findAlternativeQueueEntry
+  // fallback, ако първоначалният не е eligible/timely.
+  const { marketResult: newMarketResult, now: newNow } = decisionAt(impulseStartIdx);
+  const impulse = { direction, startPrice, impulseStartAt };
+  let newEval = evaluateQueueTimelyEntry({ direction, impulse, marketResult: newMarketResult, mexcLivePrice: null, now: newNow, netRRVariants: [netRRThreshold] });
+  let usedAlternative = false;
+  if (!newEval.eligible) {
+    const alt = findAlternativeQueueEntry({ direction, marketResult: newMarketResult, mexcLivePrice: null, now: newNow, netRRVariants: [netRRThreshold] });
+    if (alt.found) { newEval = alt; usedAlternative = true; }
+  }
+  let newResult;
+  if (newEval.eligible || newEval.found) {
+    const entryIdx = list.findIndex(c => c.openTime >= newNow);
+    const entryAt = entryIdx >= 0 ? list[entryIdx].openTime : newNow;
+    const outcome = resolveOutcome(entryAt, newEval.entryPrice, newEval.primarySl, newEval.primaryTp);
+    newResult = {
+      timely: newEval.withinTimelyWindow ?? true, executed: true, missed: false, usedAlternative,
+      planType: newEval.planType, minutesSinceImpulseStart: newEval.minutesSinceImpulseStart ?? 0,
+      entryPrice: newEval.entryPrice, primarySl: newEval.primarySl, primaryTp: newEval.primaryTp,
+      netRiskRewardRatioPassed: newEval.netRRByVariant ? newEval.netRRByVariant[netRRThreshold] : null,
+      ...outcome,
+    };
+  } else {
+    newResult = { timely: false, executed: false, missed: true, usedAlternative, reason: newEval.reason };
+  }
+
+  return { symbol, direction, netRRThreshold, old: oldResult, new: newResult };
 }
 
 // ---- MR INTEGRATION - анализ на ЕДИН pool член (ENTRY ENGINE, mrsigstate) --
