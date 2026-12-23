@@ -283,6 +283,44 @@ describe('(E) sweepOrphanedAdaptiveShortOutcomes - резолюция продъ
     expect(updatedState.pendingOutcomes).toHaveLength(0); // напълно резолвнат - изваден от pendingOutcomes
   });
 
+  it('backlog pending ЗАПИС ОТ ПРЕДИ DEPLOY (без setupMode таг) - sweep-ът пак изчислява firstTouch (реалния GUA/LYN случай, 23.12.2026)', async () => {
+    const telemetryKey = `telemetry:GUAOLDUSDT:${entryAt}:adaptive_short`;
+    const flatRecord = {
+      symbol: 'GUAOLDUSDT', direction: 'short', decision: 'confirmed', setupMode: 'adaptive_short', channel: 'telegram_mr',
+      at: entryAt, triggerClose: 100, atr5m: 2,
+    };
+    // pendingTracker БЕЗ setupMode - точно каквито бяха GUAUSDT/LYNUSDT
+    // pendingOutcomes записите, създадени ПРЕДИ тоя DEPLOY (16.12.2026),
+    // преди push-сайтовете да добавят setupMode:'adaptive_short' тага.
+    const pendingTracker = {
+      key: telemetryKey, horizons: buildPendingOutcomeHorizons(entryAt),
+      entryPrice: 100, direction: 'short', entryAt, atr5m: 2,
+    };
+    const kv = makeKv({
+      [telemetryKey]: JSON.stringify(flatRecord),
+      [ADAPTIVE_SHORT_TELEMETRY_INDEX_KEY]: JSON.stringify([telemetryKey]),
+      'mrsigstate:GUAOLDUSDT': JSON.stringify({ pendingOutcomes: [pendingTracker] }),
+    });
+    const env = { ALERT_STATE: kv, ADAPTIVE_SHORT_ENABLED: '1', RELAY_URL: 'https://relay.test', RELAY_TOKEN: 'tok' };
+    global.fetch = async (url) => {
+      const u = String(url);
+      const nowCandleOpen = Math.floor(now / 300000) * 300000;
+      const k5 = u.includes('interval=5m')
+        ? Array.from({ length: 5 }, (_, i) => [nowCandleOpen - (4 - i) * 300000, '95', '96', '94', '95', '10'])
+        : [];
+      return { ok: true, status: 200, text: async () => JSON.stringify(k5) };
+    };
+    const result = await sweepOrphanedAdaptiveShortOutcomes(env, now);
+    expect(result.resolvedNow).toBe(1);
+    const updated = JSON.parse(await kv.get(telemetryKey));
+    expect(updated.outcome360m).not.toBeNull();
+    // Ключовата проверка - firstTouch* полетата СЕГА се попълват дори без setupMode тага,
+    // защото keys вече гарантира adaptive_short произход (виж planAdaptiveShortOrphanSweep).
+    expect(updated.firstTouchGapReason).toBe('insufficient_candle_history');
+    expect('firstTouch' in updated).toBe(true);
+    expect('firstTouchReliable' in updated).toBe(true);
+  });
+
   it('изключен ADAPTIVE_SHORT_ENABLED флаг -> нулево добавено поведение (skipped), не докосва KV', async () => {
     const kv = makeKv({ [ADAPTIVE_SHORT_TELEMETRY_INDEX_KEY]: JSON.stringify([]) });
     const env = { ALERT_STATE: kv }; // без ADAPTIVE_SHORT_ENABLED

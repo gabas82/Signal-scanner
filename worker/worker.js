@@ -13761,7 +13761,17 @@ async function sweepOrphanedAdaptiveShortOutcomes(env, now = Date.now()) {
           const { updates, allResolved } = resolvePendingOutcomeHorizons(p, price, now);
           const { updates: updatesV2, allResolved: allResolvedV2 } = resolvePendingOutcomeHorizonsV2(p, c5Closed, now);
           Object.assign(updates, updatesV2);
-          if (p.setupMode === 'adaptive_short' && allResolved) {
+          // Тук НЕ проверяваме p.setupMode==='adaptive_short' (23.12.2026,
+          // собственик - "потвърди TP/SL последователността на GUA/LYN") -
+          // keys идва от planAdaptiveShortOrphanSweep, самото то сглобено от
+          // ADAPTIVE_SHORT_TELEMETRY_INDEX_KEY - p.key вътре в keys ВИНАГИ е
+          // adaptive_short запис, независимо дали старият pendingOutcomes
+          // обект (създаден ПРЕДИ тоя DEPLOY, преди setupMode тагът да
+          // съществуваше) носи самия таг. Старата проверка тихо пропускаше
+          // firstTouch точно за backlog записите, които sweep-ът e създаден
+          // да поправи (GUAUSDT 16.12, LYNUSDT 16.12 x2) - резолвнати
+          // коректно откъм outcome/MFE/MAE, но firstTouch оставаше null.
+          if (allResolved) {
             const firstTouch = resolveAdaptiveShortFirstTouch(p, c5Closed);
             updates.firstTouch = firstTouch.firstTouch;
             updates.firstTouchAt = firstTouch.firstTouchAt;
