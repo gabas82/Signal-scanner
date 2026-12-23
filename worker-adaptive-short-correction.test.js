@@ -257,6 +257,18 @@ describe('(C) resolveAdaptiveShortFirstTouch - реален ред на дост
     expect(resolveAdaptiveShortFirstTouch({}, [])).toMatchObject({ firstTouch: null, firstTouchReliable: false, firstTouchGapReason: 'missing_pending_fields' });
     expect(resolveAdaptiveShortFirstTouch(null, [])).toMatchObject({ firstTouch: null, firstTouchGapReason: 'missing_pending_fields' });
   });
+  it('свещ, която ОТВАРЯ преди 360-ата минута, но СЕ ЗАТВАРЯ след нея -> изключена изцяло, дори да носи TP докосване (23.12.2026, собственик - "крайната свещ се затваря до 360-ата минута, а не само отваря преди нея")', () => {
+    // Непрекъсната поредица 0..355мин (затваря точно НА 360-ата минута, на
+    // границата) - нищо докоснато. После свещ на минута 357 (отваря ПРЕДИ
+    // 360, но затваря на 362 - СЛЕД due хоризонта), с TP докосване вътре.
+    // Старата (само-по-open) граница би я приела грешно; поправената - не.
+    const inWindow = Array.from({ length: 72 }, (_, i) => candle(i * 5, 100, 99)); // 0..355, затваря точно на 360
+    const straddling = candle(357, 99, 94); // отваря 357 (<360), затваря 362 (>360), low=94 <= TP=96
+    const r = resolveAdaptiveShortFirstTouch({ entryPrice, atr5m, entryAt, direction: 'short' }, [...inWindow, straddling]);
+    expect(r.firstTouch).toBe('active'); // НЕ 'tp_reached' - straddling свещта е изцяло извън хоризонта
+    expect(r.firstTouchReliable).toBe(true);
+    expect(r.firstTouchGapReason).toBeNull();
+  });
 });
 
 // ═══ (D) BTWUSDT 21.12.2026 - КОНТРОЛЕН СЛУЧАЙ (без промяна на логика) ═══

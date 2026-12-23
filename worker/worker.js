@@ -13614,14 +13614,17 @@ function resolveAdaptiveShortFirstTouch(pending, c5Closed) {
     return { firstTouch: null, firstTouchAt: null, firstTouchReliable: false, firstTouchGapReason: 'missing_pending_fields' };
   }
   // ГРАНИЦИ НА ПРОЗОРЕЦА (23.12.2026, собственик - "не допускаме движение
-  // преди ENTRY или след 360-минутния хоризонт да влияе върху резултата") -
-  // свещи СТРОГО в [entryAt, horizonDueAt); движение преди входа е изключено
-  // от самото `>= entryAt`, движение СЛЕД due хоризонта вече НЕ може да
-  // "открадне" по-късен TP/SL като firstTouch - такова докосване е извън
-  // обхвата на тоя конкретен сигнал по дефиниция.
+  // преди ENTRY или след 360-минутния хоризонт да влияе върху резултата",
+  // уточнено на същата дата - "крайната свещ трябва да СЕ ЗАТВАРЯ до
+  // 360-ата минута, не само да ОТВАРЯ преди нея") - свещ, чието ЗАТВАРЯНЕ
+  // (openTime + span) е СЛЕД horizonDueAt, частично застъпва хоризонта:
+  // докосване в нея може реално да е станало след 360-ата минута - не
+  // можем да различим вътре в свещта, затова цялата свещ се изключва, не
+  // само половината ѝ след границата. Движение преди входа е изключено
+  // от самото `>= entryAt`.
   const horizonDueAt = pending.entryAt + 360 * 60000;
   const relevant = (Array.isArray(c5Closed) ? c5Closed : [])
-    .filter((c) => c && c.openTime != null && c.openTime >= pending.entryAt && c.openTime < horizonDueAt)
+    .filter((c) => c && c.openTime != null && c.openTime >= pending.entryAt && c.openTime + V2_CANDLE_SPAN_MS <= horizonDueAt)
     .sort((a, b) => a.openTime - b.openTime);
   if (!relevant.length) {
     return { firstTouch: null, firstTouchAt: null, firstTouchReliable: false, firstTouchGapReason: 'no_candles_in_window' };
