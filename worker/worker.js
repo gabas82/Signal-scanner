@@ -13613,7 +13613,16 @@ function resolveAdaptiveShortFirstTouch(pending, c5Closed) {
   if (!pending || pending.entryPrice == null || pending.atr5m == null || pending.entryAt == null) {
     return { firstTouch: null, firstTouchAt: null, firstTouchReliable: false, firstTouchGapReason: 'missing_pending_fields' };
   }
-  const relevant = (Array.isArray(c5Closed) ? c5Closed : []).filter((c) => c && c.openTime != null && c.openTime >= pending.entryAt);
+  // ГРАНИЦИ НА ПРОЗОРЕЦА (23.12.2026, собственик - "не допускаме движение
+  // преди ENTRY или след 360-минутния хоризонт да влияе върху резултата") -
+  // свещи СТРОГО в [entryAt, horizonDueAt); движение преди входа е изключено
+  // от самото `>= entryAt`, движение СЛЕД due хоризонта вече НЕ може да
+  // "открадне" по-късен TP/SL като firstTouch - такова докосване е извън
+  // обхвата на тоя конкретен сигнал по дефиниция.
+  const horizonDueAt = pending.entryAt + 360 * 60000;
+  const relevant = (Array.isArray(c5Closed) ? c5Closed : [])
+    .filter((c) => c && c.openTime != null && c.openTime >= pending.entryAt && c.openTime < horizonDueAt)
+    .sort((a, b) => a.openTime - b.openTime);
   if (!relevant.length) {
     return { firstTouch: null, firstTouchAt: null, firstTouchReliable: false, firstTouchGapReason: 'no_candles_in_window' };
   }
@@ -13630,11 +13639,23 @@ function resolveAdaptiveShortFirstTouch(pending, c5Closed) {
   const primarySl = pending.entryPrice - sign * ADAPTIVE_SHORT_SL_ATR_MULT * pending.atr5m;
   const primaryTp = pending.entryPrice + sign * ADAPTIVE_SHORT_TP_ATR_MULT * pending.atr5m;
   const result = classifyMrPathStatus({ direction, candles: relevant, entryAt: pending.entryAt, primarySl, invalidation: null, primaryTp });
+  // НЕПРЕКЪСНАТОСТ (23.12.2026, собственик - "firstTouch се приема за
+  // надежден само при достатъчно непрекъснато ценово покритие от ENTRY до
+  // първото пресичане") - проверяваме само участъка, който РЕАЛНО определя
+  // резултата: до firstHitAt при намерено докосване (дупка СЛЕД него е без
+  // значение - изходът вече е определен), или целия due прозорец при
+  // 'active' (липсата на докосване е достоверна само ако сме наблюдавали
+  // непрекъснато целия хоризонт, не само началото и края).
+  const coveredUntil = result.firstHitAt != null ? result.firstHitAt : horizonDueAt;
+  for (let i = 1; i < relevant.length && relevant[i].openTime < coveredUntil + V2_CANDLE_SPAN_MS; i++) {
+    if (relevant[i].openTime - relevant[i - 1].openTime > V2_CANDLE_SPAN_MS) {
+      return { firstTouch: null, firstTouchAt: null, firstTouchReliable: false, firstTouchGapReason: 'insufficient_candle_history' };
+    }
+  }
   if (result.status === 'active') {
     // "active" тук значи "нищо докоснато В ПОКРИТИТЕ свещи" - ако
     // покритието не стига до due хоризонта (360мин), това е "недостатъчно
     // покритие", не истинско "нищо достигнато до края".
-    const horizonDueAt = pending.entryAt + 360 * 60000;
     const lastCandleCloseAt = relevant[relevant.length - 1].openTime + V2_CANDLE_SPAN_MS;
     if (lastCandleCloseAt < horizonDueAt) {
       return { firstTouch: null, firstTouchAt: null, firstTouchReliable: false, firstTouchGapReason: 'insufficient_candle_history' };
@@ -19174,7 +19195,16 @@ export default {
         .filter(r => r.decision === 'confirmed' && r.direction === 'short');
       const baselineRecords = records.filter(r => (r.setupMode === 'mean_reversion' || r.setupMode === 'trend_continuation') && r.decision === 'confirmed' && r.direction === 'short');
       const adaptiveShort = buildAdaptiveShortComparison(adaptiveRecords, { slAtrMult: ADAPTIVE_SHORT_SL_ATR_MULT, tpAtrMult: ADAPTIVE_SHORT_TP_ATR_MULT, label: 'adaptive_short' });
-      const baselineShort = buildAdaptiveShortComparison(baselineRecords, { slAtrMult: MR_SIGNAL_SL_ATR_MULT, tpAtrMult: MR_SIGNAL_TP_ATR_MULT, label: 'mean_reversion_trend_continuation_short_baseline' });
+      // МЕТОДОЛОГИЧНО РАЗГРАНИЧЕНИЕ (23.12.2026, собственик - "BASELINE остава
+      // ясно разграничен по методология") - baseline записите (стара mean_
+      // reversion/trend_continuation логика) НИКОГА не са минавали през
+      // firstTouch wiring-а (генеричният resolution loop го смята САМО за
+      // setupMode==='adaptive_short') - носят единствено старите timeToMfeMin/
+      // timeToMaeMin/mfeBeforeMaePct полета. Default classifyFn вече е
+      // firstTouch-базиран primary - прилагането му тук БИ СЧУПИЛО baseline
+      // до n=0 мълчаливо. Изрично classifyFn=Heuristic пази baseline на
+      // СЪЩАТА, непроменена MFE/MAE-ред методология, с каквато винаги е бил.
+      const baselineShort = buildAdaptiveShortComparison(baselineRecords, { slAtrMult: MR_SIGNAL_SL_ATR_MULT, tpAtrMult: MR_SIGNAL_TP_ATR_MULT, label: 'mean_reversion_trend_continuation_short_baseline', classifyFn: classifyAdaptiveShortOutcomeRHeuristic });
       // ПО КАНАЛ (14.12.2026, т.7 от наблюдателната директива - "отделни
       // резултати за WhatsApp и Telegram") - СЪЩАТА класификация, само
       // филтрирана по record.channel.
@@ -19240,7 +19270,7 @@ export default {
           truncated, totalIndexed, possiblePerDayCap,
           note: 'truncated=true -> baselineShort/baselineRecords НЕ покрива целия поискан период (отрязани най-старите дни от диапазона). truncated=false -> общият 3000-капак не е удари, но possiblePerDayCap=true означава, че ПОНЕ един ден в диапазона е ударил СВОЯ отделен 5000/ден капак - възможна непълнота дори при truncated=false. adaptiveShort/adaptiveShortByChannel четат от собствен, тесен индекс и не носят нито един от тези два риска.',
         },
-        note: 'И двата канала изпращат известие в СЪЩИЯ тик като детекцията (нулево допълнително закъснение на входа) - виж wiring-а в processWatchlistSymbol/processMrPoolMember. Само ПЪЛНО резолвнати (>=360мин стари) записи влизат в adaptiveShort/baselineShort/adaptiveShortByChannel. funnel е от bounded recent index (ADAPTIVE_SHORT_FUNNEL_INDEX_MAX записа) - ако твърде стар период не се покрива напълно, увеличи честотата на справките.',
+        note: 'И двата канала изпращат известие в СЪЩИЯ тик като детекцията (нулево допълнително закъснение на входа) - виж wiring-а в processWatchlistSymbol/processMrPoolMember. Само ПЪЛНО резолвнати (>=360мин стари) записи влизат в adaptiveShort/baselineShort/adaptiveShortByChannel. funnel е от bounded recent index (ADAPTIVE_SHORT_FUNNEL_INDEX_MAX записа) - ако твърде стар период не се покрива напълно, увеличи честотата на справките. МЕТОДОЛОГИЯ: adaptiveShort/adaptiveShortByChannel/adaptiveShortUniqueOpportunities ползват firstTouch-базирания primary класификатор (23.12.2026); baselineShort (старата mean_reversion/trend_continuation логика) нарочно си остава на MFE/MAE-ред евристиката (classifyAdaptiveShortOutcomeRHeuristic) - никога не е носила firstTouch - двете НЕ са пряко сравними число-с-число, само посочно.',
       }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
     }
 

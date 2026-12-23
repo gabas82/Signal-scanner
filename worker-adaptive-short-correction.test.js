@@ -107,6 +107,28 @@ describe('(A) GUAUSDT/SKYAIUSDT/MIRAUSDT - реални записи от /adapt
   });
 });
 
+// ═══ (A2) МЕТОДОЛОГИЧНО РАЗГРАНИЧЕНИЕ НА BASELINE (23.12.2026, собственик -
+// "BASELINE остава ясно разграничен по методология") ═══
+describe('(A2) baseline (mean_reversion/trend_continuation) НИКОГА не носи firstTouch - /adaptive-short-diagnostics трябва изрично да го смята с Heuristic, не с новия primary', () => {
+  // Типична baseline-форма запис - стари timeToMfeMin/timeToMaeMin полета
+  // (генеричният resolution loop ги смята за ВСЕКИ setupMode), но БЕЗ
+  // firstTouch (само setupMode==='adaptive_short' го получава).
+  function baselineRec(overrides = {}) {
+    return { atr5m: 2, triggerClose: 100, timeToMfeMin: 10, timeToMaeMin: 300, maeBeforeMfePct: -0.5, mfeBeforeMaePct: 4, mfe360m: 4, mae360m: -0.5, outcome360m: 3, ...overrides };
+  }
+  it('КАПАН: default classifyFn (новия firstTouch-primary) връща n=0 за типичен baseline запис, независимо от пълни MFE/MAE полета', () => {
+    const summary = buildAdaptiveShortComparison([baselineRec(), baselineRec(), baselineRec()], { slAtrMult: 1.5, tpAtrMult: 2.0, label: 'trap' });
+    expect(summary.n).toBe(0);
+    expect(summary.unconfirmedCount).toBe(3);
+  });
+  it('ПРАВИЛНО: classifyFn=classifyAdaptiveShortOutcomeRHeuristic класифицира baseline записите коректно, точно както /adaptive-short-diagnostics трябва да го вика за baselineShort', () => {
+    const summary = buildAdaptiveShortComparison([baselineRec(), baselineRec(), baselineRec()], { slAtrMult: 1.5, tpAtrMult: 2.0, label: 'baseline', classifyFn: classifyAdaptiveShortOutcomeRHeuristic });
+    expect(summary.n).toBe(3);
+    expect(summary.unconfirmedCount).toBe(0);
+    expect(summary.wins).toBe(3);
+  });
+});
+
 // ═══ (B) РЕАЛЕН AIAUSDT двоен канал - уникална пазарна възможност ═══
 describe('(B) AIAUSDT 14.12.2026 18:35 - реален WhatsApp/Telegram двоен запис (36 сек разлика, идентичен triggerClose/atr5m)', () => {
   const aiaWhatsapp = { symbol: 'AIAUSDT', at: 1797273321785, channel: 'whatsapp', triggerClose: 0.03877, atr5m: 0.0014610208115003957 };
@@ -190,11 +212,44 @@ describe('(C) resolveAdaptiveShortFirstTouch - реален ред на дост
     expect(r.firstTouch).toBeNull();
     expect(r.firstTouchGapReason).toBe('insufficient_candle_history');
   });
-  it('пълно покритие до due хоризонта, нищо никога докоснато -> active, reliable (истинско "нито TP, нито SL")', () => {
-    const candles = [candle(0, 100, 99), candle(355, 101, 98)];
+  it('пълно НЕПРЕКЪСНАТО покритие до due хоризонта, нищо никога докоснато -> active, reliable (истинско "нито TP, нито SL")', () => {
+    // НЕПРЕКЪСНАТА поредица на всеки 5мин (23.12.2026, собственик - "firstTouch
+    // се приема за надежден само при достатъчно непрекъснато ценово покритие") -
+    // две bookend свещи вече НЕ стигат, трябва реална поредица без дупки.
+    const candles = Array.from({ length: 72 }, (_, i) => candle(i * 5, 100, 99));
     const pending = { entryPrice, atr5m, entryAt, direction: 'short' };
     const r = resolveAdaptiveShortFirstTouch(pending, candles);
     expect(r.firstTouch).toBe('active');
+    expect(r.firstTouchReliable).toBe(true);
+    expect(r.firstTouchGapReason).toBeNull();
+  });
+  it('пълно покритие на НАЧАЛОТО и КРАЯ, но ДУПКА по средата -> insufficient_candle_history, НЕ лъжливо "active" (23.12.2026, собственик)', () => {
+    // Същите bookend свещи като старата (вече неточна) версия на теста по-горе -
+    // доказва, че самò достигането на due хоризонта НЕ стига без непрекъснатост.
+    const candles = [candle(0, 100, 99), candle(355, 101, 98)];
+    const pending = { entryPrice, atr5m, entryAt, direction: 'short' };
+    const r = resolveAdaptiveShortFirstTouch(pending, candles);
+    expect(r.firstTouch).toBeNull();
+    expect(r.firstTouchReliable).toBe(false);
+    expect(r.firstTouchGapReason).toBe('insufficient_candle_history');
+  });
+  it('ДУПКА по средата, но докосването вече е станало ПРЕДИ дупката -> дупката СЛЕД него не разваля надеждността (23.12.2026, собственик - "от ENTRY до ПЪРВОТО пресичане")', () => {
+    const candles = [candle(0, 100, 99), candle(5, 99, 94), candle(355, 95, 90)]; // TP на минута 5, после дупка до 355
+    const pending = { entryPrice, atr5m, entryAt, direction: 'short' };
+    const r = resolveAdaptiveShortFirstTouch(pending, candles);
+    expect(r.firstTouch).toBe('tp_reached');
+    expect(r.firstTouchReliable).toBe(true);
+    expect(r.firstTouchGapReason).toBeNull();
+  });
+  it('докосване СЛЕД 360-минутния due хоризонт -> НЕ се брои, остава "active" (23.12.2026, собственик - "не допускаме движение... след 360-минутния хоризонт да влияе")', () => {
+    // Непрекъсната поредица 0..355мин, нищо докоснато в хоризонта - после ОЩЕ
+    // една свещ на минута 400 (извън [0,360)), която БИ задействала TP, ако
+    // се броеше. Старата логика (без горна граница) би я прихванала грешно.
+    const inWindow = Array.from({ length: 72 }, (_, i) => candle(i * 5, 100, 99));
+    const candles = [...inWindow, candle(400, 99, 94)]; // извън хоризонта - би дало TP, ако участваше
+    const pending = { entryPrice, atr5m, entryAt, direction: 'short' };
+    const r = resolveAdaptiveShortFirstTouch(pending, candles);
+    expect(r.firstTouch).toBe('active'); // НЕ 'tp_reached' - свещта на минута 400 е извън хоризонта
     expect(r.firstTouchReliable).toBe(true);
     expect(r.firstTouchGapReason).toBeNull();
   });
@@ -289,9 +344,11 @@ describe('(E) sweepOrphanedAdaptiveShortOutcomes - резолюция продъ
     expect(updated.outcome360m).not.toBeNull(); // хоризонтите вече са попълнени, въпреки че никой pool/watchlist тик не го е обработвал
     expect(updated.mfe360m).not.toBeNull();
     expect(isAdaptiveShortRecordResolved(updated)).toBe(true);
-    // entryAt е 10 дни стар, изтеглените свещи покриват само последните ~25мин -
-    // честно "недостатъчна история" за реалния ред на достигане, НЕ отгатнато.
-    expect(updated.firstTouchGapReason).toBe('insufficient_candle_history');
+    // entryAt е 10 дни стар, изтеглените свещи са от "сега" - изцяло извън
+    // [entryAt, entryAt+360мин) прозореца на тоя конкретен сигнал (23.12.2026,
+    // собственик - "не допускаме движение... след хоризонта") - честно
+    // "няма свещи в прозореца", НЕ отгатнато.
+    expect(updated.firstTouchGapReason).toBe('no_candles_in_window');
 
     const updatedState = JSON.parse(await kv.get('mrsigstate:ORPHANUSDT'));
     expect(updatedState.pendingOutcomes).toHaveLength(0); // напълно резолвнат - изваден от pendingOutcomes
@@ -330,7 +387,8 @@ describe('(E) sweepOrphanedAdaptiveShortOutcomes - резолюция продъ
     expect(updated.outcome360m).not.toBeNull();
     // Ключовата проверка - firstTouch* полетата СЕГА се попълват дори без setupMode тага,
     // защото keys вече гарантира adaptive_short произход (виж planAdaptiveShortOrphanSweep).
-    expect(updated.firstTouchGapReason).toBe('insufficient_candle_history');
+    // entryAt е 10 дни стар - свещите от "сега" са изцяло извън [entryAt, +360мин).
+    expect(updated.firstTouchGapReason).toBe('no_candles_in_window');
     expect('firstTouch' in updated).toBe(true);
     expect('firstTouchReliable' in updated).toBe(true);
   });
@@ -405,7 +463,7 @@ describe('(F) sweepOrphanedMrPoolPendingOutcomes - СЪЩИЯТ механизъ
     const updatedAs = JSON.parse(await kv.get(asKey));
     expect(updatedQs.outcome360m).not.toBeNull();
     expect(updatedAs.outcome360m).not.toBeNull();
-    expect(updatedAs.firstTouchGapReason).toBe('insufficient_candle_history'); // firstTouch логиката продължава да важи само за adaptive_short
+    expect(updatedAs.firstTouchGapReason).toBe('no_candles_in_window'); // firstTouch логиката продължава да важи само за adaptive_short; свещите от "сега" са извън 10-дневно стария прозорец
     expect(updatedQs.firstTouch).toBeUndefined(); // mr_queue_shadow няма firstTouch поле - само adaptive_short-специфично
     const updatedState = JSON.parse(await kv.get('mrsigstate:QSUSDT'));
     expect(updatedState.pendingOutcomes).toHaveLength(0);
