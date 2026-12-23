@@ -10998,7 +10998,7 @@ export {
   ADAPTIVE_SHORT_REGIME_LOOKBACK_DAYS, ADAPTIVE_SHORT_REGIME_PERCENTILE_MIN, ADAPTIVE_SHORT_REGIME_MIN_HISTORY_DAYS,
   buildAdaptiveShortSignal, buildAdaptiveShortMessage,
   ADAPTIVE_SHORT_SL_ATR_MULT, ADAPTIVE_SHORT_TP_ATR_MULT, ADAPTIVE_SHORT_VALID_HOURS, ADAPTIVE_SHORT_COOLDOWN_MIN,
-  classifyAdaptiveShortOutcomeR, classifyAdaptiveShortOutcomeRLegacy, isAdaptiveShortRecordResolved, buildAdaptiveShortComparison,
+  classifyAdaptiveShortOutcomeR, classifyAdaptiveShortOutcomeRLegacy, classifyAdaptiveShortOutcomeRHeuristic, isAdaptiveShortRecordResolved, buildAdaptiveShortComparison,
   evaluateAdaptiveShortCandidate, recordAdaptiveShortFunnelEvent, loadAdaptiveShortFunnelEvents, buildAdaptiveShortFunnelSummary,
   ADAPTIVE_SHORT_FUNNEL_INDEX_KEY, ADAPTIVE_SHORT_FUNNEL_INDEX_MAX,
   ADAPTIVE_SHORT_TELEMETRY_INDEX_KEY, ADAPTIVE_SHORT_TELEMETRY_INDEX_MAX,
@@ -13499,13 +13499,44 @@ function buildAdaptiveShortFunnelSummary(events, since, until) {
 function isAdaptiveShortRecordResolved(record) {
   return !!(record && record.outcome360m != null && record.mfe360m != null);
 }
-// Връща R-multiple спрямо дадените прагове, с коригираната логика по-горе.
-// Трите case-а на наличност на timeToMfeMin/timeToMaeMin (и двата, само
-// единия, никой) се третират СИМЕТРИЧНО - реда на достигане се ползва само
-// когато е реално известен; иначе класификацията пада директно на
-// mfe360m/mae360m спрямо tpPct/slPct (same резултат, каквато би дала
-// подредбата, ако липсващата страна просто никога не се е случила).
+// ЕДИНСТВЕН ИЗТОЧНИК НА ИСТИНА ЗА R-МНОЖИТЕЛЯ (23.12.2026, собственик - "при
+// надеждно установен първи TP или SL именно този резултат трябва да
+// определя доходността, независимо от последващото движение; при
+// нееднозначна последователност или недостатъчно ценово покритие
+// резултатът остава непотвърден" - "не е достатъчно да записваме
+// правилните данни, трябва и да изчисляваме резултатите правилно") -
+// firstTouch/firstTouchReliable/firstTouchGapReason вече идват от РЕАЛЕН
+// candle walk (resolveAdaptiveShortFirstTouch по-горе, reuse на
+// classifyMrPathStatus), не от MFE/MAE екстремуми - щом firstTouch е
+// надежден, ДИРЕКТНО определя R. Иначе (нееднозначна same-candle
+// последователност, недостатъчно ценово покритие, или записът изобщо
+// никога не е имал firstTouch изчислен - виж backlog поправката от
+// 23.12.2026) - НЕ отгатваме през MFE/MAE: връщаме null, "непотвърден"
+// (виж unconfirmedCount в buildAdaptiveShortComparison по-долу).
 function classifyAdaptiveShortOutcomeR(record, slAtrMult, tpAtrMult) {
+  if (!record || !(record.atr5m > 0) || !(record.triggerClose > 0)) return null;
+  if (!isAdaptiveShortRecordResolved(record)) return null; // още не напълно резолвнат
+  const slPct = slAtrMult * record.atr5m / record.triggerClose * 100;
+  const tpPct = tpAtrMult * record.atr5m / record.triggerClose * 100;
+  if (!(slPct > 0)) return null;
+  if (record.firstTouchReliable === true) {
+    if (record.firstTouch === 'tp_reached') return tpPct / slPct;
+    if (record.firstTouch === 'sl_breached_needs_reassessment') return -1;
+    // 'active' - нито TP, нито SL е бил реално докоснат в наличните свещи -
+    // хоризонтният outcome360m стои непроменен, не е двусмислен.
+    if (record.firstTouch === 'active') return (record.outcome360m ?? 0) / slPct;
+  }
+  return null; // 'unconfirmed_sequence' / firstTouchGapReason / липсващ firstTouch - честно непотвърден.
+}
+// ПРЕДИШНАТА КОРИГИРАНА ВЕРСИЯ (22.12.2026 - 23.12.2026), запазена САМО за
+// прозрачно сравнение в /adaptive-short-diagnostics ("запази старата
+// статистика отделно за сравнение") - приблизителна евристика върху MFE/MAE
+// екстремум-времена (timeToMfeMin/timeToMaeMin), НЕ истински candle-by-
+// candle ред на достигане. Трите case-а на наличност на timeToMfeMin/
+// timeToMaeMin (и двата, само единия, никой) се третират СИМЕТРИЧНО - реда
+// на достигане се ползва само когато е приблизително известен; иначе
+// класификацията пада директно на mfe360m/mae360m спрямо tpPct/slPct.
+function classifyAdaptiveShortOutcomeRHeuristic(record, slAtrMult, tpAtrMult) {
   if (!record || !(record.atr5m > 0) || !(record.triggerClose > 0)) return null;
   if (!isAdaptiveShortRecordResolved(record)) return null; // още не напълно резолвнат
   const slPct = slAtrMult * record.atr5m / record.triggerClose * 100;
@@ -13658,13 +13689,20 @@ function dedupAdaptiveShortOpportunities(records) {
 // за старата, бъгната версия, САМО за прозрачно сравнение в диагностиката.
 function buildAdaptiveShortComparison(records, { slAtrMult, tpAtrMult, label, classifyFn = classifyAdaptiveShortOutcomeR }) {
   const rs = [];
-  let unresolvedCount = 0;
+  // unresolvedCount - хоризонтът още не е изтекъл/данните изобщо липсват.
+  // unconfirmedCount (23.12.2026, т.3 от директивата - "резултатът остава
+  // непотвърден") - записът Е напълно резолвнат (isAdaptiveShortRecordResolved),
+  // но classifyFn нарочно връща null, защото TP/SL последователността е
+  // нееднозначна или ценовото покритие е недостатъчно (виж
+  // classifyAdaptiveShortOutcomeR по-горе) - НЕ се смесва с wins/losses.
+  let unresolvedCount = 0, unconfirmedCount = 0;
   for (const r of (records || [])) {
     const v = classifyFn(r, slAtrMult, tpAtrMult);
-    if (v != null) rs.push(v);
-    else if (!isAdaptiveShortRecordResolved(r)) unresolvedCount++;
+    if (v != null) { rs.push(v); continue; }
+    if (!isAdaptiveShortRecordResolved(r)) unresolvedCount++;
+    else unconfirmedCount++;
   }
-  if (!rs.length) return { label, n: 0, winRatePct: null, profitFactor: null, expectancyR: null, maxDrawdownR: null, totalR: null, wins: 0, losses: 0, unresolvedCount };
+  if (!rs.length) return { label, n: 0, winRatePct: null, profitFactor: null, expectancyR: null, maxDrawdownR: null, totalR: null, wins: 0, losses: 0, unresolvedCount, unconfirmedCount };
   const wins = rs.filter(v => v > 0).length;
   const losses = rs.filter(v => v < 0).length;
   const gp = rs.filter(v => v > 0).reduce((a, b) => a + b, 0);
@@ -13672,7 +13710,7 @@ function buildAdaptiveShortComparison(records, { slAtrMult, tpAtrMult, label, cl
   let cum = 0, peak = 0, maxDd = 0;
   for (const v of rs) { cum += v; peak = Math.max(peak, cum); maxDd = Math.max(maxDd, peak - cum); }
   return {
-    label, n: rs.length, wins, losses, unresolvedCount,
+    label, n: rs.length, wins, losses, unresolvedCount, unconfirmedCount,
     winRatePct: Math.round((wins / rs.length) * 1000) / 10,
     profitFactor: gl > 0 ? Math.round((gp / gl) * 1000) / 1000 : null,
     expectancyR: Math.round((rs.reduce((a, b) => a + b, 0) / rs.length) * 1000) / 1000,
@@ -19155,6 +19193,11 @@ export default {
       // класификация - adaptiveShortLegacy пресмята СЪЩИТЕ записи със
       // старата, бъгната логика, за да се вижда точно какво е променено.
       const adaptiveShortLegacy = buildAdaptiveShortComparison(adaptiveRecords, { slAtrMult: ADAPTIVE_SHORT_SL_ATR_MULT, tpAtrMult: ADAPTIVE_SHORT_TP_ATR_MULT, label: 'adaptive_short_legacy_classifier', classifyFn: classifyAdaptiveShortOutcomeRLegacy });
+      // ЕВРИСТИЧНА ВЕРСИЯ (22.12-23.12.2026) - MFE/MAE екстремум-времена,
+      // запазена отделно за сравнение (23.12.2026, собственик - "запази
+      // старата статистика отделно за сравнение"). adaptiveShort по-горе
+      // вече ползва по подразбиране НОВИЯ, firstTouch-базиран класификатор.
+      const adaptiveShortHeuristic = buildAdaptiveShortComparison(adaptiveRecords, { slAtrMult: ADAPTIVE_SHORT_SL_ATR_MULT, tpAtrMult: ADAPTIVE_SHORT_TP_ATR_MULT, label: 'adaptive_short_heuristic_classifier', classifyFn: classifyAdaptiveShortOutcomeRHeuristic });
       // УНИКАЛНИ ПАЗАРНИ ВЪЗМОЖНОСТИ (т.4 - "премахване на двойното броене в
       // общата статистика, със запазване на индивидуалните канални записи") -
       // adaptiveShortByChannel по-горе остава НЕПРОМЕНЕН (индивидуални
@@ -19172,13 +19215,14 @@ export default {
       const funnel = buildAdaptiveShortFunnelSummary(funnelEvents, since, until);
       return new Response(JSON.stringify({
         since, until, truncated, adaptiveShort, baselineShort, adaptiveShortByChannel, funnel,
-        adaptiveShortLegacy, adaptiveShortUniqueOpportunities, duplicateOpportunities,
+        adaptiveShortLegacy, adaptiveShortHeuristic, adaptiveShortUniqueOpportunities, duplicateOpportunities,
         correctionSummary: {
-          note: 'adaptiveShort използва коригирания класификатор (22.12.2026) - adaptiveShortLegacy пресмята СЪЩИТЕ непипнати исторически записи със старата, бъгната логика (изключваше завършени сигнали с легитимно null MAE време). adaptiveShortUniqueOpportunities премахва двойното преброяване на една и съща пазарна възможност, засечена едновременно от два канала (symbol+5мин bucket) - adaptiveShortByChannel остава непроменен за индивидуалните канални записи.',
-          legacyN: adaptiveShortLegacy.n, correctedN: adaptiveShort.n,
-          legacyTotalR: adaptiveShortLegacy.totalR, correctedTotalR: adaptiveShort.totalR,
-          legacyWinRatePct: adaptiveShortLegacy.winRatePct, correctedWinRatePct: adaptiveShort.winRatePct,
-          legacyProfitFactor: adaptiveShortLegacy.profitFactor, correctedProfitFactor: adaptiveShort.profitFactor,
+          note: 'adaptiveShort (23.12.2026) вече ползва firstTouch-базирания класификатор - надежден реален ред на достигане (candle walk) определя R, вместо отгатване през MFE/MAE екстремуми; нееднозначните/недостатъчно покрити случаи НЕ влизат в n - броят им е в unconfirmedCount. adaptiveShortLegacy = старата бъгната логика (пред 22.12.2026, изключваше завършени сигнали с легитимно null MAE време). adaptiveShortHeuristic = коригираната-но-все-още-приблизителна MFE/MAE-ред версия (22.12-23.12.2026), запазена САМО за сравнение. adaptiveShortUniqueOpportunities премахва двойното преброяване на една и съща пазарна възможност, засечена едновременно от два канала (symbol+5мин bucket) - adaptiveShortByChannel остава непроменен за индивидуалните канални записи.',
+          legacyN: adaptiveShortLegacy.n, heuristicN: adaptiveShortHeuristic.n, confirmedN: adaptiveShort.n,
+          legacyTotalR: adaptiveShortLegacy.totalR, heuristicTotalR: adaptiveShortHeuristic.totalR, confirmedTotalR: adaptiveShort.totalR,
+          legacyWinRatePct: adaptiveShortLegacy.winRatePct, heuristicWinRatePct: adaptiveShortHeuristic.winRatePct, confirmedWinRatePct: adaptiveShort.winRatePct,
+          legacyProfitFactor: adaptiveShortLegacy.profitFactor, heuristicProfitFactor: adaptiveShortHeuristic.profitFactor, confirmedProfitFactor: adaptiveShort.profitFactor,
+          confirmedUnconfirmedCount: adaptiveShort.unconfirmedCount,
           duplicateOpportunitiesCount: duplicateOpportunities.length,
           uniqueOpportunitiesN: adaptiveShortUniqueOpportunities.n,
         },

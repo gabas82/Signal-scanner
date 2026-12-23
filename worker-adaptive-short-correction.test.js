@@ -10,7 +10,7 @@
 // с него) - потвърждава cooldown спазен + ценовата посока срещу шорта.
 import { describe, it, expect, afterEach } from 'vitest';
 import worker, {
-  classifyAdaptiveShortOutcomeR, classifyAdaptiveShortOutcomeRLegacy, isAdaptiveShortRecordResolved,
+  classifyAdaptiveShortOutcomeR, classifyAdaptiveShortOutcomeRLegacy, classifyAdaptiveShortOutcomeRHeuristic, isAdaptiveShortRecordResolved,
   buildAdaptiveShortComparison, dedupAdaptiveShortOpportunities, resolveAdaptiveShortFirstTouch,
   adaptiveShortChannelToStateKvPrefix, planAdaptiveShortOrphanSweep, sweepOrphanedAdaptiveShortOutcomes,
   buildPendingOutcomeHorizons, ADAPTIVE_SHORT_SL_ATR_MULT, ADAPTIVE_SHORT_TP_ATR_MULT, ADAPTIVE_SHORT_COOLDOWN_MIN,
@@ -69,16 +69,21 @@ describe('(A) GUAUSDT/SKYAIUSDT/MIRAUSDT - реални записи от /adapt
     expect(isAdaptiveShortRecordResolved(skyaiUsdt)).toBe(true);
     expect(isAdaptiveShortRecordResolved(miraUsdt)).toBe(true);
   });
-  it('коригираният класификатор ги брои като TP печалби (R=tpPct/slPct=4/3≈1.33), не null', () => {
-    const rGua = classifyAdaptiveShortOutcomeR(guaUsdt, ADAPTIVE_SHORT_SL_ATR_MULT, ADAPTIVE_SHORT_TP_ATR_MULT);
-    const rSkyai = classifyAdaptiveShortOutcomeR(skyaiUsdt, ADAPTIVE_SHORT_SL_ATR_MULT, ADAPTIVE_SHORT_TP_ATR_MULT);
-    const rMira = classifyAdaptiveShortOutcomeR(miraUsdt, ADAPTIVE_SHORT_SL_ATR_MULT, ADAPTIVE_SHORT_TP_ATR_MULT);
+  it('евристичният класификатор (22.12-23.12, запазен само за сравнение) ги брои като TP печалби (R=tpPct/slPct=4/3≈1.33), не null', () => {
+    const rGua = classifyAdaptiveShortOutcomeRHeuristic(guaUsdt, ADAPTIVE_SHORT_SL_ATR_MULT, ADAPTIVE_SHORT_TP_ATR_MULT);
+    const rSkyai = classifyAdaptiveShortOutcomeRHeuristic(skyaiUsdt, ADAPTIVE_SHORT_SL_ATR_MULT, ADAPTIVE_SHORT_TP_ATR_MULT);
+    const rMira = classifyAdaptiveShortOutcomeRHeuristic(miraUsdt, ADAPTIVE_SHORT_SL_ATR_MULT, ADAPTIVE_SHORT_TP_ATR_MULT);
     const expectedR = ADAPTIVE_SHORT_TP_ATR_MULT / ADAPTIVE_SHORT_SL_ATR_MULT; // 2.0/1.5
     expect(rGua).toBeCloseTo(expectedR, 3);
     expect(rSkyai).toBeCloseTo(expectedR, 3);
     expect(rMira).toBeCloseTo(expectedR, 3);
   });
-  it('buildAdaptiveShortComparison - старите 16 срещу коригираните 19 (n се качва, PF се подобрява)', () => {
+  it('НОВИЯТ primary класификатор (23.12.2026, firstTouch-базиран) ги третира като НЕПОТВЪРДЕНИ (null), защото тия конкретни backlog записи НЯМАТ изчислен firstTouch - честно, не отгатва през MFE/MAE', () => {
+    expect(classifyAdaptiveShortOutcomeR(guaUsdt, ADAPTIVE_SHORT_SL_ATR_MULT, ADAPTIVE_SHORT_TP_ATR_MULT)).toBeNull();
+    expect(classifyAdaptiveShortOutcomeR(skyaiUsdt, ADAPTIVE_SHORT_SL_ATR_MULT, ADAPTIVE_SHORT_TP_ATR_MULT)).toBeNull();
+    expect(classifyAdaptiveShortOutcomeR(miraUsdt, ADAPTIVE_SHORT_SL_ATR_MULT, ADAPTIVE_SHORT_TP_ATR_MULT)).toBeNull();
+  });
+  it('buildAdaptiveShortComparison - старите 16 срещу евристично коригираните 19 (n се качва, PF се подобрява) - запазено за сравнение', () => {
     // 16 стари резолвнати (опростена фикстура - 4 печеливши/12 губещи, R=4/3 и -1) + трите нови.
     const oldResolved = [
       ...Array.from({ length: 4 }, () => ({ atr5m: 2, triggerClose: 100, timeToMfeMin: 10, timeToMaeMin: 20, mfe360m: 5, mae360m: -1, outcome360m: 4, maeBeforeMfePct: -1, mfeBeforeMaePct: 5 })),
@@ -87,12 +92,18 @@ describe('(A) GUAUSDT/SKYAIUSDT/MIRAUSDT - реални записи от /adapt
     const legacySummary = buildAdaptiveShortComparison(oldResolved, { slAtrMult: 1.5, tpAtrMult: 2.0, label: 'legacy', classifyFn: classifyAdaptiveShortOutcomeRLegacy });
     expect(legacySummary.n).toBe(16);
     const correctedAll = [...oldResolved, guaUsdt, skyaiUsdt, miraUsdt];
-    const correctedSummary = buildAdaptiveShortComparison(correctedAll, { slAtrMult: ADAPTIVE_SHORT_SL_ATR_MULT, tpAtrMult: ADAPTIVE_SHORT_TP_ATR_MULT, label: 'corrected' });
-    expect(correctedSummary.n).toBe(19);
-    expect(correctedSummary.wins).toBe(7); // 4 стари + 3 нови
-    expect(correctedSummary.losses).toBe(12);
-    expect(correctedSummary.profitFactor).toBeGreaterThan(legacySummary.profitFactor ?? 0);
-    expect(correctedSummary.totalR).toBeGreaterThan(legacySummary.totalR ?? -Infinity);
+    const heuristicSummary = buildAdaptiveShortComparison(correctedAll, { slAtrMult: ADAPTIVE_SHORT_SL_ATR_MULT, tpAtrMult: ADAPTIVE_SHORT_TP_ATR_MULT, label: 'heuristic', classifyFn: classifyAdaptiveShortOutcomeRHeuristic });
+    expect(heuristicSummary.n).toBe(19);
+    expect(heuristicSummary.wins).toBe(7); // 4 стари + 3 нови
+    expect(heuristicSummary.losses).toBe(12);
+    expect(heuristicSummary.profitFactor).toBeGreaterThan(legacySummary.profitFactor ?? 0);
+    expect(heuristicSummary.totalR).toBeGreaterThan(legacySummary.totalR ?? -Infinity);
+    // НОВИЯТ primary (firstTouch-базиран) на СЪЩИТЕ записи - 16-те стари ТАКА И НЯМАТ
+    // firstTouch (опростена историческа фикстура) -> всичките 19 излизат unconfirmed, n=0.
+    // Точно затова собственикът поиска старата статистика да се пази ОТДЕЛНО за сравнение.
+    const primarySummary = buildAdaptiveShortComparison(correctedAll, { slAtrMult: ADAPTIVE_SHORT_SL_ATR_MULT, tpAtrMult: ADAPTIVE_SHORT_TP_ATR_MULT, label: 'primary' });
+    expect(primarySummary.n).toBe(0);
+    expect(primarySummary.unconfirmedCount).toBe(19);
   });
 });
 
@@ -119,7 +130,10 @@ describe('(B) AIAUSDT 14.12.2026 18:35 - реален WhatsApp/Telegram двое
     expect(duplicates).toHaveLength(0);
   });
   it('индивидуалните канални записи (byChannel) остават НЕПИПНАТИ от дедупликацията - само отделна unique-opportunities гледна точка', () => {
-    const records = [aiaWhatsapp, aiaTelegram].map(r => ({ ...r, timeToMfeMin: 10, timeToMaeMin: 300, mfe360m: 1, mae360m: -1, outcome360m: -1, maeBeforeMfePct: -1 }));
+    const records = [aiaWhatsapp, aiaTelegram].map(r => ({
+      ...r, timeToMfeMin: 10, timeToMaeMin: 300, mfe360m: 1, mae360m: -1, outcome360m: -1, maeBeforeMfePct: -1,
+      firstTouch: 'active', firstTouchReliable: true, // нито TP(4%), нито SL(3%) реално достигнат тук
+    }));
     const whatsappOnly = buildAdaptiveShortComparison(records.filter(r => r.channel === 'whatsapp'), { slAtrMult: 1.5, tpAtrMult: 2.0, label: 'wa' });
     const telegramOnly = buildAdaptiveShortComparison(records.filter(r => r.channel === 'telegram_mr'), { slAtrMult: 1.5, tpAtrMult: 2.0, label: 'tg' });
     expect(whatsappOnly.n).toBe(1);

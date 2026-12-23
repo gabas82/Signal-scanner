@@ -42,6 +42,12 @@ function makeRecord({ symbol, at, channel = 'whatsapp', resolved = true, win = t
     outcome360m: resolved ? (win ? 4 : -3) : null,
     maeBeforeMfePct: resolved ? (win ? -1 : -5) : null,
     mfeBeforeMaePct: resolved ? (win ? 5 : 1) : null,
+    // firstTouch (23.12.2026) - СЕГА определя rMultiple-а (виж classifyAdaptiveShortOutcomeR) -
+    // фикстурата носи надежден, съгласуван с win/loss firstTouch, за да проверява
+    // реалния live път, не само старата MFE/MAE евристика.
+    firstTouch: resolved ? (win ? 'tp_reached' : 'sl_breached_needs_reassessment') : null,
+    firstTouchReliable: resolved ? true : false,
+    firstTouchGapReason: null,
   };
 }
 

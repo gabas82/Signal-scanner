@@ -25,7 +25,7 @@ import {
   buildAdaptiveShortSignal, buildAdaptiveShortMessage,
   ADAPTIVE_SHORT_SL_ATR_MULT, ADAPTIVE_SHORT_TP_ATR_MULT, ADAPTIVE_SHORT_VALID_HOURS, ADAPTIVE_SHORT_COOLDOWN_MIN,
   MR_SIGNAL_MIN_NET_RR, calcMexcExecutionConfirmed,
-  classifyAdaptiveShortOutcomeR, buildAdaptiveShortComparison,
+  classifyAdaptiveShortOutcomeR, classifyAdaptiveShortOutcomeRHeuristic, buildAdaptiveShortComparison,
   evaluateAdaptiveShortCandidate, recordAdaptiveShortFunnelEvent, loadAdaptiveShortFunnelEvents, buildAdaptiveShortFunnelSummary,
   ADAPTIVE_SHORT_FUNNEL_INDEX_KEY, ADAPTIVE_SHORT_FUNNEL_INDEX_MAX,
   ADAPTIVE_SHORT_TELEMETRY_INDEX_KEY, ADAPTIVE_SHORT_TELEMETRY_INDEX_MAX,
@@ -300,7 +300,12 @@ describe('buildSignalTagLine (18.12.2026) - обозначение страте�
   });
 });
 
-describe('(H) classifyAdaptiveShortOutcomeR / buildAdaptiveShortComparison - сравнителна телеметрия (/adaptive-short-diagnostics)', () => {
+describe('(H) classifyAdaptiveShortOutcomeRHeuristic / buildAdaptiveShortComparison - сравнителна телеметрия (/adaptive-short-diagnostics)', () => {
+  // ПРЕИМЕНУВАНО (23.12.2026, т.3 от директивата - "провери и свържи
+  // firstTouch с изчисляването на R", "запази старата статистика отделно за
+  // сравнение") - тия тестове покриваха МFE/MAE-ред евристиката, вече
+  // преместена в classifyAdaptiveShortOutcomeRHeuristic. classifyAdaptiveShortOutcomeR
+  // (новото ИМЕ, новата primary функция) вече ползва firstTouch - виж (H2) по-долу.
   // БЪГ-ФИКС (17.12.2026) - mae360m/maeBeforeMfePct са ЗНАКОВИ (отрицателни =
   // неблагоприятно, виж calcOutcomePct/updateExcursion) - фикстурите по-долу
   // отразяват РЕАЛНАТА конвенция, не старата (грешна) положителна.
@@ -309,47 +314,47 @@ describe('(H) classifyAdaptiveShortOutcomeR / buildAdaptiveShortComparison - с�
   }
   it('TP достигнат първо (mfe стига прага, SL никога) -> R = tpPct/slPct (положителен)', () => {
     // slPct = 1.5*2/100*100 = 3; tpPct = 2.0*2/100*100 = 4
-    const r = classifyAdaptiveShortOutcomeR(rec(), 1.5, 2.0);
+    const r = classifyAdaptiveShortOutcomeRHeuristic(rec(), 1.5, 2.0);
     expect(r).toBeCloseTo(4 / 3, 5);
   });
   it('SL достигнат ПРЕДИ TP (maeBeforeMfePct <= -slPct) -> R = -1, дори при положителен краен outcome', () => {
-    const r = classifyAdaptiveShortOutcomeR(rec({ maeBeforeMfePct: -3.5, outcome360m: 10 }), 1.5, 2.0);
+    const r = classifyAdaptiveShortOutcomeRHeuristic(rec({ maeBeforeMfePct: -3.5, outcome360m: 10 }), 1.5, 2.0);
     expect(r).toBe(-1);
   });
   it('mae достига преди mfe (timeToMaeMin < timeToMfeMin), TP все пак достигнат първо по mfeBeforeMaePct -> R положителен', () => {
-    const r = classifyAdaptiveShortOutcomeR(rec({ timeToMfeMin: 300, timeToMaeMin: 10, mfeBeforeMaePct: 4.5 }), 1.5, 2.0);
+    const r = classifyAdaptiveShortOutcomeRHeuristic(rec({ timeToMfeMin: 300, timeToMaeMin: 10, mfeBeforeMaePct: 4.5 }), 1.5, 2.0);
     expect(r).toBeCloseTo(4 / 3, 5);
   });
   it('mae достига преди mfe, SL реално пробит (mae360m<=-slPct) -> R = -1', () => {
-    const r = classifyAdaptiveShortOutcomeR(rec({ timeToMfeMin: 300, timeToMaeMin: 10, mfeBeforeMaePct: 1, mae360m: -3.5 }), 1.5, 2.0);
+    const r = classifyAdaptiveShortOutcomeRHeuristic(rec({ timeToMfeMin: 300, timeToMaeMin: 10, mfeBeforeMaePct: 1, mae360m: -3.5 }), 1.5, 2.0);
     expect(r).toBe(-1);
   });
   it('нито SL, нито TP достигнат -> time exit, R = outcome360m/slPct (може да е дробен, не капнат на ±1)', () => {
-    const r = classifyAdaptiveShortOutcomeR(rec({ mfe360m: 1, mae360m: -1, maeBeforeMfePct: -0.5, outcome360m: 0.9 }), 1.5, 2.0);
+    const r = classifyAdaptiveShortOutcomeRHeuristic(rec({ mfe360m: 1, mae360m: -1, maeBeforeMfePct: -0.5, outcome360m: 0.9 }), 1.5, 2.0);
     expect(r).toBeCloseTo(0.9 / 3, 5);
   });
   it('недостатъчни фундаментални данни (atr5m/triggerClose) -> null, никога не хвърля', () => {
-    expect(classifyAdaptiveShortOutcomeR(rec({ atr5m: 0 }), 1.5, 2.0)).toBeNull();
-    expect(classifyAdaptiveShortOutcomeR(rec({ triggerClose: null }), 1.5, 2.0)).toBeNull();
-    expect(classifyAdaptiveShortOutcomeR(null, 1.5, 2.0)).toBeNull();
+    expect(classifyAdaptiveShortOutcomeRHeuristic(rec({ atr5m: 0 }), 1.5, 2.0)).toBeNull();
+    expect(classifyAdaptiveShortOutcomeRHeuristic(rec({ triggerClose: null }), 1.5, 2.0)).toBeNull();
+    expect(classifyAdaptiveShortOutcomeRHeuristic(null, 1.5, 2.0)).toBeNull();
   });
   it('наистина НЕрезолвнат запис (outcome360m/mfe360m още липсват) -> null', () => {
-    expect(classifyAdaptiveShortOutcomeR(rec({ outcome360m: null, mfe360m: null, timeToMfeMin: null, timeToMaeMin: null }), 1.5, 2.0)).toBeNull();
+    expect(classifyAdaptiveShortOutcomeRHeuristic(rec({ outcome360m: null, mfe360m: null, timeToMfeMin: null, timeToMaeMin: null }), 1.5, 2.0)).toBeNull();
   });
   it('КОРЕКЦИЯ (22.12.2026, GUAUSDT/SKYAIUSDT/MIRAUSDT реални случаи) - липсва САМО timeToMfeMin (легитимно никога нямало MFE-екскурзия), но outcome360m/mfe360m са ПЪЛНИ -> ВЕЧЕ резолвнат, класифицира директно по mfe360m/mae360m, НЕ null', () => {
     // slPct=3, tpPct=4, mfe360m=4>=tpPct -> TP
-    const r = classifyAdaptiveShortOutcomeR(rec({ timeToMfeMin: null, timeToMaeMin: null }), 1.5, 2.0);
+    const r = classifyAdaptiveShortOutcomeRHeuristic(rec({ timeToMfeMin: null, timeToMaeMin: null }), 1.5, 2.0);
     expect(r).toBeCloseTo(4 / 3, 5);
   });
   it('голям MAE далеч отвъд SL разстоянието, но достигнат ПОСЛЕ TP прага по timeToMfe/timeToMae -> R все пак положителен (SL-то дошло по-късно, не променя вече случилия се TP)', () => {
     // Реален случай от живите данни (AIAUSDT telegram_mr, 14.12.2026) - mae360m=-22%
     // далеч отвъд slPct (тук 3), но timeToMfeMin < timeToMaeMin, затова проверката
     // е по maeBeforeMfePct (какво се е случило ПРЕДИ mfe екстремума), не mae360m самото.
-    const r = classifyAdaptiveShortOutcomeR(rec({ timeToMfeMin: 10, timeToMaeMin: 1000, maeBeforeMfePct: -0.5, mfe360m: 5, mae360m: -22 }), 1.5, 2.0);
+    const r = classifyAdaptiveShortOutcomeRHeuristic(rec({ timeToMfeMin: 10, timeToMaeMin: 1000, maeBeforeMfePct: -0.5, mfe360m: 5, mae360m: -22 }), 1.5, 2.0);
     expect(r).toBeCloseTo(4 / 3, 5);
   });
   it('голям MAE далеч отвъд SL, достигнат ПРЕДИ TP (timeToMaeMin < timeToMfeMin) -> R = -1 (БЪГ-ФИКС регресия - старата сравнение mae>=slPct никога не хващаше това)', () => {
-    const r = classifyAdaptiveShortOutcomeR(rec({ timeToMfeMin: 1000, timeToMaeMin: 10, mfeBeforeMaePct: 0.5, mfe360m: 5, mae360m: -22 }), 1.5, 2.0);
+    const r = classifyAdaptiveShortOutcomeRHeuristic(rec({ timeToMfeMin: 1000, timeToMaeMin: 10, mfeBeforeMaePct: 0.5, mfe360m: 5, mae360m: -22 }), 1.5, 2.0);
     expect(r).toBe(-1);
   });
   it('buildAdaptiveShortComparison - PF/E[R]/MaxDD/win rate от смесена група (2 печеливши, 1 губеща)', () => {
@@ -358,7 +363,7 @@ describe('(H) classifyAdaptiveShortOutcomeR / buildAdaptiveShortComparison - с�
       rec({ timeToMfeMin: 20 }), // TP -> R = +4/3
       rec({ maeBeforeMfePct: -3.5 }), // SL -> R = -1
     ];
-    const summary = buildAdaptiveShortComparison(records, { slAtrMult: 1.5, tpAtrMult: 2.0, label: 'test' });
+    const summary = buildAdaptiveShortComparison(records, { slAtrMult: 1.5, tpAtrMult: 2.0, label: 'test', classifyFn: classifyAdaptiveShortOutcomeRHeuristic });
     expect(summary.n).toBe(3);
     expect(summary.winRatePct).toBeCloseTo(66.7, 1);
     expect(summary.profitFactor).toBeCloseTo((4 / 3 * 2) / 1, 2);
@@ -368,9 +373,85 @@ describe('(H) classifyAdaptiveShortOutcomeR / buildAdaptiveShortComparison - с�
   it('buildAdaptiveShortComparison - празна/недостатъчна група -> n=0, никога не хвърля', () => {
     expect(buildAdaptiveShortComparison([], { slAtrMult: 1.5, tpAtrMult: 2.0, label: 'empty' })).toEqual({
       label: 'empty', n: 0, winRatePct: null, profitFactor: null, expectancyR: null, maxDrawdownR: null, totalR: null,
-      wins: 0, losses: 0, unresolvedCount: 0,
+      wins: 0, losses: 0, unresolvedCount: 0, unconfirmedCount: 0,
     });
     expect(buildAdaptiveShortComparison(null, { slAtrMult: 1.5, tpAtrMult: 2.0, label: 'null' }).n).toBe(0);
+  });
+});
+
+describe('(H2) classifyAdaptiveShortOutcomeR (НОВ primary, 23.12.2026) - firstTouch определя R, независимо от последващо MFE/MAE движение', () => {
+  // Собственик: "при надеждно установен първи TP или SL именно този резултат
+  // трябва да определя доходността, независимо от последващото движение;
+  // при нееднозначна последователност или недостатъчно ценово покритие
+  // резултатът остава непотвърден."
+  function rec(overrides = {}) {
+    return { atr5m: 2, triggerClose: 100, mfe360m: 4, mae360m: -0.5, outcome360m: 3, firstTouch: null, firstTouchReliable: false, firstTouchGapReason: null, ...overrides };
+  }
+  it('firstTouch=tp_reached, reliable=true -> R = tpPct/slPct, ДОРИ ако по-късно MFE/MAE изглеждат двусмислени', () => {
+    // Ключовият регресионен случай (собственик, 23.12.2026): ПЪРВО SL е достигнат
+    // (по candle walk-а, firstTouch='sl_breached_needs_reassessment'), но по-
+    // късните MFE/MAE екстремуми биха подвели СТАРИЯ евристичен метод да го
+    // класифицира като TP. Тук проверяваме ОБРАТНИЯ ъгъл - TP потвърден пръв,
+    // независимо от голям по-късен неблагоприятен mae.
+    const r = classifyAdaptiveShortOutcomeR(rec({ firstTouch: 'tp_reached', firstTouchReliable: true, mae360m: -50, outcome360m: -10 }), 1.5, 2.0);
+    expect(r).toBeCloseTo(4 / 3, 5);
+  });
+  it('firstTouch=sl_breached_needs_reassessment, reliable=true -> R = -1, ДОРИ ако финалният outcome360m/mfe360m изглеждат положителни (реалният GUA/LYN контра-случай, 23.12.2026)', () => {
+    // РЕГРЕСИОННИЯТ ТЕСТ, ПОИСКАН ОТ СОБСТВЕНИКА: SL е достигнат ПЪРВО по
+    // реалния candle walk, но позицията по-късно (в рамките на СЪЩИЯ 360мин
+    // прозорец) се връща обратно и завършва с голям положителен mfe360m/
+    // outcome360m - старият МFE/MAE-ред евристичен метод (classifyAdaptiveShortOutcomeRHeuristic)
+    // би го класифицирал грешно като TP печалба, защото gледа само
+    // mfeBeforeMaePct/timeToMfeMin, не истинския candle-by-candle ред.
+    const misleading = rec({
+      firstTouch: 'sl_breached_needs_reassessment', firstTouchReliable: true,
+      mfe360m: 56.9, mae360m: -1.25, outcome360m: 37.8, // голямо, подвеждащо крайно "възстановяване"
+      timeToMfeMin: 74.4, timeToMaeMin: 9.4, mfeBeforeMaePct: 18.1, maeBeforeMfePct: -1.25,
+    });
+    const rNew = classifyAdaptiveShortOutcomeR(misleading, 1.5, 2.0);
+    expect(rNew).toBe(-1); // firstTouch печели - SL е бил пръв, точка.
+    // Доказваме РЕАЛНАТА разлика - старата евристика НА СЪЩИЯ запис би дала TP (положителен R).
+    const rOld = classifyAdaptiveShortOutcomeRHeuristic(misleading, 1.5, 2.0);
+    expect(rOld).toBeGreaterThan(0);
+    expect(rOld).not.toBe(rNew);
+  });
+  it('firstTouch=active, reliable=true (нито TP, нито SL реално докоснат) -> R = outcome360m/slPct, не е двусмислено', () => {
+    const r = classifyAdaptiveShortOutcomeR(rec({ firstTouch: 'active', firstTouchReliable: true, outcome360m: 0.9, mfe360m: 1, mae360m: -1 }), 1.5, 2.0);
+    expect(r).toBeCloseTo(0.9 / 3, 5);
+  });
+  it('firstTouchReliable=false (unconfirmed_sequence - same-candle TP+SL) -> null, НЕПОТВЪРДЕН, никога не отгатва', () => {
+    const r = classifyAdaptiveShortOutcomeR(rec({ firstTouch: 'unconfirmed_sequence', firstTouchReliable: false, mfe360m: 10, mae360m: -10, outcome360m: 5 }), 1.5, 2.0);
+    expect(r).toBeNull();
+  });
+  it('firstTouch=null заради firstTouchGapReason (недостатъчно ценово покритие) -> null, НЕПОТВЪРДЕН', () => {
+    const r = classifyAdaptiveShortOutcomeR(rec({ firstTouch: null, firstTouchReliable: false, firstTouchGapReason: 'insufficient_candle_history' }), 1.5, 2.0);
+    expect(r).toBeNull();
+  });
+  it('firstTouch изобщо липсва на записа (backlog, резолвнат преди firstTouch да съществуваше) -> null, НЕПОТВЪРДЕН, не се третира като wins/losses', () => {
+    const r = classifyAdaptiveShortOutcomeR(rec({ firstTouch: undefined, firstTouchReliable: undefined, firstTouchGapReason: undefined }), 1.5, 2.0);
+    expect(r).toBeNull();
+  });
+  it('недостатъчни фундаментални данни (atr5m/triggerClose) -> null, никога не хвърля', () => {
+    expect(classifyAdaptiveShortOutcomeR(rec({ atr5m: 0, firstTouch: 'tp_reached', firstTouchReliable: true }), 1.5, 2.0)).toBeNull();
+    expect(classifyAdaptiveShortOutcomeR(null, 1.5, 2.0)).toBeNull();
+  });
+  it('наистина НЕрезолвнат запис (outcome360m/mfe360m още липсват) -> null, независимо от firstTouch', () => {
+    const r = classifyAdaptiveShortOutcomeR(rec({ outcome360m: null, mfe360m: null, firstTouch: 'tp_reached', firstTouchReliable: true }), 1.5, 2.0);
+    expect(r).toBeNull();
+  });
+  it('buildAdaptiveShortComparison - unconfirmedCount брои резолвнати-но-непотвърдени записи отделно от wins/losses/unresolvedCount', () => {
+    const records = [
+      rec({ firstTouch: 'tp_reached', firstTouchReliable: true }), // confirmed win, R=4/3
+      rec({ firstTouch: 'sl_breached_needs_reassessment', firstTouchReliable: true }), // confirmed loss, R=-1
+      rec({ firstTouch: 'unconfirmed_sequence', firstTouchReliable: false }), // unconfirmed - резолвнат, но null
+      rec({ outcome360m: null, mfe360m: null }), // unresolved - хоризонтът не е изтекъл
+    ];
+    const summary = buildAdaptiveShortComparison(records, { slAtrMult: 1.5, tpAtrMult: 2.0, label: 'test' });
+    expect(summary.n).toBe(2);
+    expect(summary.wins).toBe(1);
+    expect(summary.losses).toBe(1);
+    expect(summary.unconfirmedCount).toBe(1);
+    expect(summary.unresolvedCount).toBe(1);
   });
 });
 
@@ -668,7 +749,7 @@ describe('(G) Структурна проверка на wiring-а в РЕАЛН
   it('/adaptive-short-diagnostics ендпойнт съществува, същата auth конвенция (TELEMETRY_TOKEN)', () => {
     const idx = workerSrc.indexOf('path === "/adaptive-short-diagnostics"');
     expect(idx).toBeGreaterThan(-1);
-    const block = workerSrc.slice(idx, idx + 7600);
+    const block = workerSrc.slice(idx, idx + 9500);
     expect(block).toMatch(/getSuppliedTelemetryToken/);
     expect(block).toMatch(/loadTelemetryRecordsByDayRange/);
     expect(block).toMatch(/buildAdaptiveShortComparison/);
