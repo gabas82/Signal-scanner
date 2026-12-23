@@ -10977,6 +10977,12 @@ export {
   QUEUE_TIMELY_ENTRY_WINDOW_MIN, QUEUE_TIMELY_ENTRY_NET_RR_VARIANTS, QUEUE_TIMELY_ENTRY_PULLBACK_ATR_MULT,
   classifyQueueTimelyEntryPlanType, buildQueueTimelyEntrySlTp, evaluateQueueTimelyEntry,
   findAlternativeQueueEntry, simulateQueueEntryMechanismComparison,
+  // МЕХАНИЗЪМ Б ЗА MR-РЕЖИМ - тих обрат/дъно (24.12.2026, одобрено след TLM) -
+  // изложени само за unit тестове.
+  MR_QUIET_REVERSAL_LOOKBACK_CANDLES, MR_QUIET_REVERSAL_MIN_CANDLES_SINCE_SWING,
+  MR_QUIET_REVERSAL_MIN_RECOVERY_ATR_MULT, MR_QUIET_REVERSAL_MIN_VOLUME_RATIO,
+  MR_QUIET_REVERSAL_MAX_IMMEDIATE_RANGE_MULT, MR_QUIET_REVERSAL_IMMEDIATE_WINDOW,
+  detectMrRegimeQuietReversal, evaluateMrRegimeQuietReversalEntry,
   resolveMrPriceScale, MR_PRICE_SCALE_CANDIDATES, MR_PRICE_SCALE_SANE_PCT_BOUND,
   rankMrShadowF, rankMrShadowFBounded, MR_SHADOW_RANK_VARIANTS, computeMrPoolShadowDiff,
   MR_SHADOW_RANK_KV_KEY, MR_SHADOW_RANK_LOG_MAX, loadMrShadowRank, saveMrShadowRank,
@@ -16248,6 +16254,164 @@ function findAlternativeQueueEntry({ direction, marketResult, mexcLivePrice, now
   const evalResult = evaluateQueueTimelyEntry({ direction, impulse: reImpulse, marketResult, mexcLivePrice, now, netRRVariants });
   if (!evalResult.eligible) return { found: false, reason: evalResult.reason };
   return { found: true, basedOnReacceleration: true, reImpulseStartAt: reImpulse.impulseStartAt, ...evalResult };
+}
+
+// ═══ МЕХАНИЗЪМ Б ЗА MR-РЕЖИМ (ТИХ ОБРАТ/ДЪНО) - 24.12.2026, собственикът
+// одобри след реалната TLM реконструкция ═══════════════════════════════════
+// НАХОДКА (TLM, 23.12.2026) - единичният-свещен импулс+обем+структурен
+// пробив тест (evaluateQueueTimelyEntry по-горе, мех. А) НЕ улавя тихи,
+// бавни mean-reversion възстановявания: в реалния TLM случай R:R е било
+// отлично (3.56) точно на дъното (20:35 UTC), но НИТО ЕДНА свещ в целия
+// прозорец 20:15-22:40 UTC не е изпълнила импулс+обем+структура ЕДНОВРЕМЕННО
+// - реалният сигнал дошъл 119 мин по-късно, при R:R=0.46 (вече унищожено).
+// Тук НЕ искаме единичен ATR-скок - искаме ПОТВЪРДЕНО структурно дъно/връх
+// (swing extreme, НЕ пробит след това) + скромно, но реално КУМУЛАТИВНО
+// възстановяване (МНОГО по-малко от 0.8xATR единичния праг на мех. А -
+// нарочно "тихо", не скок) + обемът да НЕ е пресъхнал (различен тест от
+// спайк-обема на мех. А - "участието е устойчиво", не "има внезапен скок").
+// Паралелен, ДОПЪЛНИТЕЛЕН тригер - НЕ заменя/променя evaluateQueueTimelyEntry/
+// classifyQueueTimelyEntryPlanType по-горе, само добавя втори, по-мек път,
+// специално за MR regime. Остава изцяло SHADOW.
+// (24.12.2026, калибрирано върху РЕАЛНИТЕ TLM 5м свещи от MEXC фючърси,
+// 23.12 19:00-22:40 UTC - виж регресионния тест по-долу) - lookback 36
+// свещи (~3ч) хващаше глобалния минимум на прозореца, който при TLM се
+// оказа 19:05 - случаен шум по ВРЕМЕ НА хаотичния спайк в 19:15, НЕ
+// истинското, спокойно установено дъно (20:35). 16 свещи (~80мин) +
+// филтърът "успокоение след свинга" по-долу коректно изолират 20:35 като
+// истинско дъно и засичат го само 10 мин по-късно (20:45) - 115 мин
+// по-рано от реалния MR-STANDARD сигнал (22:40).
+const MR_QUIET_REVERSAL_LOOKBACK_CANDLES = 16; // ~80мин на 5м - достатъчно за реален локален свинг, достатъчно кратко да НЕ посяга в по-стар, несвързан хаотичен диапазон
+const MR_QUIET_REVERSAL_MIN_CANDLES_SINCE_SWING = 2; // минимум потвърждение преди да приемем екстремума за "държащ" - колкото по-малко, толкова по-рано хващаме, но не 0 (нужна поне минимална проверка, че не продължава да пада/расте)
+const MR_QUIET_REVERSAL_MIN_RECOVERY_ATR_MULT = 0.3; // кумулативно възстановяване от екстремума - МНОГО по-малко от единичния 0.8xATR импулс праг на мех. А, нарочно "тихо" движение, не скок
+const MR_QUIET_REVERSAL_MIN_VOLUME_RATIO = 0.5; // среден обем след екстремума спрямо медианата на lookback прозореца - "участието не е пресъхнало", различен тест от 1.3x спайка на мех. А
+const MR_QUIET_REVERSAL_MAX_IMMEDIATE_RANGE_MULT = 2.0; // "успокоение след свинга" - непосредствените свещи СЛЕД кандидат-екстремума да нямат range МНОГО по-голям от самия него (иначе е хванат шумен connect по ВРЕМЕ НА хаос, не истинско спокойно дъно - точно TLM 19:05 случаят)
+const MR_QUIET_REVERSAL_IMMEDIATE_WINDOW = 3; // брой свещи СЛЕД екстремума, върху които проверяваме "успокоението"
+
+// ЧИСТА, детерминистична - НЕ прави мрежови заявки, работи само с ВЕЧЕ
+// предоставени свещи (marketResult.c5Closed, established конвенция).
+function detectMrRegimeQuietReversal(candles, direction, opts = {}) {
+  const lookback = opts.lookbackCandles ?? MR_QUIET_REVERSAL_LOOKBACK_CANDLES;
+  const minSince = opts.minCandlesSinceSwing ?? MR_QUIET_REVERSAL_MIN_CANDLES_SINCE_SWING;
+  const minRecoveryAtrMult = opts.minRecoveryAtrMult ?? MR_QUIET_REVERSAL_MIN_RECOVERY_ATR_MULT;
+  const minVolRatio = opts.minVolumeRatio ?? MR_QUIET_REVERSAL_MIN_VOLUME_RATIO;
+  const maxImmediateRangeMult = opts.maxImmediateRangeMult ?? MR_QUIET_REVERSAL_MAX_IMMEDIATE_RANGE_MULT;
+  const immediateWindow = opts.immediateWindow ?? MR_QUIET_REVERSAL_IMMEDIATE_WINDOW;
+
+  const list = (Array.isArray(candles) ? candles : []).filter(c => c && c.openTime != null).sort((a, b) => a.openTime - b.openTime);
+  if (list.length < lookback + minSince) return { found: false, reason: 'insufficient_candles' };
+
+  const window = list.slice(-(lookback + minSince));
+  const atr = calcATR(window, 14);
+  if (!(atr > 0)) return { found: false, reason: 'no_atr' };
+
+  // екстремумът се търси само в "lookback" частта - последните `minSince`
+  // свещи са ПОТВЪРЖДАВАЩИТЕ, не могат самите те да БЪДАТ екстремума.
+  const lookbackPart = window.slice(0, window.length - minSince);
+  const confirmPart = window.slice(window.length - minSince);
+  if (!lookbackPart.length || confirmPart.length < minSince) return { found: false, reason: 'insufficient_candles' };
+
+  let extremeIdx = -1, extremeVal = direction === 'long' ? Infinity : -Infinity;
+  for (let i = 0; i < lookbackPart.length; i++) {
+    const v = direction === 'long' ? lookbackPart[i].low : lookbackPart[i].high;
+    if (direction === 'long' ? v < extremeVal : v > extremeVal) { extremeVal = v; extremeIdx = i; }
+  }
+  if (extremeIdx < 0) return { found: false, reason: 'no_extreme_found' };
+  const swingCandle = lookbackPart[extremeIdx];
+  const swingAt = swingCandle.openTime;
+
+  // СТРУКТУРА ЗАПАЗЕНА - НИКОЯ свещ СЛЕД екстремума (включително
+  // потвърждаващите) не го е пробила отвъд него.
+  const afterSwing = [...lookbackPart.slice(extremeIdx + 1), ...confirmPart];
+  if (!afterSwing.length) return { found: false, reason: 'insufficient_confirmation_candles' };
+  const structurePreserved = afterSwing.every(c => direction === 'long' ? c.low >= extremeVal : c.high <= extremeVal);
+  if (!structurePreserved) return { found: false, reason: 'swing_level_broken_since' };
+
+  // "УСПОКОЕНИЕ СЛЕД СВИНГА" (намерено емпирично при TLM калибрацията) -
+  // ако непосредствено СЛЕД кандидат-екстремума волатилността рязко
+  // НАРАСТВА (вместо да затихва), това е шумен момент ПО ВРЕМЕ на хаотично
+  // движение (напр. фитил по средата на голям спайк), не истинско спокойно
+  // установено дъно/връх - отхвърляме го изрично, не го приемаме мълчаливо.
+  const swingRange = swingCandle.high - swingCandle.low;
+  if (swingRange > 0) {
+    const immediate = afterSwing.slice(0, immediateWindow);
+    const calmedDown = immediate.every(c => (c.high - c.low) <= maxImmediateRangeMult * swingRange);
+    if (!calmedDown) return { found: false, reason: 'still_volatile_after_swing' };
+  }
+
+  // ВЪЗСТАНОВЯВАНЕ - кумулативно, скромно (НЕ единичен ATR скок) - текущата
+  // (последна затворена) цена спрямо екстремума.
+  const lastClose = confirmPart[confirmPart.length - 1].close;
+  const recoveryAtr = Math.abs(lastClose - extremeVal) / atr;
+  const movedRightWay = direction === 'long' ? lastClose > extremeVal : lastClose < extremeVal;
+  if (!movedRightWay || recoveryAtr < minRecoveryAtrMult) {
+    return { found: false, reason: 'insufficient_recovery', recoveryAtr, extremeVal };
+  }
+
+  // "ВСЕ ОЩЕ ПРАВИЛНАТА ПОСОКА" - последната затворена свещ да не е обратен
+  // срив спрямо предходната (избягваме да хванем точно обръщане НАЗАД).
+  const prevClose = confirmPart.length >= 2 ? confirmPart[confirmPart.length - 2].close : lookbackPart[lookbackPart.length - 1].close;
+  const stillMoving = direction === 'long' ? lastClose >= prevClose : lastClose <= prevClose;
+  if (!stillMoving) return { found: false, reason: 'last_candle_reversed_against_direction' };
+
+  // ОБЕМ - НЕ пресъхнал (различен тест от спайк-обема на мех. А) - среден
+  // обем след екстремума спрямо медианата на целия lookback прозорец.
+  const median = (arr) => (arr.length ? calcPercentile([...arr].sort((a, b) => a - b), 50) : null);
+  const lookbackVolMedian = median(lookbackPart.map(c => c.volume).filter(v => v != null));
+  const sinceSwingVols = afterSwing.map(c => c.volume).filter(v => v != null);
+  const sinceSwingVolAvg = sinceSwingVols.length ? sinceSwingVols.reduce((a, b) => a + b, 0) / sinceSwingVols.length : null;
+  const volumeRatio = (lookbackVolMedian != null && sinceSwingVolAvg != null) ? sinceSwingVolAvg / lookbackVolMedian : null;
+  if (volumeRatio != null && volumeRatio < minVolRatio) {
+    return { found: false, reason: 'volume_dried_up', volumeRatio };
+  }
+
+  return {
+    found: true, direction, swingAt, swingPrice: extremeVal, lastPrice: lastClose,
+    recoveryAtr, candlesSinceSwing: afterSwing.length, volumeRatio,
+  };
+}
+
+// Оценител върху quiet-reversal тригера - СЪЩИЯТ SL/TP+изпълнимост+R:R
+// принцип като evaluateQueueTimelyEntry (реюз на buildQueueTimelyEntrySlTp/
+// calcMexcExecutionConfirmed/calcMrRevaluationRiskReward), само ТРИГЕРЪТ е
+// различен (quiet reversal вместо единичен импулс). Входна цена - ТЕКУЩАТА
+// изпълнима цена (НИКОГА swing екстремума самия - това би било отдалечена
+// историческа цена, точно обратното на "не представяй отдалечена цена за
+// актуален ENTRY").
+function evaluateMrRegimeQuietReversalEntry({ direction, marketResult, mexcLivePrice, now, netRRVariants = QUEUE_TIMELY_ENTRY_NET_RR_VARIANTS, opts = {} }) {
+  if (!marketResult || marketResult.price == null) return { eligible: false, reason: 'insufficient_data' };
+  const reversal = detectMrRegimeQuietReversal(marketResult.c5Closed, direction, opts);
+  if (!reversal.found) return { eligible: false, reason: reversal.reason, mechanism: 'quiet_reversal_mr' };
+
+  const entryPrice = marketResult.price;
+  const { primarySl, primaryTp } = buildQueueTimelyEntrySlTp({
+    direction, entryPrice, atr: marketResult.atr1h,
+    support: marketResult.support, resistance: marketResult.resistance,
+    vpVal: marketResult.vpVal, vpVah: marketResult.vpVah,
+    targetDirection: marketResult.targetDirection, targetPrice: marketResult.targetPrice, targetMagnets: marketResult.targetMagnets,
+  });
+  if (primarySl == null || primaryTp == null) {
+    return { eligible: false, reason: 'no_valid_sl_or_tp', mechanism: 'quiet_reversal_mr' };
+  }
+
+  const executionConfirmed = calcMexcExecutionConfirmed(mexcLivePrice);
+  const executableRefPrice = executionConfirmed ? (direction === 'long' ? mexcLivePrice.ask : mexcLivePrice.bid) : null;
+  const slippagePctEstimate = (executionConfirmed && mexcLivePrice.bid != null && mexcLivePrice.ask != null && mexcLivePrice.price > 0)
+    ? ((mexcLivePrice.ask - mexcLivePrice.bid) / mexcLivePrice.price * 100) / 2 : null;
+  const totalCostPct = MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE * 2 + (slippagePctEstimate ?? 0);
+  const riskReward = calcMrRevaluationRiskReward({
+    direction, currentPrice: marketResult.price, primarySl, primaryTp, totalCostPct,
+    executableRefPrice, executionConfirmed,
+  });
+  const netRRByVariant = {};
+  for (const v of netRRVariants) netRRByVariant[v] = riskReward.netRiskRewardRatio != null ? riskReward.netRiskRewardRatio >= v : null;
+
+  return {
+    eligible: true, mechanism: 'quiet_reversal_mr', swingAt: reversal.swingAt, swingPrice: reversal.swingPrice,
+    recoveryAtr: reversal.recoveryAtr, candlesSinceSwing: reversal.candlesSinceSwing, volumeRatio: reversal.volumeRatio,
+    entryPrice, primarySl, primaryTp,
+    executionConfirmed: riskReward.executionConfirmed, priceBasis: riskReward.priceBasis,
+    netRiskRewardRatio: riskReward.netRiskRewardRatio, netRRByVariant, totalCostPct,
+  };
 }
 
 // Т.5 - СРАВНЕНИЕ СТАР СРЕЩУ НОВ МЕХАНИЗЪМ ВЪРХУ ЕДНИ И СЪЩИ ИСТОРИЧЕСКИ
