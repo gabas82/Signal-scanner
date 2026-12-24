@@ -141,7 +141,7 @@ describe('ПЕРМАНЕНТНА СТАТИСТИКА ПО СИГНАЛ (sigstat
     });
 
     it('SETUP mean_reversion (WhatsApp) - recordSigStat СЛЕД batch.push(setupLines...)', () => {
-      const block = workerSrc.slice(idxWatchlist, idxWatchlist + 23600);
+      const block = workerSrc.slice(idxWatchlist, idxWatchlist + 24200);
       const pushIdx = block.indexOf("batch.push(setupLines.join('\\n'));");
       const recIdx = block.indexOf("SIGSTAT_STAGE.SETUP, at: Date.now(), mode: 'mean_reversion'");
       expect(pushIdx).toBeGreaterThan(-1);
@@ -149,7 +149,7 @@ describe('ПЕРМАНЕНТНА СТАТИСТИКА ПО СИГНАЛ (sigstat
     });
 
     it('ARMED mean_reversion (WhatsApp) - recordSigStat СЛЕД batch.push(armedLines...)', () => {
-      const block = workerSrc.slice(idxWatchlist, idxWatchlist + 25200);
+      const block = workerSrc.slice(idxWatchlist, idxWatchlist + 25800);
       const pushIdx = block.indexOf("batch.push(armedLines.join('\\n'));");
       const recIdx = block.indexOf("SIGSTAT_STAGE.ARMED, at: Date.now(), mode: 'mean_reversion'");
       expect(pushIdx).toBeGreaterThan(-1);
@@ -157,7 +157,7 @@ describe('ПЕРМАНЕНТНА СТАТИСТИКА ПО СИГНАЛ (sigstat
     });
 
     it('ENTRY mean_reversion (WhatsApp) - recordSigStat носи entryPrice/sl/individualTargets/referenceLadder, СЛЕД batch.push(entryLines...), зад СЪЩИЯ D-tier/suppressed гейт', () => {
-      const block = workerSrc.slice(idxWatchlist, idxWatchlist + 33200);
+      const block = workerSrc.slice(idxWatchlist, idxWatchlist + 33800);
       const gateIdx = block.indexOf("if (entryResult.entryQualityTier !== 'D' && !slTpForWhatsapp?.notificationSuppressed) {");
       const pushIdx = block.indexOf("batch.push(entryLines.join('\\n'));", gateIdx);
       const recIdx = block.indexOf('SIGSTAT_STAGE.ENTRY', pushIdx);
@@ -172,7 +172,7 @@ describe('ПЕРМАНЕНТНА СТАТИСТИКА ПО СИГНАЛ (sigstat
     });
 
     it('SETUP/ARMED/ENTRY trend_continuation (WhatsApp) - и трите имат собствен recordSigStat с mode trend_continuation', () => {
-      const block = workerSrc.slice(idxWatchlist, idxWatchlist + 41000);
+      const block = workerSrc.slice(idxWatchlist, idxWatchlist + 41600);
       expect(block).toContain("SIGSTAT_STAGE.SETUP, at: Date.now(), mode: 'trend_continuation'");
       expect(block).toContain("SIGSTAT_STAGE.ARMED, at: Date.now(), mode: 'trend_continuation'");
       expect(block).toContain("SIGSTAT_STAGE.ENTRY, at: Date.now(), mode: 'trend_continuation'");

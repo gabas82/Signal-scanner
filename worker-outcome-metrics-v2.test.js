@@ -415,7 +415,7 @@ describe('(I) /adaptive-short-diagnostics - truncated семантика изл�
   it('ендпойнтът извлича possiblePerDayCap/totalIndexed от loadTelemetryRecordsByDayRange и ги влага в baselineReaderDiagnostics', () => {
     const idx = workerSrc.indexOf('path === "/adaptive-short-diagnostics"');
     expect(idx).toBeGreaterThan(-1);
-    const block = workerSrc.slice(idx, idx + 9500);
+    const block = workerSrc.slice(idx, idx + 10200);
     expect(block).toContain('const { records, truncated, totalIndexed, possiblePerDayCap } = await loadTelemetryRecordsByDayRange(env, since, until);');
     expect(block).toContain('baselineReaderDiagnostics');
     expect(block).toContain('possiblePerDayCap');

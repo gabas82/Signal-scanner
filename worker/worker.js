@@ -8945,6 +8945,12 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
                 const asRecord = buildTelemetryRecord({
                   symbol: pos.symbol, direction: 'short', decision: 'confirmed', setupMode: 'adaptive_short',
                   triggerClose: asTrigger.price, atr5m: asAtr5m, channel: 'whatsapp',
+                  // episodeId (24.12.2026, т.1 от директивата за надеждна статистика -
+                  // "разграничи новия WIN и нерезолвнатия SKYAIUSDT по уникален episode ID")
+                  // - adaptive_short няма собствен SETUP/ARMED state, затова естественият
+                  // стабилен anchor е candleOpenTime-ът, вече ползван за hysteresis key-а
+                  // по-горе (asKey = `adaptive_short:${asTrigger.candleOpenTime}`).
+                  setupAt: asTrigger.candleOpenTime,
                 });
                 if (env.ALERT_STATE) {
                   const asTelemetryKey = `telemetry:${pos.symbol}:${asRecord.at}:adaptive_short`;
@@ -11221,6 +11227,7 @@ export {
   buildAdaptiveShortSignal, buildAdaptiveShortMessage,
   ADAPTIVE_SHORT_SL_ATR_MULT, ADAPTIVE_SHORT_TP_ATR_MULT, ADAPTIVE_SHORT_VALID_HOURS, ADAPTIVE_SHORT_COOLDOWN_MIN,
   classifyAdaptiveShortOutcomeR, classifyAdaptiveShortOutcomeRLegacy, classifyAdaptiveShortOutcomeRHeuristic, isAdaptiveShortRecordResolved, buildAdaptiveShortComparison,
+  summarizeAdaptiveShortRSeries, ADAPTIVE_SHORT_TOTAL_COST_PCT, buildAdaptiveShortAgeBreakdown, FIRST_TOUCH_DEPLOY_AT,
   evaluateAdaptiveShortCandidate, recordAdaptiveShortFunnelEvent, loadAdaptiveShortFunnelEvents, buildAdaptiveShortFunnelSummary,
   ADAPTIVE_SHORT_FUNNEL_INDEX_KEY, ADAPTIVE_SHORT_FUNNEL_INDEX_MAX,
   ADAPTIVE_SHORT_TELEMETRY_INDEX_KEY, ADAPTIVE_SHORT_TELEMETRY_INDEX_MAX,
@@ -13933,8 +13940,40 @@ function dedupAdaptiveShortOpportunities(records) {
 // коригираната статистика") - по подразбиране коригираната
 // classifyAdaptiveShortOutcomeR; подавай classifyAdaptiveShortOutcomeRLegacy
 // за старата, бъгната версия, САМО за прозрачно сравнение в диагностиката.
-function buildAdaptiveShortComparison(records, { slAtrMult, tpAtrMult, label, classifyFn = classifyAdaptiveShortOutcomeR }) {
+// ЧИСТА обобщителна функция върху вече класифицирана R-серия (win rate/PF/
+// expectancy/maxDD/totalR) - изнесена от buildAdaptiveShortComparison (24.12.2026,
+// т.4 от директивата за надеждна статистика - "разграничавай брутния от
+// нетния резултат след разходите") за да се ползва еднакво и за БРУТНАТА, и
+// за НЕТНАТА (след такси+приплъзване) версия, без дублиране на формулите.
+function summarizeAdaptiveShortRSeries(rs, label) {
+  if (!rs.length) return { label, n: 0, winRatePct: null, profitFactor: null, expectancyR: null, maxDrawdownR: null, totalR: null, wins: 0, losses: 0 };
+  const wins = rs.filter(v => v > 0).length;
+  const losses = rs.filter(v => v < 0).length;
+  const gp = rs.filter(v => v > 0).reduce((a, b) => a + b, 0);
+  const gl = rs.filter(v => v < 0).reduce((a, b) => a + Math.abs(b), 0);
+  let cum = 0, peak = 0, maxDd = 0;
+  for (const v of rs) { cum += v; peak = Math.max(peak, cum); maxDd = Math.max(maxDd, peak - cum); }
+  return {
+    label, n: rs.length, wins, losses,
+    winRatePct: Math.round((wins / rs.length) * 1000) / 10,
+    profitFactor: gl > 0 ? Math.round((gp / gl) * 1000) / 1000 : null,
+    expectancyR: Math.round((rs.reduce((a, b) => a + b, 0) / rs.length) * 1000) / 1000,
+    maxDrawdownR: Math.round(maxDd * 100) / 100,
+    totalR: Math.round(cum * 100) / 100,
+  };
+}
+// РАЗХОДЕН МОДЕЛ (24.12.2026, т.4 - "брутен срещу нетен резултат") - СЪЩИЯТ
+// round-trip модел като навсякъде другаде (MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE*2
+// такса + 0.05% консервативно приплъзване, виж totalCostPct другаде във
+// файла) - превърнат в R-единици спрямо SL разстоянието на ВСЕКИ отделен
+// запис (slPct = slAtrMult*atr5m/triggerClose*100), защото R вече е
+// нормализиран спрямо риска, не спрямо абсолютна цена. Разходът се изважда
+// РАВНОМЕРНО от всеки резултат (печеливш или губещ) - реално се плаща при
+// всяко влизане+излизане, независимо от изхода.
+const ADAPTIVE_SHORT_TOTAL_COST_PCT = MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE * 2 + 0.05;
+function buildAdaptiveShortComparison(records, { slAtrMult, tpAtrMult, label, classifyFn = classifyAdaptiveShortOutcomeR, totalCostPct = ADAPTIVE_SHORT_TOTAL_COST_PCT }) {
   const rs = [];
+  const netRs = [];
   // unresolvedCount - хоризонтът още не е изтекъл/данните изобщо липсват.
   // unconfirmedCount (23.12.2026, т.3 от директивата - "резултатът остава
   // непотвърден") - записът Е напълно резолвнат (isAdaptiveShortRecordResolved),
@@ -13944,25 +13983,43 @@ function buildAdaptiveShortComparison(records, { slAtrMult, tpAtrMult, label, cl
   let unresolvedCount = 0, unconfirmedCount = 0;
   for (const r of (records || [])) {
     const v = classifyFn(r, slAtrMult, tpAtrMult);
-    if (v != null) { rs.push(v); continue; }
+    if (v != null) {
+      rs.push(v);
+      if (totalCostPct != null && r.atr5m > 0 && r.triggerClose > 0) {
+        const slPct = slAtrMult * r.atr5m / r.triggerClose * 100;
+        netRs.push(slPct > 0 ? v - (totalCostPct / slPct) : v);
+      }
+      continue;
+    }
     if (!isAdaptiveShortRecordResolved(r)) unresolvedCount++;
     else unconfirmedCount++;
   }
-  if (!rs.length) return { label, n: 0, winRatePct: null, profitFactor: null, expectancyR: null, maxDrawdownR: null, totalR: null, wins: 0, losses: 0, unresolvedCount, unconfirmedCount };
-  const wins = rs.filter(v => v > 0).length;
-  const losses = rs.filter(v => v < 0).length;
-  const gp = rs.filter(v => v > 0).reduce((a, b) => a + b, 0);
-  const gl = rs.filter(v => v < 0).reduce((a, b) => a + Math.abs(b), 0);
-  let cum = 0, peak = 0, maxDd = 0;
-  for (const v of rs) { cum += v; peak = Math.max(peak, cum); maxDd = Math.max(maxDd, peak - cum); }
-  return {
-    label, n: rs.length, wins, losses, unresolvedCount, unconfirmedCount,
-    winRatePct: Math.round((wins / rs.length) * 1000) / 10,
-    profitFactor: gl > 0 ? Math.round((gp / gl) * 1000) / 1000 : null,
-    expectancyR: Math.round((rs.reduce((a, b) => a + b, 0) / rs.length) * 1000) / 1000,
-    maxDrawdownR: Math.round(maxDd * 100) / 100,
-    totalR: Math.round(cum * 100) / 100,
-  };
+  const gross = summarizeAdaptiveShortRSeries(rs, label);
+  const net = totalCostPct != null ? summarizeAdaptiveShortRSeries(netRs, label + '_net') : null;
+  return { ...gross, unresolvedCount, unconfirmedCount, net };
+}
+
+// ВЪЗРАСТОВА РАЗБИВКА ПО КАНАЛ (24.12.2026, т.2 от директивата за надеждна
+// статистика - "Telegram 0/18 надеждно резолвнати. Раздели старите записи,
+// новите след FirstTouch DEPLOY и действително просрочените резолюции.") -
+// FIRST_TOUCH_DEPLOY_AT е последният commit от 23.12.2026 wiring-а
+// (firstTouch вече определя R-множителя). "overdue" = записът НЕ е
+// resolved (isAdaptiveShortRecordResolved) 360+ минути след at - т.е.
+// хоризонтът отдавна е изтекъл, но данните все още не са записани
+// (потенциален gap в резолюцията, различен от "вече резолвнат, но
+// нееднозначен" - виж unconfirmedCount в buildAdaptiveShortComparison).
+const FIRST_TOUCH_DEPLOY_AT = Date.parse('2026-12-23T18:31:41Z');
+function buildAdaptiveShortAgeBreakdown(records, now, deployAt = FIRST_TOUCH_DEPLOY_AT) {
+  let preDeployCount = 0, postDeployCount = 0, overdueCount = 0;
+  const overdueSymbols = [];
+  for (const r of (records || [])) {
+    if (r.at < deployAt) preDeployCount++; else postDeployCount++;
+    if (!isAdaptiveShortRecordResolved(r) && (now - r.at) >= 360 * 60000) {
+      overdueCount++;
+      overdueSymbols.push({ symbol: r.symbol, at: r.at, ageMin: Math.round((now - r.at) / 60000) });
+    }
+  }
+  return { total: (records || []).length, preDeployCount, postDeployCount, overdueCount, overdueSymbols };
 }
 
 // ═══ НЕЗАВИСИМА РЕЗОЛЮЦИЯ СЛЕД ОТПАДАНЕ ОТ ПУЛА (т.1, 22.12.2026, собственик -
@@ -16932,6 +16989,8 @@ async function processMrPoolMember(env, member, now) {
             const asRecord = buildTelemetryRecord({
               symbol: member.symbol, direction: 'short', decision: 'confirmed', setupMode: 'adaptive_short',
               triggerClose: asTrigger.price, atr5m: asAtr5m, channel: 'telegram_mr',
+              // episodeId - виж коментара при whatsapp call site-а по-горе.
+              setupAt: asTrigger.candleOpenTime,
             });
             if (env.ALERT_STATE) {
               const asTelemetryKey = `telemetry:${member.symbol}:${asRecord.at}:adaptive_short`;
@@ -21249,6 +21308,13 @@ export default {
         whatsapp: buildAdaptiveShortComparison(whatsappRecords, { slAtrMult: ADAPTIVE_SHORT_SL_ATR_MULT, tpAtrMult: ADAPTIVE_SHORT_TP_ATR_MULT, label: 'adaptive_short_whatsapp' }),
         telegram_mr: buildAdaptiveShortComparison(telegramRecords, { slAtrMult: ADAPTIVE_SHORT_SL_ATR_MULT, tpAtrMult: ADAPTIVE_SHORT_TP_ATR_MULT, label: 'adaptive_short_telegram_mr' }),
       };
+      // ВЪЗРАСТОВА РАЗБИВКА (24.12.2026, т.2 - виж buildAdaptiveShortAgeBreakdown
+      // по-горе) - стари (преди FirstTouch DEPLOY)/нови/действително
+      // просрочени записи, по канал.
+      const adaptiveShortAgeBreakdownByChannel = {
+        whatsapp: buildAdaptiveShortAgeBreakdown(whatsappRecords, until),
+        telegram_mr: buildAdaptiveShortAgeBreakdown(telegramRecords, until),
+      };
       // СТАРО СРЕЩУ КОРИГИРАНО (22.12.2026, собственик - "сравнение между
       // старата и коригираната статистика", "поправка на класификатора без
       // изключване на завършени сигнали поради легитимно null MAE време") -
@@ -21279,7 +21345,7 @@ export default {
       const funnelEvents = await loadAdaptiveShortFunnelEvents(env);
       const funnel = buildAdaptiveShortFunnelSummary(funnelEvents, since, until);
       return new Response(JSON.stringify({
-        since, until, truncated, adaptiveShort, baselineShort, adaptiveShortByChannel, funnel,
+        since, until, truncated, adaptiveShort, baselineShort, adaptiveShortByChannel, adaptiveShortAgeBreakdownByChannel, funnel,
         adaptiveShortLegacy, adaptiveShortHeuristic, adaptiveShortUniqueOpportunities, duplicateOpportunities,
         correctionSummary: {
           note: 'adaptiveShort (23.12.2026) вече ползва firstTouch-базирания класификатор - надежден реален ред на достигане (candle walk) определя R, вместо отгатване през MFE/MAE екстремуми; нееднозначните/недостатъчно покрити случаи НЕ влизат в n - броят им е в unconfirmedCount. adaptiveShortLegacy = старата бъгната логика (пред 22.12.2026, изключваше завършени сигнали с легитимно null MAE време). adaptiveShortHeuristic = коригираната-но-все-още-приблизителна MFE/MAE-ред версия (22.12-23.12.2026), запазена САМО за сравнение. adaptiveShortUniqueOpportunities премахва двойното преброяване на една и съща пазарна възможност, засечена едновременно от два канала (symbol+5мин bucket) - adaptiveShortByChannel остава непроменен за индивидуалните канални записи.',

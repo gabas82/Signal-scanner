@@ -370,10 +370,28 @@ describe('(H) classifyAdaptiveShortOutcomeRHeuristic / buildAdaptiveShortCompari
     expect(summary.expectancyR).toBeCloseTo((4 / 3 * 2 - 1) / 3, 3);
     expect(summary.totalR).toBeCloseTo(4 / 3 * 2 - 1, 2);
   });
+  it('buildAdaptiveShortComparison - net (24.12.2026, т.4 от директивата "брутен срещу нетен резултат") - costR = totalCostPct/slPct, изваден равномерно от всеки резултат', () => {
+    // slPct = 1.5*2/100*100 = 3; разходен модел по подразбиране = 0.05*2+0.05 = 0.15% -> costR = 0.15/3 = 0.05
+    const records = [
+      rec(), // TP -> R = +4/3
+      rec({ timeToMfeMin: 20 }), // TP -> R = +4/3
+      rec({ maeBeforeMfePct: -3.5 }), // SL -> R = -1
+    ];
+    const summary = buildAdaptiveShortComparison(records, { slAtrMult: 1.5, tpAtrMult: 2.0, label: 'test', classifyFn: classifyAdaptiveShortOutcomeRHeuristic });
+    const costR = 0.05;
+    expect(summary.net.n).toBe(3);
+    expect(summary.net.totalR).toBeCloseTo((4 / 3 - costR) * 2 + (-1 - costR), 1);
+    expect(summary.net.totalR).toBeLessThan(summary.totalR); // разходите винаги намаляват нетния резултат
+    expect(summary.net.expectancyR).toBeCloseTo(summary.expectancyR - costR, 2);
+  });
   it('buildAdaptiveShortComparison - празна/недостатъчна група -> n=0, никога не хвърля', () => {
     expect(buildAdaptiveShortComparison([], { slAtrMult: 1.5, tpAtrMult: 2.0, label: 'empty' })).toEqual({
       label: 'empty', n: 0, winRatePct: null, profitFactor: null, expectancyR: null, maxDrawdownR: null, totalR: null,
       wins: 0, losses: 0, unresolvedCount: 0, unconfirmedCount: 0,
+      net: {
+        label: 'empty_net', n: 0, winRatePct: null, profitFactor: null, expectancyR: null, maxDrawdownR: null, totalR: null,
+        wins: 0, losses: 0,
+      },
     });
     expect(buildAdaptiveShortComparison(null, { slAtrMult: 1.5, tpAtrMult: 2.0, label: 'null' }).n).toBe(0);
   });
