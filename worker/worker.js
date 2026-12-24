@@ -10986,6 +10986,9 @@ export {
   MR_QUIET_REVERSAL_MIN_RECOVERY_ATR_MULT, MR_QUIET_REVERSAL_MIN_VOLUME_RATIO,
   MR_QUIET_REVERSAL_MAX_IMMEDIATE_RANGE_MULT, MR_QUIET_REVERSAL_IMMEDIATE_WINDOW,
   detectMrRegimeQuietReversal, evaluateMrRegimeQuietReversalEntry,
+  // EARLY ENTRY ENGINE - ЖИВО SHADOW ЗАПИСВАНЕ + /early-entry-shadow
+  // (24.12.2026) - изложени само за unit тестове.
+  evaluateEarlyEntryShadowForMember, buildEarlyEntryShadowSummary,
   resolveMrPriceScale, MR_PRICE_SCALE_CANDIDATES, MR_PRICE_SCALE_SANE_PCT_BOUND,
   rankMrShadowF, rankMrShadowFBounded, MR_SHADOW_RANK_VARIANTS, computeMrPoolShadowDiff,
   MR_SHADOW_RANK_KV_KEY, MR_SHADOW_RANK_LOG_MAX, loadMrShadowRank, saveMrShadowRank,
@@ -18015,14 +18018,77 @@ function buildQueueFastLookMarketResult(c5Candles, c15Candles) {
     liqGravityDirection: null, liqGravityClusterPrice: null, liqGravityClusterUsd: null,
   };
 }
+// ═══ EARLY ENTRY ENGINE - ЖИВО SHADOW ЗАПИСВАНЕ (24.12.2026, собственик -
+// "EARLY ENTRY ENGINE в реалния SHADOW цикъл... проследяване на всички
+// кандидати") ═══════════════════════════════════════════════════════════
+// Записва (НИКОГА не известява) мех. А (evaluateQueueTimelyEntry +
+// findAlternativeQueueEntry fallback) и мех. Б (evaluateMrRegimeQuietReversalEntry,
+// И ДВЕТЕ посоки отделно - detectMrRegimeQuietReversal не отгатва посока
+// сам) от СЪЩИЯ вече изтеглен marketResult (нулев нов мрежови разход,
+// established по-горе) - паралелно на съществуващия мех. С
+// (evaluateQueueImpulseForMember/queueShadowSignal/queueImpulseNoEntry,
+// НЕПИПНАТ). "Замразява" (пази) ПЪРВИЯ eligible резултат на всеки
+// мех./посока ОТДЕЛНО (СЪЩИЯТ established принцип като queueShadowSignal) -
+// докато не замръзне, всеки неуспешен опит ПРЕЗАПИСВА lastMiss с честната
+// причина (НИКОГА тихо пропуснат кандидат - точно "проследяване на
+// всички", виж /early-entry-shadow по-долу за агрегирания А/Б/В изглед).
+function evaluateEarlyEntryShadowForMember(episode, marketResult, now) {
+  if (episode.ss?.entry) return false; // реалният сигнал вече влезе - SHADOW спира, не дублира анализа (виж мех. С прецедента)
+  if (!episode.earlyEntryShadow) {
+    episode.earlyEntryShadow = {
+      a: { signal: null, lastMiss: null },
+      b: { long: { signal: null, lastMiss: null }, short: { signal: null, lastMiss: null } },
+    };
+  }
+  const shadow = episode.earlyEntryShadow;
+  let changed = false;
+
+  if (!shadow.a.signal) {
+    const impulse = detectLocalImpulseMove(marketResult.c5Closed, now, { minMovePct: MR_MISSED_OPPORTUNITY_PCT_THRESHOLD });
+    if (!impulse) {
+      shadow.a.lastMiss = { at: now, reason: 'no_impulse_detected' };
+    } else {
+      let evalA = evaluateQueueTimelyEntry({ direction: impulse.direction, impulse, marketResult, mexcLivePrice: null, now });
+      const firstReason = evalA.reason;
+      let usedAlternative = false;
+      if (!evalA.eligible) {
+        const alt = findAlternativeQueueEntry({
+          direction: impulse.direction, marketResult, mexcLivePrice: null, now,
+          firstImpulseStartAt: impulse.impulseStartAt, missedReason: firstReason,
+        });
+        if (alt.found) { evalA = alt; usedAlternative = true; }
+        else evalA = { ...evalA, alternativeTried: true, alternativeReason: alt.reason };
+      }
+      if (evalA.eligible) {
+        shadow.a.signal = { at: now, direction: impulse.direction, usedAlternative, ...evalA };
+      } else {
+        shadow.a.lastMiss = { at: now, direction: impulse.direction, ...evalA };
+      }
+    }
+    changed = true;
+  }
+
+  for (const direction of ['long', 'short']) {
+    const slot = shadow.b[direction];
+    if (slot.signal) continue;
+    const evalB = evaluateMrRegimeQuietReversalEntry({ direction, marketResult, mexcLivePrice: null, now });
+    if (evalB.eligible) slot.signal = { at: now, direction, ...evalB };
+    else slot.lastMiss = { at: now, direction, ...evalB };
+    changed = true;
+  }
+
+  return changed;
+}
+
 async function evaluateQueueImpulseForQueuedMember(env, member, c5Candles, c15Candles, now) {
   if (member.active) return; // защита - тук очакваме САМО still-queued членове
   const episode = await loadMrEpisode(env, member.id);
   if (!episode) return;
   const marketResult = buildQueueFastLookMarketResult(c5Candles, c15Candles || []);
   if (marketResult.price == null) return;
-  const changed = await evaluateQueueImpulseForMember(env, episode, member, marketResult, now);
-  if (changed) await saveMrEpisode(env, episode);
+  const changedC = await evaluateQueueImpulseForMember(env, episode, member, marketResult, now);
+  const changedEarly = evaluateEarlyEntryShadowForMember(episode, marketResult, now);
+  if (changedC || changedEarly) await saveMrEpisode(env, episode);
 }
 
 // ЖОКЕР КОРЕКЦИЯ Т.2 (20.12.2026, "реална повторна оценка") - FastLook вече
@@ -18047,7 +18113,19 @@ async function runMrFastLookBackstopForPool(env, pool, now = Date.now()) {
   const stillUnresolved = [];
   for (const m of alreadyLookedAt) {
     const episode = await loadMrEpisode(env, m.id);
-    if (episode && !episode.queueShadowSignal && !episode.ss?.entry) stillUnresolved.push(m);
+    if (!episode || episode.ss?.entry) continue;
+    const cUnresolved = !episode.queueShadowSignal;
+    // EARLY ENTRY ENGINE SHADOW (24.12.2026) - мех. А/Б се замразяват
+    // НЕЗАВИСИМО от мех. С (виж evaluateEarlyEntryShadowForMember по-долу) -
+    // ако С вече е замръзнал, но А/Б още не, членът ОСТАВА в
+    // stillUnresolved (СЪЩИЯТ вече съществуващ FastLook разход/MR_FASTLOOK_
+    // MAX_BATCH таван, само различен избор КОИ кандидати го изчерпват) -
+    // иначе "проследяване на всички кандидати" би спряло предсрочно щом С
+    // приключи първи.
+    const shadow = episode.earlyEntryShadow;
+    const aUnresolved = !shadow || !shadow.a.signal;
+    const bUnresolved = !shadow || !shadow.b.long.signal || !shadow.b.short.signal;
+    if (cUnresolved || aUnresolved || bUnresolved) stillUnresolved.push(m);
   }
   const needsFastLook = [...neverLookedAt, ...stillUnresolved];
   if (needsFastLook.length) {
@@ -18829,6 +18907,59 @@ function buildMrEpisodeSummary(records) {
   };
 }
 
+// EARLY ENTRY ENGINE - А/Б/В сравнение за /early-entry-shadow (24.12.2026,
+// собственик - "сравнение A/B/C и проследяване на всички кандидати"). Мех.
+// А = evaluateQueueTimelyEntry+findAlternativeQueueEntry (episode.
+// earlyEntryShadow.a); мех. Б = evaluateMrRegimeQuietReversalEntry, и двете
+// посоки (episode.earlyEntryShadow.b.long/short); мех. В = СЪЩЕСТВУВАЩИЯТ
+// queueShadowSignal/queueImpulseNoEntry (НЕ дублиран тук - четен директно
+// от вече съществуващите полета). "Всички кандидати" - total винаги брои
+// ВСЕКИ episode, подаден тук (дори нито един мех. да не е станал eligible),
+// никога тихо пропуснат. leadTimeMsVsRealEntry - само за episode-и, където
+// реален сигнал (ss.entry) Е последвал - честно "null" иначе, никога
+// отгатнато.
+function buildEarlyEntryShadowSummary(records) {
+  let aEligible = 0, aMissed = 0, aUsedAlternative = 0;
+  let bLongEligible = 0, bLongMissed = 0, bShortEligible = 0, bShortMissed = 0;
+  let cEligible = 0, cMissed = 0, cRealEntry = 0;
+  let noMechanismEligible = 0;
+  const aNetRR = [], bNetRR = [], aLeadTimeMs = [], bLeadTimeMs = [];
+  for (const r of records) {
+    const shadow = r.earlyEntryShadow;
+    const aHas = !!shadow?.a?.signal;
+    const bLongHas = !!shadow?.b?.long?.signal;
+    const bShortHas = !!shadow?.b?.short?.signal;
+    const cHas = !!r.queueShadowSignal;
+    if (aHas) { aEligible++; if (shadow.a.signal.usedAlternative) aUsedAlternative++; if (shadow.a.signal.netRiskRewardRatio != null) aNetRR.push(shadow.a.signal.netRiskRewardRatio); }
+    else if (shadow?.a?.lastMiss) aMissed++;
+    if (bLongHas) { bLongEligible++; if (shadow.b.long.signal.netRiskRewardRatio != null) bNetRR.push(shadow.b.long.signal.netRiskRewardRatio); }
+    else if (shadow?.b?.long?.lastMiss) bLongMissed++;
+    if (bShortHas) { bShortEligible++; if (shadow.b.short.signal.netRiskRewardRatio != null) bNetRR.push(shadow.b.short.signal.netRiskRewardRatio); }
+    else if (shadow?.b?.short?.lastMiss) bShortMissed++;
+    if (cHas) cEligible++; else if (r.queueImpulseNoEntry) cMissed++;
+    if (r.ss?.entry) {
+      cRealEntry++;
+      const realAt = r.ss.entry.at;
+      if (aHas && shadow.a.signal.at < realAt) aLeadTimeMs.push(realAt - shadow.a.signal.at);
+      const bSignal = bLongHas ? shadow.b.long.signal : (bShortHas ? shadow.b.short.signal : null);
+      if (bSignal && bSignal.at < realAt) bLeadTimeMs.push(realAt - bSignal.at);
+    }
+    if (!aHas && !bLongHas && !bShortHas && !cHas) noMechanismEligible++;
+  }
+  const avg = (arr) => arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : null;
+  return {
+    total: records.length,
+    a: { eligible: aEligible, missed: aMissed, usedAlternative: aUsedAlternative, netRiskRewardRatioAvg: avg(aNetRR), leadTimeMsAvgVsRealEntry: avg(aLeadTimeMs), leadTimeSampleCount: aLeadTimeMs.length },
+    b: {
+      long: { eligible: bLongEligible, missed: bLongMissed },
+      short: { eligible: bShortEligible, missed: bShortMissed },
+      netRiskRewardRatioAvg: avg(bNetRR), leadTimeMsAvgVsRealEntry: avg(bLeadTimeMs), leadTimeSampleCount: bLeadTimeMs.length,
+    },
+    c: { eligible: cEligible, missed: cMissed, realEntry: cRealEntry },
+    noMechanismEligible,
+  };
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -19016,13 +19147,40 @@ export default {
       const now = Date.now();
       let received = 0, accepted = 0, queued = 0;
       const admitted = [];
-      for (const event of payload.events) {
-        received++;
-        if (!isValidMrEvent(event)) continue;
-        const result = await processMrCandidateEvent(env, event, now);
-        if (result.status === "accepted") {
-          accepted++;
-          admitted.push(result.candidate);
+      // ПОПРАВКА (24.12.2026, собственик - "установения проблем с
+      // предаването/приемането, ако е потвърден" - ПОТВЪРДЕН с реални
+      // данни от publichния clone на migration-radar: outbox постоянен
+      // backlog 16-39 необработени събития ВСЕКИ час, "0 TimeoutError"
+      // (Radar чака max 10s за POST отговора); обработката ТУК беше
+      // ПОСЛЕДОВАТЕЛНА (await във for-цикъл), всяко събитие с 2-8+
+      // последователни KV операции - при голям batch лесно надхвърля
+      // 10-те секунди, целият POST фейлва, събитията падат в Radar-ския
+      // outbox, retry чак следващия часови run - точно обяснява реалното
+      // 60.4-мин закъснение при TLM). ПОПРАВКА - разни символи паралелно
+      // (Promise.all), СЪЩИЯТ символ последователно вътре в собствената му
+      // група (ако Radar случайно прати 2+ събития за една монета в един
+      // batch - запазваме established реда за dedup/supersede коректност).
+      // НУЛЕВА промяна на критерии за приемане/VETO/ENTRY - чисто
+      // concurrency на вече съществуващата processMrCandidateEvent логика.
+      received = payload.events.length;
+      const validEvents = payload.events.filter(isValidMrEvent);
+      const groups = new Map();
+      for (const event of validEvents) {
+        const key = mrBinanceUsdmSymbol(event) ?? `__unkeyed_${event.id}`;
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(event);
+      }
+      const groupResults = await Promise.all([...groups.values()].map(async (group) => {
+        const results = [];
+        for (const event of group) results.push(await processMrCandidateEvent(env, event, now));
+        return results;
+      }));
+      for (const results of groupResults) {
+        for (const result of results) {
+          if (result.status === "accepted") {
+            accepted++;
+            admitted.push(result.candidate);
+          }
         }
       }
       queued = admitted.length;
@@ -19266,6 +19424,82 @@ export default {
         count: records.length, truncated,
         records: records.slice(0, limit),
         summary: buildMrEpisodeSummary(records),
+      }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
+    }
+
+    // EARLY ENTRY ENGINE SHADOW (24.12.2026, собственик - "защитен read-only
+    // диагностичен endpoint, сравнение A/B/C и проследяване на всички
+    // кандидати"). Read-only, token-gated - главен TELEMETRY_TOKEN само
+    // (СЪЩИЯТ по-строг пазач като /mr-pool/mr-fastlook/sigstat по-долу, НЕ
+    // isAuthorizedForJokerScopedEndpoint - JOKER_SCOPED_TOKEN е умишлено
+    // СТРУКТУРНО ограничен само до /mr-map и /mr-episodes, виж
+    // worker-joker-scoped-token.test.js; нов endpoint не разширява тихо тоя
+    // по-тесен обхват). Преизползва СЪЩИТЕ helper-и за зареждане
+    // (loadMrEpisodesBySymbol/loadMrEpisodesByDayRange/
+    // listKvKeysWithTruncation/fetchKeysBatched) - НУЛЕВ нов начин на четене
+    // на mrepisode: записите, само нов изглед (buildEarlyEntryShadowSummary)
+    // върху ВЕЧЕ записаното от evaluateEarlyEntryShadowForMember по-горе.
+    if (path === "/early-entry-shadow" && request.method === "GET") {
+      const corsHeaders = { "Access-Control-Allow-Origin": "*" };
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      if (!expectedToken || suppliedToken !== expectedToken) {
+        return new Response(JSON.stringify({ error: "Unauthorized" }), {
+          status: 401, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      if (!env.ALERT_STATE) {
+        return new Response(JSON.stringify({ error: "ALERT_STATE not configured" }), {
+          status: 500, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      const symbolFilter = url.searchParams.get("symbol");
+      const since = url.searchParams.get("since") ? Number(url.searchParams.get("since")) : null;
+      const until = url.searchParams.get("until") ? Number(url.searchParams.get("until")) : null;
+      const limit = Math.min(parseInt(url.searchParams.get("limit") || "100", 10) || 100, 500);
+
+      let rawRecords, truncated;
+      if (symbolFilter) {
+        rawRecords = await loadMrEpisodesBySymbol(env, symbolFilter);
+        truncated = false;
+      } else if (since != null && until != null) {
+        const byRange = await loadMrEpisodesByDayRange(env, since, until);
+        rawRecords = byRange.records;
+        truncated = byRange.truncated;
+      } else {
+        const MAX_KEYS_SCANNED = 500;
+        const { keys: allKeys, truncated: scanTruncated } = await listKvKeysWithTruncation(env.ALERT_STATE, "mrepisode:", MAX_KEYS_SCANNED);
+        truncated = scanTruncated;
+        const raws = await fetchKeysBatched(env, allKeys.map(k => k.name));
+        rawRecords = [];
+        for (const raw of raws) {
+          if (!raw) continue;
+          try { rawRecords.push(JSON.parse(raw)); } catch (e) { continue; }
+        }
+      }
+
+      // "проследяване на всички кандидати" - само episode-и, КОИТО изобщо
+      // са минали през SHADOW цикъла (earlyEntryShadow присъства) ИЛИ вече
+      // имат мех. В резултат - НЕ филтрираме по eligible/missed, честно
+      // показваме и пропуснатите.
+      const records = rawRecords.filter((rec) => {
+        if (!(rec.earlyEntryShadow || rec.queueShadowSignal || rec.queueImpulseNoEntry)) return false;
+        const receivedAt = rec.ss ? rec.ss.received : null;
+        if (since != null && (receivedAt == null || receivedAt < since)) return false;
+        if (until != null && (receivedAt == null || receivedAt > until)) return false;
+        return true;
+      });
+      records.sort((a, b) => (b.ss ? b.ss.received : 0) - (a.ss ? a.ss.received : 0));
+
+      return new Response(JSON.stringify({
+        count: records.length, truncated,
+        records: records.slice(0, limit).map(r => ({
+          id: r.id, symbol: r.symbol, status: r.status, ss: r.ss,
+          earlyEntryShadow: r.earlyEntryShadow ?? null,
+          queueShadowSignal: r.queueShadowSignal ?? null,
+          queueImpulseNoEntry: r.queueImpulseNoEntry ?? null,
+        })),
+        summary: buildEarlyEntryShadowSummary(records),
       }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
     }
 

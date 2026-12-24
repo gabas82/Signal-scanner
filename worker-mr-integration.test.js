@@ -891,6 +891,56 @@ describe('(E) POST /mr-candidate - HTTP ендпойнт', () => {
     expect(JSON.parse(pendingRaw).symbol).toBe('WALUSDT');
   });
 
+  // ПАРАЛЕЛИЗАЦИЯ ПО СИМВОЛ (24.12.2026, собственик - "задължително
+  // отстраняваме установения проблем с предаването/приемането, ако е
+  // потвърден" - потвърден с реални данни от publичния clone на
+  // migration-radar: постоянен outbox backlog от 16-39 необработени
+  // събития ВСЕКИ час, "0 TimeoutError" заради ПОСЛЕДОВАТЕЛНАТА обработка
+  // тук, с 2-8+ KV операции на събитие). Тестовете потвърждават, че
+  // group-базираната Promise.all обработка НЕ променя изхода спрямо
+  // предишната чисто последователна логика - само concurrency.
+  it('batch с 3 РАЗЛИЧНИ символа - всички обработени коректно (received/accepted/queued), независимо от паралелната обработка по символ', async () => {
+    const kv = makeKv();
+    const events = [
+      sampleEvent({ id: 'evt-multi-1', symbols: { binance_usdm: 'AAAUSDT' } }),
+      sampleEvent({ id: 'evt-multi-2', symbols: { binance_usdm: 'BBBUSDT' } }),
+      sampleEvent({ id: 'evt-multi-3', symbols: { binance_usdm: 'CCCUSDT' } }),
+    ];
+    const req = await signedRequest({}, { schema: 'mr-event-0.1', events });
+    const res = await worker.fetch(req, { ALERT_STATE: kv, MIGRATION_RADAR_SS_SECRET: SECRET }, { waitUntil() {} });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body).toEqual({ received: 3, accepted: 3, queued: 3 });
+    for (const sym of ['AAAUSDT', 'BBBUSDT', 'CCCUSDT']) {
+      const raw = kv.m.get(mrPoolPendingKey(`evt-multi-${{ AAAUSDT: 1, BBBUSDT: 2, CCCUSDT: 3 }[sym]}`));
+      expect(JSON.parse(raw).symbol).toBe(sym);
+    }
+  });
+  it('batch с 2 събития за СЪЩИЯ символ - и двете обработени (без изгубено/дублирано събитие от групирането), всяко със собствен mrevent: запис', async () => {
+    const kv = makeKv();
+    const events = [
+      sampleEvent({ id: 'evt-same-sym-1', symbols: { binance_usdm: 'DUPUSDT' } }),
+      sampleEvent({ id: 'evt-same-sym-2', symbols: { binance_usdm: 'DUPUSDT' } }),
+    ];
+    const req = await signedRequest({}, { schema: 'mr-event-0.1', events });
+    const res = await worker.fetch(req, { ALERT_STATE: kv, MIGRATION_RADAR_SS_SECRET: SECRET }, { waitUntil() {} });
+    const body = await res.json();
+    expect(body.received).toBe(2);
+    expect(kv.m.has('mrevent:evt-same-sym-1')).toBe(true);
+    expect(kv.m.has('mrevent:evt-same-sym-2')).toBe(true);
+  });
+  it('невалидни събития (без symbols/priority) не блокират обработката на валидните в същия batch', async () => {
+    const kv = makeKv();
+    const events = [
+      { schema: 'mr-event-0.1', id: 'evt-invalid' }, // isValidMrEvent -> false
+      sampleEvent({ id: 'evt-valid', symbols: { binance_usdm: 'VALIDUSDT' } }),
+    ];
+    const req = await signedRequest({}, { schema: 'mr-event-0.1', events });
+    const res = await worker.fetch(req, { ALERT_STATE: kv, MIGRATION_RADAR_SS_SECRET: SECRET }, { waitUntil() {} });
+    const body = await res.json();
+    expect(body).toEqual({ received: 2, accepted: 1, queued: 1 });
+  });
+
   // FASTLOOK СИНХРОНЕН FIX (18.12.2026 - собственикът проследи конкретен
   // кандидат от приемане до опит за запис: 0 от 9 нови mrfastlook: записа
   // след предишната "поредност" корекция от 17.12.2026). 4 емпирично
@@ -2560,7 +2610,7 @@ describe('ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически пр
       globalThis.fetch = undefined;
     });
 
-    it('wiring - runMrFastLookBackstopForPool: член с ВЕЧЕ captured queueShadowSignal (замразен план) -> НЕ се връща за повторен FastLook (разходът спира естествено)', async () => {
+    it('wiring - runMrFastLookBackstopForPool: член с ВЕЧЕ captured queueShadowSignal И ЗАМРАЗЕН earlyEntryShadow (мех. А+Б двете посоки) -> НЕ се връща за повторен FastLook (разходът спира естествено)', async () => {
       const kv = makeKv();
       let fetchCallCount = 0;
       globalThis.fetch = async (...args) => { fetchCallCount++; return fastlookRouter(100)(...args); };
@@ -2570,12 +2620,42 @@ describe('ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически пр
         at: FIXED_NOW, direction: 'long', movePctAtDetection: 4, impulseStartAt: FIXED_NOW, volumeSupport: null,
         anomalyContext: {}, experimental: { direction: 'long', entryPriceBinance: 100, primarySl: 95, primaryTp: 115, validUntil: FIXED_NOW + 3600000, costs: { netRiskRewardRatio: 2 }, notificationSuppressed: false },
       };
+      // EARLY ENTRY ENGINE SHADOW (24.12.2026) - мех. А/Б ТРЯБВА ОЩЕ да са
+      // замразени (signal != null), иначе runMrFastLookBackstopForPool вече
+      // ГИ брои поотделно (виж теста веднага след тоя) и продължава да праща
+      // за FastLook дори С да е замразен.
+      episode.earlyEntryShadow = {
+        a: { signal: { at: FIXED_NOW, direction: 'long', eligible: true }, lastMiss: null },
+        b: {
+          long: { signal: { at: FIXED_NOW, direction: 'long', eligible: true }, lastMiss: null },
+          short: { signal: { at: FIXED_NOW, direction: 'short', eligible: true }, lastMiss: null },
+        },
+      };
       await kv.put('mrepisode:evt-frozen2', JSON.stringify(episode));
       await kv.put('mrfastlook:evt-frozen2', JSON.stringify({ status: 'ok', at: FIXED_NOW - 300000, symbol: 'FROZEN2USDT' }));
       const pool = [{ id: 'evt-frozen2', symbol: 'FROZEN2USDT', active: false, lastPrice: 100, firstAnalysisPrice: null, priority: 2 }];
       Date.now = () => FIXED_NOW;
       await runMrFastLookBackstopForPool(env, pool, FIXED_NOW);
-      expect(fetchCallCount).toBe(0); // замразен план -> нулев FastLook разход
+      expect(fetchCallCount).toBe(0); // всички мех. (С+А+Б) замразени -> нулев FastLook разход
+      globalThis.fetch = undefined;
+    });
+    it('EARLY ENTRY ENGINE SHADOW (24.12.2026) - queueShadowSignal (мех. С) замразен, НО мех. А/Б ОЩЕ не -> ПРОДЪЛЖАВА да се връща за FastLook ("проследяване на всички кандидати" не спира предсрочно)', async () => {
+      const kv = makeKv();
+      let fetchCallCount = 0;
+      globalThis.fetch = async (...args) => { fetchCallCount++; return fastlookRouter(100)(...args); };
+      const env = { ALERT_STATE: kv, RELAY_URL: 'https://relay.mock', RELAY_TOKEN: 'secret' };
+      const episode = buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-frozen3' }), 'FROZEN3USDT', FIXED_NOW);
+      episode.queueShadowSignal = {
+        at: FIXED_NOW, direction: 'long', movePctAtDetection: 4, impulseStartAt: FIXED_NOW, volumeSupport: null,
+        anomalyContext: {}, experimental: { direction: 'long', entryPriceBinance: 100, primarySl: 95, primaryTp: 115, validUntil: FIXED_NOW + 3600000, costs: { netRiskRewardRatio: 2 }, notificationSuppressed: false },
+      };
+      // earlyEntryShadow липсва изцяло (никога оценено) - А/Б все още unresolved.
+      await kv.put('mrepisode:evt-frozen3', JSON.stringify(episode));
+      await kv.put('mrfastlook:evt-frozen3', JSON.stringify({ status: 'ok', at: FIXED_NOW - 300000, symbol: 'FROZEN3USDT' }));
+      const pool = [{ id: 'evt-frozen3', symbol: 'FROZEN3USDT', active: false, lastPrice: 100, firstAnalysisPrice: null, priority: 2 }];
+      Date.now = () => FIXED_NOW;
+      await runMrFastLookBackstopForPool(env, pool, FIXED_NOW);
+      expect(fetchCallCount).toBeGreaterThan(0); // А/Б все още unresolved -> FastLook продължава
       globalThis.fetch = undefined;
     });
   });
