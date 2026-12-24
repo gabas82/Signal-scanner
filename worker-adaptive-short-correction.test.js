@@ -15,6 +15,7 @@ import worker, {
   adaptiveShortChannelToStateKvPrefix, planAdaptiveShortOrphanSweep, sweepOrphanedAdaptiveShortOutcomes,
   buildPendingOutcomeHorizons, ADAPTIVE_SHORT_SL_ATR_MULT, ADAPTIVE_SHORT_TP_ATR_MULT, ADAPTIVE_SHORT_COOLDOWN_MIN,
   resolveOrphanSymbolPendingOutcomes, planMrQueueShadowOrphanSweep, sweepOrphanedMrPoolPendingOutcomes,
+  fetchDeepKlinesForOrphanSweep, ADAPTIVE_SHORT_ORPHAN_SWEEP_5M_LIMIT,
 } from './worker/worker.js';
 
 const origFetch = global.fetch;
@@ -403,6 +404,69 @@ describe('(E) sweepOrphanedAdaptiveShortOutcomes - резолюция продъ
     expect(updated.firstTouchGapReason).toBe('no_candles_in_window');
     expect('firstTouch' in updated).toBe(true);
     expect('firstTouchReliable' in updated).toBe(true);
+  });
+
+  // ═══ ПО-ДЪЛБОК 5М FETCH (24.12.2026, собственик - "поправи sweep-а за
+  // по-дълбок candle fetch", след потвърден ARPAUSDT root cause анализ) ═══
+  it('fetchDeepKlinesForOrphanSweep - заявява ADAPTIVE_SHORT_ORPHAN_SWEEP_5M_LIMIT (1000) 5м свещи с ЕДИН fetch, не 5-те timeframe-а на fetchAllKlinesForSymbol', async () => {
+    const requestedUrls = [];
+    global.fetch = async (url) => {
+      requestedUrls.push(String(url));
+      return { ok: true, status: 200, text: async () => JSON.stringify([]) };
+    };
+    await fetchDeepKlinesForOrphanSweep({ RELAY_URL: 'https://relay.test', RELAY_TOKEN: 'tok' }, 'ANYUSDT');
+    expect(requestedUrls).toHaveLength(1); // не 5 - само 5м се ползва от sweep-овете
+    expect(requestedUrls[0]).toContain('interval=5m');
+    expect(requestedUrls[0]).toContain(`limit=${ADAPTIVE_SHORT_ORPHAN_SWEEP_5M_LIMIT}`);
+    expect(ADAPTIVE_SHORT_ORPHAN_SWEEP_5M_LIMIT).toBe(1000);
+  });
+
+  it('запис на ~60ч (извън старото ~16.7ч/200-свещово покритие, В РАМКИТЕ на новото ~83ч/1000-свещово) -> вече РЕЗОЛВНАТ коректно спрямо TP, доказвайки че по-дълбокият fetch e load-bearing', async () => {
+    const deepEntryAt = now - 60 * 3600000; // 60ч - недостижимо при стария 200-свещов (~16.7ч) fetch
+    const telemetryKey = `telemetry:DEEPUSDT:${deepEntryAt}:adaptive_short`;
+    const flatRecord = {
+      symbol: 'DEEPUSDT', direction: 'short', decision: 'confirmed', setupMode: 'adaptive_short', channel: 'telegram_mr',
+      at: deepEntryAt, triggerClose: 100, atr5m: 2,
+    };
+    const pendingTracker = {
+      key: telemetryKey, horizons: buildPendingOutcomeHorizons(deepEntryAt),
+      entryPrice: 100, direction: 'short', entryAt: deepEntryAt, atr5m: 2, setupMode: 'adaptive_short',
+    };
+    const kv = makeKv({
+      [telemetryKey]: JSON.stringify(flatRecord),
+      [ADAPTIVE_SHORT_TELEMETRY_INDEX_KEY]: JSON.stringify([telemetryKey]),
+      'mrsigstate:DEEPUSDT': JSON.stringify({ pendingOutcomes: [pendingTracker] }),
+    });
+    const env = { ALERT_STATE: kv, ADAPTIVE_SHORT_ENABLED: '1', RELAY_URL: 'https://relay.test', RELAY_TOKEN: 'tok' };
+    // SL=100+1.5*2=103, TP=100-2*2=96 (short). Симулираме реална, непрекъсната
+    // 5м серия от 90ч назад до сега (покрива deepEntryAt..+360мин), цена
+    // пробива TP (94) рано в прозореца - само достижимо ако sweep-ът реално
+    // поиска limit>=1000 (90ч/5мин=1080 свещи); при старото limit=200 (~16.7ч)
+    // релей-ят би върнал ЗНАЧИТЕЛНО по-малко свещи и прозорецът никога нямаше
+    // да бъде покрит.
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (!u.includes('interval=5m')) return { ok: true, status: 200, text: async () => JSON.stringify([]) };
+      const reqLimit = Number(new URL(u).searchParams.get('limit'));
+      const span = 300000;
+      const count = Math.min(reqLimit, Math.floor(90 * 3600000 / span));
+      const nowCandleOpen = Math.floor(now / span) * span;
+      const k5 = Array.from({ length: count }, (_, i) => {
+        const openTime = nowCandleOpen - (count - 1 - i) * span;
+        // Преди (deepEntryAt+20мин) - плоско на входа; след това - пробив под TP(96).
+        const past = openTime < deepEntryAt + 20 * 60000;
+        const price = past ? '100' : '94';
+        return [openTime, price, price, price, price, '10'];
+      });
+      return { ok: true, status: 200, text: async () => JSON.stringify(k5) };
+    };
+    const result = await sweepOrphanedAdaptiveShortOutcomes(env, now);
+    expect(result.resolvedNow).toBe(1);
+    const updated = JSON.parse(await kv.get(telemetryKey));
+    expect(isAdaptiveShortRecordResolved(updated)).toBe(true);
+    expect(updated.firstTouch).toBe('tp_reached');
+    expect(updated.firstTouchReliable).toBe(true);
+    expect(classifyAdaptiveShortOutcomeR(updated, ADAPTIVE_SHORT_SL_ATR_MULT, ADAPTIVE_SHORT_TP_ATR_MULT)).toBeCloseTo(4 / 3, 5);
   });
 
   it('изключен ADAPTIVE_SHORT_ENABLED флаг -> нулево добавено поведение (skipped), не докосва KV', async () => {

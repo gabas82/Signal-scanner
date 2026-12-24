@@ -11235,6 +11235,7 @@ export {
   // РЕЗОЛЮЦИЯ СЛЕД ОТПАДАНЕ ОТ ПУЛА + КОРИГИРАНА КЛАСИФИКАЦИЯ (22.12.2026) -
   // изложени само за unit тестове.
   resolveAdaptiveShortFirstTouch, dedupAdaptiveShortOpportunities,
+  fetchDeepKlinesForOrphanSweep, ADAPTIVE_SHORT_ORPHAN_SWEEP_5M_LIMIT,
   adaptiveShortChannelToStateKvPrefix, planAdaptiveShortOrphanSweep, sweepOrphanedAdaptiveShortOutcomes,
   ADAPTIVE_SHORT_ORPHAN_SWEEP_STATE_KEY, ADAPTIVE_SHORT_ORPHAN_SWEEP_INTERVAL_MIN, ADAPTIVE_SHORT_ORPHAN_SWEEP_MAX_SYMBOLS_PER_TICK,
   // ЕДИНЕН МЕХАНИЗЪМ - MR QUEUE SHADOW/TOP 5 (22.12.2026) - изложени само за unit тестове.
@@ -14057,6 +14058,36 @@ const ADAPTIVE_SHORT_ORPHAN_SWEEP_MAX_SYMBOLS_PER_TICK = 5;
 function adaptiveShortChannelToStateKvPrefix(channel) {
   return channel === 'whatsapp' ? 'sigstate' : 'mrsigstate';
 }
+// ПО-ДЪЛБОК 5М FETCH ЗА ORPHAN SWEEP-OВЕТЕ (24.12.2026, собственик - "поправи
+// sweep-а за по-дълбок candle fetch") - КОРЕН НА ПРОБЛЕМА: fetchAllKlinesForSymbol
+// (ползван навсякъде другаде, ВКЛ. живия detection pipeline в scanSymbolSignals -
+// НЕ пипнат тук, нулев риск за него) връща само последните 200×5м свещи
+// (~16.7ч). За всеки pending запис, чийто ENTRY е бил преди повече от това,
+// нужният исторически прозорец вече е "изпаднал" от тая извадка -
+// resolveAdaptiveShortFirstTouch СТРУКТУРНО никога не може да го преизчисли,
+// независимо колко пъти sweep-ът опита (потвърдено с 17-те стари telegram_mr
+// записа). ТУК, само в двата orphan sweep-а (sweepOrphanedAdaptiveShortOutcomes/
+// resolveOrphanSymbolPendingOutcomes), заменяме 5-те паралелни timeframe
+// fetch-а на fetchAllKlinesForSymbol с ЕДИН единствен 5м fetch на
+// ADAPTIVE_SHORT_ORPHAN_SWEEP_5M_LIMIT свещи (само 5м се ползва тук) - нетно
+// ПО-МАЛКО заявки (1 вместо 5), покритие от ~16.7ч на ~83ч (3.47 дни).
+// Нулево ново provider/бюджет - СЪЩАТА Binance->MEXC futures->MEXC spot
+// fallback верига. ЧЕСТНА ГРАНИЦА - записи, по-стари от ~3.47 дни (повечето
+// от съществуващия backlog), остават структурно недостижими и с тая
+// поправка; собственикът изрично се отказа от платен/разширен backfill за
+// тях (24.12.2026 - "старите непотвърдени резултати остават неизвестни").
+const ADAPTIVE_SHORT_ORPHAN_SWEEP_5M_LIMIT = 1000;
+async function fetchDeepKlinesForOrphanSweep(env, symbol, fetchImpl = fetch) {
+  try {
+    return await fetchKlinesWorker(env, symbol, '5m', ADAPTIVE_SHORT_ORPHAN_SWEEP_5M_LIMIT);
+  } catch (binanceErr) {
+    try {
+      return await fetchMexcFuturesKlinesRaw(symbol, '5m', ADAPTIVE_SHORT_ORPHAN_SWEEP_5M_LIMIT, fetchImpl);
+    } catch (mexcFuturesErr) {
+      return await fetchMexcSpotKlinesRaw(symbol, '5m', ADAPTIVE_SHORT_ORPHAN_SWEEP_5M_LIMIT, fetchImpl);
+    }
+  }
+}
 // Чиста (без KV) планираща функция - за unit тестовете по-долу. Връща
 // групираните по (kvPrefix, symbol) overdue ключове, БЕЗ да прави мрежови/KV
 // извиквания.
@@ -14088,7 +14119,7 @@ async function sweepOrphanedAdaptiveShortOutcomes(env, now = Date.now()) {
     for (const { symbol, kvPrefix, keys } of groups.slice(0, ADAPTIVE_SHORT_ORPHAN_SWEEP_MAX_SYMBOLS_PER_TICK)) {
       checkedSymbols++;
       try {
-        const { k5 } = await fetchAllKlinesForSymbol(env, symbol);
+        const k5 = await fetchDeepKlinesForOrphanSweep(env, symbol);
         const c5 = klinesToCandles(k5);
         if (!c5.length) continue;
         const c5Closed = c5.slice(0, -1);
@@ -14178,7 +14209,7 @@ const MR_QUEUE_SHADOW_ORPHAN_SWEEP_MAX_SYMBOLS_PER_TICK = 5;
 async function resolveOrphanSymbolPendingOutcomes(env, symbol, kvPrefix, now) {
   const state = await loadSymbolState(env, symbol, kvPrefix);
   if (!state.pendingOutcomes || !state.pendingOutcomes.length) return { touched: 0, resolvedNow: 0, hadPending: false };
-  const { k5 } = await fetchAllKlinesForSymbol(env, symbol);
+  const k5 = await fetchDeepKlinesForOrphanSweep(env, symbol);
   const c5 = klinesToCandles(k5);
   if (!c5.length) return { touched: 0, resolvedNow: 0, hadPending: true };
   const c5Closed = c5.slice(0, -1);
