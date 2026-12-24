@@ -11,6 +11,7 @@ import worker, {
   attemptEarlyEntryLivePromotion, buildEarlyEntryNotificationText, dispatchEarlyEntryNotifications,
   evaluateEarlyEntryShadowForMember, buildEarlyEntryShadowSummary,
   loadMrEpisode, saveMrEpisode,
+  detectFreshImpulseAtr, evaluateEarlyEntryLiveEval, EARLY_ENTRY_MAX_CHASE_ATR_MULT,
 } from './worker/worker.js';
 
 const realFetch = globalThis.fetch;
@@ -37,6 +38,31 @@ function buildLiveEligibleFixture({ supportAdj = 0 } = {}) {
   const marketResult = {
     price: 107, atr1h: 2, support: 104 + supportAdj, resistance: null, vpVal: null, vpVah: null,
     targetDirection: 'long', targetPrice: 120, targetMagnets: [], c5Closed: c5,
+  };
+  return { now, marketResult };
+}
+
+// Фикстура за MAX CHASE-съвместими тестове (24.12.2026, собственик -
+// "0.50 × ATR(14, 5м) от triggerLevel"). buildLiveEligibleFixture() по-горе
+// Е НАРОЧНО непипната (блокове (А)/(Б) по-долу разчитат на ТОЧНАТА ѝ
+// ATR(14,5м) стойност за собствените си hardcoded impulse проверки) - тая
+// фикстура е ОТДЕЛНА, с умерено/градиращо движение (не драматична 1-свещ
+// скокова), верифицирана с debug скрипт: импулс 0.81xATR(14,5м)=0.494
+// (Tier1 И Tier2 едновременно), обем 1500(=1.5x медиана 1000), triggerLevel
+// (предпоследна свещ в прозореца, high=100.1) + 0.5xATR=100.347 >= живата
+// MEXC ask(100.3) -> MAX CHASE минава; нетно R:R=1.97 (>=1.3).
+function buildMaxChaseEligibleFixture() {
+  const base = 1_800_000_000_000, span = 300000;
+  const c5 = [];
+  for (let i = 0; i < 76; i++) c5.push(candle(base + i * span, 100, 100.3, 99.7, 100, 1000));
+  c5.push(candle(base + 76 * span, 100, 100.05, 99.8, 99.95, 1000));
+  c5.push(candle(base + 77 * span, 99.95, 100.05, 99.9, 100.0, 1050));
+  c5.push(candle(base + 78 * span, 100.0, 100.1, 99.95, 100.05, 1100)); // triggerLevel - предпоследна свещ, high=100.1
+  c5.push(candle(base + 79 * span, 100.05, 100.2, 100.0, 100.2, 1500)); // финална - обемен скок
+  const now = base + 79 * span + 60000; // 1 мин след откриването на последната свещ
+  const marketResult = {
+    price: 100.2, atr1h: 2, support: 98, resistance: null, vpVal: null, vpVah: null,
+    targetDirection: 'long', targetPrice: 110, targetMagnets: [], c5Closed: c5,
   };
   return { now, marketResult };
 }
@@ -175,11 +201,17 @@ describe('(C) attemptEarlyEntryLivePromotion - мех. А еднолично -> 
   // attemptEarlyEntryLivePromotion/evaluateEarlyEntryShadowForMember, е
   // достатъчен - тези функции никога не четат global Date.now.
   it('всички 5 условия изпълнени -> episode.earlyEntry записан, notified с трите канала, дедуп записан', async () => {
-    const { now, marketResult } = buildLiveEligibleFixture();
-    globalThis.fetch = mexcFetchRouter();
+    const { now, marketResult } = buildMaxChaseEligibleFixture();
+    globalThis.fetch = mexcFetchRouter(100.2);
     const episode = { id: 'evt-live-a', symbol: 'LIVEAUSDT', ss: {} };
     evaluateEarlyEntryShadowForMember(episode, marketResult, now); // замразява shadow.a.signal (мех. А eligible)
     expect(episode.earlyEntryShadow.a.signal).toBeTruthy();
+    // градиращото "тихо" движение на тая фикстура Е ОТДЕЛНО валидно и за
+    // мех. Б-ската собствена quiet-reversal детекция (очаквано - новият
+    // единен ATR детектор споделя философията) - нарочно изолираме САМО
+    // мех. А тук (теста изрично тества "мех. А еднолично"), без да пипаме
+    // продукционната логика.
+    episode.earlyEntryShadow.b.long.signal = null;
     const changed = await attemptEarlyEntryLivePromotion(NOTIFY_ENV, episode, marketResult, now);
     expect(changed).toBe(true);
     expect(episode.earlyEntry).toBeTruthy();
@@ -270,31 +302,31 @@ describe('(C) attemptEarlyEntryLivePromotion - мех. А еднолично -> 
   });
 });
 
-// "Тих обрат" фикстура, верифицирана с debug скрипт - мех. Б-ската СОБСТВЕНА
-// detectMrRegimeQuietReversal детекция eligible (свинг минимум 97, умерено
-// възстановяване), И ОТДЕЛНО верифицирана да минава и ОБЩИЯ гейт
-// (impulse=2.5>=0.8xATR(14)=0.58, обем 1500>=1.3x медиана 1000, структура
-// съгласувана) - 25.12.2026 директивата изисква двете едновременно за
-// мех. Б, не само собствения му по-мек праг. 40 спокойни свещи отпред
-// (вместо 15) - нужни за ATR(14)+медиана(20) прозореца на общия гейт
-// (>=35 свещи), без да пипа опашката (свинг+2 потвърждаващи), върху
-// която е верифицирана самата quiet-reversal детекция.
+// "Тих обрат" фикстура, верифицирана с debug скрипт (24.12.2026, собственик
+// - MAX CHASE "Прилагаме еднакво за механизми А и Б" - импулс 0.95xATR(14,5м)
+// (Tier1 И Tier2), обем 1500(=1.5x медиана 1000), triggerLevel (предпоследна
+// свещ, high=99.9) + 0.5xATR=100.164 >= живата MEXC ask(100.1) -> MAX CHASE
+// минава; мех. Б-ската СОБСТВЕНА detectMrRegimeQuietReversal (swingAt=
+// същата свещ, 16мин<=20) ОТДЕЛНО eligible; нетно R:R=2.48 (>=1.3). 70
+// спокойни свещи отпред - нужни за ATR(14)+медиана(20) прозореца на общия
+// гейт, без да пипа опашката.
 function buildQuietReversalFixture() {
   const base = 1_800_000_000_000, span = 300000;
   const c5 = [];
-  for (let i = 0; i < 40; i++) c5.push(candle(base + i * span, 100, 100.2, 99.8, 100, 1000));
-  c5.push(candle(base + 40 * span, 100, 100.2, 97, 98, 1200)); // свинг минимум
-  c5.push(candle(base + 41 * span, 98, 99, 97.5, 98.5, 600));
-  c5.push(candle(base + 42 * span, 98.5, 99.5, 98, 99.5, 1500)); // възстановяване + потвърждаващ обем (>=1.3x медиана за общия гейт)
-  const now = base + 42 * span + 180000;
-  const marketResult = { price: 99.5, atr1h: 2, support: 90, resistance: null, vpVal: null, vpVah: null, targetDirection: 'long', targetPrice: 110, targetMagnets: [], c5Closed: c5 };
+  for (let i = 0; i < 70; i++) c5.push(candle(base + i * span, 100, 100.3, 99.7, 100, 1000));
+  c5.push(candle(base + 70 * span, 100, 100.1, 99.5, 99.6, 1200));   // свинг минимум
+  c5.push(candle(base + 71 * span, 99.6, 99.75, 99.55, 99.7, 700));
+  c5.push(candle(base + 72 * span, 99.7, 99.9, 99.65, 99.85, 1000)); // triggerLevel - предпоследна свещ, high=99.9
+  c5.push(candle(base + 73 * span, 99.85, 100.05, 99.8, 100.0, 1500)); // финал - обемен скок
+  const now = base + 73 * span + 60000;
+  const marketResult = { price: 100.0, atr1h: 2, support: 90, resistance: null, vpVal: null, vpVah: null, targetDirection: 'long', targetPrice: 110, targetMagnets: [], c5Closed: c5 };
   return { now, marketResult };
 }
 
 describe('(D) attemptEarlyEntryLivePromotion - мех. Б еднолично -> LIVE ENTRY с mechanism:"b"', () => {
   it('само мех. Б eligible (мех. А без сигнал) -> episode.earlyEntry.mechanism === "b"', async () => {
     const { now, marketResult } = buildQuietReversalFixture();
-    globalThis.fetch = mexcFetchRouter(99.6); // котировка близо до marketResult.price=99.5 (виж коментара при mexcFetchRouter)
+    globalThis.fetch = mexcFetchRouter(100.0); // котировка близо до marketResult.price=100.0 (виж коментара при mexcFetchRouter)
     const episode = { id: 'evt-live-b', symbol: 'LIVEBUSDT', ss: {} };
     evaluateEarlyEntryShadowForMember(episode, marketResult, now); // замразява shadow.b.long.signal (мех. Б eligible), мех. А null
     expect(episode.earlyEntryShadow.a.signal).toBeFalsy();
@@ -311,7 +343,7 @@ describe('(D) attemptEarlyEntryLivePromotion - мех. Б еднолично -> 
     lowVolC5[lowVolC5.length - 1] = { ...lowVolC5[lowVolC5.length - 1], volume: 700 }; // под 1.3x медианата (1000) - само мех. Б-ската собствена 0.5x проверка е по-мека
     const weakerMarketResult = { ...marketResult, c5Closed: lowVolC5 };
     let fetchCalled = false;
-    globalThis.fetch = async (...args) => { fetchCalled = true; return mexcFetchRouter(99.6)(...args); };
+    globalThis.fetch = async (...args) => { fetchCalled = true; return mexcFetchRouter(100.0)(...args); };
     const episode = { id: 'evt-b-no-gate', symbol: 'BNOGATEUSDT', ss: {} };
     evaluateEarlyEntryShadowForMember(episode, weakerMarketResult, now);
     expect(episode.earlyEntryShadow.b.long.signal).toBeTruthy(); // мех. Б-ската СОБСТВЕНА детекция Е eligible тук
@@ -350,9 +382,9 @@ describe('(E) Конфликт - А и Б eligible за ПРОТИВОПОЛОЖ
     expect(fetchCalled).toBe(false);
   });
   it('конфликт вече pending от предходен тик, на тоя тик ЕДНАТА посока минава пълния гейт+жива оценка -> earlyEntry за нея, earlyEntryConflict.resolvedDirection, известие изпратено', async () => {
-    const { now, marketResult } = buildLiveEligibleFixture(); // targetDirection:'long', 'long' минава пълния гейт+MEXC+навременност (вече верифицирано в тест D)
+    const { now, marketResult } = buildMaxChaseEligibleFixture(); // targetDirection:'long', 'long' минава пълния гейт+MEXC+навременност+MAX CHASE
     let fetchCount = 0;
-    globalThis.fetch = async (...args) => { fetchCount++; return mexcFetchRouter()(...args); };
+    globalThis.fetch = async (...args) => { fetchCount++; return mexcFetchRouter(100.2)(...args); };
     const priorAt = now - 60000;
     const episode = {
       id: 'evt-conflict-resolve', symbol: 'CONFLICTRESUSDT', ss: {},
@@ -494,8 +526,8 @@ describe('(H) ФУНКЦИОНАЛЕН ТЕСТ - цялата последов�
     });
   }
   it('Radar POST /mr-candidate -> pool admission -> FastLook тик (мех. А eligible) -> LIVE ENTRY записан + доставен до трите канала', async () => {
-    const { now, marketResult } = buildLiveEligibleFixture();
-    globalThis.fetch = mexcFetchRouter();
+    const { now, marketResult } = buildMaxChaseEligibleFixture();
+    globalThis.fetch = mexcFetchRouter(100.2);
     const kv = makeKv();
     const env = { ALERT_STATE: kv, MIGRATION_RADAR_SS_SECRET: SECRET, ...NOTIFY_ENV };
 
@@ -534,4 +566,51 @@ describe('(H) ФУНКЦИОНАЛЕН ТЕСТ - цялата последов�
     expect(finalEpisode.earlyEntry.notified.telegram.ok).toBe(true);
     expect(finalEpisode.earlyEntry.notified.whatsapp.ok).toBe(true);
   }, 20000); // реален dispatchEarlyEntryNotifications - module-scope WhatsApp throttle (12с) може да изчака реално между тестовете на тоя файл
+});
+
+// (I) MAX CHASE (24.12.2026, собственик - "Добави функционален тест,
+// доказващ, че валиден импулс от 0.60-0.80 ATR може да премине MAX CHASE,
+// без преследване на цената"). Фикстура, верифицирана с debug скрипт -
+// импулс 0.619xATR(14,5м) (строго в [0.60,0.80], Tier1 САМО, НЕ Tier2),
+// triggerLevel (предпоследна свещ, high=100.08) + 0.5xATR=100.322.
+describe('(I) MAX CHASE = 0.50 × ATR(14, 5м) от impulse.triggerLevel (24.12.2026, собственик - "триа независими референции: impulseOrigin/triggerLevel/stopReference", еднакво за мех. А и Б)', () => {
+  function buildMaxChaseUnitFixture() {
+    const base = 1_800_000_000_000, span = 300000;
+    const c5 = [];
+    for (let i = 0; i < 76; i++) c5.push(candle(base + i * span, 100, 100.3, 99.7, 100, 1000));
+    c5.push(candle(base + 76 * span, 100, 100.05, 99.85, 99.95, 1000));
+    c5.push(candle(base + 77 * span, 99.95, 100.0, 99.9, 99.98, 1050));
+    c5.push(candle(base + 78 * span, 99.98, 100.08, 99.95, 100.05, 1100)); // triggerLevel - предпоследна свещ, high=100.08
+    c5.push(candle(base + 79 * span, 100.05, 100.17, 100.0, 100.15, 1400)); // финал - потвърждаващ обем (>=1.3x медиана 1000)
+    const now = base + 79 * span + 60000;
+    const marketResult = { price: 100.15, atr1h: 2, support: 97, resistance: null, vpVal: null, vpVah: null, targetDirection: 'long', targetPrice: 110, targetMagnets: [], c5Closed: c5 };
+    const impulse = detectFreshImpulseAtr(c5, now);
+    const gate = evaluateEarlyEntryGateFlexible({ direction: 'long', impulse, marketResult });
+    return { now, marketResult, impulse, gate };
+  }
+  it('валиден 0.60-0.80xATR импулс (Tier1, НЕ Tier2), цена все още близо до triggerLevel -> MAX CHASE минава, LIVE ENTRY еligible', async () => {
+    const { now, marketResult, impulse, gate } = buildMaxChaseUnitFixture();
+    expect(impulse.moveAtr).toBeGreaterThanOrEqual(0.60);
+    expect(impulse.moveAtr).toBeLessThanOrEqual(0.80);
+    expect(gate.criteriaMet).toEqual({ tier1: true, tier2: false, structureConfirmed: true });
+    globalThis.fetch = mexcFetchRouter(100.15); // ask=100.25 - под maxChase=triggerLevel(100.08)+0.5xATR
+    const episode = { id: 'evt-maxchase-pass', symbol: 'MAXCHASEPASSUSDT' };
+    const liveResult = await evaluateEarlyEntryLiveEval(episode, marketResult, now, 'long', true, impulse, gate.atr5m);
+    expect(liveResult.eligible).toBe(true);
+    expect(liveResult.maxChase).toBeCloseTo(impulse.triggerLevel + EARLY_ENTRY_MAX_CHASE_ATR_MULT * gate.atr5m, 6);
+    expect(liveResult.liveEval.netRiskRewardRatio).toBeGreaterThanOrEqual(1.3);
+  });
+  it('цената е "преследвана" отвъд triggerLevel+0.50xATR (но нетно R:R иначе си остава >=1.3) -> MAX CHASE отхвърля, честна причина max_chase_exceeded', async () => {
+    const { now, marketResult, impulse, gate } = buildMaxChaseUnitFixture();
+    const maxChase = impulse.triggerLevel + EARLY_ENTRY_MAX_CHASE_ATR_MULT * gate.atr5m;
+    globalThis.fetch = mexcFetchRouter(100.3); // ask=100.4 - ЗНАЧИТЕЛНО отвъд maxChase
+    const episode = { id: 'evt-maxchase-reject', symbol: 'MAXCHASEREJECTUSDT' };
+    const liveResult = await evaluateEarlyEntryLiveEval(episode, marketResult, now, 'long', true, impulse, gate.atr5m);
+    expect(liveResult.eligible).toBe(false);
+    expect(liveResult.reason).toBe('max_chase_exceeded');
+    expect(liveResult.maxChase).toBeCloseTo(maxChase, 6);
+    expect(liveResult.executableRefPrice).toBeCloseTo(100.4, 6);
+    // структурната референция (triggerLevel) НЕ се измества, за да позволи преследване
+    expect(liveResult.liveEval.netRiskRewardRatio).toBeGreaterThanOrEqual(1.3); // потвърждава, че ТОЧНО MAX CHASE отхвърля, не net R:R
+  });
 });

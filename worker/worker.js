@@ -11178,6 +11178,10 @@ export {
   EARLY_ENTRY_GATE_FLEX_TIER1_IMPULSE_ATR_MULT, EARLY_ENTRY_GATE_FLEX_TIER1_VOLUME_MULT,
   EARLY_ENTRY_GATE_FLEX_TIER2_IMPULSE_ATR_MULT, EARLY_ENTRY_GATE_FLEX_TIER2_VOLUME_MULT,
   evaluateEarlyEntryGateFlexible,
+  // EARLY ENTRY - ЕДИНЕН ATR-БАЗИРАН ДЕТЕКТОР НА ПРЕСЕН ИМПУЛС + MAX CHASE
+  // РЕВИЗИЯ (24.12.2026, собственик) - изложени само за unit тестове.
+  FRESH_IMPULSE_ATR_PERIOD, FRESH_IMPULSE_LOOKBACK_MIN, detectFreshImpulseAtr,
+  EARLY_ENTRY_MAX_CHASE_ATR_MULT, evaluateEarlyEntryLiveEval,
   attemptEarlyEntryLivePromotion, buildEarlyEntryNotificationText, dispatchEarlyEntryNotifications,
   // ЕДИННА МЕТОДОЛОГИЯ ЗА СРАВНЕНИЕ (задача №5, 26.12.2026) - изложени само
   // за unit тестове (виж worker-mechanism-comparison.test.js).
@@ -18252,7 +18256,9 @@ function evaluateEarlyEntryShadowForMember(episode, marketResult, now) {
   let changed = false;
 
   if (!shadow.a.signal) {
-    const impulse = detectLocalImpulseMove(marketResult.c5Closed, now, { minMovePct: MR_MISSED_OPPORTUNITY_PCT_THRESHOLD });
+    // 24.12.2026, собственик - ATR-базиран единен детектор (виж
+    // detectFreshImpulseAtr по-долу), НЕ фиксиран 2% праг.
+    const impulse = detectFreshImpulseAtr(marketResult.c5Closed, now);
     if (!impulse) {
       shadow.a.lastMiss = { at: now, reason: 'no_impulse_detected' };
     } else {
@@ -18319,6 +18325,9 @@ const EARLY_ENTRY_GATE_IMPULSE_ATR_MULT = 0.8; // "Импулс >= 0.8 x ATR(14)
 const EARLY_ENTRY_GATE_VOLUME_LOOKBACK = 20; // "медианата на предходните 20 затворени 5м свещи"
 const EARLY_ENTRY_GATE_VOLUME_MEDIAN_MULT = 1.3; // "Обем >= 1.3 x медианата"
 const EARLY_ENTRY_LOGIC_VERSION = 'EARLY-ENTRY-v2-flex';
+// MAX CHASE - EARLY ENTRY-специфичен, по-тесен от общото MR_NO_CHASE_ATR_MULT(2)
+// (24.12.2026, собственик) - виж evaluateEarlyEntryLiveEval по-долу.
+const EARLY_ENTRY_MAX_CHASE_ATR_MULT = 0.50;
 
 function calcMedian(nums) {
   const list = (nums || []).filter(n => Number.isFinite(n));
@@ -18405,6 +18414,97 @@ function evaluateEarlyEntryGateFlexible({ direction, impulse, marketResult }) {
   return { eligible: true, criteriaMet, atr5m, impulseMove, medianVol, lastVolume, tierUsed: criteriaMet.tier1 ? 1 : 2 };
 }
 
+// ═══ EARLY ENTRY - ЕДИНЕН ATR-БАЗИРАН ДЕТЕКТОР НА ПРЕСЕН ИМПУЛС ЗА МЕХ. А
+// И Б (24.12.2026, собственик - "установеното допълнително условие за
+// минимум 2% ценово движение противоречи на договорената ATR методология...
+// реализирай единен детектор на пресен импулс за А и Б, базиран на ATR,
+// обем и потвърдена структура, без допълнителен фиксиран 2% праг... Без
+// изкуствено подновяване на старите сигнали. При нова корекция изискваме
+// реално потвърдено възобновяване.") ═══════════════════════════════════
+// ЗАМЕСТВА detectLocalImpulseMove (фиксиран % праг, MR_MISSED_OPPORTUNITY_
+// PCT_THRESHOLD=2) на ВСИЧКИТЕ EARLY ENTRY пътища - мех. А собствена
+// детекция (evaluateEarlyEntryShadowForMember) + общия гейт precondition
+// (evaluateEarlyEntryDirectionCandidate, за А И Б еднакво). detectLocalImpulseMove
+// си остава НЕПРОМЕНЕН за старата missed-opportunity употреба другаде -
+// EARLY ENTRY вече не го вика никъде.
+//
+// Методология (обемът е ОТДЕЛНО условие (2) на самия гейт, виж
+// evaluateEarlyEntryGateFlexible по-горе - тук не дублираме обемна
+// проверка, само импулс+структура):
+// - Екстремумът (начало на движението) се търси САМО в КЪС, скорошен
+//   прозорец (FRESH_IMPULSE_LOOKBACK_MIN=20мин, СЪЩИЯТ като навремеността
+//   на условие (5)) - "пресен" по конструкция, никога стар екстремум от
+//   часове назад (точно случаят, установен при GRIFFAINUSDT - мех. Б
+//   замразява сигнал, но общият гейт го отхвърля часове по-късно с
+//   "no_matching_impulse_this_tick", защото старият detectLocalImpulseMove
+//   прозорец вече не хваща същия екстремум като доминиращ).
+// - СТРУКТУРА ЗАПАЗЕНА - никоя свещ СЛЕД екстремума не го е пробила
+//   обратно (established идиом, виж detectMrRegimeQuietReversal/
+//   detectConfirmedCorrectionResumption по-горе).
+// - "ВСЕ ОЩЕ ПРАВИЛНАТА ПОСОКА" - последната затворена свещ не е обратен
+//   срив спрямо предходната (established "last_candle_reversed_against_
+//   direction" идиом) - ТОЧНО тая проверка е "реално потвърдено
+//   възобновяване" пазачът: стар екстремум, от който цената вече отдавна
+//   се е отдалечила обратно, никога не се брои "пресен".
+const FRESH_IMPULSE_ATR_PERIOD = EARLY_ENTRY_GATE_ATR_PERIOD; // 14 - същият период като гейта
+const FRESH_IMPULSE_LOOKBACK_MIN = QUEUE_TIMELY_ENTRY_WINDOW_MIN; // 20 мин - "пресен" по конструкция, не производолен дълъг прозорец
+
+function detectFreshImpulseAtr(candles, now, opts = {}) {
+  const lookbackMin = opts.lookbackMin ?? FRESH_IMPULSE_LOOKBACK_MIN;
+  const list = (Array.isArray(candles) ? candles : [])
+    .filter(c => c && c.openTime != null && Number.isFinite(c.high) && Number.isFinite(c.low))
+    .sort((a, b) => a.openTime - b.openTime);
+  if (list.length < FRESH_IMPULSE_ATR_PERIOD + 1) return null;
+  const atr = calcATR(list, FRESH_IMPULSE_ATR_PERIOD);
+  if (!(atr > 0)) return null;
+
+  const cutoff = now - lookbackMin * 60000;
+  const window = list.filter(c => c.openTime >= cutoff && c.openTime <= now);
+  if (window.length < 2) return null;
+  const lastClose = window[window.length - 1].close;
+  if (!(lastClose > 0)) return null;
+
+  const candidates = [];
+  for (const direction of ['long', 'short']) {
+    // екстремумът НЕ може да бъде самата последна свещ - нужна е поне 1
+    // потвърждаваща свещ след него (established "minCandlesSinceSwing" идиом).
+    let extremeIdx = -1, extremeVal = direction === 'long' ? Infinity : -Infinity;
+    for (let i = 0; i < window.length - 1; i++) {
+      const v = direction === 'long' ? window[i].low : window[i].high;
+      if (direction === 'long' ? v < extremeVal : v > extremeVal) { extremeVal = v; extremeIdx = i; }
+    }
+    if (extremeIdx < 0) continue;
+    const extremeCandle = window[extremeIdx];
+    const afterExtreme = window.slice(extremeIdx + 1);
+    if (!afterExtreme.length) continue;
+    const structurePreserved = afterExtreme.every(c => direction === 'long' ? c.low >= extremeVal : c.high <= extremeVal);
+    if (!structurePreserved) continue;
+    const movedRightWay = direction === 'long' ? lastClose > extremeVal : lastClose < extremeVal;
+    if (!movedRightWay) continue;
+    const prevClose = afterExtreme.length >= 2 ? afterExtreme[afterExtreme.length - 2].close : extremeCandle.close;
+    const stillMoving = direction === 'long' ? lastClose >= prevClose : lastClose <= prevClose;
+    if (!stillMoving) continue;
+    const moveAtr = Math.abs(lastClose - extremeVal) / atr;
+    // triggerLevel (24.12.2026, собственик, т.3 от "impulseOrigin /
+    // triggerLevel / stopReference" разделянето) - "конкретното ЛОКАЛНО
+    // ниво, чието пресичане потвърждава пробива" - НЕ самия swing
+    // екстремум/началото на импулса (startPrice, който по конструкция
+    // стои >=0.6-0.8xATR назад - MAX CHASE от него никога не би пропуснал
+    // валиден минимален импулс), а нивото на ПРЕДПОСЛЕДНАТА свещ в
+    // прозореца - локалният връх/дъно, който последната свещ ТОКУ-ЩО е
+    // пробила, за да потвърди продължаването точно СЕГА.
+    const triggerCandle = window.length >= 2 ? window[window.length - 2] : extremeCandle;
+    const triggerLevel = direction === 'long' ? triggerCandle.high : triggerCandle.low;
+    candidates.push({
+      direction, moveAtr, atr, impulseStartAt: extremeCandle.openTime, startPrice: extremeVal,
+      triggerLevel, detectedAt: now, lastPrice: lastClose,
+    });
+  }
+  if (!candidates.length) return null;
+  candidates.sort((a, b) => b.moveAtr - a.moveAtr);
+  return candidates[0];
+}
+
 // ═══ EARLY ENTRY ENGINE - LIVE ПРОМОЦИЯ (25.12.2026, собственик,
 // ОКОНЧАТЕЛНА ДИРЕКТИВА) ═══════════════════════════════════════════════
 // Извиква се СЛЕД evaluateEarlyEntryShadowForMember, В СЪЩИЯ тик.
@@ -18421,11 +18521,12 @@ function evaluateEarlyEntryGateFlexible({ direction, impulse, marketResult }) {
 // условия"). Условия (4)+(5) по-долу.
 function evaluateEarlyEntryDirectionCandidate(marketResult, now, direction, fromA, fromB) {
   const mechanism = fromA && fromB ? 'both' : (fromA ? 'a' : 'b');
-  // detectLocalImpulseMove връща САМО ЕДНА (по-силната) посока на тоя тик -
+  // detectFreshImpulseAtr връща САМО ЕДНА (по-силната) посока на тоя тик -
   // ако кандидат-посоката тук не Е нея, честно "няма съответстващ импулс"
   // (НЕ грешка) - важно за конфликт-разрешаването по-долу, където двете
-  // противоречиви посоки се проверяват ОТДЕЛНО на всеки тик.
-  const impulse = detectLocalImpulseMove(marketResult.c5Closed, now, { minMovePct: MR_MISSED_OPPORTUNITY_PCT_THRESHOLD });
+  // противоречиви посоки се проверяват ОТДЕЛНО на всеки тик. 24.12.2026,
+  // собственик - ATR-базиран единен детектор, НЕ фиксиран 2% праг.
+  const impulse = detectFreshImpulseAtr(marketResult.c5Closed, now);
   if (!impulse || impulse.direction !== direction) {
     return { eligible: false, mechanism, reason: 'no_matching_impulse_this_tick', criteriaMet: {} };
   }
@@ -18442,7 +18543,7 @@ function evaluateEarlyEntryDirectionCandidate(marketResult, now, direction, from
 // заявка точно при самия ENTRY" принцип като стандартния MR мех., виж
 // fetchMexcLivePrice другаде - нулево ново НЕПРЕКЪСНАТО мрежово
 // натоварване, само при реален опит за LIVE ENTRY, не на всеки тик).
-async function evaluateEarlyEntryLiveEval(episode, marketResult, now, direction, fromA, impulse) {
+async function evaluateEarlyEntryLiveEval(episode, marketResult, now, direction, fromA, impulse, atr5m) {
   const mexcLivePrice = await fetchMexcLivePrice(episode.symbol);
   let liveEval;
   if (fromA) {
@@ -18471,21 +18572,54 @@ async function evaluateEarlyEntryLiveEval(episode, marketResult, now, direction,
     : (liveEval.swingAt != null ? (now - liveEval.swingAt) / 60000 : null);
   const timely = minutesSinceImpulseStart != null && minutesSinceImpulseStart >= 0 && minutesSinceImpulseStart <= QUEUE_TIMELY_ENTRY_WINDOW_MIN;
   if (!timely) return { eligible: false, reason: 'too_late', minutesSinceImpulseStart, liveEval };
-  return { eligible: true, liveEval, minutesSinceImpulseStart };
+
+  // MAX CHASE - EARLY ENTRY-СПЕЦИФИЧНА РЕВИЗИЯ (24.12.2026, собственик -
+  // три НЕЗАВИСИМИ референции: "impulseOrigin" (началото на импулса +
+  // времевия прозорец, условие (5)), "triggerLevel" (конкретното ЛОКАЛНО
+  // ниво, чието пресичане потвърждава пробива/възобновяването - MAX CHASE
+  // базата ТУК) и "stopReference" (SL структурата, непроменена другаде).
+  // "Не използвай началната цена на импулса или цената при MR детекцията
+  // като база" - НЕ impulse.startPrice (твърде далеч назад по
+  // конструкция - винаги >=0.6-0.8xATR, виж гейта - MAX CHASE от него
+  // никога не би пропуснал дори минимален валиден импулс). Проверката е
+  // спрямо актуалната изпълнима MEXC котировка - ask при LONG, bid при
+  // SHORT. triggerLevel се фиксира при потвърждението, не се измества.
+  // Еднакво за мех. А и Б (24.12.2026, собственик, "Прилагаме еднакво за
+  // механизми А и Б") - И ЗА ДВАТА impulse.triggerLevel от СЪЩИЯ единен
+  // detectFreshImpulseAtr (виж по-горе), НЕ reversal.swingPrice за Б -
+  // swingPrice идва от ОТДЕЛЕН, по-дълъг lookback прозорец (90мин) от
+  // detectMrRegimeQuietReversal, докато общият гейт (И за А, И за Б, "без
+  // изключения за механизъм Б") изисква >=0.6-0.8xATR ПРЕСЕН импулс в
+  // 20-мин прозореца на СЪЩИЯ detectFreshImpulseAtr - ако MAX CHASE мереше
+  // от swingPrice (по-далечната референция), 0.6-0.8xATR минимума на гейта
+  // би надвишавал 0.5xATR на MAX CHASE ПРИ ВСЕКИ валиден кандидат
+  // (математически доказано с debug тест - swingPrice и гейт-импулсът
+  // текат по СЪЩАТА посока към СЪЩАТА крайна цена, triggerLevel-ът на
+  // гейта е по конструкция по-близо до текущата цена). impulse.triggerLevel
+  // е СЪЩИЯТ обект и за двата механизма (candidate.impulse от
+  // evaluateEarlyEntryDirectionCandidate), затова нулево разклонение тук.
+  // atr5m идва от candidate.gate (вече изчислен от evaluateEarlyEntryGateFlexible,
+  // нулево дублиране) - ОТДЕЛНА стойност от marketResult.atr1h/MR_NO_CHASE_ATR_MULT,
+  // които остават изцяло непипнати за останалите MR механизми.
+  const triggerLevel = impulse.triggerLevel;
+  if (triggerLevel == null || !(atr5m > 0)) {
+    return { eligible: false, reason: 'max_chase_unavailable', liveEval, minutesSinceImpulseStart };
+  }
+  const sign = direction === 'long' ? 1 : -1;
+  const maxChase = triggerLevel + sign * EARLY_ENTRY_MAX_CHASE_ATR_MULT * atr5m;
+  const executableRefPrice = direction === 'long' ? mexcLivePrice.ask : mexcLivePrice.bid;
+  const chasedTooFar = sign * (executableRefPrice - maxChase) > 0;
+  if (chasedTooFar) {
+    return { eligible: false, reason: 'max_chase_exceeded', liveEval, minutesSinceImpulseStart, maxChase, executableRefPrice };
+  }
+  return { eligible: true, liveEval, minutesSinceImpulseStart, maxChase };
 }
 
-// MAX CHASE (established принцип, виж MR_NO_CHASE_ATR_MULT другаде - "не
-// гоним" след >2xATR от произхода на движението) - за мех. А от
-// impulse.startPrice, за мех. Б от reversal.swingPrice (liveEval.swingPrice).
 function writeEarlyEntry(episode, now, direction, candidate, liveResult, fromA, marketResult) {
   const liveEval = liveResult.liveEval;
-  const originPrice = fromA ? candidate.impulse.startPrice : liveEval.swingPrice;
-  const sign = direction === 'long' ? 1 : -1;
-  const maxChase = (originPrice != null && marketResult.atr1h != null)
-    ? originPrice + sign * MR_NO_CHASE_ATR_MULT * marketResult.atr1h : null;
   episode.earlyEntry = {
     at: now, direction, mechanism: candidate.mechanism,
-    entryPrice: liveEval.entryPrice, sl: liveEval.primarySl, tp: liveEval.primaryTp, maxChase,
+    entryPrice: liveEval.entryPrice, sl: liveEval.primarySl, tp: liveEval.primaryTp, maxChase: liveResult.maxChase,
     netRiskRewardRatio: liveEval.netRiskRewardRatio,
     criteriaMet: { ...candidate.gate.criteriaMet, executableRR: true, timely: true },
     minutesSinceImpulseStart: liveResult.minutesSinceImpulseStart, notified: null,
@@ -18540,7 +18674,7 @@ async function attemptEarlyEntryConflictResolution(env, episode, shadow, marketR
     const fromB = shadow.b[direction]?.signal != null;
     const candidate = evaluateEarlyEntryDirectionCandidate(marketResult, now, direction, fromA, fromB);
     if (!candidate.eligible) continue;
-    const liveResult = await evaluateEarlyEntryLiveEval(episode, marketResult, now, direction, fromA, candidate.impulse);
+    const liveResult = await evaluateEarlyEntryLiveEval(episode, marketResult, now, direction, fromA, candidate.impulse, candidate.gate.atr5m);
     if (!liveResult.eligible) continue;
     winner = { direction, fromA, candidate, liveResult };
     break; // ЕДНА посока стига - detectLocalImpulseMove вече избра по-силната тоя тик, няма как двете да минат едновременно
@@ -18587,12 +18721,13 @@ async function attemptEarlyEntryLivePromotion(env, episode, marketResult, now) {
     return true;
   }
 
-  const liveResult = await evaluateEarlyEntryLiveEval(episode, marketResult, now, direction, fromA, candidate.impulse);
+  const liveResult = await evaluateEarlyEntryLiveEval(episode, marketResult, now, direction, fromA, candidate.impulse, candidate.gate.atr5m);
   if (!liveResult.eligible) {
     episode.earlyEntryGateMiss = {
       at: now, direction, mechanism: candidate.mechanism, reason: liveResult.reason,
       netRiskRewardRatio: liveResult.liveEval?.netRiskRewardRatio ?? null,
       minutesSinceImpulseStart: liveResult.minutesSinceImpulseStart ?? null,
+      maxChase: liveResult.maxChase ?? null, executableRefPrice: liveResult.executableRefPrice ?? null,
     };
     return true;
   }
