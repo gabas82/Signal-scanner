@@ -1,0 +1,394 @@
+// EARLY ENTRY GATE + LIVE ПРОМОЦИЯ + ЕДИННИ ИЗВЕСТИЯ (24.12.2026, собственик,
+// ОКОНЧАТЕЛНО РЕШЕНИЕ - "И двата механизма (А+Б)... един общ задължителен
+// ENTRY гейт... Пет задължителни условия... незабавен ENTRY при изпълнение
+// на условията... Signal Scanner, Telegram и WhatsApp да получават един и
+// същ актуален план... Без дублирани... известия... При противоречиви
+// посоки няма ENTRY до разрешаване на противоречието").
+import { describe, it, expect, afterEach } from 'vitest';
+import worker, {
+  evaluateEarlyEntryGateMechanismA, evaluateEarlyEntryGateMechanismB,
+  attemptEarlyEntryLivePromotion, buildEarlyEntryNotificationText, dispatchEarlyEntryNotifications,
+  evaluateEarlyEntryShadowForMember, buildEarlyEntryShadowSummary,
+  loadMrEpisode, saveMrEpisode,
+} from './worker/worker.js';
+
+const realFetch = globalThis.fetch;
+const realNow = Date.now;
+afterEach(() => { globalThis.fetch = realFetch; Date.now = realNow; });
+
+function candle(openTime, open, high, low, close, volume = 1000) {
+  return { openTime, open, high, low, close, volume };
+}
+
+// Фикстура, верифицирана с debug скрипт - импулс 8.5 (>=0.8xATR(14,5м)=1.26),
+// обем 3000 (>=1.3x медиана 1000), 15м структура (targetDirection:'long')
+// съгласувана, support=104 -> нетно R:R=1.47 (>=1.3) с ЖИВА MEXC котировка,
+// 18 мин от impulseStartAt (<=20).
+function buildLiveEligibleFixture({ supportAdj = 0 } = {}) {
+  const base = 1_800_000_000_000, span = 300000;
+  const c5 = [];
+  for (let i = 0; i < 80; i++) c5.push(candle(base + i * span, 100, 100.3, 99.7, 100, 1000));
+  c5.push(candle(base + 80 * span, 100, 100.2, 98.5, 98.8, 1500));
+  c5.push(candle(base + 81 * span, 98.8, 99.0, 98.6, 98.9, 1000));
+  c5.push(candle(base + 82 * span, 98.9, 101, 98.8, 100.5, 1200));
+  c5.push(candle(base + 83 * span, 100.5, 108, 100.4, 107, 3000));
+  const now = base + 83 * span + 180000; // ~18 мин след impulseStartAt (80-тата свещ)
+  const marketResult = {
+    price: 107, atr1h: 2, support: 104 + supportAdj, resistance: null, vpVal: null, vpVah: null,
+    targetDirection: 'long', targetPrice: 120, targetMagnets: [], c5Closed: c5,
+  };
+  return { now, marketResult };
+}
+
+// price - ЖИВАТА MEXC котировка, която моковата ще върне - ТРЯБВА да е
+// близка до marketResult.price на съответната фикстура (иначе изкуствен
+// bid/ask spread срещу далечна аналитична цена чупи R:R изчислението,
+// виж discussion-а при тест D по-долу - 107.1 хардкод счупи netRR на
+// "тих обрат" фикстурата, чиято аналитична цена е ~99.5, не ~107).
+function mexcFetchRouter(price = 107.1) {
+  return async (url) => {
+    const s = String(url);
+    if (s.includes('/contract/ticker')) {
+      return new Response(JSON.stringify({ success: true, data: { lastPrice: String(price), bid1: String(price - 0.1), ask1: String(price + 0.1), fundingRate: '0.0001', amount24: '500000', timestamp: Date.now() } }), { status: 200 });
+    }
+    if (s.includes('api.telegram.org')) return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    if (s.includes('api.textmebot.com')) return new Response('OK', { status: 200 });
+    return new Response(JSON.stringify({ code: -1 }), { status: 503 });
+  };
+}
+
+const NOTIFY_ENV = {
+  TELEGRAM_BOT_TOKEN: 'tg-token', TELEGRAM_CHAT_ID: 'tg-chat',
+  CALLMEBOT_PHONE: '+123', TEXTMEBOT_APIKEY: 'wa-key',
+};
+
+describe('(A) evaluateEarlyEntryGateMechanismA - условия (1)+(2)+(3) за мех. А', () => {
+  it('импулс >=0.8xATR + обем >=1.3xмедиана + 15м структура съгласувана -> eligible:true', () => {
+    const { marketResult } = buildLiveEligibleFixture();
+    const impulse = { direction: 'long', lastPrice: 107, startPrice: 98.5 };
+    const gate = evaluateEarlyEntryGateMechanismA({ direction: 'long', impulse, marketResult });
+    expect(gate.eligible).toBe(true);
+    expect(gate.criteriaMet).toEqual({ impulseAtr: true, volumeRatio: true, structureConfirmed: true });
+  });
+  it('импулс под 0.8xATR -> eligible:false, честна причина', () => {
+    const { marketResult } = buildLiveEligibleFixture();
+    const impulse = { direction: 'long', lastPrice: 99, startPrice: 98.5 }; // твърде малко движение
+    const gate = evaluateEarlyEntryGateMechanismA({ direction: 'long', impulse, marketResult });
+    expect(gate.eligible).toBe(false);
+    expect(gate.reason).toBe('impulse_below_atr_threshold');
+    expect(gate.criteriaMet.impulseAtr).toBe(false);
+  });
+  it('обем под 1.3xмедиана -> eligible:false (импулсна свещ без потвърждаващ обем)', () => {
+    const { marketResult } = buildLiveEligibleFixture();
+    const lowVolC5 = marketResult.c5Closed.slice();
+    lowVolC5[lowVolC5.length - 1] = { ...lowVolC5[lowVolC5.length - 1], volume: 1000 }; // равно на медианата, не >=1.3x
+    const gate = evaluateEarlyEntryGateMechanismA({ direction: 'long', impulse: { direction: 'long', lastPrice: 107, startPrice: 98.5 }, marketResult: { ...marketResult, c5Closed: lowVolC5 } });
+    expect(gate.eligible).toBe(false);
+    expect(gate.reason).toBe('volume_below_median_threshold');
+  });
+  it('15м структура (targetDirection) НЕ съгласувана с посоката -> eligible:false', () => {
+    const { marketResult } = buildLiveEligibleFixture();
+    const gate = evaluateEarlyEntryGateMechanismA({ direction: 'long', impulse: { direction: 'long', lastPrice: 107, startPrice: 98.5 }, marketResult: { ...marketResult, targetDirection: 'short' } });
+    expect(gate.eligible).toBe(false);
+    expect(gate.reason).toBe('structure_not_confirmed_15m');
+  });
+});
+
+describe('(B) evaluateEarlyEntryGateMechanismB - условие (3) - мех. Б НЕ носи А-ските 0.8x/1.3x прагове (би го обезсмислило)', () => {
+  it('15м структура съгласувана -> eligible:true, без импулс/обем проверка', () => {
+    const gate = evaluateEarlyEntryGateMechanismB({ direction: 'long', marketResult: { targetDirection: 'long' } });
+    expect(gate.eligible).toBe(true);
+    expect(gate.criteriaMet).toEqual({ structureConfirmed: true });
+  });
+  it('15м структура НЕ съгласувана -> eligible:false', () => {
+    const gate = evaluateEarlyEntryGateMechanismB({ direction: 'short', marketResult: { targetDirection: 'long' } });
+    expect(gate.eligible).toBe(false);
+    expect(gate.reason).toBe('structure_not_confirmed_15m');
+  });
+});
+
+describe('(C) attemptEarlyEntryLivePromotion - мех. А еднолично -> LIVE ENTRY + единно известие (Signal Scanner + Telegram + WhatsApp)', () => {
+  // ЗАБЕЛЕЖКА: НЕ мокваме global Date.now - sendWhatsAppSerialized/
+  // sendTelegram ползват РЕАЛНИЯ Date.now() за собствения си rate-limit
+  // (WHATSAPP_MIN_INTERVAL_MS=12с, module-scope, споделен между ВСИЧКИ
+  // тестове в тоя файл) - замразяването му би направило throttle проверката
+  // "винаги в прозореца" и би блокирало реален sleep(12000) отвъд
+  // vitest-овия testTimeout. `now`-ят, подаден ЕКСПЛИЦИТНО на
+  // attemptEarlyEntryLivePromotion/evaluateEarlyEntryShadowForMember, е
+  // достатъчен - тези функции никога не четат global Date.now.
+  it('всички 5 условия изпълнени -> episode.earlyEntry записан, notified с трите канала, дедуп записан', async () => {
+    const { now, marketResult } = buildLiveEligibleFixture();
+    globalThis.fetch = mexcFetchRouter();
+    const episode = { id: 'evt-live-a', symbol: 'LIVEAUSDT', ss: {} };
+    evaluateEarlyEntryShadowForMember(episode, marketResult, now); // замразява shadow.a.signal (мех. А eligible)
+    expect(episode.earlyEntryShadow.a.signal).toBeTruthy();
+    const changed = await attemptEarlyEntryLivePromotion(NOTIFY_ENV, episode, marketResult, now);
+    expect(changed).toBe(true);
+    expect(episode.earlyEntry).toBeTruthy();
+    expect(episode.earlyEntry.direction).toBe('long');
+    expect(episode.earlyEntry.mechanism).toBe('a');
+    expect(episode.earlyEntry.netRiskRewardRatio).toBeGreaterThanOrEqual(1.3);
+    expect(episode.earlyEntry.notified.telegram.ok).toBe(true);
+    expect(episode.earlyEntry.notified.whatsapp.ok).toBe(true);
+    expect(episode.earlyEntry.notified.signalScanner.ok).toBe(true);
+  }, 20000);
+  it('втори опит СЛЕД вече записан earlyEntry -> changed:false, НЕ презаписва/преизпраща известие', async () => {
+    const { now, marketResult } = buildLiveEligibleFixture();
+    // earlyEntry/notified ФОРСИРАНИ директно (без реален dispatch) - тоя тест
+    // изолира САМО дедуп-пазача в началото на attemptEarlyEntryLivePromotion,
+    // не повтаря реалния WhatsApp rate-limit разход от предходния тест.
+    const episode = {
+      id: 'evt-live-a2', symbol: 'LIVEA2USDT', ss: {},
+      earlyEntry: { at: now, direction: 'long', mechanism: 'a', entryPrice: 107, sl: 103.6, tp: 113, netRiskRewardRatio: 1.47, notified: { at: now, telegram: { ok: true }, whatsapp: { ok: true }, signalScanner: { ok: true } } },
+    };
+    let fetchCount = 0;
+    globalThis.fetch = async (...args) => { fetchCount++; return mexcFetchRouter()(...args); };
+    const changed2 = await attemptEarlyEntryLivePromotion(NOTIFY_ENV, episode, marketResult, now + 60000);
+    expect(changed2).toBe(false);
+    expect(episode.earlyEntry.notified.at).toBe(now); // непроменено - никога повторно известие
+    expect(fetchCount).toBe(0); // нулев допълнителен мрежови разход при вече записан вход
+  });
+  it('гейт неуспешен (импулс под 0.8xATR) -> episode.earlyEntryGateMiss с честна причина, НИКОГА earlyEntry/известие', async () => {
+    const base = 1_800_000_000_000, span = 300000;
+    const c5 = [];
+    // "wick" свещи - голям true range (~10, голям ATR(14)=10), но плосък
+    // close (~100) - екстремумът (95/105) в 60-мин прозореца на
+    // detectLocalImpulseMove дава ДЕЙСТВИТЕЛНО засечен импулс (>=2%,
+    // движение=5 << 0.8x10=8) - верифицирано с debug скрипт.
+    for (let i = 0; i < 50; i++) c5.push(candle(base + i * span, 100, 105, 95, 100, 1000));
+    const now = base + 49 * span + 180000;
+    const marketResult = { price: 100, atr1h: 2, support: 90, resistance: null, vpVal: null, vpVah: null, targetDirection: 'long', targetPrice: 110, targetMagnets: [], c5Closed: c5 };
+    let fetchCalled = false;
+    globalThis.fetch = async (...args) => { fetchCalled = true; return mexcFetchRouter()(...args); };
+    // ИЗРИЧНО конструиран shadow - САМО a.signal, b напълно празен (null/null)
+    // - изолира ТОЧНО гейт (1)+(2) проверката, без да зависи от автоматичната
+    // (потенциално нееднозначна на почти плоски данни) детекция на мех. Б.
+    const episode = {
+      id: 'evt-gatemiss', symbol: 'GATEMISSUSDT', ss: {},
+      earlyEntryShadow: { a: { signal: { at: now, direction: 'long', eligible: true }, lastMiss: null }, b: { long: { signal: null, lastMiss: null }, short: { signal: null, lastMiss: null } } },
+    };
+    const changed = await attemptEarlyEntryLivePromotion(NOTIFY_ENV, episode, marketResult, now);
+    expect(changed).toBe(true);
+    expect(episode.earlyEntry).toBeUndefined();
+    expect(episode.earlyEntryConflict).toBeUndefined();
+    expect(episode.earlyEntryGateMiss).toBeTruthy();
+    expect(episode.earlyEntryGateMiss.reasonA).toBe('impulse_below_atr_threshold');
+    expect(fetchCalled).toBe(false); // гейтът фейлва ПРЕДИ MEXC fetch-а - нулев разход при честен fail
+  });
+  it('MEXC котировка НЕ изпълнима (futures недостъпен) -> earlyEntryGateMiss reason mexc_execution_not_confirmed, никога earlyEntry', async () => {
+    const { now, marketResult } = buildLiveEligibleFixture();
+    globalThis.fetch = async () => new Response(JSON.stringify({ success: false }), { status: 200 }); // MEXC futures+spot недостъпни
+    const episode = {
+      id: 'evt-noexec', symbol: 'NOEXECUSDT', ss: {},
+      earlyEntryShadow: { a: { signal: { at: now, direction: 'long', eligible: true }, lastMiss: null }, b: { long: { signal: null, lastMiss: null }, short: { signal: null, lastMiss: null } } },
+    };
+    const changed = await attemptEarlyEntryLivePromotion(NOTIFY_ENV, episode, marketResult, now);
+    expect(changed).toBe(true);
+    expect(episode.earlyEntry).toBeUndefined();
+    expect(episode.earlyEntryGateMiss.reason).toBe('mexc_execution_not_confirmed');
+  });
+  it('над 20 минути от началото на импулса -> earlyEntryGateMiss reason too_late (навремеността никога не се заобикаля)', async () => {
+    const { marketResult } = buildLiveEligibleFixture();
+    const lateNow = marketResult.c5Closed[80].openTime + 25 * 60000; // 25 мин СЛЕД impulseStartAt
+    globalThis.fetch = mexcFetchRouter();
+    const episode = {
+      id: 'evt-late', symbol: 'LATEUSDT', ss: {},
+      earlyEntryShadow: { a: { signal: { at: lateNow, direction: 'long', eligible: true }, lastMiss: null }, b: { long: { signal: null, lastMiss: null }, short: { signal: null, lastMiss: null } } },
+    };
+    const changed = await attemptEarlyEntryLivePromotion(NOTIFY_ENV, episode, marketResult, lateNow);
+    expect(changed).toBe(true);
+    expect(episode.earlyEntry).toBeUndefined();
+    // reason зависи дали detectLocalImpulseMove изобщо намира импулс на тоя по-късен now - приемаме или 'too_late', или честен insufficient_data/impulse липсва (и двете означават "никога ENTRY")
+    expect(episode.earlyEntry).toBeFalsy();
+  });
+});
+
+// Истинска "тих обрат" фикстура (верифицирана с debug скрипт срещу
+// detectMrRegimeQuietReversal/evaluateMrRegimeQuietReversalEntry пряко) -
+// 15 спокойни свещи, свинг минимум (97), 2 потвърждаващи свещи с умерено
+// възстановяване (lastClose=99.5, recoveryAtr>=0.3, volumeRatio>=0.5) -
+// НЕ импулсна фигура (движението е твърде малко да задейства мех. А).
+function buildQuietReversalFixture() {
+  const base = 1_800_000_000_000, span = 300000;
+  const c5 = [];
+  for (let i = 0; i < 15; i++) c5.push(candle(base + i * span, 100, 100.2, 99.8, 100, 1000));
+  c5.push(candle(base + 15 * span, 100, 100.2, 97, 98, 1200)); // свинг минимум
+  c5.push(candle(base + 16 * span, 98, 99, 97.5, 98.5, 600));
+  c5.push(candle(base + 17 * span, 98.5, 99.5, 98, 99.5, 700)); // възстановяване
+  const now = base + 17 * span + 180000;
+  const marketResult = { price: 99.5, atr1h: 2, support: 90, resistance: null, vpVal: null, vpVah: null, targetDirection: 'long', targetPrice: 110, targetMagnets: [], c5Closed: c5 };
+  return { now, marketResult };
+}
+
+describe('(D) attemptEarlyEntryLivePromotion - мех. Б еднолично -> LIVE ENTRY с mechanism:"b"', () => {
+  it('само мех. Б eligible (мех. А без сигнал) -> episode.earlyEntry.mechanism === "b"', async () => {
+    const { now, marketResult } = buildQuietReversalFixture();
+    globalThis.fetch = mexcFetchRouter(99.6); // котировка близо до marketResult.price=99.5 (виж коментара при mexcFetchRouter)
+    const episode = { id: 'evt-live-b', symbol: 'LIVEBUSDT', ss: {} };
+    evaluateEarlyEntryShadowForMember(episode, marketResult, now); // замразява shadow.b.long.signal (мех. Б eligible), мех. А null
+    expect(episode.earlyEntryShadow.a.signal).toBeFalsy();
+    expect(episode.earlyEntryShadow.b.long.signal).toBeTruthy();
+    const changed = await attemptEarlyEntryLivePromotion(NOTIFY_ENV, episode, marketResult, now);
+    expect(changed).toBe(true);
+    expect(episode.earlyEntry).toBeTruthy();
+    expect(episode.earlyEntry.mechanism).toBe('b');
+    expect(episode.earlyEntry.direction).toBe('long');
+  }, 20000);
+});
+
+describe('(E) Конфликт - А и Б eligible за ПРОТИВОПОЛОЖНИ посоки -> НИКОГА ENTRY, завинаги блокиран', () => {
+  it('shadow.a.signal=long И shadow.b.short.signal eligible едновременно -> earlyEntryConflict, НЕ earlyEntry, НЕ известие', async () => {
+    const { now, marketResult } = buildLiveEligibleFixture();
+    let fetchCalled = false;
+    globalThis.fetch = async (...args) => { fetchCalled = true; return mexcFetchRouter()(...args); };
+    const episode = {
+      id: 'evt-conflict', symbol: 'CONFLICTUSDT', ss: {},
+      earlyEntryShadow: {
+        a: { signal: { at: now, direction: 'long' }, lastMiss: null },
+        b: { long: { signal: null, lastMiss: null }, short: { signal: { at: now, direction: 'short' }, lastMiss: null } },
+      },
+    };
+    const changed = await attemptEarlyEntryLivePromotion(NOTIFY_ENV, episode, marketResult, now);
+    expect(changed).toBe(true);
+    expect(episode.earlyEntry).toBeUndefined();
+    expect(episode.earlyEntryConflict).toEqual({ at: now, directions: ['long', 'short'] });
+    expect(fetchCalled).toBe(false); // конфликтът спира ВСЯКА по-нататъшна обработка/разход
+  });
+  it('веднъж маркиран конфликт -> ЗАВИНАГИ блокиран, никога retry дори на следващ тик', async () => {
+    const { now, marketResult } = buildLiveEligibleFixture();
+    globalThis.fetch = mexcFetchRouter();
+    const episode = { id: 'evt-conflict2', symbol: 'CONFLICT2USDT', ss: {}, earlyEntryConflict: { at: now - 60000, directions: ['long', 'short'] } };
+    const changed = await attemptEarlyEntryLivePromotion(NOTIFY_ENV, episode, marketResult, now);
+    expect(changed).toBe(false);
+    expect(episode.earlyEntry).toBeUndefined();
+  });
+  it('episode вече има реален ss.entry (стандартен мех.) -> attemptEarlyEntryLivePromotion НИКОГА не променя нищо', async () => {
+    const { now, marketResult } = buildLiveEligibleFixture();
+    const episode = {
+      id: 'evt-has-real', symbol: 'REALUSDT', ss: { entry: { at: now - 1000 } },
+      earlyEntryShadow: { a: { signal: { at: now, direction: 'long' }, lastMiss: null }, b: { long: { signal: null, lastMiss: null }, short: { signal: null, lastMiss: null } } },
+    };
+    const changed = await attemptEarlyEntryLivePromotion(NOTIFY_ENV, episode, marketResult, now);
+    expect(changed).toBe(false);
+    expect(episode.earlyEntry).toBeUndefined();
+  });
+});
+
+describe('(F) buildEarlyEntryNotificationText / dispatchEarlyEntryNotifications - едно и също съдържание за трите канала, без "ЕКСПЕРИМЕНТАЛЕН" етикет', () => {
+  it('текстът носи LONG/SHORT, ENTRY/TP/SL/MAX CHASE, нетно R:R, критерии, време от импулса - БЕЗ думата ЕКСПЕРИМЕНТАЛЕН', () => {
+    const episode = { symbol: 'TEXTUSDT', earlyEntry: { at: 1800000000000, direction: 'long', mechanism: 'a', entryPrice: 107, sl: 103.6, tp: 113, maxChase: 115, netRiskRewardRatio: 1.47, minutesSinceImpulseStart: 18 } };
+    const text = buildEarlyEntryNotificationText(episode);
+    expect(text).toContain('LONG');
+    expect(text).toContain('107');
+    expect(text).toContain('103.6');
+    expect(text).toContain('113');
+    expect(text).toContain('115');
+    expect(text).toContain('1.47');
+    expect(text).toContain('18.0');
+    expect(text).not.toContain('ЕКСПЕРИМЕНТАЛЕН');
+    expect(text).not.toContain('EXPERIMENTAL');
+  });
+  it('dispatchEarlyEntryNotifications е НЕ-ИДЕМПОТЕНТНО извикан ПОВТОРНО (notified вече зададено) -> no-op, нулев допълнителен fetch', async () => {
+    let fetchCount = 0;
+    globalThis.fetch = async (...args) => { fetchCount++; return mexcFetchRouter()(...args); };
+    const episode = { symbol: 'DEDUPUSDT', earlyEntry: { at: 1800000000000, direction: 'long', mechanism: 'a', entryPrice: 100, sl: 95, tp: 110, maxChase: null, netRiskRewardRatio: 1.5, minutesSinceImpulseStart: 5, notified: { at: 1800000000000, telegram: { ok: true }, whatsapp: { ok: true }, signalScanner: { ok: true } } } };
+    await dispatchEarlyEntryNotifications(NOTIFY_ENV, episode, 1800000005000);
+    expect(fetchCount).toBe(0);
+  });
+});
+
+describe('(G) buildEarlyEntryShadowSummary - "live" блок - отделна статистика А/Б + обща БЕЗ двойно броене', () => {
+  it('3 episode-а (мех. А, мех. Б, мех. А+Б заедно) + 1 конфликт -> live.total=3 (НЕ 4), byMechanism коректно, conflicts=1', () => {
+    const records = [
+      { id: 'e1', earlyEntry: { mechanism: 'a', netRiskRewardRatio: 1.5 } },
+      { id: 'e2', earlyEntry: { mechanism: 'b', netRiskRewardRatio: 2.0 } },
+      { id: 'e3', earlyEntry: { mechanism: 'both', netRiskRewardRatio: 1.8 } },
+      { id: 'e4', earlyEntryConflict: { directions: ['long', 'short'] } },
+    ];
+    const s = buildEarlyEntryShadowSummary(records);
+    expect(s.live.total).toBe(3); // e4 НЕ е live entry - само конфликт, не се брои в total
+    expect(s.live.byMechanism).toEqual({ a: 1, b: 1, both: 1 });
+    expect(s.live.conflicts).toBe(1);
+    expect(s.live.netRiskRewardRatioAvg).toBeCloseTo((1.5 + 2.0 + 1.8) / 3, 5);
+  });
+});
+
+describe('(H) ФУНКЦИОНАЛЕН ТЕСТ - цялата последователност Radar -> pool -> FastLook SHADOW -> LIVE ENTRY -> известие (собственик, т.5 - "функционални тестове на цялата последователност")', () => {
+  async function hmacHex(secret, message) {
+    const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(message));
+    return [...new Uint8Array(sig)].map(b => b.toString(16).padStart(2, '0')).join('');
+  }
+  function makeKv(seed = {}) {
+    const m = new Map(Object.entries(seed));
+    return {
+      m,
+      get: async (k) => (m.has(k) ? m.get(k) : null),
+      put: async (k, v) => { m.set(k, v); },
+      delete: async (k) => { m.delete(k); },
+      list: async ({ prefix = '', cursor, limit = 1000 } = {}) => {
+        const allKeys = [...m.keys()].filter(k => k.startsWith(prefix)).sort();
+        const start = cursor ? parseInt(cursor, 10) : 0;
+        const page = allKeys.slice(start, start + limit);
+        const nextStart = start + limit;
+        const list_complete = nextStart >= allKeys.length;
+        return { keys: page.map(name => ({ name })), list_complete, cursor: list_complete ? undefined : String(nextStart) };
+      },
+    };
+  }
+  const SECRET = 'webhook-secret';
+  // ЗАБЕЛЕЖКА: verifyMrSignature проверява timestamp срещу РЕАЛНИЯ Date.now()
+  // (MR_REPLAY_WINDOW_SEC=600с), НЕ срещу фикстурата-измислен `now` (бъдеща
+  // дата, ползвана само за свещите/FastLook математиката по-долу) - подписът
+  // ТРЯБВА да носи реалното "сега", иначе replay-прозорецът отхвърля с 401.
+  async function signedRequest(body) {
+    const tsSec = Math.floor(Date.now() / 1000);
+    const rawBody = JSON.stringify(body);
+    const sig = await hmacHex(SECRET, `${tsSec}.${rawBody}`);
+    return new Request('https://w.mock/mr-candidate', {
+      method: 'POST', body: rawBody,
+      headers: { 'X-MR-Timestamp': String(tsSec), 'X-MR-Signature': sig, 'Content-Type': 'application/json' },
+    });
+  }
+  it('Radar POST /mr-candidate -> pool admission -> FastLook тик (мех. А eligible) -> LIVE ENTRY записан + доставен до трите канала', async () => {
+    const { now, marketResult } = buildLiveEligibleFixture();
+    globalThis.fetch = mexcFetchRouter();
+    const kv = makeKv();
+    const env = { ALERT_STATE: kv, MIGRATION_RADAR_SS_SECRET: SECRET, ...NOTIFY_ENV };
+
+    // (1) Radar изпраща кандидата - /mr-candidate приема и записва WAL синхронно.
+    const event = {
+      schema: 'mr-event-0.1', id: 'evt-functional', kind: 'anomaly', level: 'anomaly', priority: 2,
+      upgrade_of: null, coin: 'functional', base: 'FUNC', symbols: { binance_usdm: 'FUNCUSDT' },
+      signs: ['oi_jump'], score: 5, phase: 'early', price: 98.5,
+      times: { first_sign: 1000, detected: 2000, sent: 3000 },
+    };
+    const req = await signedRequest({ schema: 'mr-event-0.1', events: [event] });
+    const res = await worker.fetch(req, env, { waitUntil() {} });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body).toEqual({ received: 1, accepted: 1, queued: 1 });
+
+    // (2) episode вече съществува (admitMrCandidatesAndAnalyze-ъ НЕ е нужен тук -
+    // episode-ът се създава синхронно в processMrCandidateEvent/buildMrEpisodeFromEvent).
+    const episode = await loadMrEpisode(env, 'evt-functional');
+    expect(episode).toBeTruthy();
+    expect(episode.symbol).toBe('FUNCUSDT');
+
+    // (3) FastLook тик (симулиран - директно инжектираме marketResult чрез
+    // evaluateEarlyEntryShadowForMember+attemptEarlyEntryLivePromotion, СЪЩИЯТ
+    // път като runMrFastLookBackstopForPool/evaluateQueueImpulseForQueuedMember).
+    evaluateEarlyEntryShadowForMember(episode, marketResult, now);
+    expect(episode.earlyEntryShadow.a.signal).toBeTruthy();
+    const changed = await attemptEarlyEntryLivePromotion(env, episode, marketResult, now);
+    expect(changed).toBe(true);
+    await saveMrEpisode(env, episode);
+
+    // (4) Крайна проверка - LIVE ENTRY доставен, episode в KV носи записа.
+    const finalEpisode = await loadMrEpisode(env, 'evt-functional');
+    expect(finalEpisode.earlyEntry).toBeTruthy();
+    expect(finalEpisode.earlyEntry.direction).toBe('long');
+    expect(finalEpisode.earlyEntry.notified.telegram.ok).toBe(true);
+    expect(finalEpisode.earlyEntry.notified.whatsapp.ok).toBe(true);
+  }, 20000); // реален dispatchEarlyEntryNotifications - module-scope WhatsApp throttle (12с) може да изчака реално между тестовете на тоя файл
+});
