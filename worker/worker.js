@@ -18154,57 +18154,38 @@ function evaluateEarlyEntryGate({ direction, impulse, marketResult }) {
   return { eligible: true, criteriaMet, atr5m, impulseMove, medianVol, lastVolume };
 }
 
-// ═══ EARLY ENTRY ENGINE - LIVE ПРОМОЦИЯ (24.12.2026, собственик,
-// ОКОНЧАТЕЛНО РЕШЕНИЕ - "И двата механизма... активни веднага след DEPLOY,
-// без експериментален етикет... незабавен ENTRY" ) ═══════════════════════
+// ═══ EARLY ENTRY ENGINE - LIVE ПРОМОЦИЯ (25.12.2026, собственик,
+// ОКОНЧАТЕЛНА ДИРЕКТИВА) ═══════════════════════════════════════════════
 // Извиква се СЛЕД evaluateEarlyEntryShadowForMember, В СЪЩИЯ тик.
 // "Едно пазарно събитие + една посока = един търговски план, независимо
 // дали А, Б или и двата го откриват" - directions Set-ът по-долу.
-// "При противоречиви посоки няма ENTRY до разрешаване на противоречието,
-// без заобикаляне на времевия критерий" - shadow.a/b.long/b.short се
-// ЗАМРАЗЯВАТ завинаги (виж evaluateEarlyEntryShadowForMember) - щом веднъж
-// двете посоки са едновременно eligible, те НИКОГА не могат да се
-// "разрешат" (замразени резултати не изчезват) - episode.earlyEntryConflict
-// е ЗАВИНАГИ честно маркиран, не retry логика (времевият 20-мин прозорец
-// никога не се удължава в опит да изчака "разрешаване").
-async function attemptEarlyEntryLivePromotion(env, episode, marketResult, now) {
-  if (episode.ss?.entry || episode.earlyEntry || episode.earlyEntryConflict) return false;
-  const shadow = episode.earlyEntryShadow;
-  if (!shadow) return false;
-  const directions = new Set();
-  if (shadow.a.signal) directions.add(shadow.a.signal.direction);
-  if (shadow.b.long.signal) directions.add('long');
-  if (shadow.b.short.signal) directions.add('short');
-  if (directions.size === 0) return false;
-  if (directions.size > 1) {
-    episode.earlyEntryConflict = { at: now, directions: [...directions].sort() };
-    return true;
-  }
-  const direction = [...directions][0];
-  const fromA = shadow.a.signal?.direction === direction;
-  const fromB = shadow.b[direction]?.signal != null;
+//
+// Условия (1)+(2)+(3) (impulse>=0.8xATR + обем>=1.3xмедиана + 15м
+// структура) - ЕДНАКВИ за мех. А и мех. Б (evaluateEarlyEntryGate по-горе,
+// "без изключения за механизъм Б"). Условия (4)+(5) по-долу.
+function evaluateEarlyEntryDirectionCandidate(marketResult, now, direction, fromA, fromB) {
   const mechanism = fromA && fromB ? 'both' : (fromA ? 'a' : 'b');
-
-  // Импулс обект - 25.12.2026 "ОКОНЧАТЕЛНА ДИРЕКТИВА": ЕДИН И СЪЩ гейт
-  // (impulse>=0.8xATR + обем>=1.3xмедиана + 15м структура) важи ЕДНАКВО за
-  // мех. А и мех. Б - реюз на СЪЩАТА detect функция/прозорец, независимо
-  // кой механизъм е открил посоката. Мех. Б-ският собствен 0.3xATR праг
-  // (вече удовлетворен от shadow.b.*.signal eligible по-горе) остава само
-  // предварително SHADOW наблюдение - НЕ замества тая проверка.
+  // detectLocalImpulseMove връща САМО ЕДНА (по-силната) посока на тоя тик -
+  // ако кандидат-посоката тук не Е нея, честно "няма съответстващ импулс"
+  // (НЕ грешка) - важно за конфликт-разрешаването по-долу, където двете
+  // противоречиви посоки се проверяват ОТДЕЛНО на всеки тик.
   const impulse = detectLocalImpulseMove(marketResult.c5Closed, now, { minMovePct: MR_MISSED_OPPORTUNITY_PCT_THRESHOLD });
-  const gate = evaluateEarlyEntryGate({ direction, impulse, marketResult });
-  if (!gate.eligible) {
-    episode.earlyEntryGateMiss = { at: now, direction, mechanism, reason: gate.reason, criteriaMet: gate.criteriaMet };
-    return true;
+  if (!impulse || impulse.direction !== direction) {
+    return { eligible: false, mechanism, reason: 'no_matching_impulse_this_tick', criteriaMet: {} };
   }
+  const gate = evaluateEarlyEntryGate({ direction, impulse, marketResult });
+  if (!gate.eligible) return { eligible: false, mechanism, impulse, gate, reason: gate.reason, criteriaMet: gate.criteriaMet };
+  return { eligible: true, mechanism, impulse, gate };
+}
 
-  // Условия (4)+(5) - ЖИВА MEXC котировка (НЕ SHADOW null fallback) + нетно
-  // R:R>=1.3 + навременност - реюз на established evaluateQueueTimelyEntry/
-  // findAlternativeQueueEntry/evaluateMrRegimeQuietReversalEntry, само с
-  // реална котировка тоя път (еднократен fetch, СЪЩИЯТ established "1
-  // заявка точно при самия ENTRY" принцип като стандартния MR мех., виж
-  // fetchMexcLivePrice другаде - нулево ново НЕПРЕКЪСНАТО мрежово
-  // натоварване, само при реален опит за LIVE ENTRY, не на всеки тик).
+// Условия (4)+(5) - ЖИВА MEXC котировка (НЕ SHADOW null fallback) + нетно
+// R:R>=1.3 + навременност - реюз на established evaluateQueueTimelyEntry/
+// findAlternativeQueueEntry/evaluateMrRegimeQuietReversalEntry, само с
+// реална котировка тоя път (еднократен fetch, СЪЩИЯТ established "1
+// заявка точно при самия ENTRY" принцип като стандартния MR мех., виж
+// fetchMexcLivePrice другаде - нулево ново НЕПРЕКЪСНАТО мрежово
+// натоварване, само при реален опит за LIVE ENTRY, не на всеки тик).
+async function evaluateEarlyEntryLiveEval(episode, marketResult, now, direction, fromA, impulse) {
   const mexcLivePrice = await fetchMexcLivePrice(episode.symbol);
   let liveEval;
   if (fromA) {
@@ -18221,14 +18202,8 @@ async function attemptEarlyEntryLivePromotion(env, episode, marketResult, now) {
   // аналитичен fallback - по-строго САМО за реалния LIVE път, никога
   // обратното).
   if (!liveEval.eligible || liveEval.executionConfirmed !== true) {
-    episode.earlyEntryGateMiss = {
-      at: now, direction, mechanism,
-      reason: !liveEval.eligible ? liveEval.reason : 'mexc_execution_not_confirmed',
-      netRiskRewardRatio: liveEval.netRiskRewardRatio ?? null,
-    };
-    return true;
+    return { eligible: false, reason: !liveEval.eligible ? liveEval.reason : 'mexc_execution_not_confirmed', liveEval };
   }
-
   // Условие (5) - "максимум 20 минути от началото на СЪОТВЕТНИЯ потвърден
   // импулс" - за мех. А вече established вътре в evaluateQueueTimelyEntry
   // (withinTimelyWindow, виж liveEval.minutesSinceImpulseStart); за мех. Б
@@ -18238,26 +18213,122 @@ async function attemptEarlyEntryLivePromotion(env, episode, marketResult, now) {
   const minutesSinceImpulseStart = fromA ? liveEval.minutesSinceImpulseStart
     : (liveEval.swingAt != null ? (now - liveEval.swingAt) / 60000 : null);
   const timely = minutesSinceImpulseStart != null && minutesSinceImpulseStart >= 0 && minutesSinceImpulseStart <= QUEUE_TIMELY_ENTRY_WINDOW_MIN;
-  if (!timely) {
-    episode.earlyEntryGateMiss = { at: now, direction, mechanism, reason: 'too_late', minutesSinceImpulseStart };
-    return true;
-  }
+  if (!timely) return { eligible: false, reason: 'too_late', minutesSinceImpulseStart, liveEval };
+  return { eligible: true, liveEval, minutesSinceImpulseStart };
+}
 
-  // MAX CHASE (established принцип, виж MR_NO_CHASE_ATR_MULT другаде -
-  // "не гоним" след >2xATR от произхода на движението) - за мех. А от
-  // impulse.startPrice, за мех. Б от reversal.swingPrice (liveEval.swingPrice).
-  const originPrice = fromA ? impulse.startPrice : liveEval.swingPrice;
+// MAX CHASE (established принцип, виж MR_NO_CHASE_ATR_MULT другаде - "не
+// гоним" след >2xATR от произхода на движението) - за мех. А от
+// impulse.startPrice, за мех. Б от reversal.swingPrice (liveEval.swingPrice).
+function writeEarlyEntry(episode, now, direction, candidate, liveResult, fromA, marketResult) {
+  const liveEval = liveResult.liveEval;
+  const originPrice = fromA ? candidate.impulse.startPrice : liveEval.swingPrice;
   const sign = direction === 'long' ? 1 : -1;
   const maxChase = (originPrice != null && marketResult.atr1h != null)
     ? originPrice + sign * MR_NO_CHASE_ATR_MULT * marketResult.atr1h : null;
-
   episode.earlyEntry = {
-    at: now, direction, mechanism,
+    at: now, direction, mechanism: candidate.mechanism,
     entryPrice: liveEval.entryPrice, sl: liveEval.primarySl, tp: liveEval.primaryTp, maxChase,
     netRiskRewardRatio: liveEval.netRiskRewardRatio,
-    criteriaMet: { ...gate.criteriaMet, executableRR: true, timely: true },
-    minutesSinceImpulseStart, notified: null,
+    criteriaMet: { ...candidate.gate.criteriaMet, executableRR: true, timely: true },
+    minutesSinceImpulseStart: liveResult.minutesSinceImpulseStart, notified: null,
   };
+}
+
+// "При противоречиви посоки ENTRY се блокира до потвърждение, БЕЗ
+// удължаване или нулиране на първоначалния времеви прозорец" (25.12.2026,
+// собственик, последно уточнение - отменя предходното "завинаги
+// блокирано от първия тик"). Прозорецът на ВСЯКА кандидат-посока е
+// анкориран към НЕЙНОТО СОБСТВЕНО замразено SHADOW откриване (shadow.a.
+// signal.at-minutesSinceImpulseStart, или shadow.b.*.signal.swingAt) -
+// НИКОГА не се премества напред. Докато поне един от двата прозореца е
+// отворен, проверяваме на всеки тик дали точно ЕДНА от посоките вече
+// минава ПЪЛНИЯ гейт+жива оценка (detectLocalImpulseMove връща само
+// по-силната посока на дадения тик - "насрещната" естествено отпада на
+// този тик, без изкуствена логика). Щом едната бъде потвърдена - тя влиза,
+// другата мълчаливо отпада ("един епизод = един план"). Щом прозорците на
+// ВСИЧКИ кандидат-посоки изтекат без нито една потвърдена -
+// earlyEntryConflict.expired=true, ЗАВИНАГИ (никога ENTRY).
+function earlyEntryConflictWindowAnchor(shadow, direction) {
+  const aSig = shadow.a.signal?.direction === direction ? shadow.a.signal : null;
+  const bSig = shadow.b[direction]?.signal ?? null;
+  const anchors = [];
+  if (aSig && aSig.minutesSinceImpulseStart != null) anchors.push(aSig.at - aSig.minutesSinceImpulseStart * 60000);
+  if (bSig && bSig.swingAt != null) anchors.push(bSig.swingAt);
+  if (!anchors.length) return null;
+  return Math.max(...anchors); // по-скорошният анкор печели, ако И двата мех. сочат СЪЩАТА посока
+}
+function earlyEntryConflictWindowOpen(shadow, direction, now) {
+  const anchorAt = earlyEntryConflictWindowAnchor(shadow, direction);
+  if (anchorAt == null) return false;
+  const minutesSince = (now - anchorAt) / 60000;
+  return minutesSince >= 0 && minutesSince <= QUEUE_TIMELY_ENTRY_WINDOW_MIN;
+}
+async function attemptEarlyEntryConflictResolution(env, episode, shadow, marketResult, now, directions) {
+  const sortedDirections = [...directions].sort();
+  const stillOpen = directions.filter(d => earlyEntryConflictWindowOpen(shadow, d, now));
+  if (!stillOpen.length) {
+    episode.earlyEntryConflict = { at: episode.earlyEntryConflict?.at ?? now, directions: sortedDirections, expired: true };
+    return true;
+  }
+
+  let winner = null;
+  for (const direction of stillOpen) {
+    const fromA = shadow.a.signal?.direction === direction;
+    const fromB = shadow.b[direction]?.signal != null;
+    const candidate = evaluateEarlyEntryDirectionCandidate(marketResult, now, direction, fromA, fromB);
+    if (!candidate.eligible) continue;
+    const liveResult = await evaluateEarlyEntryLiveEval(episode, marketResult, now, direction, fromA, candidate.impulse);
+    if (!liveResult.eligible) continue;
+    winner = { direction, fromA, candidate, liveResult };
+    break; // ЕДНА посока стига - detectLocalImpulseMove вече избра по-силната тоя тик, няма как двете да минат едновременно
+  }
+
+  if (!winner) {
+    episode.earlyEntryConflict = { at: episode.earlyEntryConflict?.at ?? now, directions: sortedDirections, expired: false };
+    return true;
+  }
+
+  writeEarlyEntry(episode, now, winner.direction, winner.candidate, winner.liveResult, winner.fromA, marketResult);
+  episode.earlyEntryConflict = { at: episode.earlyEntryConflict?.at ?? now, directions: sortedDirections, expired: false, resolvedDirection: winner.direction, resolvedAt: now };
+  await dispatchEarlyEntryNotifications(env, episode, now);
+  return true;
+}
+
+async function attemptEarlyEntryLivePromotion(env, episode, marketResult, now) {
+  if (episode.ss?.entry || episode.earlyEntry || episode.earlyEntryConflict?.expired) return false;
+  const shadow = episode.earlyEntryShadow;
+  if (!shadow) return false;
+  const directions = new Set();
+  if (shadow.a.signal) directions.add(shadow.a.signal.direction);
+  if (shadow.b.long.signal) directions.add('long');
+  if (shadow.b.short.signal) directions.add('short');
+  if (directions.size === 0) return false;
+  if (directions.size > 1) {
+    return attemptEarlyEntryConflictResolution(env, episode, shadow, marketResult, now, [...directions]);
+  }
+
+  const direction = [...directions][0];
+  const fromA = shadow.a.signal?.direction === direction;
+  const fromB = shadow.b[direction]?.signal != null;
+
+  const candidate = evaluateEarlyEntryDirectionCandidate(marketResult, now, direction, fromA, fromB);
+  if (!candidate.eligible) {
+    episode.earlyEntryGateMiss = { at: now, direction, mechanism: candidate.mechanism, reason: candidate.reason, criteriaMet: candidate.criteriaMet };
+    return true;
+  }
+
+  const liveResult = await evaluateEarlyEntryLiveEval(episode, marketResult, now, direction, fromA, candidate.impulse);
+  if (!liveResult.eligible) {
+    episode.earlyEntryGateMiss = {
+      at: now, direction, mechanism: candidate.mechanism, reason: liveResult.reason,
+      netRiskRewardRatio: liveResult.liveEval?.netRiskRewardRatio ?? null,
+      minutesSinceImpulseStart: liveResult.minutesSinceImpulseStart ?? null,
+    };
+    return true;
+  }
+
+  writeEarlyEntry(episode, now, direction, candidate, liveResult, fromA, marketResult);
   await dispatchEarlyEntryNotifications(env, episode, now);
   return true;
 }
@@ -18346,11 +18417,15 @@ async function runMrFastLookBackstopForPool(env, pool, now = Date.now()) {
   const stillUnresolved = [];
   for (const m of alreadyLookedAt) {
     const episode = await loadMrEpisode(env, m.id);
-    // EARLY ENTRY LIVE (24.12.2026) - episode.earlyEntry (LIVE ENTRY вече
-    // излязъл) и episode.earlyEntryConflict (завинаги блокиран - виж
-    // attemptEarlyEntryLivePromotion по-долу) са ТЕРМИНАЛНИ СЪСТОЯНИЯ, СЪЩИЯТ
-    // принцип като episode.ss?.entry - разходът спира естествено.
-    if (!episode || episode.ss?.entry || episode.earlyEntry || episode.earlyEntryConflict) continue;
+    // EARLY ENTRY LIVE (25.12.2026) - episode.earlyEntry (LIVE ENTRY вече
+    // излязъл) е ТЕРМИНАЛНО СЪСТОЯНИЕ, СЪЩИЯТ принцип като episode.ss?.entry -
+    // разходът спира естествено. episode.earlyEntryConflict САМО с
+    // expired:true е терминален (прозорците на ВСИЧКИ противоречиви посоки
+    // изтекли без разрешение) - ПОКА Е pending (expired:false), FastLook
+    // ПРОДЪЛЖАВА да тика тоя член (25.12.2026, собственик - "последващо
+    // потвърждение в рамките на първоначалния времеви прозорец" изисква
+    // именно тия продължаващи тикове, виж attemptEarlyEntryConflictResolution).
+    if (!episode || episode.ss?.entry || episode.earlyEntry || episode.earlyEntryConflict?.expired) continue;
     const cUnresolved = !episode.queueShadowSignal;
     // EARLY ENTRY ENGINE SHADOW (24.12.2026) - мех. А/Б се замразяват
     // НЕЗАВИСИМО от мех. С (виж evaluateEarlyEntryShadowForMember по-долу) -
@@ -19167,7 +19242,7 @@ function buildEarlyEntryShadowSummary(records) {
   // 'both'); liveTotal брои ВСЕКИ episode с episode.earlyEntry ТОЧНО ВЕДНЪЖ
   // (никога a+b+both сборувани наново - всеки episode допринася само към
   // ЕДНО mechanism поле, 'both' вече не се брои и в 'a', и в 'b' отделно).
-  let liveTotal = 0, liveA = 0, liveB = 0, liveBoth = 0, conflicts = 0;
+  let liveTotal = 0, liveA = 0, liveB = 0, liveBoth = 0, conflicts = 0, conflictsPending = 0, conflictsResolved = 0;
   const liveNetRR = [];
   for (const r of records) {
     const shadow = r.earlyEntryShadow;
@@ -19197,7 +19272,15 @@ function buildEarlyEntryShadowSummary(records) {
       else if (r.earlyEntry.mechanism === 'b') liveB++;
       else if (r.earlyEntry.mechanism === 'both') liveBoth++;
     }
-    if (r.earlyEntryConflict) conflicts++;
+    if (r.earlyEntryConflict) {
+      // 25.12.2026, собственик: конфликтът вече НЕ е моментално завинаги -
+      // само expired:true е истински НЕРАЗРЕШЕН конфликт (двата прозореца
+      // изтекли без ENTRY); resolvedDirection значи, че в крайна сметка Е
+      // излязъл ENTRY (вече преброен в liveTotal по-горе) - не двойно броене.
+      if (r.earlyEntryConflict.expired) conflicts++;
+      else if (r.earlyEntryConflict.resolvedDirection) conflictsResolved++;
+      else conflictsPending++;
+    }
   }
   const avg = (arr) => arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : null;
   return {
@@ -19210,7 +19293,7 @@ function buildEarlyEntryShadowSummary(records) {
     },
     c: { eligible: cEligible, missed: cMissed, realEntry: cRealEntry },
     noMechanismEligible,
-    live: { total: liveTotal, byMechanism: { a: liveA, b: liveB, both: liveBoth }, netRiskRewardRatioAvg: avg(liveNetRR), conflicts },
+    live: { total: liveTotal, byMechanism: { a: liveA, b: liveB, both: liveBoth }, netRiskRewardRatioAvg: avg(liveNetRR), conflicts, conflictsPending, conflictsResolved },
   };
 }
 

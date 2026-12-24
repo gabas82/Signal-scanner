@@ -253,30 +253,69 @@ describe('(D) attemptEarlyEntryLivePromotion - мех. Б еднолично -> 
   });
 });
 
-describe('(E) Конфликт - А и Б eligible за ПРОТИВОПОЛОЖНИ посоки -> НИКОГА ENTRY, завинаги блокиран', () => {
-  it('shadow.a.signal=long И shadow.b.short.signal eligible едновременно -> earlyEntryConflict, НЕ earlyEntry, НЕ известие', async () => {
+describe('(E) Конфликт - А и Б eligible за ПРОТИВОПОЛОЖНИ посоки (25.12.2026, собственик - "последващо потвърждение в рамките на първоначалния времеви прозорец", отменя предходното "завинаги блокиран от първия тик")', () => {
+  it('и двете посоки още в собствения си прозорец, никоя не минава гейта тоя тик -> earlyEntryConflict ЧАКА (expired:false), НЕ earlyEntry, НЕ известие, НЕ MEXC заявка', async () => {
+    const { now, marketResult } = buildLiveEligibleFixture();
+    let fetchCalled = false;
+    globalThis.fetch = async (...args) => { fetchCalled = true; return mexcFetchRouter()(...args); };
+    // targetDirection:'short' тоя тик проваля 'long' кандидата по структурния
+    // критерий (условие 3); 'short' кандидатът няма съответстващ импулс
+    // (detectLocalImpulseMove пак намира само реалното 'long' движение в
+    // свещите) -> НИТО една посока стига до MEXC заявка на тоя тик.
+    const altMarketResult = { ...marketResult, targetDirection: 'short' };
+    const episode = {
+      id: 'evt-conflict', symbol: 'CONFLICTUSDT', ss: {},
+      earlyEntryShadow: {
+        a: { signal: { at: now, direction: 'long', minutesSinceImpulseStart: 18 }, lastMiss: null },
+        b: { long: { signal: null, lastMiss: null }, short: { signal: { at: now, direction: 'short', swingAt: now - 300000 }, lastMiss: null } },
+      },
+    };
+    const changed = await attemptEarlyEntryLivePromotion(NOTIFY_ENV, episode, altMarketResult, now);
+    expect(changed).toBe(true);
+    expect(episode.earlyEntry).toBeUndefined();
+    expect(episode.earlyEntryConflict).toEqual({ at: now, directions: ['long', 'short'], expired: false });
+    expect(fetchCalled).toBe(false);
+  });
+  it('конфликт вече pending от предходен тик, на тоя тик ЕДНАТА посока минава пълния гейт+жива оценка -> earlyEntry за нея, earlyEntryConflict.resolvedDirection, известие изпратено', async () => {
+    const { now, marketResult } = buildLiveEligibleFixture(); // targetDirection:'long', 'long' минава пълния гейт+MEXC+навременност (вече верифицирано в тест D)
+    let fetchCount = 0;
+    globalThis.fetch = async (...args) => { fetchCount++; return mexcFetchRouter()(...args); };
+    const priorAt = now - 60000;
+    const episode = {
+      id: 'evt-conflict-resolve', symbol: 'CONFLICTRESUSDT', ss: {},
+      earlyEntryConflict: { at: priorAt, directions: ['long', 'short'], expired: false },
+      earlyEntryShadow: {
+        a: { signal: { at: now, direction: 'long', minutesSinceImpulseStart: 18 }, lastMiss: null },
+        b: { long: { signal: null, lastMiss: null }, short: { signal: { at: now, direction: 'short', swingAt: now - 300000 }, lastMiss: null } },
+      },
+    };
+    const changed = await attemptEarlyEntryLivePromotion(NOTIFY_ENV, episode, marketResult, now);
+    expect(changed).toBe(true);
+    expect(episode.earlyEntry).toBeDefined();
+    expect(episode.earlyEntry.direction).toBe('long');
+    expect(episode.earlyEntryConflict).toEqual({ at: priorAt, directions: ['long', 'short'], expired: false, resolvedDirection: 'long', resolvedAt: now });
+    expect(episode.earlyEntry.notified).toBeTruthy();
+    expect(fetchCount).toBeGreaterThan(0); // 'short' няма съответстващ импулс -> само ЕДНА MEXC заявка (за 'long')
+  }, 20000);
+  it('прозорците на ВСИЧКИ противоречиви посоки изтичат без разрешение -> earlyEntryConflict.expired=true, ЗАВИНАГИ, никога retry оттук нататък', async () => {
     const { now, marketResult } = buildLiveEligibleFixture();
     let fetchCalled = false;
     globalThis.fetch = async (...args) => { fetchCalled = true; return mexcFetchRouter()(...args); };
     const episode = {
-      id: 'evt-conflict', symbol: 'CONFLICTUSDT', ss: {},
+      id: 'evt-conflict-expired', symbol: 'CONFLICTEXPUSDT', ss: {},
       earlyEntryShadow: {
-        a: { signal: { at: now, direction: 'long' }, lastMiss: null },
-        b: { long: { signal: null, lastMiss: null }, short: { signal: { at: now, direction: 'short' }, lastMiss: null } },
+        a: { signal: { at: now, direction: 'long', minutesSinceImpulseStart: 25 }, lastMiss: null }, // >20 мин - прозорецът вече затворен
+        b: { long: { signal: null, lastMiss: null }, short: { signal: { at: now, direction: 'short', swingAt: now - 25 * 60000 }, lastMiss: null } }, // >20 мин - затворен
       },
     };
     const changed = await attemptEarlyEntryLivePromotion(NOTIFY_ENV, episode, marketResult, now);
     expect(changed).toBe(true);
     expect(episode.earlyEntry).toBeUndefined();
-    expect(episode.earlyEntryConflict).toEqual({ at: now, directions: ['long', 'short'] });
-    expect(fetchCalled).toBe(false); // конфликтът спира ВСЯКА по-нататъшна обработка/разход
-  });
-  it('веднъж маркиран конфликт -> ЗАВИНАГИ блокиран, никога retry дори на следващ тик', async () => {
-    const { now, marketResult } = buildLiveEligibleFixture();
-    globalThis.fetch = mexcFetchRouter();
-    const episode = { id: 'evt-conflict2', symbol: 'CONFLICT2USDT', ss: {}, earlyEntryConflict: { at: now - 60000, directions: ['long', 'short'] } };
-    const changed = await attemptEarlyEntryLivePromotion(NOTIFY_ENV, episode, marketResult, now);
-    expect(changed).toBe(false);
+    expect(episode.earlyEntryConflict).toEqual({ at: now, directions: ['long', 'short'], expired: true });
+    expect(fetchCalled).toBe(false);
+    // следващ тик - вече ЗАВИНАГИ блокиран, никога retry
+    const changed2 = await attemptEarlyEntryLivePromotion(NOTIFY_ENV, episode, marketResult, now + 60000);
+    expect(changed2).toBe(false);
     expect(episode.earlyEntry).toBeUndefined();
   });
   it('episode вече има реален ss.entry (стандартен мех.) -> attemptEarlyEntryLivePromotion НИКОГА не променя нищо', async () => {
@@ -314,19 +353,23 @@ describe('(F) buildEarlyEntryNotificationText / dispatchEarlyEntryNotifications 
   });
 });
 
-describe('(G) buildEarlyEntryShadowSummary - "live" блок - отделна статистика А/Б + обща БЕЗ двойно броене', () => {
-  it('3 episode-а (мех. А, мех. Б, мех. А+Б заедно) + 1 конфликт -> live.total=3 (НЕ 4), byMechanism коректно, conflicts=1', () => {
+describe('(G) buildEarlyEntryShadowSummary - "live" блок - отделна статистика А/Б + обща БЕЗ двойно броене (25.12.2026 - pending/expired/resolved конфликти отделно)', () => {
+  it('3 episode-а (мех. А, мех. Б, мех. А+Б заедно) + 1 ИЗТЕКЪЛ конфликт + 1 ЧАКАЩ + 1 РАЗРЕШЕН -> live.total=3 (НЕ 4), byMechanism коректно, conflicts=1 (само expired), conflictsPending=1, conflictsResolved=1', () => {
     const records = [
       { id: 'e1', earlyEntry: { mechanism: 'a', netRiskRewardRatio: 1.5 } },
       { id: 'e2', earlyEntry: { mechanism: 'b', netRiskRewardRatio: 2.0 } },
       { id: 'e3', earlyEntry: { mechanism: 'both', netRiskRewardRatio: 1.8 } },
-      { id: 'e4', earlyEntryConflict: { directions: ['long', 'short'] } },
+      { id: 'e4', earlyEntryConflict: { directions: ['long', 'short'], expired: true } },
+      { id: 'e5', earlyEntryConflict: { directions: ['long', 'short'], expired: false } },
+      { id: 'e6', earlyEntry: { mechanism: 'a', netRiskRewardRatio: 1.6 }, earlyEntryConflict: { directions: ['long', 'short'], expired: false, resolvedDirection: 'long' } },
     ];
     const s = buildEarlyEntryShadowSummary(records);
-    expect(s.live.total).toBe(3); // e4 НЕ е live entry - само конфликт, не се брои в total
-    expect(s.live.byMechanism).toEqual({ a: 1, b: 1, both: 1 });
-    expect(s.live.conflicts).toBe(1);
-    expect(s.live.netRiskRewardRatioAvg).toBeCloseTo((1.5 + 2.0 + 1.8) / 3, 5);
+    expect(s.live.total).toBe(4); // e1,e2,e3,e6 - всички с реален earlyEntry запис (e6 е разрешен конфликт, вече брои като обикновен live entry)
+    expect(s.live.byMechanism).toEqual({ a: 2, b: 1, both: 1 });
+    expect(s.live.conflicts).toBe(1); // само e4 (expired:true) - истински НЕразрешен конфликт
+    expect(s.live.conflictsPending).toBe(1); // e5 - все още чака в прозореца си
+    expect(s.live.conflictsResolved).toBe(1); // e6 - в крайна сметка разрешен в ENTRY
+    expect(s.live.netRiskRewardRatioAvg).toBeCloseTo((1.5 + 2.0 + 1.8 + 1.6) / 4, 5);
   });
 });
 

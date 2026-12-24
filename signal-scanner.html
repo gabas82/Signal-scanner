@@ -2199,18 +2199,20 @@ async function loadMrRadar() {
   const token = getMrToken();
   if (!token) { content.innerHTML = `<div class="no-results">Нужен е TELEMETRY_TOKEN за MR RADAR таба.</div>`; return; }
   try {
-    const [poolRes, episodesRes] = await Promise.all([
+    const [poolRes, episodesRes, earlyEntryRes] = await Promise.all([
       fetchT(`${WORKER_URL}/mr-pool?token=${encodeURIComponent(token)}`),
       fetchT(`${WORKER_URL}/mr-episodes?token=${encodeURIComponent(token)}&limit=200`),
+      fetchT(`${WORKER_URL}/early-entry-shadow?token=${encodeURIComponent(token)}&limit=200`),
     ]);
-    if (poolRes.status === 401 || episodesRes.status === 401) {
+    if (poolRes.status === 401 || episodesRes.status === 401 || earlyEntryRes.status === 401) {
       try { localStorage.removeItem(MR_TOKEN_STORAGE_KEY); } catch (e) {}
       content.innerHTML = `<div class="no-results">Невалиден TELEMETRY_TOKEN. Презареди таба, за да въведеш нов.</div>`;
       return;
     }
     const pool = await poolRes.json();
     const episodesData = await episodesRes.json();
-    renderMrRadar(pool, episodesData);
+    const earlyEntryData = await earlyEntryRes.json();
+    renderMrRadar(pool, episodesData, earlyEntryData);
   } catch (e) {
     content.innerHTML = `<div class="no-results">Грешка при зареждане на MR RADAR: ${e.message || e}</div>`;
   }
@@ -2269,7 +2271,60 @@ function renderMrEpisodeRow(r) {
   </div>`;
 }
 
-function renderMrRadar(pool, episodesData) {
+// EARLY ENTRY ENGINE - видимост в Signal Scanner UI (25.12.2026, собственик -
+// "EARLY ENTRY действително видим в интерфейса, със същия план като в
+// Telegram и WhatsApp"). Реюзва /early-entry-shadow (вече съществуващ
+// ендпойнт, същия TELEMETRY_TOKEN като /mr-pool и /mr-episodes) - показва
+// ТОЧНО същите полета като buildEarlyEntryNotificationText в worker.js
+// (direction, ENTRY/SL/TP/MAX CHASE, нетно R:R, изпълнени критерии, време
+// от импулса, механизъм), плюс статус на доставка по канал и чакащи/
+// изтекли противоречия (виж attemptEarlyEntryConflictResolution).
+function renderEarlyEntryCard(r) {
+  const e = r.earlyEntry;
+  const dirColor = e.direction === 'long' ? 'var(--green)' : 'var(--red)';
+  const mechLabel = e.mechanism === 'a' ? 'А (QUEUE TIMELY ENTRY)' : e.mechanism === 'b' ? 'Б (ТИХ ОБРАТ)' : 'А+Б (и двата независимо)';
+  const notifiedBadge = e.notified
+    ? `Telegram ${e.notified.telegram?.ok ? '✅' : '❌'} · WhatsApp ${e.notified.whatsapp?.ok ? '✅' : '❌'}`
+    : '⏳ изпраща се...';
+  return `<div style="background:var(--bg3);border:1px solid var(--border);border-left:3px solid ${dirColor};border-radius:6px;padding:8px 10px;margin-bottom:6px;font-family:'Share Tech Mono',monospace;font-size:10px;">
+    <div style="display:flex;justify-content:space-between;">
+      <span style="color:var(--text);font-weight:bold;">${r.symbol}</span>
+      <span style="color:${dirColor};text-transform:uppercase;">${e.direction === 'long' ? '🟢 LONG' : '🔴 SHORT'}</span>
+    </div>
+    <div style="color:var(--text2);margin-top:3px;">Механизъм: ${mechLabel} · ${mrAgo(e.at)}</div>
+    <div style="color:var(--text2);">ENTRY: ${mrFmtPrice(e.entryPrice)} · 🛑 SL: ${mrFmtPrice(e.sl)} · 🎯 TP: ${mrFmtPrice(e.tp)}${e.maxChase != null ? ' · ⚠️ MAX CHASE: ' + mrFmtPrice(e.maxChase) : ''}</div>
+    <div style="color:var(--text2);">R:R (нето): ${e.netRiskRewardRatio != null ? e.netRiskRewardRatio.toFixed(2) : '—'} · Време от импулса: ${e.minutesSinceImpulseStart != null ? e.minutesSinceImpulseStart.toFixed(1) + ' мин' : '—'}</div>
+    <div style="color:var(--text2);">Известия: ${notifiedBadge}</div>
+  </div>`;
+}
+function renderEarlyEntryConflictCard(r) {
+  const c = r.earlyEntryConflict;
+  const badge = c.expired
+    ? '<span style="color:var(--text2)">🕐 ИЗТЕКЪЛ - без ENTRY (времевият прозорец изтече без разрешение)</span>'
+    : '<span style="color:var(--yellow)">⏳ ЧАКА ПОТВЪРЖДЕНИЕ (в рамките на първоначалния прозорец)</span>';
+  return `<div style="background:var(--bg3);border:1px solid var(--border);border-left:3px solid var(--orange);border-radius:6px;padding:8px 10px;margin-bottom:6px;font-family:'Share Tech Mono',monospace;font-size:10px;">
+    <div style="display:flex;justify-content:space-between;">
+      <span style="color:var(--text);font-weight:bold;">${r.symbol}</span>
+      <span>${badge}</span>
+    </div>
+    <div style="color:var(--text2);margin-top:3px;">Противоречиви посоки: ${c.directions.join(' / ')} · засечено ${mrAgo(c.at)}</div>
+  </div>`;
+}
+function renderEarlyEntrySection(earlyEntryData) {
+  const sectionTitle = (t, color) => `<div style="padding:8px 14px 4px;font-family:'Share Tech Mono',monospace;font-size:10px;color:${color};letter-spacing:1px;">${t}</div>`;
+  const records = earlyEntryData?.records || [];
+  const liveRecords = records.filter(r => r.earlyEntry);
+  const conflictRecords = records.filter(r => r.earlyEntryConflict);
+  const liveHtml = liveRecords.length ? liveRecords.map(renderEarlyEntryCard).join('') : '<div style="padding:0 14px;color:var(--text2);font-size:10px;">Няма активни EARLY ENTRY в момента.</div>';
+  const conflictHtml = conflictRecords.length ? conflictRecords.map(renderEarlyEntryConflictCard).join('') : '';
+  return `
+    ${sectionTitle('⚡ EARLY ENTRY - EXPERIMENTAL (' + liveRecords.length + ')', 'var(--accent)')}
+    <div style="padding:0 14px;">${liveHtml}</div>
+    ${conflictRecords.length ? sectionTitle('⚠️ EARLY ENTRY - ПРОТИВОРЕЧИЯ (' + conflictRecords.length + ')', 'var(--orange)') + '<div style="padding:0 14px;">' + conflictHtml + '</div>' : ''}
+  `;
+}
+
+function renderMrRadar(pool, episodesData, earlyEntryData) {
   const content = document.getElementById('main-content');
   const summary = episodesData.summary || {};
   const byStatus = summary.byStatus || {};
@@ -2304,9 +2359,12 @@ function renderMrRadar(pool, episodesData) {
   const missedHtml = missedOrRejected.length ? missedOrRejected.slice(0, 30).map(renderMrEpisodeRow).join('') : '<div style="padding:0 14px;color:var(--text2);font-size:10px;">Няма пропуснати/отхвърлени записи.</div>';
   const allHtml = episodes.length ? episodes.slice(0, 50).map(renderMrEpisodeRow).join('') : '<div style="padding:0 14px;color:var(--text2);font-size:10px;">Още няма получени кандидати.</div>';
 
+  const earlyEntryHtml = renderEarlyEntrySection(earlyEntryData);
+
   content.innerHTML = `
     <div style="padding:6px 14px 0;font-family:'Share Tech Mono',monospace;font-size:9px;color:var(--text2);">🛰️ MIGRATION RADAR → SIGNAL-SCANNER · ЕКСПЕРИМЕНТАЛЕН, наблюдателен слой · НЕ отваря позиции</div>
     ${statsHtml}
+    ${earlyEntryHtml}
     ${sectionTitle('🔵 АКТИВНО НАБЛЮДАВАНИ (' + (pool.active?.length ?? 0) + ')', 'var(--accent)')}
     <div style="padding:0 14px;">${activeHtml}</div>
     ${sectionTitle('⏳ ЧАКАЩИ В ОПАШКАТА (' + (pool.queued?.length ?? 0) + ')', 'var(--text2)')}
