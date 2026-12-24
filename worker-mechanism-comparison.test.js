@@ -1,0 +1,190 @@
+// ЕДИННА МЕТОДОЛОГИЯ ЗА СРАВНЕНИЕ (задача №5, 26.12.2026, собственик - виж
+// пълната 5-точкова директива в worker.js над buildMechanismComparisonSummary).
+// Единствено диагностичен/статистически слой - тестовете тук НЕ пипат
+// ENTRY/VETO или друга жива логика.
+import { describe, it, expect } from 'vitest';
+import {
+  resolveEarlyEntryOutcome, classifyAdaptiveShortOutcomeNetR, buildMechanismStatRow,
+  pickFirstValidPlanPerEpisode, buildMechanismComparisonSummary, MECHANISM_COMPARISON_LABELS,
+} from './worker/worker.js';
+
+function candle(openTime, high, low) {
+  return { openTime, open: (high + low) / 2, high, low, close: (high + low) / 2, volume: 1000 };
+}
+
+describe('classifyAdaptiveShortOutcomeNetR (задача №5 - нетен R за ADAPTIVE SHORT)', () => {
+  it('приспада единния разходен модел (fee*2+slippage) от TP печалба', () => {
+    const record = { atr5m: 1, triggerClose: 100, outcome360m: 5, mfe360m: 5, firstTouchReliable: true, firstTouch: 'tp_reached' };
+    // slPct=1.5, tpPct=2.0 -> grossR=2/1.5=1.3333; costR=(0.05*2+0.05)/1.5=0.1 -> netR=1.2333
+    expect(classifyAdaptiveShortOutcomeNetR(record)).toBeCloseTo(1.233, 3);
+  });
+
+  it('приспада разхода и от SL загуба (-1 остава по-отрицателен нетно)', () => {
+    const record = { atr5m: 1, triggerClose: 100, outcome360m: -1.5, mfe360m: 0, firstTouchReliable: true, firstTouch: 'sl_breached_needs_reassessment' };
+    expect(classifyAdaptiveShortOutcomeNetR(record)).toBeCloseTo(-1.1, 3);
+  });
+
+  it('връща null, когато gross R е null (непотвърдена last-touch последователност) - никога не отгатва', () => {
+    const record = { atr5m: 1, triggerClose: 100, outcome360m: 5, mfe360m: 5, firstTouchReliable: false, firstTouch: 'unconfirmed_sequence' };
+    expect(classifyAdaptiveShortOutcomeNetR(record)).toBeNull();
+  });
+
+  it('връща null, когато записът още не е резолвнат (липсва outcome360m/mfe360m)', () => {
+    const record = { atr5m: 1, triggerClose: 100, outcome360m: null, mfe360m: null };
+    expect(classifyAdaptiveShortOutcomeNetR(record)).toBeNull();
+  });
+});
+
+describe('resolveEarlyEntryOutcome (задача №5 - нова резолюция за EARLY ENTRY А/Б)', () => {
+  const base = 1_800_000_000_000, span = 300000;
+
+  it('не прави нищо, ако episode няма earlyEntry', () => {
+    const episode = {};
+    expect(resolveEarlyEntryOutcome(episode, { c5Closed: [] }, base)).toBe(false);
+    expect(episode.earlyEntryOutcome).toBeUndefined();
+  });
+
+  it('остава false, ако все още няма свещи след входа (пробва пак следващия тик)', () => {
+    const episode = { earlyEntry: { at: base, direction: 'long', sl: 95, tp: 110 } };
+    const result = { c5Closed: [candle(base - span, 100, 99)] };
+    expect(resolveEarlyEntryOutcome(episode, result, base)).toBe(false);
+    expect(episode.earlyEntryOutcome).toBeUndefined();
+  });
+
+  it('честно "unconfirmed_sequence"/insufficient_candle_history, ако първата налична свещ вече е подминала входа с >1 span', () => {
+    const episode = { earlyEntry: { at: base, direction: 'long', sl: 95, tp: 110 } };
+    const result = { c5Closed: [candle(base + 3 * span, 108, 107)] };
+    expect(resolveEarlyEntryOutcome(episode, result, base + 10 * span)).toBe(true);
+    expect(episode.earlyEntryOutcome).toMatchObject({ resolved: true, status: 'unconfirmed_sequence', reliable: false, reason: 'insufficient_candle_history' });
+  });
+
+  it('остава false, докато нищо не е докоснато (status active)', () => {
+    const episode = { earlyEntry: { at: base, direction: 'long', sl: 95, tp: 110 } };
+    const result = { c5Closed: [candle(base, 101, 100), candle(base + span, 102, 101)] };
+    expect(resolveEarlyEntryOutcome(episode, result, base + 2 * span)).toBe(false);
+    expect(episode.earlyEntryOutcome).toBeUndefined();
+  });
+
+  it('потвърждава tp_reached с непрекъснато покритие (reliable:true)', () => {
+    const episode = { earlyEntry: { at: base, direction: 'long', sl: 95, tp: 110 } };
+    const result = { c5Closed: [candle(base, 101, 100), candle(base + span, 111, 101)] };
+    expect(resolveEarlyEntryOutcome(episode, result, base + 2 * span)).toBe(true);
+    expect(episode.earlyEntryOutcome).toMatchObject({ resolved: true, status: 'tp_reached', reliable: true });
+  });
+
+  it('честно "unconfirmed_sequence", ако има дупка в покритието ПРЕДИ докосването', () => {
+    const episode = { earlyEntry: { at: base, direction: 'long', sl: 95, tp: 110 } };
+    // дупка от 3 span-а между първата и втората свещ, преди TP докосването.
+    const result = { c5Closed: [candle(base, 101, 100), candle(base + 4 * span, 111, 101)] };
+    expect(resolveEarlyEntryOutcome(episode, result, base + 5 * span)).toBe(true);
+    expect(episode.earlyEntryOutcome).toMatchObject({ status: 'unconfirmed_sequence', reliable: false, reason: 'insufficient_candle_history' });
+  });
+
+  it('веднъж резолвнато, никога не се презаписва ("без презаписване на историята")', () => {
+    const episode = { earlyEntry: { at: base, direction: 'long', sl: 95, tp: 110 }, earlyEntryOutcome: { resolved: true, status: 'tp_reached', reliable: true, firstHitAt: base, resolvedAt: base } };
+    const result = { c5Closed: [candle(base + span, 50, 40)] }; // хипотетично SL ниво - НЕ бива да променя вече записания резултат
+    expect(resolveEarlyEntryOutcome(episode, result, base + 2 * span)).toBe(false);
+    expect(episode.earlyEntryOutcome.status).toBe('tp_reached');
+  });
+});
+
+describe('buildMechanismStatRow (задача №5 - генерична агрегация per механизъм)', () => {
+  it('никога не смесва unconfirmed/unresolved с win/loss бройките', () => {
+    const items = [
+      { netR: 1.2, resolvedState: 'win', entryPriceTier: 'confirmed_quote' },
+      { netR: -1, resolvedState: 'loss', entryPriceTier: 'virtual_executable' },
+      { netR: null, resolvedState: 'unconfirmed', entryPriceTier: 'analytical' },
+      { netR: null, resolvedState: 'unresolved', entryPriceTier: 'virtual_executable' },
+    ];
+    const row = buildMechanismStatRow(items);
+    expect(row.entrySignals).toBe(4);
+    expect(row.tpReached).toBe(1);
+    expect(row.slReached).toBe(1);
+    expect(row.unconfirmedCount).toBe(1);
+    expect(row.unresolvedCount).toBe(1);
+    expect(row.winRatePct).toBe(50);
+    expect(row.totalNetR).toBeCloseTo(0.2, 5);
+    expect(row.entryPriceTiers).toEqual({ analytical: 1, virtual_executable: 2, confirmed_quote: 1, actually_executed: 0 });
+  });
+
+  it('profitFactor/maxDrawdownR се изчисляват само от потвърдените R стойности', () => {
+    const items = [
+      { netR: 2, resolvedState: 'win', entryPriceTier: 'confirmed_quote' },
+      { netR: -1, resolvedState: 'loss', entryPriceTier: 'confirmed_quote' },
+      { netR: -1, resolvedState: 'loss', entryPriceTier: 'confirmed_quote' },
+    ];
+    const row = buildMechanismStatRow(items);
+    expect(row.profitFactor).toBeCloseTo(1, 5); // gp=2, gl=2
+    expect(row.maxDrawdownR).toBeCloseTo(2, 5); // cum: 2 -> 1 -> 0, peak=2, най-нисък cum=0
+  });
+
+  it('празен списък връща честни null-ове, не 0 като фиктивен резултат', () => {
+    const row = buildMechanismStatRow([]);
+    expect(row.winRatePct).toBeNull();
+    expect(row.totalNetR).toBeNull();
+    expect(row.profitFactor).toBeNull();
+    expect(row.maxDrawdownR).toBeNull();
+  });
+});
+
+describe('pickFirstValidPlanPerEpisode (задача №5 - "предварително определен първи валиден план")', () => {
+  it('избира по-РАННИЯ at на episode, независимо от резултата (не най-печелившия)', () => {
+    const itemsByMechanism = {
+      mr_standard: [{ episodeId: 'e1', at: 1000, netR: -1, resolvedState: 'loss' }],
+      early_entry_a: [{ episodeId: 'e1', at: 500, netR: 2, resolvedState: 'win' }],
+    };
+    const picked = pickFirstValidPlanPerEpisode(itemsByMechanism);
+    expect(picked).toHaveLength(1);
+    expect(picked[0]).toMatchObject({ episodeId: 'e1', at: 500, mechanism: 'early_entry_a', netR: 2 });
+  });
+
+  it('игнорира items без episodeId (ADAPTIVE SHORT не участва в тая дедупликация)', () => {
+    const itemsByMechanism = { adaptive_short: [{ episodeId: null, at: 100, netR: 1 }] };
+    expect(pickFirstValidPlanPerEpisode(itemsByMechanism)).toHaveLength(0);
+  });
+
+  it('различни episode-и не се сливат', () => {
+    const itemsByMechanism = {
+      mr_standard: [{ episodeId: 'e1', at: 100, netR: 1 }],
+      early_entry_b: [{ episodeId: 'e2', at: 200, netR: -1 }],
+    };
+    expect(pickFirstValidPlanPerEpisode(itemsByMechanism)).toHaveLength(2);
+  });
+});
+
+describe('buildMechanismComparisonSummary (задача №5 - цялостна интеграция)', () => {
+  it('комбинираната бройка дедуплицира САМО вътре в MR семейството, ADAPTIVE SHORT се брои изцяло отделно', () => {
+    const summary = buildMechanismComparisonSummary({
+      adaptiveShortItems: [
+        { episodeId: null, at: 10, netR: 1, resolvedState: 'win', entryPriceTier: 'virtual_executable' },
+        { episodeId: null, at: 20, netR: -1, resolvedState: 'loss', entryPriceTier: 'virtual_executable' },
+      ],
+      mrStandardItems: [{ episodeId: 'e1', at: 100, netR: -1, resolvedState: 'loss', entryPriceTier: 'virtual_executable' }],
+      earlyEntryAItems: [{ episodeId: 'e1', at: 50, netR: 1.5, resolvedState: 'win', entryPriceTier: 'confirmed_quote' }],
+      earlyEntryBItems: [{ episodeId: 'e2', at: 200, netR: 1, resolvedState: 'win', entryPriceTier: 'confirmed_quote' }],
+      earlyEntryBothItems: [],
+    });
+    // e1: early_entry_a (at=50) печели пред mr_standard (at=100) по-ранно време -> 1 комбиниран запис, не 2.
+    // + e2 (early_entry_b) + 2-та adaptive_short записа (без дедуп) = 4 общо комбинирани.
+    expect(summary.combined.entrySignals).toBe(4);
+    expect(summary.byMechanism.adaptive_short.entrySignals).toBe(2);
+    expect(summary.byMechanism.mr_standard.entrySignals).toBe(1);
+    expect(summary.byMechanism.early_entry_a.entrySignals).toBe(1);
+    expect(summary.byMechanism.early_entry_b.entrySignals).toBe(1);
+    expect(summary.combinedDedupScope).toBe('episode_id_within_mr_family_only');
+    expect(summary.labels).toBe(MECHANISM_COMPARISON_LABELS);
+    expect(Array.isArray(summary.notes)).toBe(true);
+    expect(summary.notes.length).toBeGreaterThan(0);
+  });
+
+  it('actually_executed винаги е 0 за всеки механизъм (без автоматично изпълнение, без лични сделки)', () => {
+    const summary = buildMechanismComparisonSummary({
+      adaptiveShortItems: [{ episodeId: null, at: 1, netR: 1, resolvedState: 'win', entryPriceTier: 'virtual_executable' }],
+      mrStandardItems: [], earlyEntryAItems: [], earlyEntryBItems: [], earlyEntryBothItems: [],
+    });
+    for (const row of Object.values(summary.byMechanism)) {
+      expect(row.entryPriceTiers.actually_executed).toBe(0);
+    }
+    expect(summary.combined.entryPriceTiers.actually_executed).toBe(0);
+  });
+});

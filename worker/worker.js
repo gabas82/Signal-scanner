@@ -10995,6 +10995,10 @@ export {
   EARLY_ENTRY_GATE_VOLUME_LOOKBACK, EARLY_ENTRY_GATE_VOLUME_MEDIAN_MULT, EARLY_ENTRY_LOGIC_VERSION,
   calcMedian, evaluateEarlyEntryGate,
   attemptEarlyEntryLivePromotion, buildEarlyEntryNotificationText, dispatchEarlyEntryNotifications,
+  // ЕДИННА МЕТОДОЛОГИЯ ЗА СРАВНЕНИЕ (задача №5, 26.12.2026) - изложени само
+  // за unit тестове (виж worker-mechanism-comparison.test.js).
+  resolveEarlyEntryOutcome, classifyAdaptiveShortOutcomeNetR, buildMechanismStatRow,
+  pickFirstValidPlanPerEpisode, buildMechanismComparisonSummary, MECHANISM_COMPARISON_LABELS,
   resolveMrPriceScale, MR_PRICE_SCALE_CANDIDATES, MR_PRICE_SCALE_SANE_PCT_BOUND,
   rankMrShadowF, rankMrShadowFBounded, MR_SHADOW_RANK_VARIANTS, computeMrPoolShadowDiff,
   MR_SHADOW_RANK_KV_KEY, MR_SHADOW_RANK_LOG_MAX, loadMrShadowRank, saveMrShadowRank,
@@ -16798,6 +16802,14 @@ async function processMrPoolMember(env, member, now) {
     // по-горе) - СЪЩИЯТ guard, СЪЩИЯТ вече изтеглен `result` - нулев нов fetch.
     await maybeRunMrRevaluation(env, episode, result, now);
   }
+  // EARLY ENTRY OUTCOME TRACKER (задача №5, виж коментара над
+  // resolveEarlyEntryOutcome по-горе) - СЪЩИЯТ вече изтеглен `result` -
+  // нулев нов fetch. Независим guard от ss.entry по-горе (episode.earlyEntry
+  // е ОТДЕЛНО поле) - мутира episode direct, персистирано от saveMrEpisode
+  // в края на тая функция.
+  if (episode && episode.earlyEntry) {
+    resolveEarlyEntryOutcome(episode, result, now);
+  }
   // lastCandleHigh/lastCandleLow (20.12.2026, Жокер корекция т.4) - последната
   // ЗАТВОРЕНА 5м свещ (result.c5Closed, нулев нов fetch) - нужни на
   // runQueueImpulseTop5Ranking-ия candleHigh/candleLow TP/SL еднозначен
@@ -18333,8 +18345,185 @@ async function attemptEarlyEntryLivePromotion(env, episode, marketResult, now) {
   return true;
 }
 
-// ═══ EARLY ENTRY - ЕДИННО ИЗВЕСТИЕ (24.12.2026, собственик - "Signal
-// Scanner, Telegram и WhatsApp да получават един и същ актуален план...
+// ═══ EARLY ENTRY OUTCOME TRACKER (задача №5, 26.12.2026, собственик -
+// "надеждна TP/SL последователност... задължително непрекъснат ценови път
+// от входа до първото докосване... липсващите данни не се превръщат в
+// потвърдена печалба или загуба") ═══════════════════════════════════════
+// РЕЮЗВА 1:1 classifyMrPathStatus (СЪЩИЯТ primitив като ADAPTIVE SHORT -
+// resolveAdaptiveShortFirstTouch - и MR revaluation-а - maybeRunMrRevaluation
+// по-горе), НЕ нов детектор. Извиква се от processMrPoolMember СЪС СЪЩИЯ
+// вече изтеглен result.c5Closed (виж MR OUTCOME TRACKER wiring-а там) -
+// нулев нов мрежов разход. Чисто observability поле (episode.earlyEntryOutcome) -
+// НЕ променя episode.earlyEntry, ENTRY/VETO логиката, или известията.
+// Еднократна резолюция ('resolved:true' веднъж записано никога не се
+// презаписва - "без презаписване на историята"); 'active' статус (нищо
+// докоснато досега) оставя resolved:false - пробва се пак на следващия тик,
+// докато реално не се потвърди TP/SL/невъзможност за резолюция.
+function resolveEarlyEntryOutcome(episode, result, now) {
+  const e = episode?.earlyEntry;
+  if (!e || episode.earlyEntryOutcome?.resolved) return false;
+  const c5 = Array.isArray(result?.c5Closed) ? result.c5Closed : [];
+  const relevant = c5
+    .filter((c) => c && c.openTime != null && c.high != null && c.low != null && c.openTime >= e.at)
+    .sort((a, b) => a.openTime - b.openTime);
+  if (!relevant.length) return false; // още няма свещи след входа - пробваме пак
+  // ПРОЗОРЕЦЪТ Е ПРЕМИНАЛ ВХОДА БЕЗ ДА УЛОВИМ НЕГОВОТО НАЧАЛО (огледално на
+  // resolveAdaptiveShortFirstTouch/resolveHorizonMetricsFromClosedCandles
+  // по-горе) - c5Closed е ограничен назад прозорец; ако вече сме пропуснали
+  // най-ранните свещи след входа, НИКОГА не можем да възстановим реда занапред
+  // (без нова заявка, забранена тук) - завинаги непотвърден, спира повторните опити.
+  if (relevant[0].openTime - e.at > V2_CANDLE_SPAN_MS) {
+    episode.earlyEntryOutcome = { resolved: true, status: 'unconfirmed_sequence', reliable: false, reason: 'insufficient_candle_history', firstHitAt: null, resolvedAt: now };
+    return true;
+  }
+  const pathResult = classifyMrPathStatus({ direction: e.direction, candles: relevant, entryAt: e.at, primarySl: e.sl, invalidation: null, primaryTp: e.tp });
+  if (pathResult.status === 'active') return false; // нищо докоснато досега - пробваме пак
+  // НЕПРЕКЪСНАТОСТ ДО FIRSTHITAT (СЪЩИЯТ принцип като resolveAdaptiveShortFirstTouch) -
+  // дупка в покритието ПРЕДИ докосването прави самото докосване ненадеждно.
+  for (let i = 1; i < relevant.length && relevant[i].openTime <= pathResult.firstHitAt; i++) {
+    if (relevant[i].openTime - relevant[i - 1].openTime > V2_CANDLE_SPAN_MS) {
+      episode.earlyEntryOutcome = { resolved: true, status: 'unconfirmed_sequence', reliable: false, reason: 'insufficient_candle_history', firstHitAt: null, resolvedAt: now };
+      return true;
+    }
+  }
+  episode.earlyEntryOutcome = {
+    resolved: true, status: pathResult.status, reliable: pathResult.status !== 'unconfirmed_sequence',
+    reason: null, firstHitAt: pathResult.firstHitAt, resolvedAt: now,
+  };
+  return true;
+}
+
+// Нетен R-multiple за ADAPTIVE SHORT В ЕДИННАТА методология за сравнение
+// (задача №5) - reuse на СЪЩИЯ candle-walk резолвер (classifyAdaptiveShortOutcomeR,
+// НЕПИПНАТ) + СЪЩИЯ разходен модел като buildAdaptiveShortSignal по-горе
+// (MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE*2 + 0.05% приплъзване) - честно
+// "приблизителен" разход (ADAPTIVE SHORT никога не улавя funding rate per
+// сделка), НЕ изфабрикуван втори модел. null при недостатъчни данни -
+// никога не отгатва.
+function classifyAdaptiveShortOutcomeNetR(record) {
+  const grossR = classifyAdaptiveShortOutcomeR(record, ADAPTIVE_SHORT_SL_ATR_MULT, ADAPTIVE_SHORT_TP_ATR_MULT);
+  if (grossR == null) return null;
+  if (!(record.atr5m > 0) || !(record.triggerClose > 0)) return null;
+  const slPct = ADAPTIVE_SHORT_SL_ATR_MULT * record.atr5m / record.triggerClose * 100;
+  if (!(slPct > 0)) return null;
+  const totalCostPct = MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE * 2 + 0.05;
+  const costR = totalCostPct / slPct;
+  return Math.round((grossR - costR) * 1000) / 1000;
+}
+
+// ═══ ЕДИННА МЕТОДОЛОГИЯ ЗА СРАВНЕНИЕ НА ВСИЧКИ СТАРИ/НОВИ ВАРИАНТИ (задача
+// №5, 26.12.2026, собственик - "обективно да установим кой механизъм
+// предоставя най-качествени и навременни входове с най-добра нетна
+// доходност при съпоставим риск") ═══════════════════════════════════════
+// Чисто диагностичен/статистически слой - НУЛЕВА промяна в ENTRY/VETO,
+// активните алгоритми, прагове или бюджета; НУЛЕВИ нови пазарни заявки
+// (чете САМО вече съхранени KV записи + вече изтеглени свещи).
+// ОБХВАТ НА v1 (изрично честно отбелязан, собственикът поиска "без
+// презаписване на историята с недоказани данни"):
+//  - adaptive_short: ADAPTIVE SHORT изпратени сигнали (resolveAdaptiveShortFirstTouch,
+//    вече съществуващ candle-walk резолвер, непипнат).
+//  - mr_standard: стандартният MR сигнал (episode.experimental/episode.ss.entry),
+//    резолюция през вече персистираните MR REVALUATION записи (mrrevaluation:{id}) -
+//    първия trigger==='early_resolution' запис, ако го има.
+//  - early_entry_a / early_entry_b / early_entry_both: EARLY ENTRY мех. А/Б/А+Б
+//    (episode.earlyEntry), резолюция през НОВИЯ resolveEarlyEntryOutcome по-горе.
+// ADAPTIVE LONG НЕ съществува (виж задача №2) - изключен, не фабрикуван.
+// Комбинираната ("без двойно броене") бройка дедуплицира САМО вътре в MR
+// семейството (mr_standard/early_entry_*, споделят episode.id) по
+// "предварително определен първи валиден план" (по-ранния `at` печели,
+// НЕЗАВИСИМО от резултата - директива т.3). ADAPTIVE SHORT е структурно
+// отделен pipeline БЕЗ споделен episode.id с MR семейството - кросс-pipeline
+// дедупликация би изисквала недоказано съвпадение по символ+времеви
+// прозорец, затова НЕ се прилага (виж combinedDedupScope в резултата) -
+// всеки ADAPTIVE SHORT запис се брои отделно в комбинираната статистика.
+const MECHANISM_COMPARISON_LABELS = {
+  adaptive_short: 'ADAPTIVE SHORT',
+  mr_standard: 'MR STANDARD (мех. C)',
+  early_entry_a: 'EARLY ENTRY - мех. А (QUEUE TIMELY ENTRY)',
+  early_entry_b: 'EARLY ENTRY - мех. Б (ТИХ ОБРАТ)',
+  early_entry_both: 'EARLY ENTRY - мех. А+Б (съвпадение)',
+};
+
+// Агрегира ЕДНА група items (всеки { netR, resolvedState, entryPriceTier }) -
+// СЪЩАТА PF/E[R]/MaxDD(R)/win-rate математика като buildAdaptiveShortComparison
+// по-горе, обобщена за произволен механизъм (без ATR-специфична логика).
+// resolvedState: 'win'|'loss'|'unconfirmed'|'unresolved' - 'unconfirmed'
+// (нееднозначна same-candle последователност или недостатъчно покритие) и
+// 'unresolved' (хоризонтът още не е изтекъл/все още активна) НИКОГА не
+// влизат в netR-базираните win/loss бройки (директива т.1).
+function buildMechanismStatRow(items) {
+  const list = Array.isArray(items) ? items : [];
+  const rs = [];
+  let wins = 0, losses = 0, unconfirmed = 0, unresolved = 0;
+  for (const it of list) {
+    if (it.netR != null) { rs.push(it.netR); if (it.netR > 0) wins++; else losses++; }
+    else if (it.resolvedState === 'unconfirmed') unconfirmed++;
+    else unresolved++;
+  }
+  let cum = 0, peak = 0, maxDd = 0;
+  for (const v of rs) { cum += v; peak = Math.max(peak, cum); maxDd = Math.max(maxDd, peak - cum); }
+  const gp = rs.filter((v) => v > 0).reduce((a, b) => a + b, 0);
+  const gl = rs.filter((v) => v < 0).reduce((a, b) => a + Math.abs(b), 0);
+  const tierCount = (tier) => list.filter((it) => it.entryPriceTier === tier).length;
+  return {
+    entrySignals: list.length,
+    tpReached: wins, slReached: losses,
+    winRatePct: rs.length ? Math.round((wins / rs.length) * 1000) / 10 : null,
+    totalNetR: rs.length ? Math.round(cum * 100) / 100 : null,
+    avgNetR: rs.length ? Math.round((cum / rs.length) * 1000) / 1000 : null,
+    profitFactor: gl > 0 ? Math.round((gp / gl) * 1000) / 1000 : null,
+    maxDrawdownR: rs.length ? Math.round(maxDd * 100) / 100 : null,
+    unresolvedCount: unresolved, unconfirmedCount: unconfirmed,
+    entryPriceTiers: {
+      analytical: tierCount('analytical'), virtual_executable: tierCount('virtual_executable'),
+      confirmed_quote: tierCount('confirmed_quote'),
+      // actually_executed - НИКОГА не се пълни в тая система (няма автоматично
+      // изпълнение на сделки и НЕ внасяме личните сделки на собственика в
+      // анализа на алгоритъма, по изрична директива) - честна нула, не пропуск.
+      actually_executed: tierCount('actually_executed'),
+    },
+  };
+}
+
+// "Предварително определен първи валиден план" (т.3 от директивата) -
+// избира по-РАННИЯ `at` на episode.id, НЕ по-печелившия резултат.
+function pickFirstValidPlanPerEpisode(itemsByMechanism) {
+  const byEpisode = new Map();
+  for (const [mech, items] of Object.entries(itemsByMechanism)) {
+    for (const it of (items || [])) {
+      if (it.episodeId == null) continue;
+      const existing = byEpisode.get(it.episodeId);
+      if (!existing || it.at < existing.at) byEpisode.set(it.episodeId, { ...it, mechanism: mech });
+    }
+  }
+  return [...byEpisode.values()];
+}
+
+function buildMechanismComparisonSummary({ adaptiveShortItems, mrStandardItems, earlyEntryAItems, earlyEntryBItems, earlyEntryBothItems }) {
+  const byMechanism = {
+    adaptive_short: buildMechanismStatRow(adaptiveShortItems),
+    mr_standard: buildMechanismStatRow(mrStandardItems),
+    early_entry_a: buildMechanismStatRow(earlyEntryAItems),
+    early_entry_b: buildMechanismStatRow(earlyEntryBItems),
+    early_entry_both: buildMechanismStatRow(earlyEntryBothItems),
+  };
+  const mrFamilyDeduped = pickFirstValidPlanPerEpisode({
+    mr_standard: mrStandardItems, early_entry_a: earlyEntryAItems, early_entry_b: earlyEntryBItems, early_entry_both: earlyEntryBothItems,
+  });
+  const combined = buildMechanismStatRow([...(adaptiveShortItems || []), ...mrFamilyDeduped]);
+  return {
+    labels: MECHANISM_COMPARISON_LABELS, byMechanism, combined,
+    combinedDedupScope: 'episode_id_within_mr_family_only',
+    notes: [
+      'ADAPTIVE LONG не съществува в тая система (виж задача №2) - изключен от сравнението, не фабрикуван.',
+      'Комбинираната статистика дедуплицира САМО вътре в MR семейството (mr_standard/early_entry_*, споделят episode.id) по първия валиден план във времето - ADAPTIVE SHORT е структурно отделен pipeline и се брои изцяло отделно (без кросс-pipeline съвпоставяне по символ+времеви прозорец, за да не въведе недоказано допускане).',
+      'actually_executed винаги е 0 - тая система не изпълнява автоматично сделки и не внася личните сделки на собственика в анализа на алгоритъма.',
+      'Разходен модел: единен round-trip такса (MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE*2) + приплъзване оценка за всички механизми; MR семейството (mr_standard/early_entry_*) допълнително отчита потвърдена MEXC котировка, когато е налична - вече вградено в netRiskRewardRatio на всеки от тях при входа, не преизчислено тук.',
+      'Финансиране (funding): towards момента НЕ се приспада в нетния R:R на НИТО един механизъм (само такса+приплъзване) - mr_standard САМО отчита funding rate-а като отделно поле (exp.costs.fundingPct, за squeeze-риск контекст), без да го изважда от R:R; ADAPTIVE SHORT и EARLY ENTRY мех. А/Б изобщо не улавят funding rate per сделка. Честно отбелязано ограничение - НЕ добавено тук изкуствено, за да не създаде разминаване с вече изпратените известия/живите изчисления (би изисквало промяна в живата ENTRY логика, извън позволения обхват).',
+    ],
+  };
+}
+
 // Без дублирани или закъснели ENTRY известия"). "Signal Scanner" = самият
 // episode.earlyEntry запис (вече видим през /early-entry-shadow и бъдещите
 // Signal Scanner изгледи) - записът Е известието за собствения UI, нулево
@@ -19844,6 +20033,108 @@ export default {
           earlyEntryGateMiss: r.earlyEntryGateMiss ?? null,
         })),
         summary: buildEarlyEntryShadowSummary(records),
+      }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
+    }
+
+    // ЕДИННА МЕТОДОЛОГИЯ ЗА СРАВНЕНИЕ (задача №5, 26.12.2026) - виж пълния
+    // коментар над buildMechanismComparisonSummary по-горе за обхват/
+    // ограничения. Read-only, token-gated, реюзва СЪЩИТЕ loader-и
+    // (loadAdaptiveShortTelemetryRecords/loadMrEpisodesByDayRange/
+    // fetchKeysBatched) - нулев нов мрежов разход.
+    if (path === "/mechanism-comparison" && request.method === "GET") {
+      const corsHeaders = { "Access-Control-Allow-Origin": "*" };
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      if (!expectedToken || suppliedToken !== expectedToken) {
+        return new Response(JSON.stringify({ error: "Unauthorized" }), {
+          status: 401, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      if (!env.ALERT_STATE) {
+        return new Response(JSON.stringify({ error: "ALERT_STATE not configured" }), {
+          status: 500, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      const until = url.searchParams.get("until") ? Number(url.searchParams.get("until")) : Date.now();
+      const since = url.searchParams.get("since") ? Number(url.searchParams.get("since")) : (until - 30 * 86400000);
+
+      // ADAPTIVE SHORT - СЪЩИЯТ reader като /adaptive-short-diagnostics.
+      const adaptiveRecords = (await loadAdaptiveShortTelemetryRecords(env, since, until))
+        .filter(r => r.decision === 'confirmed' && r.direction === 'short');
+      const adaptiveShortItems = adaptiveRecords.map(r => {
+        const netR = classifyAdaptiveShortOutcomeNetR(r);
+        const resolvedState = netR != null ? (netR > 0 ? 'win' : 'loss') : (isAdaptiveShortRecordResolved(r) ? 'unconfirmed' : 'unresolved');
+        return {
+          episodeId: null, symbol: r.symbol, at: r.at, netR, resolvedState,
+          // ADAPTIVE SHORT никога не проверява жива MEXC изпълнимост на самия
+          // запис, ползван за резолюция (виж фиксираната констатация в
+          // задача №5 проучването) - винаги "виртуален изпълним вход", никога
+          // "confirmed_quote" исторически.
+          entryPriceTier: 'virtual_executable',
+          // ADAPTIVE SHORT няма опашков модел - сигналът излиза в СЪЩИЯ тик
+          // на детекция (виж evaluateAdaptiveShortCandidate) - навременност по
+          // конструкция.
+          timelinessMin: 0,
+        };
+      });
+
+      // MR EPISODES (mr_standard + early_entry_*) - СЪЩИЯТ reader като
+      // /early-entry-shadow.
+      const { records: cmpEpisodes, truncated: cmpEpisodesTruncated } = await loadMrEpisodesByDayRange(env, since, until);
+      const mrStandardEpisodes = cmpEpisodes.filter(ep => ep.ss?.entry && ep.experimental);
+      const revaluationRaws = await fetchKeysBatched(env, mrStandardEpisodes.map(ep => mrRevaluationKey(ep.id)));
+      const mrStandardItems = mrStandardEpisodes.map((ep, i) => {
+        const raw = revaluationRaws[i];
+        let revaluations = [];
+        if (raw) { try { revaluations = JSON.parse(raw).revaluations || []; } catch (e) { /* повреден запис - честно празно */ } }
+        const resolution = revaluations.find(r => r.trigger === 'early_resolution') || null;
+        const exp = ep.experimental, entry = ep.ss.entry;
+        let netR = null, resolvedState = 'unresolved';
+        if (resolution) {
+          if (resolution.status === 'tp_reached') {
+            netR = exp.costs?.netRiskRewardRatio ?? null;
+            resolvedState = netR != null ? 'win' : 'unconfirmed';
+          } else if (resolution.status === 'invalidation_breached' || resolution.status === 'sl_breached_needs_reassessment') {
+            netR = -1; resolvedState = 'loss';
+          } else if (resolution.status === 'unconfirmed_sequence') {
+            resolvedState = 'unconfirmed';
+          }
+        }
+        const entryPriceTier = (exp?.mexc?.referenceVenue === 'mexc_futures' || exp?.mexc?.referenceVenue === 'mexc_spot') ? 'confirmed_quote' : 'virtual_executable';
+        const timelinessMin = (entry?.at != null && ep.ss?.received != null) ? (entry.at - ep.ss.received) / 60000 : null;
+        return { episodeId: ep.id, symbol: ep.symbol, at: entry?.at ?? null, netR, resolvedState, entryPriceTier, timelinessMin };
+      });
+
+      const earlyEntryAItems = [], earlyEntryBItems = [], earlyEntryBothItems = [];
+      for (const ep of cmpEpisodes) {
+        const e = ep.earlyEntry;
+        if (!e) continue;
+        const outcome = ep.earlyEntryOutcome;
+        let netR = null, resolvedState = 'unresolved';
+        if (outcome?.resolved) {
+          if (outcome.status === 'tp_reached') {
+            netR = e.netRiskRewardRatio ?? null;
+            resolvedState = netR != null ? 'win' : 'unconfirmed';
+          } else if (outcome.status === 'invalidation_breached' || outcome.status === 'sl_breached_needs_reassessment') {
+            netR = -1; resolvedState = 'loss';
+          } else if (outcome.status === 'unconfirmed_sequence') {
+            resolvedState = 'unconfirmed';
+          }
+        }
+        // EARLY ENTRY ВИНАГИ изисква executionConfirmed===true ПРЕДИ да запише
+        // episode.earlyEntry (виж attemptEarlyEntryLivePromotion/
+        // attemptEarlyEntryConflictResolution по-горе) - затова ВСЕКИ earlyEntry
+        // запис тук е по конструкция 'confirmed_quote', никога по-слаб tier.
+        const item = { episodeId: ep.id, symbol: ep.symbol, at: e.at, netR, resolvedState, entryPriceTier: 'confirmed_quote', timelinessMin: e.minutesSinceImpulseStart ?? null };
+        if (e.mechanism === 'a') earlyEntryAItems.push(item);
+        else if (e.mechanism === 'b') earlyEntryBItems.push(item);
+        else earlyEntryBothItems.push(item);
+      }
+
+      const summary = buildMechanismComparisonSummary({ adaptiveShortItems, mrStandardItems, earlyEntryAItems, earlyEntryBItems, earlyEntryBothItems });
+      return new Response(JSON.stringify({
+        since, until, truncated: cmpEpisodesTruncated,
+        ...summary,
       }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
     }
 
