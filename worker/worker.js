@@ -17519,7 +17519,7 @@ function buildQueueImpulseTop5Message({ candidate, rank, mexcLivePrice, mexcExec
     `${symbolNoUsdt} - ${dirIcon} · #${rank}/5`,
     '',
     `Оригинална MR аномалия: ${ctx?.kind ?? '?'}${ctx?.phase ? '/' + ctx.phase : ''}, засечена ${ctx?.detectedAt != null ? new Date(ctx.detectedAt * 1000).toISOString() : '?'}`,
-    `Начална цена: ${formatPrice(ctx?.initialPrice)} · Актуална: ${formatPrice(candidate.currentPrice)}`,
+    `Начална цена: ${ctx?.initialPrice != null ? formatPrice(ctx.initialPrice) : '—'} · Актуална: ${formatPrice(candidate.currentPrice)}`,
     ctx?.repeatSignalCount ? `Повторни аномалии: ${ctx.repeatSignalCount}` : null,
     '',
     `Причина за селекция: свежест ${freshMin != null ? freshMin + ' мин от импулса' : '?'} · нетно R:R ${candidate.netRiskRewardRatio != null ? candidate.netRiskRewardRatio.toFixed(2) : '—'} · движение ${candidate.movePctAtDetection.toFixed(2)}% (обем: ${candidate.volumeSupport === true ? 'подкрепено' : candidate.volumeSupport === false ? 'без подкрепа' : 'няма данни'})`,
