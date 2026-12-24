@@ -10989,14 +10989,12 @@ export {
   // EARLY ENTRY ENGINE - ЖИВО SHADOW ЗАПИСВАНЕ + /early-entry-shadow
   // (24.12.2026) - изложени само за unit тестове.
   evaluateEarlyEntryShadowForMember, buildEarlyEntryShadowSummary,
-  // EARLY ENTRY GATE + LIVE ПРОМОЦИЯ + ИЗВЕСТИЯ (24.12.2026, ОКОНЧАТЕЛНО
-  // РЕШЕНИЕ) - изложени само за unit тестове.
+  // EARLY ENTRY GATE + LIVE ПРОМОЦИЯ + ИЗВЕСТИЯ (25.12.2026, ОКОНЧАТЕЛНА
+  // ДИРЕКТИВА) - изложени само за unit тестове.
   EARLY_ENTRY_GATE_ATR_PERIOD, EARLY_ENTRY_GATE_IMPULSE_ATR_MULT,
   EARLY_ENTRY_GATE_VOLUME_LOOKBACK, EARLY_ENTRY_GATE_VOLUME_MEDIAN_MULT, EARLY_ENTRY_LOGIC_VERSION,
-  calcMedian, evaluateEarlyEntryGateMechanismA, evaluateEarlyEntryGateMechanismB,
+  calcMedian, evaluateEarlyEntryGate,
   attemptEarlyEntryLivePromotion, buildEarlyEntryNotificationText, dispatchEarlyEntryNotifications,
-  EARLY_ENTRY_DIGEST_INTERVAL_MS, EARLY_ENTRY_DIGEST_LAST_SENT_KEY, shouldSendEarlyEntryDailySummary,
-  buildEarlyEntryDailySummaryText, maybeSendEarlyEntryDailySummary,
   resolveMrPriceScale, MR_PRICE_SCALE_CANDIDATES, MR_PRICE_SCALE_SANE_PCT_BOUND,
   rankMrShadowF, rankMrShadowFBounded, MR_SHADOW_RANK_VARIANTS, computeMrPoolShadowDiff,
   MR_SHADOW_RANK_KV_KEY, MR_SHADOW_RANK_LOG_MAX, loadMrShadowRank, saveMrShadowRank,
@@ -18098,26 +18096,24 @@ function evaluateEarlyEntryShadowForMember(episode, marketResult, now) {
 // (4) Актуална изпълнима MEXC котировка и нетно R:R >= 1.3.
 // (5) Максимум 20 минути от началото на съответния потвърден импулс.
 //
-// МЕХ. Б (тих обрат) Е ИЗРИЧНО построен да хваща ПОД-прагови (< 0.8xATR)
-// движения (виж MR_QUIET_REVERSAL_MIN_RECOVERY_ATR_MULT=0.3 по-горе,
-// одобрено от собственика СЪЩИЯ ден като самия мех. Б) - налагането на
-// мех. А-ските 0.8xATR/1.3x-обем прагове и върху Б би обезсмислило целия
-// му дизайн (единствената му цел е ИМЕННО да хваща движения, твърде тихи
-// за мех. А - "тихо", не скок). Условия (1)+(2) затова се прилагат ПО
-// МЕХАНИЗЪМ: за мех. А - НОВИТЕ проверки тук (evaluateEarlyEntryGateMechanismA,
-// ДОПЪЛНИТЕЛНО към съществуващата %-базирана detectLocalImpulseMove, никога
-// заменяща я); за мех. Б - вече удовлетворени от СОБСТВЕНИЯ му, вече
-// одобрен recoveryAtr/volumeRatio праг (detectMrRegimeQuietReversal) -
-// eligible:true оттам Е доказателството за (1)+(2) в неговия контекст.
-// Условие (3) - 15м структурно съгласие (marketResult.targetDirection) - Е
-// генерично приложимо и прилагано еднакво и на двата. Условия (4)+(5)
-// реюзват established eligible/executionConfirmed/withinTimelyWindow полета
-// от evaluateQueueTimelyEntry/findAlternativeQueueEntry/
-// evaluateMrRegimeQuietReversalEntry (СЪЩАТА логика, само с ЖИВА MEXC
-// котировка тук вместо SHADOW-овия null fallback) - виж
-// attemptEarlyEntryLivePromotion по-долу, нулево дублиране.
+// (25.12.2026, собственик, "ОКОНЧАТЕЛНА ДИРЕКТИВА" - отменя предходното
+// тълкуване по-долу) - "Без изключения за механизъм Б. Детекцията при
+// 0.3xATR е предварително наблюдение, а не разрешение за ENTRY." Петте
+// условия важат ЕДНАКВО за двата механизма - evaluateEarlyEntryGate е
+// ЕДИНСТВЕНАТА гейт функция, извиквана еднакво за мех. А и мех. Б (виж
+// attemptEarlyEntryLivePromotion по-долу). Мех. Б-ският СОБСТВЕН 0.3xATR/
+// 0.5x-обем праг (detectMrRegimeQuietReversal) остава като СОБСТВЕНА,
+// по-рано одобрена SHADOW детекция (ранно наблюдение за статистика) - НЕ
+// Е повече достатъчен сам по себе си за LIVE промоция, само отключва
+// SHADOW проследяване; LIVE промоция изисква И двете - собствената му
+// SHADOW детекция ДА Е eligible, И common гейта тук да мине.
+// Условия (4)+(5) реюзват established eligible/executionConfirmed/
+// withinTimelyWindow полета от evaluateQueueTimelyEntry/
+// findAlternativeQueueEntry/evaluateMrRegimeQuietReversalEntry (СЪЩАТА
+// логика, само с ЖИВА MEXC котировка тук вместо SHADOW-овия null fallback)
+// - виж attemptEarlyEntryLivePromotion по-долу, нулево дублиране.
 const EARLY_ENTRY_GATE_ATR_PERIOD = 14;
-const EARLY_ENTRY_GATE_IMPULSE_ATR_MULT = 0.8; // "Импулс >= 0.8 x ATR(14) на 5м" - само мех. А (виж коментара по-горе за мех. Б)
+const EARLY_ENTRY_GATE_IMPULSE_ATR_MULT = 0.8; // "Импулс >= 0.8 x ATR(14) на 5м" - еднакво за мех. А и Б
 const EARLY_ENTRY_GATE_VOLUME_LOOKBACK = 20; // "медианата на предходните 20 затворени 5м свещи"
 const EARLY_ENTRY_GATE_VOLUME_MEDIAN_MULT = 1.3; // "Обем >= 1.3 x медианата"
 const EARLY_ENTRY_LOGIC_VERSION = 'EARLY-ENTRY-v1';
@@ -18130,10 +18126,11 @@ function calcMedian(nums) {
   return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
-// Условия (1)+(2)+(3) за МЕХ. А - (4)+(5) идват от already-computed liveEval
-// (eligible+executionConfirmed+withinTimelyWindow), виж
-// attemptEarlyEntryLivePromotion по-долу.
-function evaluateEarlyEntryGateMechanismA({ direction, impulse, marketResult }) {
+// Условия (1)+(2)+(3) - ЕДИНЕН гейт, прилаган еднакво за мех. А и мех. Б
+// (25.12.2026, собственик - "Без изключения за механизъм Б"). (4)+(5)
+// идват от already-computed liveEval (eligible+executionConfirmed+
+// withinTimelyWindow), виж attemptEarlyEntryLivePromotion по-долу.
+function evaluateEarlyEntryGate({ direction, impulse, marketResult }) {
   const criteriaMet = { impulseAtr: false, volumeRatio: false, structureConfirmed: false };
   const c5 = marketResult?.c5Closed;
   if (!impulse || !Array.isArray(c5) || c5.length < EARLY_ENTRY_GATE_ATR_PERIOD + EARLY_ENTRY_GATE_VOLUME_LOOKBACK + 1) {
@@ -18155,16 +18152,6 @@ function evaluateEarlyEntryGateMechanismA({ direction, impulse, marketResult }) 
   if (!criteriaMet.structureConfirmed) return { eligible: false, reason: 'structure_not_confirmed_15m', criteriaMet, targetDirection: marketResult.targetDirection };
 
   return { eligible: true, criteriaMet, atr5m, impulseMove, medianVol, lastVolume };
-}
-
-// Условие (3) - единственото ГЕНЕРИЧНО ново условие за мех. Б (виж коментара
-// над evaluateEarlyEntryGateMechanismA за (1)+(2)).
-function evaluateEarlyEntryGateMechanismB({ direction, marketResult }) {
-  const criteriaMet = { structureConfirmed: marketResult?.targetDirection === direction };
-  if (!criteriaMet.structureConfirmed) {
-    return { eligible: false, reason: 'structure_not_confirmed_15m', criteriaMet, targetDirection: marketResult ? marketResult.targetDirection : null };
-  }
-  return { eligible: true, criteriaMet };
 }
 
 // ═══ EARLY ENTRY ENGINE - LIVE ПРОМОЦИЯ (24.12.2026, собственик,
@@ -18198,19 +18185,16 @@ async function attemptEarlyEntryLivePromotion(env, episode, marketResult, now) {
   const fromB = shadow.b[direction]?.signal != null;
   const mechanism = fromA && fromB ? 'both' : (fromA ? 'a' : 'b');
 
-  // Импулс обект, нужен само за мех. А-гейта (0.8xATR проверка) - реюз на
-  // СЪЩАТА detect функция/прозорец като SHADOW оценката, нулева нова логика.
-  const impulse = fromA ? detectLocalImpulseMove(marketResult.c5Closed, now, { minMovePct: MR_MISSED_OPPORTUNITY_PCT_THRESHOLD }) : null;
-  const gateA = fromA ? evaluateEarlyEntryGateMechanismA({ direction, impulse, marketResult }) : null;
-  const gateB = fromB ? evaluateEarlyEntryGateMechanismB({ direction, marketResult }) : null;
-  // Ако кандидатът идва от ДВАТА механизма - И ДВАТА гейта трябва да минат
-  // (по-строгото, не по-слабото условие печели).
-  if ((fromA && !gateA.eligible) || (fromB && !gateB.eligible)) {
-    episode.earlyEntryGateMiss = {
-      at: now, direction, mechanism,
-      reasonA: gateA ? gateA.reason : null, reasonB: gateB ? gateB.reason : null,
-      criteriaMet: { ...(gateA?.criteriaMet ?? {}), ...(gateB?.criteriaMet ?? {}) },
-    };
+  // Импулс обект - 25.12.2026 "ОКОНЧАТЕЛНА ДИРЕКТИВА": ЕДИН И СЪЩ гейт
+  // (impulse>=0.8xATR + обем>=1.3xмедиана + 15м структура) важи ЕДНАКВО за
+  // мех. А и мех. Б - реюз на СЪЩАТА detect функция/прозорец, независимо
+  // кой механизъм е открил посоката. Мех. Б-ският собствен 0.3xATR праг
+  // (вече удовлетворен от shadow.b.*.signal eligible по-горе) остава само
+  // предварително SHADOW наблюдение - НЕ замества тая проверка.
+  const impulse = detectLocalImpulseMove(marketResult.c5Closed, now, { minMovePct: MR_MISSED_OPPORTUNITY_PCT_THRESHOLD });
+  const gate = evaluateEarlyEntryGate({ direction, impulse, marketResult });
+  if (!gate.eligible) {
+    episode.earlyEntryGateMiss = { at: now, direction, mechanism, reason: gate.reason, criteriaMet: gate.criteriaMet };
     return true;
   }
 
@@ -18271,7 +18255,7 @@ async function attemptEarlyEntryLivePromotion(env, episode, marketResult, now) {
     at: now, direction, mechanism,
     entryPrice: liveEval.entryPrice, sl: liveEval.primarySl, tp: liveEval.primaryTp, maxChase,
     netRiskRewardRatio: liveEval.netRiskRewardRatio,
-    criteriaMet: { ...(gateA?.criteriaMet ?? {}), ...(gateB?.criteriaMet ?? {}), executableRR: true, timely: true },
+    criteriaMet: { ...gate.criteriaMet, executableRR: true, timely: true },
     minutesSinceImpulseStart, notified: null,
   };
   await dispatchEarlyEntryNotifications(env, episode, now);
@@ -18286,15 +18270,16 @@ async function attemptEarlyEntryLivePromotion(env, episode, marketResult, now) {
 // отделно изпращане нужно. Telegram - СЪЩИЯТ established MR канал
 // (env.TELEGRAM_CHAT_ID по подразбиране, изричен избор на собственика,
 // 24.12.2026 - "същия MR канал"). WhatsApp - СЪЩИЯТ established sendWhatsApp
-// канал. "Без експериментален етикет" - съзнателно БЕЗ 'EXPERIMENTAL' дума в
-// текста/tag-а (за разлика от стандартния MR→SS текст по-горе).
+// канал. Етикет "EARLY ENTRY - EXPERIMENTAL" (25.12.2026, собственик,
+// "ОКОНЧАТЕЛНА ДИРЕКТИВА" - отменя предходното "без експериментален
+// етикет" решение).
 function buildEarlyEntryNotificationText(episode) {
   const e = episode.earlyEntry;
   const symbolNoUsdt = episode.symbol.replace('USDT', '');
   const dirIcon = e.direction === 'long' ? '🟢 LONG' : '🔴 SHORT';
   const mechLabel = e.mechanism === 'a' ? 'А (QUEUE TIMELY ENTRY)' : e.mechanism === 'b' ? 'Б (ТИХ ОБРАТ)' : 'А+Б (и двата независимо)';
   return [
-    '⚡ EARLY ENTRY',
+    '⚡ EARLY ENTRY - EXPERIMENTAL',
     `${symbolNoUsdt} - ${dirIcon}`,
     `Механизъм: ${mechLabel}`,
     `ENTRY: ${formatPrice(e.entryPrice)}`,
@@ -18305,7 +18290,7 @@ function buildEarlyEntryNotificationText(episode) {
     'Изпълнени критерии: импулс/ATR ✓ · обем ✓ · структура ✓ · MEXC изпълнима котировка+R:R ✓ · навременност ✓',
     e.minutesSinceImpulseStart != null ? `Време от началото на импулса: ${e.minutesSinceImpulseStart.toFixed(1)} мин` : null,
     '',
-    buildSignalTagLine({ strategy: 'EARLY-ENTRY', status: 'LIVE', version: EARLY_ENTRY_LOGIC_VERSION, now: e.at }),
+    buildSignalTagLine({ strategy: 'EARLY-ENTRY', status: 'EXPERIMENTAL', version: EARLY_ENTRY_LOGIC_VERSION, now: e.at }),
   ].filter(Boolean).join('\n');
 }
 
@@ -19227,65 +19212,6 @@ function buildEarlyEntryShadowSummary(records) {
     noMechanismEligible,
     live: { total: liveTotal, byMechanism: { a: liveA, b: liveB, both: liveBoth }, netRiskRewardRatioAvg: avg(liveNetRR), conflicts },
   };
-}
-
-// EARLY ENTRY - ЕДНО ДНЕВНО ОБОБЩЕНИЕ (24.12.2026, собственик, ОКОНЧАТЕЛНО
-// РЕШЕНИЕ - "Резултатите да бъдат достъпни в Signal Scanner и в едно
-// дневно обобщение") - реюзва ТОЧНО установения maybeSendDailyRotationDigest
-// прецедент по-горе (interval-базиран KV gate, truncation-honest key scan),
-// само нов KV ключ/префикс/текст - нулева нова инфраструктура. Telegram
-// (СЪЩИЯТ EARLY ENTRY/MR канал, не WhatsApp - за да не се смесва с
-// обичайния rotation/CORE поток).
-const EARLY_ENTRY_DIGEST_INTERVAL_MS = 24 * 3600000;
-const EARLY_ENTRY_DIGEST_LAST_SENT_KEY = 'earlyentry:digest:lastSentAt';
-const EARLY_ENTRY_DIGEST_MAX_KEYS_SCANNED = 500; // СЪЩИЯТ established таван като /early-entry-shadow/mr-episodes/mr-map по-долу
-
-function shouldSendEarlyEntryDailySummary(lastSentAt, now) {
-  return !lastSentAt || (now - lastSentAt) >= EARLY_ENTRY_DIGEST_INTERVAL_MS;
-}
-
-function buildEarlyEntryDailySummaryText(summary, truncated, now) {
-  const lines = [
-    '📊 EARLY ENTRY - ДНЕВНО ОБОБЩЕНИЕ',
-    `Всички кандидати (24ч прозорец на episode-ите в KV): ${summary.total}`,
-    `Мех. А - eligible: ${summary.a.eligible}, пропуснати: ${summary.a.missed}`,
-    `Мех. Б LONG - eligible: ${summary.b.long.eligible}, пропуснати: ${summary.b.long.missed}`,
-    `Мех. Б SHORT - eligible: ${summary.b.short.eligible}, пропуснати: ${summary.b.short.missed}`,
-    `Мех. В (established) - eligible: ${summary.c.eligible}, пропуснати: ${summary.c.missed}, реален вход: ${summary.c.realEntry}`,
-    `LIVE ENTRY (общо, без двойно броене) - ${summary.live.total} (А: ${summary.live.byMechanism.a} · Б: ${summary.live.byMechanism.b} · А+Б: ${summary.live.byMechanism.both})`,
-    summary.live.netRiskRewardRatioAvg != null ? `Средно нетно R:R на LIVE ENTRY: ${summary.live.netRiskRewardRatioAvg.toFixed(2)}` : null,
-    summary.live.conflicts ? `⚠️ Противоречиви посоки (блокирани, без ENTRY): ${summary.live.conflicts}` : null,
-    `Нито един механизъм eligible: ${summary.noMechanismEligible}`,
-    truncated ? '⚠️ ВНИМАНИЕ: сканирането на mrepisode: записите е отрязано - обобщението може да пропуска записи.' : null,
-    '',
-    buildSignalTagLine({ strategy: 'EARLY-ENTRY-DIGEST', status: 'DAILY', version: EARLY_ENTRY_LOGIC_VERSION, now }),
-  ];
-  return lines.filter(Boolean).join('\n');
-}
-
-async function maybeSendEarlyEntryDailySummary(env) {
-  try {
-    if (!env.ALERT_STATE) return;
-    const rawLastSent = await env.ALERT_STATE.get(EARLY_ENTRY_DIGEST_LAST_SENT_KEY);
-    const lastSentAt = rawLastSent ? parseInt(rawLastSent, 10) : null;
-    const now = Date.now();
-    if (!shouldSendEarlyEntryDailySummary(lastSentAt, now)) return;
-
-    const { keys, truncated } = await listKvKeysWithTruncation(env.ALERT_STATE, 'mrepisode:', EARLY_ENTRY_DIGEST_MAX_KEYS_SCANNED);
-    const raws = await fetchKeysBatched(env, keys.map(k => k.name));
-    const records = [];
-    for (const raw of raws) {
-      if (!raw) continue;
-      try { records.push(JSON.parse(raw)); } catch (e) { continue; }
-    }
-    const relevant = records.filter(r => r.earlyEntryShadow || r.queueShadowSignal || r.queueImpulseNoEntry || r.earlyEntry || r.earlyEntryConflict);
-    const summary = buildEarlyEntryShadowSummary(relevant);
-
-    await sendTelegram(env, buildEarlyEntryDailySummaryText(summary, truncated, now));
-    await env.ALERT_STATE.put(EARLY_ENTRY_DIGEST_LAST_SENT_KEY, String(now));
-  } catch (e) {
-    console.error('maybeSendEarlyEntryDailySummary error:', e);
-  }
 }
 
 export default {
@@ -22291,6 +22217,6 @@ export default {
     whatsAppChain = Promise.resolve();
     // Огледално на whatsAppChain по-горе - виж appendRecentTelemetryIndex.
     telemetryRecentIndexChain = Promise.resolve();
-    ctx.waitUntil(Promise.all([checkDcaLevels(env), checkMarketSignals(env), checkMacroSqueeze(env), checkPriceLevels(env), updateDiscoverySnapshotState(env), runDiscoveryFullAnalysis(env), trackCoinRotation(env).then(() => maybeSendDailyRotationDigest(env)), runMrPoolAnalysis(env), runMrShadowTracking(env), checkLiqRelayHealth(env), runMrRewatchAnalysis(env), runMrPoolOrphanRecoverySweep(env), sweepOrphanedAdaptiveShortOutcomes(env), sweepOrphanedMrPoolPendingOutcomes(env), maybeSendEarlyEntryDailySummary(env)]));
+    ctx.waitUntil(Promise.all([checkDcaLevels(env), checkMarketSignals(env), checkMacroSqueeze(env), checkPriceLevels(env), updateDiscoverySnapshotState(env), runDiscoveryFullAnalysis(env), trackCoinRotation(env).then(() => maybeSendDailyRotationDigest(env)), runMrPoolAnalysis(env), runMrShadowTracking(env), checkLiqRelayHealth(env), runMrRewatchAnalysis(env), runMrPoolOrphanRecoverySweep(env), sweepOrphanedAdaptiveShortOutcomes(env), sweepOrphanedMrPoolPendingOutcomes(env)]));
   }
 };

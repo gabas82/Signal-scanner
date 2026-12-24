@@ -1,12 +1,13 @@
-// EARLY ENTRY GATE + LIVE ПРОМОЦИЯ + ЕДИННИ ИЗВЕСТИЯ (24.12.2026, собственик,
-// ОКОНЧАТЕЛНО РЕШЕНИЕ - "И двата механизма (А+Б)... един общ задължителен
-// ENTRY гейт... Пет задължителни условия... незабавен ENTRY при изпълнение
-// на условията... Signal Scanner, Telegram и WhatsApp да получават един и
-// същ актуален план... Без дублирани... известия... При противоречиви
-// посоки няма ENTRY до разрешаване на противоречието").
+// EARLY ENTRY GATE + LIVE ПРОМОЦИЯ + ЕДИННИ ИЗВЕСТИЯ (25.12.2026, собственик,
+// "ОКОНЧАТЕЛНА ДИРЕКТИВА" - отменя предходната 24.12.2026 интерпретация):
+// И двата механизма (А+Б) минават през ЕДИН И СЪЩ общ задължителен ENTRY
+// гейт - "Без изключения за механизъм Б. Детекцията при 0.3xATR е
+// предварително наблюдение, а не разрешение за ENTRY." Етикет
+// "EARLY ENTRY - EXPERIMENTAL" (не повече "без експериментален етикет").
+// Без отделен дневен дайджест (премахнат по изрична инструкция).
 import { describe, it, expect, afterEach } from 'vitest';
 import worker, {
-  evaluateEarlyEntryGateMechanismA, evaluateEarlyEntryGateMechanismB,
+  evaluateEarlyEntryGate,
   attemptEarlyEntryLivePromotion, buildEarlyEntryNotificationText, dispatchEarlyEntryNotifications,
   evaluateEarlyEntryShadowForMember, buildEarlyEntryShadowSummary,
   loadMrEpisode, saveMrEpisode,
@@ -62,18 +63,18 @@ const NOTIFY_ENV = {
   CALLMEBOT_PHONE: '+123', TEXTMEBOT_APIKEY: 'wa-key',
 };
 
-describe('(A) evaluateEarlyEntryGateMechanismA - условия (1)+(2)+(3) за мех. А', () => {
+describe('(A) evaluateEarlyEntryGate - условия (1)+(2)+(3), ЕДИН И СЪЩ гейт за мех. А И мех. Б (25.12.2026, "без изключения за механизъм Б")', () => {
   it('импулс >=0.8xATR + обем >=1.3xмедиана + 15м структура съгласувана -> eligible:true', () => {
     const { marketResult } = buildLiveEligibleFixture();
     const impulse = { direction: 'long', lastPrice: 107, startPrice: 98.5 };
-    const gate = evaluateEarlyEntryGateMechanismA({ direction: 'long', impulse, marketResult });
+    const gate = evaluateEarlyEntryGate({ direction: 'long', impulse, marketResult });
     expect(gate.eligible).toBe(true);
     expect(gate.criteriaMet).toEqual({ impulseAtr: true, volumeRatio: true, structureConfirmed: true });
   });
   it('импулс под 0.8xATR -> eligible:false, честна причина', () => {
     const { marketResult } = buildLiveEligibleFixture();
     const impulse = { direction: 'long', lastPrice: 99, startPrice: 98.5 }; // твърде малко движение
-    const gate = evaluateEarlyEntryGateMechanismA({ direction: 'long', impulse, marketResult });
+    const gate = evaluateEarlyEntryGate({ direction: 'long', impulse, marketResult });
     expect(gate.eligible).toBe(false);
     expect(gate.reason).toBe('impulse_below_atr_threshold');
     expect(gate.criteriaMet.impulseAtr).toBe(false);
@@ -82,28 +83,24 @@ describe('(A) evaluateEarlyEntryGateMechanismA - условия (1)+(2)+(3) за
     const { marketResult } = buildLiveEligibleFixture();
     const lowVolC5 = marketResult.c5Closed.slice();
     lowVolC5[lowVolC5.length - 1] = { ...lowVolC5[lowVolC5.length - 1], volume: 1000 }; // равно на медианата, не >=1.3x
-    const gate = evaluateEarlyEntryGateMechanismA({ direction: 'long', impulse: { direction: 'long', lastPrice: 107, startPrice: 98.5 }, marketResult: { ...marketResult, c5Closed: lowVolC5 } });
+    const gate = evaluateEarlyEntryGate({ direction: 'long', impulse: { direction: 'long', lastPrice: 107, startPrice: 98.5 }, marketResult: { ...marketResult, c5Closed: lowVolC5 } });
     expect(gate.eligible).toBe(false);
     expect(gate.reason).toBe('volume_below_median_threshold');
   });
   it('15м структура (targetDirection) НЕ съгласувана с посоката -> eligible:false', () => {
     const { marketResult } = buildLiveEligibleFixture();
-    const gate = evaluateEarlyEntryGateMechanismA({ direction: 'long', impulse: { direction: 'long', lastPrice: 107, startPrice: 98.5 }, marketResult: { ...marketResult, targetDirection: 'short' } });
+    const gate = evaluateEarlyEntryGate({ direction: 'long', impulse: { direction: 'long', lastPrice: 107, startPrice: 98.5 }, marketResult: { ...marketResult, targetDirection: 'short' } });
     expect(gate.eligible).toBe(false);
     expect(gate.reason).toBe('structure_not_confirmed_15m');
   });
-});
-
-describe('(B) evaluateEarlyEntryGateMechanismB - условие (3) - мех. Б НЕ носи А-ските 0.8x/1.3x прагове (би го обезсмислило)', () => {
-  it('15м структура съгласувана -> eligible:true, без импулс/обем проверка', () => {
-    const gate = evaluateEarlyEntryGateMechanismB({ direction: 'long', marketResult: { targetDirection: 'long' } });
-    expect(gate.eligible).toBe(true);
-    expect(gate.criteriaMet).toEqual({ structureConfirmed: true });
-  });
-  it('15м структура НЕ съгласувана -> eligible:false', () => {
-    const gate = evaluateEarlyEntryGateMechanismB({ direction: 'short', marketResult: { targetDirection: 'long' } });
+  it('мех. Б кандидат (quiet-reversal, под 0.8xATR собствен праг) без достатъчен импулс по общия гейт -> eligible:false (НЯМА изключение за Б)', () => {
+    // 0.3xATR възстановяване, достатъчно за САМАТА detectMrRegimeQuietReversal
+    // детекция (SHADOW ниво), но твърде малко за общия 0.8xATR гейт -
+    // точно случаят, който директивата изрично забранява да пропуска.
+    const impulse = { direction: 'long', lastPrice: 100.3, startPrice: 100 };
+    const marketResult = { targetDirection: 'long', c5Closed: Array.from({ length: 40 }, (_, i) => candle(1_800_000_000_000 + i * 300000, 100, 100.3, 99.7, 100, 1000)) };
+    const gate = evaluateEarlyEntryGate({ direction: 'long', impulse, marketResult });
     expect(gate.eligible).toBe(false);
-    expect(gate.reason).toBe('structure_not_confirmed_15m');
   });
 });
 
@@ -172,7 +169,7 @@ describe('(C) attemptEarlyEntryLivePromotion - мех. А еднолично -> 
     expect(episode.earlyEntry).toBeUndefined();
     expect(episode.earlyEntryConflict).toBeUndefined();
     expect(episode.earlyEntryGateMiss).toBeTruthy();
-    expect(episode.earlyEntryGateMiss.reasonA).toBe('impulse_below_atr_threshold');
+    expect(episode.earlyEntryGateMiss.reason).toBe('impulse_below_atr_threshold');
     expect(fetchCalled).toBe(false); // гейтът фейлва ПРЕДИ MEXC fetch-а - нулев разход при честен fail
   });
   it('MEXC котировка НЕ изпълнима (futures недостъпен) -> earlyEntryGateMiss reason mexc_execution_not_confirmed, никога earlyEntry', async () => {
@@ -203,19 +200,23 @@ describe('(C) attemptEarlyEntryLivePromotion - мех. А еднолично -> 
   });
 });
 
-// Истинска "тих обрат" фикстура (верифицирана с debug скрипт срещу
-// detectMrRegimeQuietReversal/evaluateMrRegimeQuietReversalEntry пряко) -
-// 15 спокойни свещи, свинг минимум (97), 2 потвърждаващи свещи с умерено
-// възстановяване (lastClose=99.5, recoveryAtr>=0.3, volumeRatio>=0.5) -
-// НЕ импулсна фигура (движението е твърде малко да задейства мех. А).
+// "Тих обрат" фикстура, верифицирана с debug скрипт - мех. Б-ската СОБСТВЕНА
+// detectMrRegimeQuietReversal детекция eligible (свинг минимум 97, умерено
+// възстановяване), И ОТДЕЛНО верифицирана да минава и ОБЩИЯ гейт
+// (impulse=2.5>=0.8xATR(14)=0.58, обем 1500>=1.3x медиана 1000, структура
+// съгласувана) - 25.12.2026 директивата изисква двете едновременно за
+// мех. Б, не само собствения му по-мек праг. 40 спокойни свещи отпред
+// (вместо 15) - нужни за ATR(14)+медиана(20) прозореца на общия гейт
+// (>=35 свещи), без да пипа опашката (свинг+2 потвърждаващи), върху
+// която е верифицирана самата quiet-reversal детекция.
 function buildQuietReversalFixture() {
   const base = 1_800_000_000_000, span = 300000;
   const c5 = [];
-  for (let i = 0; i < 15; i++) c5.push(candle(base + i * span, 100, 100.2, 99.8, 100, 1000));
-  c5.push(candle(base + 15 * span, 100, 100.2, 97, 98, 1200)); // свинг минимум
-  c5.push(candle(base + 16 * span, 98, 99, 97.5, 98.5, 600));
-  c5.push(candle(base + 17 * span, 98.5, 99.5, 98, 99.5, 700)); // възстановяване
-  const now = base + 17 * span + 180000;
+  for (let i = 0; i < 40; i++) c5.push(candle(base + i * span, 100, 100.2, 99.8, 100, 1000));
+  c5.push(candle(base + 40 * span, 100, 100.2, 97, 98, 1200)); // свинг минимум
+  c5.push(candle(base + 41 * span, 98, 99, 97.5, 98.5, 600));
+  c5.push(candle(base + 42 * span, 98.5, 99.5, 98, 99.5, 1500)); // възстановяване + потвърждаващ обем (>=1.3x медиана за общия гейт)
+  const now = base + 42 * span + 180000;
   const marketResult = { price: 99.5, atr1h: 2, support: 90, resistance: null, vpVal: null, vpVah: null, targetDirection: 'long', targetPrice: 110, targetMagnets: [], c5Closed: c5 };
   return { now, marketResult };
 }
@@ -234,6 +235,22 @@ describe('(D) attemptEarlyEntryLivePromotion - мех. Б еднолично -> 
     expect(episode.earlyEntry.mechanism).toBe('b');
     expect(episode.earlyEntry.direction).toBe('long');
   }, 20000);
+  it('мех. Б СОБСТВЕНАТА 0.3xATR детекция eligible, НО общия гейт неуспешен (обем<1.3x) -> earlyEntryGateMiss, НИКОГА ENTRY ("детекцията е наблюдение, не разрешение")', async () => {
+    const { now, marketResult } = buildQuietReversalFixture();
+    const lowVolC5 = marketResult.c5Closed.slice();
+    lowVolC5[lowVolC5.length - 1] = { ...lowVolC5[lowVolC5.length - 1], volume: 700 }; // под 1.3x медианата (1000) - само мех. Б-ската собствена 0.5x проверка е по-мека
+    const weakerMarketResult = { ...marketResult, c5Closed: lowVolC5 };
+    let fetchCalled = false;
+    globalThis.fetch = async (...args) => { fetchCalled = true; return mexcFetchRouter(99.6)(...args); };
+    const episode = { id: 'evt-b-no-gate', symbol: 'BNOGATEUSDT', ss: {} };
+    evaluateEarlyEntryShadowForMember(episode, weakerMarketResult, now);
+    expect(episode.earlyEntryShadow.b.long.signal).toBeTruthy(); // мех. Б-ската СОБСТВЕНА детекция Е eligible тук
+    const changed = await attemptEarlyEntryLivePromotion(NOTIFY_ENV, episode, weakerMarketResult, now);
+    expect(changed).toBe(true);
+    expect(episode.earlyEntry).toBeUndefined(); // но БЕЗ общия гейт - НЯМА LIVE ENTRY
+    expect(episode.earlyEntryGateMiss.reason).toBe('volume_below_median_threshold');
+    expect(fetchCalled).toBe(false); // гейтът фейлва ПРЕДИ MEXC fetch-а
+  });
 });
 
 describe('(E) Конфликт - А и Б eligible за ПРОТИВОПОЛОЖНИ посоки -> НИКОГА ENTRY, завинаги блокиран', () => {
@@ -274,8 +291,8 @@ describe('(E) Конфликт - А и Б eligible за ПРОТИВОПОЛОЖ
   });
 });
 
-describe('(F) buildEarlyEntryNotificationText / dispatchEarlyEntryNotifications - едно и също съдържание за трите канала, без "ЕКСПЕРИМЕНТАЛЕН" етикет', () => {
-  it('текстът носи LONG/SHORT, ENTRY/TP/SL/MAX CHASE, нетно R:R, критерии, време от импулса - БЕЗ думата ЕКСПЕРИМЕНТАЛЕН', () => {
+describe('(F) buildEarlyEntryNotificationText / dispatchEarlyEntryNotifications - едно и също съдържание за трите канала, с "EARLY ENTRY - EXPERIMENTAL" етикет (25.12.2026 директива)', () => {
+  it('текстът носи LONG/SHORT, ENTRY/TP/SL/MAX CHASE, нетно R:R, критерии, време от импулса, механизъм - С думата EXPERIMENTAL', () => {
     const episode = { symbol: 'TEXTUSDT', earlyEntry: { at: 1800000000000, direction: 'long', mechanism: 'a', entryPrice: 107, sl: 103.6, tp: 113, maxChase: 115, netRiskRewardRatio: 1.47, minutesSinceImpulseStart: 18 } };
     const text = buildEarlyEntryNotificationText(episode);
     expect(text).toContain('LONG');
@@ -285,8 +302,8 @@ describe('(F) buildEarlyEntryNotificationText / dispatchEarlyEntryNotifications 
     expect(text).toContain('115');
     expect(text).toContain('1.47');
     expect(text).toContain('18.0');
-    expect(text).not.toContain('ЕКСПЕРИМЕНТАЛЕН');
-    expect(text).not.toContain('EXPERIMENTAL');
+    expect(text).toContain('Механизъм');
+    expect(text).toContain('EXPERIMENTAL');
   });
   it('dispatchEarlyEntryNotifications е НЕ-ИДЕМПОТЕНТНО извикан ПОВТОРНО (notified вече зададено) -> no-op, нулев допълнителен fetch', async () => {
     let fetchCount = 0;
