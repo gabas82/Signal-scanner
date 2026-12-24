@@ -867,7 +867,7 @@ describe('MR LIFECYCLE TELEMETRY - builders (огледално на TC builders
   it('buildMrSetupCreatedRecord({at}) записва ТОЧНО подадения at, не нов Date.now()', () => {
     const canonicalAt = 1700000000000;
     const rec = buildMrSetupCreatedRecord({ symbol: 'BTCUSDT', direction: 'long', price: 100, setupScore: 4, at: canonicalAt });
-    expect(rec).toEqual({ kind: 'setup_created', symbol: 'BTCUSDT', direction: 'long', at: canonicalAt, price: 100, setupScore: 4 });
+    expect(rec).toEqual({ kind: 'setup_created', symbol: 'BTCUSDT', direction: 'long', at: canonicalAt, price: 100, setupScore: 4, source: null });
   });
 
   it('buildMrArmedCreatedRecord({at}) записва ТОЧНО подадения at + setupAt linkage', () => {
@@ -878,7 +878,7 @@ describe('MR LIFECYCLE TELEMETRY - builders (огледално на TC builders
     });
     expect(rec).toEqual({
       kind: 'armed_created', symbol: 'ETHUSDT', direction: 'short', at: canonicalAt,
-      priceAtArm: 50, structuralReference: 51, atrAtArm: 0.5, setupAt: 1700000000000,
+      priceAtArm: 50, structuralReference: 51, atrAtArm: 0.5, setupAt: 1700000000000, source: null,
     });
   });
 

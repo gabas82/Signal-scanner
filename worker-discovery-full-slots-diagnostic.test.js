@@ -7,6 +7,8 @@
 import { describe, it, expect } from 'vitest';
 import {
   computeDiscoveryPoolUpdate, updateDiscoveryFullSlotsDiagnostic, buildMrLifecycleRearmStats,
+  buildDiscoveryZeroScoreLockUpdate, updateDiscoveryZeroScoreLockDiagnostic,
+  buildMrSetupCreatedRecord, buildMrArmedCreatedRecord, buildMrArmedResetRecord,
   DISCOVERY_POOL_MAX_SIZE, DISCOVERY_WEAK_SCORE_THRESHOLD, DISCOVERY_WEAK_TICK_LIMIT,
 } from './worker/worker.js';
 
@@ -141,7 +143,7 @@ describe('buildMrLifecycleRearmStats - преармиране без нова с
     expect(buildMrLifecycleRearmStats([{ kind: 'armed_created', direction: 'long', at: 100, structuralReference: 10 }]).rearmUnchangedStructPct).toBeNull();
   });
 
-  it('null structuralReference никога не се брои като "непроменена" (честно непотвърдено)', () => {
+  it('null structuralReference никога не се брои като "непроменена" - отделен rearmUnconfirmed бройник, изваден от знаменателя на pct', () => {
     const records = [
       { kind: 'armed_created', direction: 'long', at: 100, structuralReference: null },
       { kind: 'armed_created', direction: 'long', at: 200, structuralReference: null },
@@ -149,5 +151,118 @@ describe('buildMrLifecycleRearmStats - преармиране без нова с
     const stats = buildMrLifecycleRearmStats(records);
     expect(stats.rearmTotal).toBe(1);
     expect(stats.rearmUnchangedStruct).toBe(0);
+    expect(stats.rearmChangedStruct).toBe(0);
+    expect(stats.rearmUnconfirmed).toBe(1);
+    // ВАЖНО: pct е null (0/0 потвърдени двойки), НЕ 0% - иначе един-единствен
+    // липсващ reference би изглеждал като "сигурно нова структура", а не
+    // "непотвърдено" (собственик, т.2).
+    expect(stats.rearmUnchangedStructPct).toBeNull();
+    expect(stats.rearmUnconfirmedPct).toBe(100);
+  });
+
+  it('смесени двойки - rearmUnchangedStructPct е САМО върху ПОТВЪРДЕНИТЕ (non-null) двойки, не върху rearmTotal', () => {
+    const records = [
+      { kind: 'armed_created', direction: 'long', at: 100, structuralReference: 10 },
+      { kind: 'armed_created', direction: 'long', at: 200, structuralReference: 10 }, // confirmed, unchanged
+      { kind: 'armed_created', direction: 'long', at: 300, structuralReference: null }, // unconfirmed (пропуска се от pct)
+      { kind: 'armed_created', direction: 'long', at: 400, structuralReference: 20 }, // confirmed, changed (vs null - третирано като unconfirmed)
+    ];
+    const stats = buildMrLifecycleRearmStats(records);
+    expect(stats.rearmTotal).toBe(3);
+    expect(stats.rearmUnchangedStruct).toBe(1);
+    expect(stats.rearmChangedStruct).toBe(0);
+    expect(stats.rearmUnconfirmed).toBe(2); // (300,null) и (400 vs предх. null)
+    // Без поправката pct би бил 1/3=33.3% (занижено от липсващите данни);
+    // с поправката е 1/1=100% (единствената ДВОЙКА с реално сравними стойности).
+    expect(stats.rearmUnchangedStructPct).toBe(100);
+  });
+});
+
+describe('buildMrSetupCreatedRecord/buildMrArmedCreatedRecord/buildMrArmedResetRecord - source tagging', () => {
+  it('source="discovery_core" когато подадено explicit (kvPrefix==="sigstate" на call site-а)', () => {
+    expect(buildMrSetupCreatedRecord({ symbol: 'BTCUSDT', direction: 'long', price: 1, setupScore: 5, at: 100, source: 'discovery_core' }).source).toBe('discovery_core');
+    expect(buildMrArmedCreatedRecord({ symbol: 'BTCUSDT', direction: 'long', priceAtArm: 1, structuralReference: 1, atrAtArm: 1, setupAt: 1, at: 100, source: 'discovery_core' }).source).toBe('discovery_core');
+    expect(buildMrArmedResetRecord({ symbol: 'BTCUSDT', direction: 'long', armedAt: 1, priceAtArm: 1, reason: 'setup_lost', price: 1, atrAtArm: 1, source: 'discovery_core' }).source).toBe('discovery_core');
+  });
+  it('source="migration_radar_pool" когато подадено explicit (kvPrefix==="mrsigstate" на call site-а)', () => {
+    expect(buildMrArmedCreatedRecord({ symbol: 'BTCUSDT', direction: 'long', priceAtArm: 1, structuralReference: 1, atrAtArm: 1, setupAt: 1, at: 100, source: 'migration_radar_pool' }).source).toBe('migration_radar_pool');
+  });
+  it('source е null, не undefined, когато не е подадено (легаси records преди тая поправка)', () => {
+    const rec = buildMrArmedCreatedRecord({ symbol: 'BTCUSDT', direction: 'long', priceAtArm: 1, structuralReference: 1, atrAtArm: 1, setupAt: 1, at: 100 });
+    expect(rec.source).toBeNull();
+    expect('source' in rec).toBe(true); // полето присъства експлицитно, не е изпуснато от JSON.stringify
+  });
+});
+
+describe('buildDiscoveryZeroScoreLockUpdate - продължителност на заключване при score 0.0 (собственик, т.3)', () => {
+  it('стартира нов стрийк за заключен член със score точно 0', () => {
+    const { active, closed } = buildDiscoveryZeroScoreLockUpdate(null, [{ symbol: 'KERNELUSDT', locked: true, lastScore: 0 }], 1000);
+    expect(active.KERNELUSDT).toEqual({ since: 1000, lastSeenAt: 1000 });
+    expect(closed).toHaveLength(0);
+  });
+
+  it('score различен от точно 0 (напр. 0.5 "слаб", но не 0) НЕ стартира/продължава стрийк', () => {
+    const { active } = buildDiscoveryZeroScoreLockUpdate(null, [{ symbol: 'ALABUSDT', locked: true, lastScore: 0.5 }], 1000);
+    expect(active.ALABUSDT).toBeUndefined();
+  });
+
+  it('продължава съществуващ стрийк (запазва since, обновява lastSeenAt)', () => {
+    const prevActive = { KERNELUSDT: { since: 1000, lastSeenAt: 1000 } };
+    const { active } = buildDiscoveryZeroScoreLockUpdate(prevActive, [{ symbol: 'KERNELUSDT', locked: true, lastScore: 0 }], 2000);
+    expect(active.KERNELUSDT).toEqual({ since: 1000, lastSeenAt: 2000 });
+  });
+
+  it('затваря стрийк щом score се премести ОТ точно 0 (дори леко, напр. 0.1)', () => {
+    const prevActive = { KERNELUSDT: { since: 1000, lastSeenAt: 1500 } };
+    const { active, closed } = buildDiscoveryZeroScoreLockUpdate(prevActive, [{ symbol: 'KERNELUSDT', locked: true, lastScore: 0.1 }], 2000);
+    expect(active.KERNELUSDT).toBeUndefined();
+    expect(closed).toEqual([{ symbol: 'KERNELUSDT', since: 1000, endAt: 2000, durationMin: (2000 - 1000) / 60000 }]);
+  });
+
+  it('затваря стрийк щом членът вече не е заключен (напуснал е pool-а/лок статуса)', () => {
+    const prevActive = { KERNELUSDT: { since: 1000, lastSeenAt: 1500 } };
+    const { active, closed } = buildDiscoveryZeroScoreLockUpdate(prevActive, [], 2000);
+    expect(active.KERNELUSDT).toBeUndefined();
+    expect(closed).toHaveLength(1);
+    expect(closed[0].symbol).toBe('KERNELUSDT');
+  });
+
+  it('независими стрийкове за различни символи едновременно', () => {
+    const { active } = buildDiscoveryZeroScoreLockUpdate(null, [
+      { symbol: 'KERNELUSDT', locked: true, lastScore: 0 },
+      { symbol: 'ALABUSDT', locked: true, lastScore: 0 },
+    ], 1000);
+    expect(Object.keys(active).sort()).toEqual(['ALABUSDT', 'KERNELUSDT']);
+  });
+});
+
+describe('updateDiscoveryZeroScoreLockDiagnostic - KV wiring (активен ключ + per-символ архив)', () => {
+  function fakeKv() {
+    const store = new Map();
+    return {
+      async get(key) { return store.has(key) ? store.get(key) : null; },
+      async put(key, value) { store.set(key, value); },
+      async delete(key) { store.delete(key); },
+      _store: store,
+    };
+  }
+
+  it('персистира active обекта в ЕДИН консолидиран ключ', async () => {
+    const kv = fakeKv();
+    const env = { ALERT_STATE: kv };
+    await updateDiscoveryZeroScoreLockDiagnostic(env, [{ symbol: 'KERNELUSDT', locked: true, lastScore: 0 }], 1000);
+    const active = JSON.parse(await kv.get('discoveryzeroscorelockactive'));
+    expect(active.KERNELUSDT.since).toBe(1000);
+  });
+
+  it('архивира ЗАТВОРЕН стрийк на отделен per-символ ключ, пази историята за МНОГО затваряния', async () => {
+    const kv = fakeKv();
+    const env = { ALERT_STATE: kv };
+    await updateDiscoveryZeroScoreLockDiagnostic(env, [{ symbol: 'KERNELUSDT', locked: true, lastScore: 0 }], 1000);
+    await updateDiscoveryZeroScoreLockDiagnostic(env, [{ symbol: 'KERNELUSDT', locked: true, lastScore: 1.5 }], 601000); // score се е преместил - затваря
+    const archived = JSON.parse(await kv.get('discoveryzeroscorelockarchive:KERNELUSDT:1000'));
+    expect(archived.durationMin).toBeCloseTo(10, 5);
+    const active = JSON.parse(await kv.get('discoveryzeroscorelockactive'));
+    expect(active.KERNELUSDT).toBeUndefined();
   });
 });

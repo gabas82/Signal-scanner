@@ -3316,15 +3316,28 @@ function buildTcArmedResetRecord({ symbol, direction, armedAt, priceAtArm, reaso
 // променя праговете/scoring/VETO решенията на MEAN REVERSION механизма.
 // setupScore тук идва от calcSetupState (TARGET+VAH/VAL base), НЯМА TC-ов
 // confidenceMajority еквивалент - MR няма "confidence" концепция.
-function buildMrSetupCreatedRecord({ symbol, direction, price, setupScore, at }) {
+// ИЗТОЧНИК (задача №5, 24.12.2026, собственик - "да потвърдим /mr-lifecycle
+// действително отчита DISCOVERY ARMED състоянията, а не отделните MR
+// състояния") - КРИТИЧНА находка при проверката: scanSymbolSignals(env,
+// symbol, kvPrefix='sigstate') е СПОДЕЛЕНА функция между DISCOVERY/CORE
+// (kvPrefix='sigstate') И Migration-Radar-подадените MR POOL кандидати
+// (kvPrefix='mrsigstate', виж коментара при loadSymbolState за
+// независимостта) - ДОТУК mrlifecycle: записите НЯМАХА поле, разграничаващо
+// кой от двата случая е произвел записа, затова /mr-lifecycle реално
+// СМЕСВАШЕ DISCOVERY-ARMED и MR-POOL-ARMED епизоди за един и същ символ.
+// `source` ('discovery_core' при kvPrefix==='sigstate', 'migration_radar_pool'
+// при 'mrsigstate') затваря тая дупка - подава се от call site-а в
+// scanSymbolSignals, НЕ се извлича тук (чистите builder функции остават
+// state-агностични).
+function buildMrSetupCreatedRecord({ symbol, direction, price, setupScore, at, source }) {
   return {
-    kind: 'setup_created', symbol, direction, at: at ?? Date.now(),
+    kind: 'setup_created', symbol, direction, at: at ?? Date.now(), source: source ?? null,
     price: price ?? null, setupScore: setupScore ?? null,
   };
 }
-function buildMrArmedCreatedRecord({ symbol, direction, priceAtArm, structuralReference, atrAtArm, setupAt, at }) {
+function buildMrArmedCreatedRecord({ symbol, direction, priceAtArm, structuralReference, atrAtArm, setupAt, at, source }) {
   return {
-    kind: 'armed_created', symbol, direction, at: at ?? Date.now(),
+    kind: 'armed_created', symbol, direction, at: at ?? Date.now(), source: source ?? null,
     priceAtArm: priceAtArm ?? null, structuralReference: structuralReference ?? null,
     atrAtArm: (atrAtArm > 0) ? atrAtArm : null, setupAt: setupAt ?? null,
   };
@@ -3334,13 +3347,13 @@ function buildMrArmedCreatedRecord({ symbol, direction, priceAtArm, structuralRe
 // разлика: 'confidence_lost' (TC, computeDirectionConfidence) -> 'setup_lost'
 // (MR, TARGET+VAH/VAL условието вече не е изпълнено) - различен механизъм,
 // същата семантика ("driver-ът изчезна").
-function buildMrArmedResetRecord({ symbol, direction, armedAt, priceAtArm, reason, price, atrAtArm, at }) {
+function buildMrArmedResetRecord({ symbol, direction, armedAt, priceAtArm, reason, price, atrAtArm, at, source }) {
   const resolvedAt = at ?? Date.now();
   const armedDurationMin = (armedAt != null) ? (resolvedAt - armedAt) / 60000 : null;
   const pctMoveFromArm = calcOutcomePct(direction, priceAtArm, price);
   const atrMoveFromArm = pctExcursionToAtrRatio(pctMoveFromArm, priceAtArm, atrAtArm);
   return {
-    kind: 'armed_reset', symbol, direction, at: resolvedAt, armedAt: armedAt ?? null, reason,
+    kind: 'armed_reset', symbol, direction, at: resolvedAt, armedAt: armedAt ?? null, reason, source: source ?? null,
     price: price ?? null, armedDurationMin, pctMoveFromArm, atrMoveFromArm,
   };
 }
@@ -3352,26 +3365,39 @@ function buildMrArmedResetRecord({ symbol, direction, armedAt, priceAtArm, reaso
 // суровата стойност) - честно реконструирано ТУК, диагностично, от вече
 // съхранената history, а не чрез retrofitting на поле, което никога не е
 // било записано. Чиста функция - armed_created записи (ВЕЧЕ филтрирани по
-// символ, сортирани по `at`); "непроменена" = structuralReference идентичен
-// на НЕПОСРЕДСТВЕНО предходния armed_created СЪС СЪЩАТА посока.
+// символ/source, сортирани по `at`); "непроменена" = structuralReference
+// идентичен на НЕПОСРЕДСТВЕНО предходния armed_created СЪС СЪЩАТА посока.
+// ЛИПСВАЩ structuralReference (задача №5, 24.12.2026, собственик - "при
+// липсваща structuralReference резултатът остава непотвърден, без да се
+// брои като повторение на същата структура") - ПОПРАВКА: предходната версия
+// третираше null мълчаливо като "не е непроменена" (изваждаше от
+// rearmUnchangedStruct, но го ОСТАВЯШЕ в rearmTotal знаменателя) - това
+// занижаваше rearmUnchangedStructPct при много липсващи референции, вместо
+// честно да каже "не знаем". Сега rearmUnconfirmed е ОТДЕЛЕН бройник (нито
+// двете страни на двойката е null), изваден от знаменателя на
+// rearmUnchangedStructPct - процентът вече е САМО върху двойки с реално
+// сравнени стойности.
 function buildMrLifecycleRearmStats(armedCreatedRecords) {
   const byDirection = { long: [], short: [] };
   for (const r of armedCreatedRecords) {
     if (r.direction === 'long' || r.direction === 'short') byDirection[r.direction].push(r);
   }
-  let rearmTotal = 0, rearmUnchangedStruct = 0;
+  let rearmTotal = 0, rearmUnchangedStruct = 0, rearmChangedStruct = 0, rearmUnconfirmed = 0;
   for (const dir of ['long', 'short']) {
     const sorted = byDirection[dir].slice().sort((a, b) => a.at - b.at);
     for (let i = 1; i < sorted.length; i++) {
       rearmTotal++;
-      if (sorted[i].structuralReference != null && sorted[i].structuralReference === sorted[i - 1].structuralReference) {
-        rearmUnchangedStruct++;
-      }
+      const prevRef = sorted[i - 1].structuralReference;
+      const curRef = sorted[i].structuralReference;
+      if (prevRef == null || curRef == null) { rearmUnconfirmed++; continue; }
+      if (curRef === prevRef) rearmUnchangedStruct++; else rearmChangedStruct++;
     }
   }
+  const confirmedTotal = rearmUnchangedStruct + rearmChangedStruct;
   return {
-    rearmTotal, rearmUnchangedStruct,
-    rearmUnchangedStructPct: rearmTotal ? Math.round((rearmUnchangedStruct / rearmTotal) * 1000) / 10 : null,
+    rearmTotal, rearmUnchangedStruct, rearmChangedStruct, rearmUnconfirmed,
+    rearmUnchangedStructPct: confirmedTotal ? Math.round((rearmUnchangedStruct / confirmedTotal) * 1000) / 10 : null,
+    rearmUnconfirmedPct: rearmTotal ? Math.round((rearmUnconfirmed / rearmTotal) * 1000) / 10 : null,
   };
 }
 
@@ -7859,6 +7885,7 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
     const mrSetupRecord = buildMrSetupCreatedRecord({
       symbol, direction: setupState.direction, price,
       setupScore: setupState.score, at: state.setup ? state.setup.at : null,
+      source: kvPrefix === 'mrsigstate' ? 'migration_radar_pool' : 'discovery_core',
     });
     await env.ALERT_STATE.put(`mrlifecycle:${symbol}:${mrSetupRecord.at}:setup_created`, JSON.stringify(mrSetupRecord));
   }
@@ -7905,6 +7932,7 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
         symbol, direction: prevArmed.direction, armedAt: prevArmed.at,
         priceAtArm: prevArmed.priceAtArm, reason: armedResetReason, price,
         atrAtArm: prevArmed.atrAtArm,
+        source: kvPrefix === 'mrsigstate' ? 'migration_radar_pool' : 'discovery_core',
       });
       await env.ALERT_STATE.put(`mrlifecycle:${symbol}:${resetRecord.at}:armed_reset`, JSON.stringify(resetRecord));
     }
@@ -7916,6 +7944,7 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
         symbol, direction: state.armed.direction, armedAt: state.armed.at,
         priceAtArm: state.armed.priceAtArm, reason: 'expired_6h', price,
         atrAtArm: state.armed.atrAtArm,
+        source: kvPrefix === 'mrsigstate' ? 'migration_radar_pool' : 'discovery_core',
       });
       await env.ALERT_STATE.put(`mrlifecycle:${symbol}:${expiredRecord.at}:armed_reset`, JSON.stringify(expiredRecord));
     }
@@ -7968,6 +7997,7 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
           symbol, direction: armedDirection, priceAtArm: price,
           structuralReference: structuralReferenceAtArm, atrAtArm: atr5mAtArmMr,
           setupAt: state.setup ? state.setup.at : null, at: state.armed.at,
+          source: kvPrefix === 'mrsigstate' ? 'migration_radar_pool' : 'discovery_core',
         });
         await env.ALERT_STATE.put(`mrlifecycle:${symbol}:${mrArmedRecord.at}:armed_created`, JSON.stringify(mrArmedRecord));
       }
@@ -8128,6 +8158,7 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
           armedAt: state.armed.at, reason: mrTerminalReason,
           price: entryResult.triggerClose, armedDurationMin: mrTimeFromArmMin,
           pctMoveFromArm: mrPctMoveFromArm, atrMoveFromArm: mrAtrMoveFromArm,
+          source: kvPrefix === 'mrsigstate' ? 'migration_radar_pool' : 'discovery_core',
         };
         await env.ALERT_STATE.put(`mrlifecycle:${symbol}:${mrTerminalResetRecord.at}:armed_reset`, JSON.stringify(mrTerminalResetRecord));
       }
@@ -10125,6 +10156,55 @@ async function updateDiscoveryFullSlotsDiagnostic(env, { openSlots, lockedSymbol
   } catch (e) { console.error(`DISCOVERY FULL-SLOTS diagnostic error: ${e.message}`); } // observability only - никога не бива да чупи DISCOVERY pool-а
 }
 
+// ═══ DISCOVERY ZERO-SCORE LOCK DURATION (задача №5, 24.12.2026, собственик
+// т.3 - "Измерва се продължителността на заключване на отделните слотове
+// при score 0.0") ═══════════════════════════════════════════════════════
+// Различно от DISCOVERY FULL-SLOTS по-горе (следи ВСИЧКИ 5 слота едновременно,
+// openSlots===0) - тук следим ВСЕКИ ЗАКЛЮЧЕН СЛОТ ПООТДЕЛНО, докато неговият
+// lastScore е ТОЧНО 0 (не DISCOVERY_WEAK_SCORE_THRESHOLD=1 "слаб" прагът -
+// собственикът изрично поиска 0.0) - точно сценарият от оригиналния
+// screenshot (KERNEL/ALAB locked при score 0.0). Чиста функция - activeState
+// е предходния снапшот ({symbol: {since, lastSeenAt}}), lockedPoolMembers са
+// ВЕЧЕ заключените newPool членове (с прясно рефрешнат lastScore - виж
+// computeDiscoveryPoolUpdate по-горе). closed съдържа символите, излезли от
+// "score точно 0 И заключен" състоянието тоя тик (score се е преместил ОТ 0
+// ИЛИ слотът вече не е заключен) - caller-ът решава дали да ги архивира.
+function buildDiscoveryZeroScoreLockUpdate(activeState, lockedPoolMembers, now) {
+  const active = activeState ? { ...activeState } : {};
+  const stillZero = new Set();
+  for (const m of lockedPoolMembers) {
+    if (m.lastScore === 0) {
+      stillZero.add(m.symbol);
+      active[m.symbol] = active[m.symbol] ? { ...active[m.symbol], lastSeenAt: now } : { since: now, lastSeenAt: now };
+    }
+  }
+  const closed = [];
+  for (const symbol of Object.keys(active)) {
+    if (!stillZero.has(symbol)) {
+      closed.push({ symbol, since: active[symbol].since, endAt: now, durationMin: (now - active[symbol].since) / 60000 });
+      delete active[symbol];
+    }
+  }
+  return { active, closed };
+}
+// Wiring - ЕДИН консолидиран KV ключ за активните стрийкове (огледално на
+// discoveryfullslotsactive/discoverywakeupactive по-горе), архивира ЗАТВОРЕНИТЕ
+// поотделно в discoveryzeroscorelockarchive:{symbol}:{since}. Собствен try/catch -
+// observability-only, никога не бива да чупи DISCOVERY pool-а.
+async function updateDiscoveryZeroScoreLockDiagnostic(env, newPool, now) {
+  if (!env.ALERT_STATE) return;
+  try {
+    const raw = await env.ALERT_STATE.get('discoveryzeroscorelockactive');
+    const activeState = raw ? JSON.parse(raw) : {};
+    const lockedPoolMembers = (newPool || []).filter((m) => m.locked);
+    const { active, closed } = buildDiscoveryZeroScoreLockUpdate(activeState, lockedPoolMembers, now);
+    await env.ALERT_STATE.put('discoveryzeroscorelockactive', JSON.stringify(active));
+    for (const c of closed) {
+      await env.ALERT_STATE.put(`discoveryzeroscorelockarchive:${c.symbol}:${c.since}`, JSON.stringify(c));
+    }
+  } catch (e) { console.error(`DISCOVERY ZERO-SCORE LOCK diagnostic error: ${e.message}`); }
+}
+
 // Wiring: чете/пише discoverypool в KV, чете sigstate само за текущите (макс.
 // DISCOVERY_POOL_MAX_SIZE) pool членове, за да прецени locked статуса им -
 // собствен try/catch, за да не завлече вече записаните score-ове по-горе,
@@ -10164,6 +10244,10 @@ async function updateDiscoveryPool(env, scoresBySymbol, now = Date.now(), wakeup
     // updateDiscoveryFullSlotsDiagnostic по-горе) - собствен try/catch вътре,
     // нулево влияние върху pool/известие логиката по-долу.
     await updateDiscoveryFullSlotsDiagnostic(env, { openSlots, lockedSymbols: lockedSymbolsOut, rejectedNewCandidates }, now);
+    // DISCOVERY ZERO-SCORE LOCK DURATION (виж коментара над
+    // updateDiscoveryZeroScoreLockDiagnostic по-горе) - собствен try/catch
+    // вътре, нулево влияние върху pool/известие логиката по-долу.
+    await updateDiscoveryZeroScoreLockDiagnostic(env, newPool, now);
 
     await env.ALERT_STATE.put('discoverypool', JSON.stringify(newPool));
     if (exited.length) {
@@ -11098,6 +11182,7 @@ export {
   // (задача №5, 24.12.2026) - изложени само за unit тестове (виж
   // worker-discovery-full-slots-diagnostic.test.js).
   computeDiscoveryPoolUpdate, updateDiscoveryFullSlotsDiagnostic, buildMrLifecycleRearmStats,
+  buildDiscoveryZeroScoreLockUpdate, updateDiscoveryZeroScoreLockDiagnostic,
   isDiscoveryPoolMemberLocked, DISCOVERY_POOL_MAX_SIZE, DISCOVERY_WEAK_SCORE_THRESHOLD, DISCOVERY_WEAK_TICK_LIMIT,
   resolveMrPriceScale, MR_PRICE_SCALE_CANDIDATES, MR_PRICE_SCALE_SANE_PCT_BOUND,
   rankMrShadowF, rankMrShadowFBounded, MR_SHADOW_RANK_VARIANTS, computeMrPoolShadowDiff,
@@ -20440,6 +20525,16 @@ export default {
       const since = url.searchParams.get("since") ? Number(url.searchParams.get("since")) : null;
       const until = url.searchParams.get("until") ? Number(url.searchParams.get("until")) : null;
       const limit = Math.min(parseInt(url.searchParams.get("limit") || "100", 10) || 100, 500);
+      // ИЗТОЧНИК (задача №5, 24.12.2026, собственик т.1 - "да потвърдим че
+      // /mr-lifecycle отчита DISCOVERY ARMED, не отделните MR състояния") -
+      // по подразбиране ('discovery_core') СТРИКТНО само записи с
+      // source==='discovery_core' (виж buildMr*Record по-горе) - изрично
+      // ИЗКЛЮЧВА както migration_radar_pool, така и стари (преди тая поправка)
+      // записи с липсващо source поле (не можем да знаем ретроактивно откъде
+      // са дошли - по-безопасно да ги скрием от подразбиращия изглед, вместо
+      // мълчаливо да ги смесим). ?source=all връща всичко; ?source=unknown -
+      // само легаси записите без source, за собствена видимост на тая дупка.
+      const sourceFilter = (url.searchParams.get("source") || "discovery_core").trim();
       const MAX_KEYS_SCANNED = 2000;
       const { keys: allKeys, truncated } = await listKvKeysWithTruncation(env.ALERT_STATE, `mrlifecycle:${symbol}:`, MAX_KEYS_SCANNED);
       const raws = await fetchKeysBatched(env, allKeys.map((k) => k.name));
@@ -20452,12 +20547,14 @@ export default {
         if (kindFilter && rec.kind !== kindFilter) return false;
         if (since != null && (rec.at == null || rec.at < since)) return false;
         if (until != null && (rec.at == null || rec.at > until)) return false;
+        if (sourceFilter === 'unknown') return rec.source == null;
+        if (sourceFilter !== 'all') return rec.source === sourceFilter;
         return true;
       });
       records.sort((a, b) => (b.at ?? 0) - (a.at ?? 0));
       const armedCreatedRecords = records.filter((r) => r.kind === 'armed_created');
       return new Response(JSON.stringify({
-        symbol, count: records.length, truncated,
+        symbol, source: sourceFilter, count: records.length, truncated,
         records: records.slice(0, limit),
         rearmStats: buildMrLifecycleRearmStats(armedCreatedRecords),
       }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
@@ -20505,8 +20602,36 @@ export default {
         return true;
       });
       archiveRecords.sort((a, b) => (b.startAt ?? 0) - (a.startAt ?? 0));
+
+      // DISCOVERY ZERO-SCORE LOCK DURATION (задача №5, 24.12.2026, собственик
+      // т.3) - виж updateDiscoveryZeroScoreLockDiagnostic по-горе. active е
+      // {symbol: {since, lastSeenAt}} обект (ПООТДЕЛНО от full-slots active
+      // по-горе - различен KV ключ/семантика), архивът е per-символ ключове.
+      let zeroScoreLockActive = null;
+      try {
+        const rawZsl = await env.ALERT_STATE.get('discoveryzeroscorelockactive');
+        zeroScoreLockActive = rawZsl ? JSON.parse(rawZsl) : null;
+      } catch (e) { /* observability only */ }
+      const { keys: zslKeys, truncated: zslTruncated } = await listKvKeysWithTruncation(env.ALERT_STATE, "discoveryzeroscorelockarchive:", MAX_KEYS_SCANNED);
+      const zslRaws = await fetchKeysBatched(env, zslKeys.map((k) => k.name));
+      let zeroScoreLockArchive = [];
+      for (const raw of zslRaws) {
+        if (!raw) continue;
+        try { zeroScoreLockArchive.push(JSON.parse(raw)); } catch (e) { continue; }
+      }
+      zeroScoreLockArchive = zeroScoreLockArchive.filter((rec) => {
+        if (since != null && (rec.since == null || rec.since < since)) return false;
+        if (until != null && (rec.since == null || rec.since > until)) return false;
+        return true;
+      });
+      zeroScoreLockArchive.sort((a, b) => (b.since ?? 0) - (a.since ?? 0));
+
       return new Response(JSON.stringify({
         active, archive: { count: archiveRecords.length, truncated, records: archiveRecords.slice(0, limit) },
+        zeroScoreLocks: {
+          active: zeroScoreLockActive,
+          archive: { count: zeroScoreLockArchive.length, truncated: zslTruncated, records: zeroScoreLockArchive.slice(0, limit) },
+        },
       }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
     }
 
