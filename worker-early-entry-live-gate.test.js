@@ -613,4 +613,56 @@ describe('(I) MAX CHASE = 0.50 × ATR(14, 5м) от impulse.triggerLevel (24.12.
     // структурната референция (triggerLevel) НЕ се измества, за да позволи преследване
     expect(liveResult.liveEval.netRiskRewardRatio).toBeGreaterThanOrEqual(1.3); // потвърждава, че ТОЧНО MAX CHASE отхвърля, не net R:R
   });
+  // 24.12.2026, собственик - "потвърди, че triggerLevel се фиксира при
+  // действителния структурен пробив или възобновяване и не се измества
+  // при следващите тикове" - верифицирано с debug скрипт: episode.
+  // earlyEntryCandidateLock замразява impulse+gate при ПЪРВОТО eligible
+  // потвърждение (evaluateEarlyEntryDirectionCandidate); следващи тикове
+  // (нов FastLook тик, нова затворена свещ) ГО РЕЮЗВАТ непроменен, дори
+  // когато нова свещ пристигне - без замразяването, triggerLevel/
+  // impulseStartAt биха се "плъзнали напред" с всеки нов тик.
+  it('МЕХ. А - MEXC недостъпна на тик 1 (gate минава, замразява се) -> тик 2 (нова свещ пристига, живата котировка е МЕЖДУ "замразения" и "хипотетичния пресен" maxChase) -> MAX CHASE отхвърля спрямо ЗАМРАЗЕНИЯ triggerLevel, НЕ спрямо пресния', async () => {
+    const base = 1_800_000_000_000, span = 300000;
+    const c5 = [];
+    for (let i = 0; i < 76; i++) c5.push(candle(base + i * span, 100, 100.2, 99.9, 100, 1000));
+    c5.push(candle(base + 76 * span, 100, 100.05, 99.8, 99.9, 1000));    // свинг минимум, triggerLevel candle на тик1
+    c5.push(candle(base + 77 * span, 99.9, 100.15, 99.85, 100.15, 1500)); // финал тик1 - потвърждаващ обем
+    const marketResult1 = { price: 100.15, atr1h: 2, support: 97, resistance: null, vpVal: null, vpVah: null, targetDirection: 'long', targetPrice: 110, targetMagnets: [], c5Closed: c5 };
+    const now1 = base + 77 * span + 60000;
+    const episode = { id: 'evt-trigger-lock', symbol: 'TRIGGERLOCKUSDT', ss: {} };
+
+    // Тик 1 - MEXC futures+spot недостъпни -> gate минава (замразява се),
+    // но liveEval fail-ва на изпълнимостта, НЕ на MAX CHASE.
+    globalThis.fetch = async () => new Response(JSON.stringify({ success: false }), { status: 200 });
+    evaluateEarlyEntryShadowForMember(episode, marketResult1, now1);
+    episode.earlyEntryShadow.b.long.signal = null; // изолираме мех. А
+    const changed1 = await attemptEarlyEntryLivePromotion(NOTIFY_ENV, episode, marketResult1, now1);
+    expect(changed1).toBe(true);
+    expect(episode.earlyEntry).toBeUndefined();
+    expect(episode.earlyEntryGateMiss.reason).toBe('mexc_execution_not_confirmed');
+    expect(episode.earlyEntryCandidateLock.long.impulse.triggerLevel).toBeCloseTo(100.05, 6); // замразено
+
+    // Тик 2 - нова затворена свещ пристига (по-висок локален връх - АКО
+    // triggerLevel се пресмяташе НАНОВО, щеше да стане 100.15, не 100.05).
+    const c5_2 = [...c5, candle(base + 78 * span, 100.15, 100.45, 100.1, 100.4, 1800)];
+    const marketResult2 = { ...marketResult1, c5Closed: c5_2, price: 100.21 };
+    const now2 = base + 78 * span + 60000; // 11 мин от impulseStartAt - все още навреме
+    globalThis.fetch = async (url) => {
+      const s = String(url);
+      if (s.includes('/contract/ticker')) {
+        return new Response(JSON.stringify({ success: true, data: { lastPrice: '100.21', bid1: '100.11', ask1: '100.21', fundingRate: '0.0001', amount24: '500000', timestamp: Date.now() } }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ code: -1 }), { status: 503 });
+    };
+    const changed2 = await attemptEarlyEntryLivePromotion(NOTIFY_ENV, episode, marketResult2, now2);
+    expect(changed2).toBe(true);
+    expect(episode.earlyEntry).toBeUndefined(); // замразеният triggerLevel(100.05) отхвърля тая котировка
+    expect(episode.earlyEntryGateMiss.reason).toBe('max_chase_exceeded');
+    // 100.198 = 100.05(ЗАМРАЗЕН triggerLevel) + 0.50xATR, НЕ 100.30
+    // (хипотетичният "пресен" maxChase от triggerLevel=100.15, който БИ
+    // пропуснал тая самата котировка 100.21 - верифицирано с debug
+    // скрипт) - доказва, че референцията НЕ се измества напред.
+    expect(episode.earlyEntryGateMiss.maxChase).toBeCloseTo(100.19834183673468, 4);
+    expect(episode.earlyEntryCandidateLock.long.impulse.triggerLevel).toBeCloseTo(100.05, 6); // все още замразено, непроменено
+  });
 });

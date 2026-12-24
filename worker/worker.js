@@ -18519,8 +18519,25 @@ function detectFreshImpulseAtr(candles, now, opts = {}) {
 // decision тук, само observability за "би ли допуснал строгия вариант
 // СЪЩИЯ кандидат" (собственик - "измерваме резултатите при еднакви
 // условия"). Условия (4)+(5) по-долу.
-function evaluateEarlyEntryDirectionCandidate(marketResult, now, direction, fromA, fromB) {
+// ЗАМРАЗЯВАНЕ на импулса при ПЪРВОТО eligible потвърждение (24.12.2026,
+// собственик - "triggerLevel се фиксира при действителния структурен
+// пробив или възобновяване и не се измества при следващите тикове") -
+// БЕЗ тая брава, detectFreshImpulseAtr се пресмята НАНОВО на всеки тик от
+// ПЛЪЗГАЩ СЕ 20-мин прозорец (marketResult.c5Closed расте всеки тик) -
+// impulse.triggerLevel/startPrice/impulseStartAt биха се "изместили
+// напред" с всяка нова свещ, превръщайки И MAX CHASE, И условие (5)
+// (20 мин от НАЧАЛОТО на импулса) в движеща се, а не фиксирана референция.
+// episode.earlyEntryCandidateLock[direction] пази ПЪРВИЯ eligible
+// candidate (impulse+gate+shadowStrictGate) - реюзва се на всеки следващ
+// тик непроменен, до резрешаване (entry/gateMiss "твърд" reason) или
+// изтичане на СЪЩИЯ оригинален 20-мин прозорец (condition 5 долу). Докато
+// НЕ Е eligible (гейтът още не е минал), НЕ се замразява - честно "няма
+// още потвърден пробив", следващия тик пробва пак.
+function evaluateEarlyEntryDirectionCandidate(episode, marketResult, now, direction, fromA, fromB) {
   const mechanism = fromA && fromB ? 'both' : (fromA ? 'a' : 'b');
+  if (!episode.earlyEntryCandidateLock) episode.earlyEntryCandidateLock = {};
+  const locked = episode.earlyEntryCandidateLock[direction];
+  if (locked) return { ...locked, mechanism };
   // detectFreshImpulseAtr връща САМО ЕДНА (по-силната) посока на тоя тик -
   // ако кандидат-посоката тук не Е нея, честно "няма съответстващ импулс"
   // (НЕ грешка) - важно за конфликт-разрешаването по-долу, където двете
@@ -18533,7 +18550,9 @@ function evaluateEarlyEntryDirectionCandidate(marketResult, now, direction, from
   const gate = evaluateEarlyEntryGateFlexible({ direction, impulse, marketResult });
   const shadowStrictGate = evaluateEarlyEntryGate({ direction, impulse, marketResult });
   if (!gate.eligible) return { eligible: false, mechanism, impulse, gate, shadowStrictGate, reason: gate.reason, criteriaMet: gate.criteriaMet };
-  return { eligible: true, mechanism, impulse, gate, shadowStrictGate };
+  const result = { eligible: true, impulse, gate, shadowStrictGate };
+  episode.earlyEntryCandidateLock[direction] = result; // замразено от тук нататък
+  return { ...result, mechanism };
 }
 
 // Условия (4)+(5) - ЖИВА MEXC котировка (НЕ SHADOW null fallback) + нетно
@@ -18672,7 +18691,7 @@ async function attemptEarlyEntryConflictResolution(env, episode, shadow, marketR
   for (const direction of stillOpen) {
     const fromA = shadow.a.signal?.direction === direction;
     const fromB = shadow.b[direction]?.signal != null;
-    const candidate = evaluateEarlyEntryDirectionCandidate(marketResult, now, direction, fromA, fromB);
+    const candidate = evaluateEarlyEntryDirectionCandidate(episode, marketResult, now, direction, fromA, fromB);
     if (!candidate.eligible) continue;
     const liveResult = await evaluateEarlyEntryLiveEval(episode, marketResult, now, direction, fromA, candidate.impulse, candidate.gate.atr5m);
     if (!liveResult.eligible) continue;
@@ -18708,7 +18727,7 @@ async function attemptEarlyEntryLivePromotion(env, episode, marketResult, now) {
   const fromA = shadow.a.signal?.direction === direction;
   const fromB = shadow.b[direction]?.signal != null;
 
-  const candidate = evaluateEarlyEntryDirectionCandidate(marketResult, now, direction, fromA, fromB);
+  const candidate = evaluateEarlyEntryDirectionCandidate(episode, marketResult, now, direction, fromA, fromB);
   if (!candidate.eligible) {
     episode.earlyEntryGateMiss = {
       at: now, direction, mechanism: candidate.mechanism, reason: candidate.reason, criteriaMet: candidate.criteriaMet,
