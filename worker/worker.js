@@ -11173,6 +11173,11 @@ export {
   EARLY_ENTRY_GATE_ATR_PERIOD, EARLY_ENTRY_GATE_IMPULSE_ATR_MULT,
   EARLY_ENTRY_GATE_VOLUME_LOOKBACK, EARLY_ENTRY_GATE_VOLUME_MEDIAN_MULT, EARLY_ENTRY_LOGIC_VERSION,
   calcMedian, evaluateEarlyEntryGate,
+  // EARLY ENTRY GATE - ГЪВКАВ ВАРИАНТ, LIVE (24.12.2026, собственик,
+  // "облекчим активния EARLY ENTRY гейт") - изложени само за unit тестове.
+  EARLY_ENTRY_GATE_FLEX_TIER1_IMPULSE_ATR_MULT, EARLY_ENTRY_GATE_FLEX_TIER1_VOLUME_MULT,
+  EARLY_ENTRY_GATE_FLEX_TIER2_IMPULSE_ATR_MULT, EARLY_ENTRY_GATE_FLEX_TIER2_VOLUME_MULT,
+  evaluateEarlyEntryGateFlexible,
   attemptEarlyEntryLivePromotion, buildEarlyEntryNotificationText, dispatchEarlyEntryNotifications,
   // ЕДИННА МЕТОДОЛОГИЯ ЗА СРАВНЕНИЕ (задача №5, 26.12.2026) - изложени само
   // за unit тестове (виж worker-mechanism-comparison.test.js).
@@ -18313,7 +18318,7 @@ const EARLY_ENTRY_GATE_ATR_PERIOD = 14;
 const EARLY_ENTRY_GATE_IMPULSE_ATR_MULT = 0.8; // "Импулс >= 0.8 x ATR(14) на 5м" - еднакво за мех. А и Б
 const EARLY_ENTRY_GATE_VOLUME_LOOKBACK = 20; // "медианата на предходните 20 затворени 5м свещи"
 const EARLY_ENTRY_GATE_VOLUME_MEDIAN_MULT = 1.3; // "Обем >= 1.3 x медианата"
-const EARLY_ENTRY_LOGIC_VERSION = 'EARLY-ENTRY-v1';
+const EARLY_ENTRY_LOGIC_VERSION = 'EARLY-ENTRY-v2-flex';
 
 function calcMedian(nums) {
   const list = (nums || []).filter(n => Number.isFinite(n));
@@ -18351,15 +18356,69 @@ function evaluateEarlyEntryGate({ direction, impulse, marketResult }) {
   return { eligible: true, criteriaMet, atr5m, impulseMove, medianVol, lastVolume };
 }
 
+// ═══ EARLY ENTRY GATE - ГЪВКАВ ВАРИАНТ, LIVE (24.12.2026, собственик -
+// "Вземам решение да облекчим активния EARLY ENTRY гейт... Допускаме две
+// комбинации... Правилото важи еднакво за А и Б") ═══════════════════════
+// ЗАМЕСТВА evaluateEarlyEntryGate (по-горе) като РЕАЛНИЯ LIVE гейт -
+// evaluateEarlyEntryGate остава БАЙТ-ИДЕНТИЧЕН/непроменен и продължава да
+// се смята ПАРАЛЕЛНО, само за SHADOW сравнение (виж shadowStrictGate в
+// evaluateEarlyEntryDirectionCandidate по-долу - "Измерваме резултатите
+// при еднакви условия"). Условие (3) (15м структура) е ИДЕНТИЧНО на
+// строгия гейт - само условия (1)+(2) стават "ИЛИ" от два прага вместо
+// едно "И":
+//   Tier 1: импулс >= 0.60xATR(14)  И  обем >= 1.30x медиана(20)
+//   Tier 2: импулс >= 0.80xATR(14)  И  обем >= 1.15x медиана(20)
+// Условия (4)+(5) (MEXC изпълнима котировка, нетно R:R>=1.3, структурен SL,
+// TP, MAX CHASE, 20-мин прозорец) остават НАПЪЛНО непипнати - виж
+// evaluateEarlyEntryLiveEval/writeEarlyEntry по-долу, нулева промяна там.
+const EARLY_ENTRY_GATE_FLEX_TIER1_IMPULSE_ATR_MULT = 0.60;
+const EARLY_ENTRY_GATE_FLEX_TIER1_VOLUME_MULT = 1.30;
+const EARLY_ENTRY_GATE_FLEX_TIER2_IMPULSE_ATR_MULT = 0.80;
+const EARLY_ENTRY_GATE_FLEX_TIER2_VOLUME_MULT = 1.15;
+
+function evaluateEarlyEntryGateFlexible({ direction, impulse, marketResult }) {
+  const criteriaMet = { tier1: false, tier2: false, structureConfirmed: false };
+  const c5 = marketResult?.c5Closed;
+  if (!impulse || !Array.isArray(c5) || c5.length < EARLY_ENTRY_GATE_ATR_PERIOD + EARLY_ENTRY_GATE_VOLUME_LOOKBACK + 1) {
+    return { eligible: false, reason: 'insufficient_data', criteriaMet };
+  }
+  const atr5m = calcATR(c5, EARLY_ENTRY_GATE_ATR_PERIOD);
+  if (!(atr5m > 0)) return { eligible: false, reason: 'insufficient_data', criteriaMet };
+  const impulseMove = Math.abs(impulse.lastPrice - impulse.startPrice);
+
+  const lookback = c5.slice(-(EARLY_ENTRY_GATE_VOLUME_LOOKBACK + 1), -1);
+  const medianVol = calcMedian(lookback.map(c => c.volume));
+  const lastVolume = c5[c5.length - 1]?.volume;
+  if (medianVol == null || !(medianVol > 0) || !Number.isFinite(lastVolume)) {
+    return { eligible: false, reason: 'insufficient_data', criteriaMet, atr5m, impulseMove };
+  }
+
+  criteriaMet.tier1 = impulseMove >= EARLY_ENTRY_GATE_FLEX_TIER1_IMPULSE_ATR_MULT * atr5m && lastVolume >= EARLY_ENTRY_GATE_FLEX_TIER1_VOLUME_MULT * medianVol;
+  criteriaMet.tier2 = impulseMove >= EARLY_ENTRY_GATE_FLEX_TIER2_IMPULSE_ATR_MULT * atr5m && lastVolume >= EARLY_ENTRY_GATE_FLEX_TIER2_VOLUME_MULT * medianVol;
+  if (!criteriaMet.tier1 && !criteriaMet.tier2) {
+    return { eligible: false, reason: 'impulse_volume_below_flexible_threshold', criteriaMet, atr5m, impulseMove, medianVol, lastVolume };
+  }
+
+  criteriaMet.structureConfirmed = marketResult.targetDirection === direction;
+  if (!criteriaMet.structureConfirmed) return { eligible: false, reason: 'structure_not_confirmed_15m', criteriaMet, targetDirection: marketResult.targetDirection, atr5m, impulseMove, medianVol, lastVolume };
+
+  return { eligible: true, criteriaMet, atr5m, impulseMove, medianVol, lastVolume, tierUsed: criteriaMet.tier1 ? 1 : 2 };
+}
+
 // ═══ EARLY ENTRY ENGINE - LIVE ПРОМОЦИЯ (25.12.2026, собственик,
 // ОКОНЧАТЕЛНА ДИРЕКТИВА) ═══════════════════════════════════════════════
 // Извиква се СЛЕД evaluateEarlyEntryShadowForMember, В СЪЩИЯ тик.
 // "Едно пазарно събитие + една посока = един търговски план, независимо
 // дали А, Б или и двата го откриват" - directions Set-ът по-долу.
 //
-// Условия (1)+(2)+(3) (impulse>=0.8xATR + обем>=1.3xмедиана + 15м
-// структура) - ЕДНАКВИ за мех. А и мех. Б (evaluateEarlyEntryGate по-горе,
-// "без изключения за механизъм Б"). Условия (4)+(5) по-долу.
+// Условия (1)+(2)+(3) - РЕАЛНОТО LIVE решение мина на evaluateEarlyEntryGateFlexible
+// (24.12.2026, собственик - "облекчим активния гейт", виж коментара над нея) -
+// ЕДНАКВО за мех. А и мех. Б ("без изключения за механизъм Б", непроменено).
+// shadowStrictGate е ПАРАЛЕЛНО смятане на СТАРИЯ строг гейт (evaluateEarlyEntryGate,
+// байт-идентичен, непроменен) - НИКОГА не участва в eligible/mechanism/
+// decision тук, само observability за "би ли допуснал строгия вариант
+// СЪЩИЯ кандидат" (собственик - "измерваме резултатите при еднакви
+// условия"). Условия (4)+(5) по-долу.
 function evaluateEarlyEntryDirectionCandidate(marketResult, now, direction, fromA, fromB) {
   const mechanism = fromA && fromB ? 'both' : (fromA ? 'a' : 'b');
   // detectLocalImpulseMove връща САМО ЕДНА (по-силната) посока на тоя тик -
@@ -18370,9 +18429,10 @@ function evaluateEarlyEntryDirectionCandidate(marketResult, now, direction, from
   if (!impulse || impulse.direction !== direction) {
     return { eligible: false, mechanism, reason: 'no_matching_impulse_this_tick', criteriaMet: {} };
   }
-  const gate = evaluateEarlyEntryGate({ direction, impulse, marketResult });
-  if (!gate.eligible) return { eligible: false, mechanism, impulse, gate, reason: gate.reason, criteriaMet: gate.criteriaMet };
-  return { eligible: true, mechanism, impulse, gate };
+  const gate = evaluateEarlyEntryGateFlexible({ direction, impulse, marketResult });
+  const shadowStrictGate = evaluateEarlyEntryGate({ direction, impulse, marketResult });
+  if (!gate.eligible) return { eligible: false, mechanism, impulse, gate, shadowStrictGate, reason: gate.reason, criteriaMet: gate.criteriaMet };
+  return { eligible: true, mechanism, impulse, gate, shadowStrictGate };
 }
 
 // Условия (4)+(5) - ЖИВА MEXC котировка (НЕ SHADOW null fallback) + нетно
@@ -18429,6 +18489,11 @@ function writeEarlyEntry(episode, now, direction, candidate, liveResult, fromA, 
     netRiskRewardRatio: liveEval.netRiskRewardRatio,
     criteriaMet: { ...candidate.gate.criteriaMet, executableRR: true, timely: true },
     minutesSinceImpulseStart: liveResult.minutesSinceImpulseStart, notified: null,
+    gateVariant: 'flexible',
+    // SHADOW СРАВНЕНИЕ (собственик, 24.12.2026 - "измерваме резултатите при
+    // еднакви условия") - би ли допуснал стария строг гейт СЪЩИЯ кандидат?
+    // ЧИСТО observability - никога не участва в самото решение по-горе.
+    shadowStrictGateWouldPass: candidate.shadowStrictGate?.eligible === true,
   };
 }
 
@@ -18511,7 +18576,14 @@ async function attemptEarlyEntryLivePromotion(env, episode, marketResult, now) {
 
   const candidate = evaluateEarlyEntryDirectionCandidate(marketResult, now, direction, fromA, fromB);
   if (!candidate.eligible) {
-    episode.earlyEntryGateMiss = { at: now, direction, mechanism: candidate.mechanism, reason: candidate.reason, criteriaMet: candidate.criteriaMet };
+    episode.earlyEntryGateMiss = {
+      at: now, direction, mechanism: candidate.mechanism, reason: candidate.reason, criteriaMet: candidate.criteriaMet,
+      // SHADOW СРАВНЕНИЕ - виж коментара в writeEarlyEntry по-горе. Тук
+      // (гъвкавият гейт САМ пропусна) строгият почти сигурно СЪЩО би пропуснал
+      // (гъвкавият е по дефиниция по-пропускащ), но пазим го explicit - 0 вместо
+      // предположение.
+      shadowStrictGateWouldPass: candidate.shadowStrictGate?.eligible === true,
+    };
     return true;
   }
 
@@ -19617,6 +19689,12 @@ function buildEarlyEntryShadowSummary(records) {
   // (никога a+b+both сборувани наново - всеки episode допринася само към
   // ЕДНО mechanism поле, 'both' вече не се брои и в 'a', и в 'b' отделно).
   let liveTotal = 0, liveA = 0, liveB = 0, liveBoth = 0, conflicts = 0, conflictsPending = 0, conflictsResolved = 0;
+  // ГЪВКАВ СРЕЩУ СТРОГ ГЕЙТ СРАВНЕНИЕ (24.12.2026, собственик - "измерваме
+  // резултатите при еднакви условия") - liveStrictWouldPass брои колко от
+  // РЕАЛНИТЕ LIVE ENTRY (вече допуснати от гъвкавия гейт) БИХА минали и
+  // стария строг гейт; разликата (liveTotal-liveStrictWouldPass) са
+  // кандидатите, допуснати ЕДИНСТВЕНО заради облекчаването.
+  let liveStrictWouldPass = 0;
   const liveNetRR = [];
   for (const r of records) {
     const shadow = r.earlyEntryShadow;
@@ -19645,6 +19723,7 @@ function buildEarlyEntryShadowSummary(records) {
       if (r.earlyEntry.mechanism === 'a') liveA++;
       else if (r.earlyEntry.mechanism === 'b') liveB++;
       else if (r.earlyEntry.mechanism === 'both') liveBoth++;
+      if (r.earlyEntry.shadowStrictGateWouldPass === true) liveStrictWouldPass++;
     }
     if (r.earlyEntryConflict) {
       // 25.12.2026, собственик: конфликтът вече НЕ е моментално завинаги -
@@ -19667,7 +19746,10 @@ function buildEarlyEntryShadowSummary(records) {
     },
     c: { eligible: cEligible, missed: cMissed, realEntry: cRealEntry },
     noMechanismEligible,
-    live: { total: liveTotal, byMechanism: { a: liveA, b: liveB, both: liveBoth }, netRiskRewardRatioAvg: avg(liveNetRR), conflicts, conflictsPending, conflictsResolved },
+    live: {
+      total: liveTotal, byMechanism: { a: liveA, b: liveB, both: liveBoth }, netRiskRewardRatioAvg: avg(liveNetRR), conflicts, conflictsPending, conflictsResolved,
+      gateComparison: { strictWouldPass: liveStrictWouldPass, flexOnlyNewEntries: liveTotal - liveStrictWouldPass },
+    },
   };
 }
 

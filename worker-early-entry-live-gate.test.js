@@ -7,7 +7,7 @@
 // Без отделен дневен дайджест (премахнат по изрична инструкция).
 import { describe, it, expect, afterEach } from 'vitest';
 import worker, {
-  evaluateEarlyEntryGate,
+  evaluateEarlyEntryGate, evaluateEarlyEntryGateFlexible,
   attemptEarlyEntryLivePromotion, buildEarlyEntryNotificationText, dispatchEarlyEntryNotifications,
   evaluateEarlyEntryShadowForMember, buildEarlyEntryShadowSummary,
   loadMrEpisode, saveMrEpisode,
@@ -104,6 +104,67 @@ describe('(A) evaluateEarlyEntryGate - условия (1)+(2)+(3), ЕДИН И �
   });
 });
 
+// 40 плоски свещи (ATR(14)=0.6, медиана(20)=1000 обем) - достатъчни за
+// EARLY_ENTRY_GATE_ATR_PERIOD(14)+EARLY_ENTRY_GATE_VOLUME_LOOKBACK(20)+1=35
+// прозореца. Последната свещ носи контролиран импулс/обем за прецизно
+// тестване на двете Tier прагa. targetDirection по подразбиране съгласуван
+// с посоката ('long'), за да изолира САМО условия (1)+(2).
+function buildFlexGateFixture({ impulseMove, lastVolume, targetDirection = 'long' }) {
+  const base = 1_800_000_000_000, span = 300000;
+  const c5 = [];
+  for (let i = 0; i < 40; i++) c5.push(candle(base + i * span, 100, 100.3, 99.7, 100, 1000));
+  c5[c5.length - 1] = { ...c5[c5.length - 1], volume: lastVolume };
+  const impulse = { direction: 'long', lastPrice: 100 + impulseMove, startPrice: 100 };
+  const marketResult = { targetDirection, c5Closed: c5 };
+  return { marketResult, impulse };
+}
+
+describe('(A2) evaluateEarlyEntryGateFlexible - 24.12.2026, собственик, "облекчим активния EARLY ENTRY гейт" - ДВЕ ИЛИ комбинации (Tier1 0.60xATR+1.30xобем, Tier2 0.80xATR+1.15xобем), еднакво за мех. А и Б', () => {
+  it('Tier1 изпълнен (импулс>=0.6xATR, обем>=1.3x), Tier2 НЕ (импулс<0.8xATR) -> eligible:true по Tier1; СТРОГИЯТ (SHADOW) гейт би отхвърлил СЪЩИЯ кандидат', () => {
+    // ATR(14)=0.6xATR=0.36 (Tier1 праг), 0.8xATR=0.48 (Tier2 праг и строгия праг)
+    const { marketResult, impulse } = buildFlexGateFixture({ impulseMove: 0.40, lastVolume: 1400 });
+    const flex = evaluateEarlyEntryGateFlexible({ direction: 'long', impulse, marketResult });
+    expect(flex.eligible).toBe(true);
+    expect(flex.criteriaMet).toEqual({ tier1: true, tier2: false, structureConfirmed: true });
+    expect(flex.tierUsed).toBe(1);
+    const strict = evaluateEarlyEntryGate({ direction: 'long', impulse, marketResult });
+    expect(strict.eligible).toBe(false); // 0.40 < 0.8xATR=0.48 - строгият единичен праг не го допуска
+    expect(strict.reason).toBe('impulse_below_atr_threshold');
+  });
+  it('Tier2 изпълнен (импулс>=0.8xATR, обем>=1.15x), Tier1 НЕ (обем<1.3x) -> eligible:true по Tier2; СТРОГИЯТ (SHADOW) гейт би отхвърлил по обем', () => {
+    const { marketResult, impulse } = buildFlexGateFixture({ impulseMove: 0.50, lastVolume: 1200 });
+    const flex = evaluateEarlyEntryGateFlexible({ direction: 'long', impulse, marketResult });
+    expect(flex.eligible).toBe(true);
+    expect(flex.criteriaMet).toEqual({ tier1: false, tier2: true, structureConfirmed: true });
+    expect(flex.tierUsed).toBe(2);
+    const strict = evaluateEarlyEntryGate({ direction: 'long', impulse, marketResult });
+    expect(strict.eligible).toBe(false); // 1200 < 1.3x1000=1300 - строгият единичен праг не го допуска
+    expect(strict.reason).toBe('volume_below_median_threshold');
+  });
+  it('нито Tier1, нито Tier2 изпълнени -> eligible:false, честна обща причина', () => {
+    const { marketResult, impulse } = buildFlexGateFixture({ impulseMove: 0.30, lastVolume: 1000 });
+    const flex = evaluateEarlyEntryGateFlexible({ direction: 'long', impulse, marketResult });
+    expect(flex.eligible).toBe(false);
+    expect(flex.reason).toBe('impulse_volume_below_flexible_threshold');
+    expect(flex.criteriaMet).toEqual({ tier1: false, tier2: false, structureConfirmed: false });
+  });
+  it('Tier2 impulse+volume изпълнени, НО 15м структура (targetDirection) НЕ съгласувана -> eligible:false (условие (3) непроменено за гъвкавия гейт)', () => {
+    const { marketResult, impulse } = buildFlexGateFixture({ impulseMove: 2.0, lastVolume: 2000, targetDirection: 'short' });
+    const flex = evaluateEarlyEntryGateFlexible({ direction: 'long', impulse, marketResult });
+    expect(flex.eligible).toBe(false);
+    expect(flex.reason).toBe('structure_not_confirmed_15m');
+    expect(flex.criteriaMet.tier1).toBe(true);
+    expect(flex.criteriaMet.tier2).toBe(true);
+  });
+  it('мех. Б кандидат (quiet-reversal под строгия 0.8xATR праг) по Tier1 (0.6xATR) с достатъчен обем -> eligible:true - "еднакво за А и Б", не отделно третиране', () => {
+    // Същата фикстура-логика, directio н/a - гъвкавият гейт не прави разлика
+    // по механизъм, само по числа (виж evaluateEarlyEntryDirectionCandidate).
+    const { marketResult, impulse } = buildFlexGateFixture({ impulseMove: 0.40, lastVolume: 1400 });
+    const flex = evaluateEarlyEntryGateFlexible({ direction: 'long', impulse, marketResult });
+    expect(flex.eligible).toBe(true);
+  });
+});
+
 describe('(C) attemptEarlyEntryLivePromotion - мех. А еднолично -> LIVE ENTRY + единно известие (Signal Scanner + Telegram + WhatsApp)', () => {
   // ЗАБЕЛЕЖКА: НЕ мокваме global Date.now - sendWhatsAppSerialized/
   // sendTelegram ползват РЕАЛНИЯ Date.now() за собствения си rate-limit
@@ -128,6 +189,10 @@ describe('(C) attemptEarlyEntryLivePromotion - мех. А еднолично -> 
     expect(episode.earlyEntry.notified.telegram.ok).toBe(true);
     expect(episode.earlyEntry.notified.whatsapp.ok).toBe(true);
     expect(episode.earlyEntry.notified.signalScanner.ok).toBe(true);
+    // 24.12.2026, собственик - гъвкавият гейт е РЕАЛНИЯТ LIVE гейт тук;
+    // тази фикстура минава лесно и по стария строг (SHADOW), затова true.
+    expect(episode.earlyEntry.gateVariant).toBe('flexible');
+    expect(episode.earlyEntry.shadowStrictGateWouldPass).toBe(true);
   }, 20000);
   it('втори опит СЛЕД вече записан earlyEntry -> changed:false, НЕ презаписва/преизпраща известие', async () => {
     const { now, marketResult } = buildLiveEligibleFixture();
@@ -169,7 +234,12 @@ describe('(C) attemptEarlyEntryLivePromotion - мех. А еднолично -> 
     expect(episode.earlyEntry).toBeUndefined();
     expect(episode.earlyEntryConflict).toBeUndefined();
     expect(episode.earlyEntryGateMiss).toBeTruthy();
-    expect(episode.earlyEntryGateMiss.reason).toBe('impulse_below_atr_threshold');
+    // 24.12.2026, собственик - ГЪВКАВИЯТ гейт (две ИЛИ комбинации, виж
+    // evaluateEarlyEntryGateFlexible) вече е РЕАЛНИЯТ LIVE гейт тук, не
+    // строгият - движение=5 не стига и за по-меката Tier1 (0.6x10=6), нито
+    // за Tier2 (0.8x10=8), затова общата честна причина на гъвкавия гейт.
+    expect(episode.earlyEntryGateMiss.reason).toBe('impulse_volume_below_flexible_threshold');
+    expect(episode.earlyEntryGateMiss.shadowStrictGateWouldPass).toBe(false); // и строгият (SHADOW) би отхвърлил СЪЩИЯ кандидат
     expect(fetchCalled).toBe(false); // гейтът фейлва ПРЕДИ MEXC fetch-а - нулев разход при честен fail
   });
   it('MEXC котировка НЕ изпълнима (futures недостъпен) -> earlyEntryGateMiss reason mexc_execution_not_confirmed, никога earlyEntry', async () => {
@@ -248,7 +318,10 @@ describe('(D) attemptEarlyEntryLivePromotion - мех. Б еднолично -> 
     const changed = await attemptEarlyEntryLivePromotion(NOTIFY_ENV, episode, weakerMarketResult, now);
     expect(changed).toBe(true);
     expect(episode.earlyEntry).toBeUndefined(); // но БЕЗ общия гейт - НЯМА LIVE ENTRY
-    expect(episode.earlyEntryGateMiss.reason).toBe('volume_below_median_threshold');
+    // 24.12.2026 - СЪЩАТА смяна на гейт-варианта както в теста по-горе:
+    // 700 обем е под И двата гъвкави прага (1.3x и 1.15x от медиана 1000).
+    expect(episode.earlyEntryGateMiss.reason).toBe('impulse_volume_below_flexible_threshold');
+    expect(episode.earlyEntryGateMiss.shadowStrictGateWouldPass).toBe(false);
     expect(fetchCalled).toBe(false); // гейтът фейлва ПРЕДИ MEXC fetch-а
   });
 });
@@ -370,6 +443,16 @@ describe('(G) buildEarlyEntryShadowSummary - "live" блок - отделна с
     expect(s.live.conflictsPending).toBe(1); // e5 - все още чака в прозореца си
     expect(s.live.conflictsResolved).toBe(1); // e6 - в крайна сметка разрешен в ENTRY
     expect(s.live.netRiskRewardRatioAvg).toBeCloseTo((1.5 + 2.0 + 1.8 + 1.6) / 4, 5);
+  });
+  it('gateComparison - колко от LIVE ENTRY записите БИХА минали и стария строг гейт (24.12.2026, собственик, "измерваме резултатите при еднакви условия")', () => {
+    const records = [
+      { id: 'e1', earlyEntry: { mechanism: 'a', netRiskRewardRatio: 1.5, shadowStrictGateWouldPass: true } },
+      { id: 'e2', earlyEntry: { mechanism: 'b', netRiskRewardRatio: 2.0, shadowStrictGateWouldPass: false } }, // НОВ заради облекчаването
+      { id: 'e3', earlyEntry: { mechanism: 'a', netRiskRewardRatio: 1.8, shadowStrictGateWouldPass: false } }, // НОВ заради облекчаването
+    ];
+    const s = buildEarlyEntryShadowSummary(records);
+    expect(s.live.total).toBe(3);
+    expect(s.live.gateComparison).toEqual({ strictWouldPass: 1, flexOnlyNewEntries: 2 });
   });
 });
 
