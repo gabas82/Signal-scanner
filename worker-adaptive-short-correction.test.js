@@ -15,7 +15,7 @@ import worker, {
   adaptiveShortChannelToStateKvPrefix, planAdaptiveShortOrphanSweep, sweepOrphanedAdaptiveShortOutcomes,
   buildPendingOutcomeHorizons, ADAPTIVE_SHORT_SL_ATR_MULT, ADAPTIVE_SHORT_TP_ATR_MULT, ADAPTIVE_SHORT_COOLDOWN_MIN,
   resolveOrphanSymbolPendingOutcomes, planMrQueueShadowOrphanSweep, sweepOrphanedMrPoolPendingOutcomes,
-  fetchDeepKlinesForOrphanSweep, ADAPTIVE_SHORT_ORPHAN_SWEEP_5M_LIMIT,
+  fetchDeepKlinesForOrphanSweep, ADAPTIVE_SHORT_ORPHAN_SWEEP_5M_LIMIT, summarizeAdaptiveShortOutcomeClasses,
 } from './worker/worker.js';
 
 const origFetch = global.fetch;
@@ -269,6 +269,73 @@ describe('(C) resolveAdaptiveShortFirstTouch - реален ред на дост
     expect(r.firstTouch).toBe('active'); // НЕ 'tp_reached' - straddling свещта е изцяло извън хоризонта
     expect(r.firstTouchReliable).toBe(true);
     expect(r.firstTouchGapReason).toBeNull();
+  });
+
+  // ═══ ЕДИННА ТАКСОНОМИЯ outcomeClass + startGapSec/endGapSec (24.12.2026,
+  // собственик - "TP/SL, ACTIVE, PARTIAL, AMBIGUOUS", "при ARPAUSDT
+  // отчитаме PARTIAL с точните липсващи секунди в началото и края") ═══
+  it('outcomeClass - TP/SL при tp_reached, ACTIVE при пълно покритие без докосване, AMBIGUOUS при unconfirmed_sequence, PARTIAL при всеки gap случай', () => {
+    const pending = { entryPrice, atr5m, entryAt, direction: 'short' };
+    const tp = resolveAdaptiveShortFirstTouch(pending, [candle(0, 100, 99), candle(5, 99, 94), candle(355, 95, 90)]);
+    expect(tp.outcomeClass).toBe('TP/SL');
+    const sl = resolveAdaptiveShortFirstTouch(pending, [candle(0, 101, 99), candle(5, 104, 100), candle(355, 95, 90)]);
+    expect(sl.outcomeClass).toBe('TP/SL');
+    const ambiguous = resolveAdaptiveShortFirstTouch(pending, [candle(0, 104, 95), candle(355, 95, 90)]);
+    expect(ambiguous.outcomeClass).toBe('AMBIGUOUS');
+    const active = resolveAdaptiveShortFirstTouch(pending, Array.from({ length: 72 }, (_, i) => candle(i * 5, 100, 99)));
+    expect(active.outcomeClass).toBe('ACTIVE');
+    const partialNoCandles = resolveAdaptiveShortFirstTouch(pending, []);
+    expect(partialNoCandles.outcomeClass).toBe('PARTIAL');
+    const partialMissingFields = resolveAdaptiveShortFirstTouch({}, []);
+    expect(partialMissingFields.outcomeClass).toBe('PARTIAL');
+  });
+
+  it('startGapSec/endGapSec - реалният ARPAUSDT случай (24.12.2026 RCA) - последната напълно покрита свещ затваря ~24сек ПРЕДИ 360-мин хоризонта -> PARTIAL, точните липсващи секунди, НЕ пазарна дупка', () => {
+    // Реални данни от /adaptive-short-records: at=1798119023991 (13:30:23.991
+    // UTC), direction=short. Свещите са подравнени на точни 5-мин граници -
+    // първата >=entryAt е 13:35:00 (276.009сек по-късно), последната изцяло
+    // преди хоризонта (19:30:23.991) затваря на 19:30:00 (23.991сек по-рано).
+    const arpaEntryAt = 1798119023991;
+    const span = 300000;
+    const firstCandleOpen = Math.ceil(arpaEntryAt / span) * span; // 13:35:00.000
+    const candles = [];
+    // Непрекъсната серия от firstCandleOpen до точно преди хоризонта (без
+    // докосване на TP/SL - реалистично "active" движение в тесен диапазон,
+    // консистентно с реалните mfe360m/mae360m стойности на записа).
+    for (let t = firstCandleOpen; t + span <= arpaEntryAt + 360 * 60000; t += span) {
+      candles.push({ openTime: t, high: 0.00755, low: 0.00745 });
+    }
+    const pending = { entryPrice: 0.007501, atr5m: 0.00031329055222152104, entryAt: arpaEntryAt, direction: 'short' };
+    const r = resolveAdaptiveShortFirstTouch(pending, candles);
+    expect(r.outcomeClass).toBe('PARTIAL');
+    expect(r.firstTouchGapReason).toBe('insufficient_candle_history');
+    expect(r.startGapSec).toBeCloseTo(276.009, 3);
+    expect(r.endGapSec).toBeCloseTo(23.991, 3);
+  });
+
+  it('startGapSec/endGapSec - при пълно, точно подравнено покритие (entryAt точно на 5-мин граница) -> и двете 0', () => {
+    const alignedEntryAt = 1800000000000; // вече точно подравнен в теста по-горе
+    const pending = { entryPrice, atr5m, entryAt: alignedEntryAt, direction: 'short' };
+    const candles = Array.from({ length: 72 }, (_, i) => ({ openTime: alignedEntryAt + i * 300000, high: 100, low: 99 }));
+    const r = resolveAdaptiveShortFirstTouch(pending, candles);
+    expect(r.startGapSec).toBe(0);
+    expect(r.endGapSec).toBe(0);
+    expect(r.outcomeClass).toBe('ACTIVE');
+  });
+
+  it('startGapSec/endGapSec - null, когато изобщо няма свещ на/след entryAt съответно преди хоризонта в наличните данни (честно "не можем да определим", не 0)', () => {
+    const pending = { entryPrice, atr5m, entryAt, direction: 'short' };
+    const r = resolveAdaptiveShortFirstTouch(pending, []);
+    expect(r.startGapSec).toBeNull();
+    expect(r.endGapSec).toBeNull();
+  });
+
+  it('summarizeAdaptiveShortOutcomeClasses - брои по outcomeClass тага, исторически записи БЕЗ тага отиват честно в untagged (не отгатнати)', () => {
+    const counts = summarizeAdaptiveShortOutcomeClasses([
+      { outcomeClass: 'TP/SL' }, { outcomeClass: 'TP/SL' }, { outcomeClass: 'ACTIVE' },
+      { outcomeClass: 'PARTIAL' }, { outcomeClass: 'AMBIGUOUS' }, {}, { firstTouch: 'tp_reached' /* стар запис без outcomeClass таг */ },
+    ]);
+    expect(counts).toEqual({ 'TP/SL': 2, ACTIVE: 1, PARTIAL: 1, AMBIGUOUS: 1, untagged: 2 });
   });
 });
 

@@ -8493,6 +8493,9 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
         updates.firstTouchAt = firstTouch.firstTouchAt;
         updates.firstTouchReliable = firstTouch.firstTouchReliable;
         updates.firstTouchGapReason = firstTouch.firstTouchGapReason;
+        updates.outcomeClass = firstTouch.outcomeClass;
+        updates.startGapSec = firstTouch.startGapSec;
+        updates.endGapSec = firstTouch.endGapSec;
       }
       if (Object.keys(updates).length) {
         const raw = await env.ALERT_STATE.get(p.key);
@@ -11235,7 +11238,7 @@ export {
   // РЕЗОЛЮЦИЯ СЛЕД ОТПАДАНЕ ОТ ПУЛА + КОРИГИРАНА КЛАСИФИКАЦИЯ (22.12.2026) -
   // изложени само за unit тестове.
   resolveAdaptiveShortFirstTouch, dedupAdaptiveShortOpportunities,
-  fetchDeepKlinesForOrphanSweep, ADAPTIVE_SHORT_ORPHAN_SWEEP_5M_LIMIT,
+  fetchDeepKlinesForOrphanSweep, ADAPTIVE_SHORT_ORPHAN_SWEEP_5M_LIMIT, summarizeAdaptiveShortOutcomeClasses,
   adaptiveShortChannelToStateKvPrefix, planAdaptiveShortOrphanSweep, sweepOrphanedAdaptiveShortOutcomes,
   ADAPTIVE_SHORT_ORPHAN_SWEEP_STATE_KEY, ADAPTIVE_SHORT_ORPHAN_SWEEP_INTERVAL_MIN, ADAPTIVE_SHORT_ORPHAN_SWEEP_MAX_SYMBOLS_PER_TICK,
   // ЕДИНЕН МЕХАНИЗЪМ - MR QUEUE SHADOW/TOP 5 (22.12.2026) - изложени само за unit тестове.
@@ -13839,9 +13842,28 @@ function classifyAdaptiveShortOutcomeRLegacy(record, slAtrMult, tpAtrMult) {
 // НЕ можем да възстановим истинския ред на достигане - връщаме изрично
 // 'insufficient_candle_history', НЕ отгатваме и НЕ мълчаливо подаваме
 // частично покрита "active"/"tp_reached" присъда.
+//
+// ЕДИННА ТАКСОНОМИЯ (24.12.2026, собственик, след ARPAUSDT случая) -
+// `outcomeClass` обобщава всички firstTouch* полета по-долу в 4 честни
+// категории, БЕЗ промяна на съществуващата R-класификация (classify
+// AdaptiveShortOutcomeR продължава да гейтва строго на firstTouchReliable):
+//   'TP/SL'     - resultStatus tp_reached/sl_breached_needs_reassessment,
+//                 непрекъснато покритие до първото докосване.
+//   'ACTIVE'    - пълно непрекъснато покритие на целия due прозорец,
+//                 нищо докоснато.
+//   'PARTIAL'   - непълно/прекъснато ценово покритие (всеки
+//                 firstTouchGapReason случай) - НЕ се брои като WIN/LOSS.
+//   'AMBIGUOUS' - TP и SL в ЕДНА свещ, недоказан ред (unconfirmed_sequence)
+//                 - НЕ се брои като WIN/LOSS.
+// `startGapSec`/`endGapSec` - ТОЧНИТЕ липсващи секунди в началото/края на
+// прозореца (ARPAUSDT - "отчитаме PARTIAL с точните липсващи секунди"),
+// изчислени от ЦЕЛИЯ наличен c5Closed (не само `relevant` по-долу), за
+// честна диагностика ВИНАГИ, независимо от pass/fail прага; null, когато
+// изобщо няма свещ на/след entryAt (startGapSec) или преди horizonDueAt
+// (endGapSec) в наличните данни.
 function resolveAdaptiveShortFirstTouch(pending, c5Closed) {
   if (!pending || pending.entryPrice == null || pending.atr5m == null || pending.entryAt == null) {
-    return { firstTouch: null, firstTouchAt: null, firstTouchReliable: false, firstTouchGapReason: 'missing_pending_fields' };
+    return { firstTouch: null, firstTouchAt: null, firstTouchReliable: false, firstTouchGapReason: 'missing_pending_fields', outcomeClass: 'PARTIAL', startGapSec: null, endGapSec: null };
   }
   // ГРАНИЦИ НА ПРОЗОРЕЦА (23.12.2026, собственик - "не допускаме движение
   // преди ENTRY или след 360-минутния хоризонт да влияе върху резултата",
@@ -13853,11 +13875,20 @@ function resolveAdaptiveShortFirstTouch(pending, c5Closed) {
   // само половината ѝ след границата. Движение преди входа е изключено
   // от самото `>= entryAt`.
   const horizonDueAt = pending.entryAt + 360 * 60000;
-  const relevant = (Array.isArray(c5Closed) ? c5Closed : [])
+  const allCandles = Array.isArray(c5Closed) ? c5Closed : [];
+  const firstAtOrAfterEntry = allCandles
+    .filter((c) => c && c.openTime != null && c.openTime >= pending.entryAt)
+    .sort((a, b) => a.openTime - b.openTime)[0] ?? null;
+  const startGapSec = firstAtOrAfterEntry ? (firstAtOrAfterEntry.openTime - pending.entryAt) / 1000 : null;
+  const lastFullyBeforeHorizon = allCandles
+    .filter((c) => c && c.openTime != null && c.openTime + V2_CANDLE_SPAN_MS <= horizonDueAt)
+    .sort((a, b) => b.openTime - a.openTime)[0] ?? null;
+  const endGapSec = lastFullyBeforeHorizon ? (horizonDueAt - (lastFullyBeforeHorizon.openTime + V2_CANDLE_SPAN_MS)) / 1000 : null;
+  const relevant = allCandles
     .filter((c) => c && c.openTime != null && c.openTime >= pending.entryAt && c.openTime + V2_CANDLE_SPAN_MS <= horizonDueAt)
     .sort((a, b) => a.openTime - b.openTime);
   if (!relevant.length) {
-    return { firstTouch: null, firstTouchAt: null, firstTouchReliable: false, firstTouchGapReason: 'no_candles_in_window' };
+    return { firstTouch: null, firstTouchAt: null, firstTouchReliable: false, firstTouchGapReason: 'no_candles_in_window', outcomeClass: 'PARTIAL', startGapSec, endGapSec };
   }
   // Покритие в НАЧАЛОТО - най-ранната налична свещ трябва да е в рамките на
   // точно един свещен интервал от entryAt (same принцип като V2_STALE_
@@ -13865,7 +13896,7 @@ function resolveAdaptiveShortFirstTouch(pending, c5Closed) {
   // мисаланмънт), иначе по-ранно докосване в непокрития период може да е
   // пропуснато мълчаливо.
   if (relevant[0].openTime - pending.entryAt > V2_CANDLE_SPAN_MS) {
-    return { firstTouch: null, firstTouchAt: null, firstTouchReliable: false, firstTouchGapReason: 'insufficient_candle_history' };
+    return { firstTouch: null, firstTouchAt: null, firstTouchReliable: false, firstTouchGapReason: 'insufficient_candle_history', outcomeClass: 'PARTIAL', startGapSec, endGapSec };
   }
   const direction = pending.direction || 'short';
   const sign = direction === 'long' ? 1 : -1;
@@ -13882,7 +13913,7 @@ function resolveAdaptiveShortFirstTouch(pending, c5Closed) {
   const coveredUntil = result.firstHitAt != null ? result.firstHitAt : horizonDueAt;
   for (let i = 1; i < relevant.length && relevant[i].openTime < coveredUntil + V2_CANDLE_SPAN_MS; i++) {
     if (relevant[i].openTime - relevant[i - 1].openTime > V2_CANDLE_SPAN_MS) {
-      return { firstTouch: null, firstTouchAt: null, firstTouchReliable: false, firstTouchGapReason: 'insufficient_candle_history' };
+      return { firstTouch: null, firstTouchAt: null, firstTouchReliable: false, firstTouchGapReason: 'insufficient_candle_history', outcomeClass: 'PARTIAL', startGapSec, endGapSec };
     }
   }
   if (result.status === 'active') {
@@ -13891,7 +13922,7 @@ function resolveAdaptiveShortFirstTouch(pending, c5Closed) {
     // покритие", не истинско "нищо достигнато до края".
     const lastCandleCloseAt = relevant[relevant.length - 1].openTime + V2_CANDLE_SPAN_MS;
     if (lastCandleCloseAt < horizonDueAt) {
-      return { firstTouch: null, firstTouchAt: null, firstTouchReliable: false, firstTouchGapReason: 'insufficient_candle_history' };
+      return { firstTouch: null, firstTouchAt: null, firstTouchReliable: false, firstTouchGapReason: 'insufficient_candle_history', outcomeClass: 'PARTIAL', startGapSec, endGapSec };
     }
   }
   return {
@@ -13899,6 +13930,8 @@ function resolveAdaptiveShortFirstTouch(pending, c5Closed) {
     firstTouchAt: result.firstHitAt,
     firstTouchReliable: result.status !== 'unconfirmed_sequence',
     firstTouchGapReason: null,
+    outcomeClass: result.status === 'unconfirmed_sequence' ? 'AMBIGUOUS' : (result.status === 'active' ? 'ACTIVE' : 'TP/SL'),
+    startGapSec, endGapSec,
   };
 }
 
@@ -14021,6 +14054,21 @@ function buildAdaptiveShortAgeBreakdown(records, now, deployAt = FIRST_TOUCH_DEP
     }
   }
   return { total: (records || []).length, preDeployCount, postDeployCount, overdueCount, overdueSymbols };
+}
+
+// ЕДИННА ТАКСОНОМИЯ - РАЗБИВКА (24.12.2026, собственик - "въвеждаме единно
+// разграничение на резултатите: TP/SL, ACTIVE, PARTIAL, AMBIGUOUS") - проста
+// преброителна функция върху `outcomeClass` тага, записан от
+// resolveAdaptiveShortFirstTouch (виж по-горе) в telemetry записите след тоя
+// DEPLOY. Исторически записи отпреди тоя DEPLOY нямат тага - броени честно
+// отделно в `untagged`, НЕ отгатнати в някоя от 4-те категории.
+function summarizeAdaptiveShortOutcomeClasses(records) {
+  const counts = { 'TP/SL': 0, ACTIVE: 0, PARTIAL: 0, AMBIGUOUS: 0, untagged: 0 };
+  for (const r of (records || [])) {
+    if (Object.prototype.hasOwnProperty.call(counts, r.outcomeClass) && r.outcomeClass !== 'untagged') counts[r.outcomeClass]++;
+    else counts.untagged++;
+  }
+  return counts;
 }
 
 // ═══ НЕЗАВИСИМА РЕЗОЛЮЦИЯ СЛЕД ОТПАДАНЕ ОТ ПУЛА (т.1, 22.12.2026, собственик -
@@ -14149,6 +14197,9 @@ async function sweepOrphanedAdaptiveShortOutcomes(env, now = Date.now()) {
             updates.firstTouchAt = firstTouch.firstTouchAt;
             updates.firstTouchReliable = firstTouch.firstTouchReliable;
             updates.firstTouchGapReason = firstTouch.firstTouchGapReason;
+            updates.outcomeClass = firstTouch.outcomeClass;
+            updates.startGapSec = firstTouch.startGapSec;
+            updates.endGapSec = firstTouch.endGapSec;
           }
           if (Object.keys(updates).length) {
             const raw = await env.ALERT_STATE.get(p.key);
@@ -14227,6 +14278,9 @@ async function resolveOrphanSymbolPendingOutcomes(env, symbol, kvPrefix, now) {
       updates.firstTouchAt = firstTouch.firstTouchAt;
       updates.firstTouchReliable = firstTouch.firstTouchReliable;
       updates.firstTouchGapReason = firstTouch.firstTouchGapReason;
+      updates.outcomeClass = firstTouch.outcomeClass;
+      updates.startGapSec = firstTouch.startGapSec;
+      updates.endGapSec = firstTouch.endGapSec;
     }
     if (Object.keys(updates).length) {
       const raw = await env.ALERT_STATE.get(p.key);
@@ -21375,8 +21429,9 @@ export default {
       // по-горе.
       const funnelEvents = await loadAdaptiveShortFunnelEvents(env);
       const funnel = buildAdaptiveShortFunnelSummary(funnelEvents, since, until);
+      const outcomeClassBreakdown = summarizeAdaptiveShortOutcomeClasses(adaptiveRecords);
       return new Response(JSON.stringify({
-        since, until, truncated, adaptiveShort, baselineShort, adaptiveShortByChannel, adaptiveShortAgeBreakdownByChannel, funnel,
+        since, until, truncated, adaptiveShort, baselineShort, adaptiveShortByChannel, adaptiveShortAgeBreakdownByChannel, outcomeClassBreakdown, funnel,
         adaptiveShortLegacy, adaptiveShortHeuristic, adaptiveShortUniqueOpportunities, duplicateOpportunities,
         correctionSummary: {
           note: 'adaptiveShort (23.12.2026) вече ползва firstTouch-базирания класификатор - надежден реален ред на достигане (candle walk) определя R, вместо отгатване през MFE/MAE екстремуми; нееднозначните/недостатъчно покрити случаи НЕ влизат в n - броят им е в unconfirmedCount. adaptiveShortLegacy = старата бъгната логика (пред 22.12.2026, изключваше завършени сигнали с легитимно null MAE време). adaptiveShortHeuristic = коригираната-но-все-още-приблизителна MFE/MAE-ред версия (22.12-23.12.2026), запазена САМО за сравнение. adaptiveShortUniqueOpportunities премахва двойното преброяване на една и съща пазарна възможност, засечена едновременно от два канала (symbol+5мин bucket) - adaptiveShortByChannel остава непроменен за индивидуалните канални записи.',
