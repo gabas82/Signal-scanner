@@ -3345,6 +3345,36 @@ function buildMrArmedResetRecord({ symbol, direction, armedAt, priceAtArm, reaso
   };
 }
 
+// RE-ARM БЕЗ НОВА СТРУКТУРА (задача №5, 24.12.2026, собственик - "има ли
+// повторно ARMED без съществена нова ценова структура") - структRefUnchanged
+// се пресмята НА ЖИВО в scanSymbolSignals (state.armed.structRefUnchanged),
+// но НИКОГА не се персистира в mrlifecycle: записите (само structuralReference
+// суровата стойност) - честно реконструирано ТУК, диагностично, от вече
+// съхранената history, а не чрез retrofitting на поле, което никога не е
+// било записано. Чиста функция - armed_created записи (ВЕЧЕ филтрирани по
+// символ, сортирани по `at`); "непроменена" = structuralReference идентичен
+// на НЕПОСРЕДСТВЕНО предходния armed_created СЪС СЪЩАТА посока.
+function buildMrLifecycleRearmStats(armedCreatedRecords) {
+  const byDirection = { long: [], short: [] };
+  for (const r of armedCreatedRecords) {
+    if (r.direction === 'long' || r.direction === 'short') byDirection[r.direction].push(r);
+  }
+  let rearmTotal = 0, rearmUnchangedStruct = 0;
+  for (const dir of ['long', 'short']) {
+    const sorted = byDirection[dir].slice().sort((a, b) => a.at - b.at);
+    for (let i = 1; i < sorted.length; i++) {
+      rearmTotal++;
+      if (sorted[i].structuralReference != null && sorted[i].structuralReference === sorted[i - 1].structuralReference) {
+        rearmUnchangedStruct++;
+      }
+    }
+  }
+  return {
+    rearmTotal, rearmUnchangedStruct,
+    rearmUnchangedStructPct: rearmTotal ? Math.round((rearmUnchangedStruct / rearmTotal) * 1000) / 10 : null,
+  };
+}
+
 // Актуализира running MFE/MAE на ЕДИН pending outcome, използвайки вече
 // изтеглената последна затворена 5м свещ (candle.high/candle.low) - БЕЗ нова
 // мрежова заявка (виж wiring-а в scanSymbolSignals - reuse-ва c5Closed, което
@@ -9975,11 +10005,30 @@ function computeDiscoveryPoolUpdate({ currentPool, scoresBySymbol, lockedSymbols
   // позиция СЛЕД тазтиковия ranking + предишната позиция (null за нов член),
   // за да виждаме движение #5->#2 и т.н. при периодичния TOP списък.
   const kept = ranked.slice(0, openSlots).map((m, idx) => ({ ...m, prevRank: m.rank ?? null, rank: idx + 1 }));
-  const displaced = ranked.slice(openSlots)
+  const notKept = ranked.slice(openSlots);
+  const displaced = notKept
     .filter((m) => unlockedSurvivors.includes(m))
     .map((m) => ({ ...m, exitReason: 'displaced' }));
+  // ОТХВЪРЛЕНИ НОВИ КАНДИДАТИ (задача №5, 24.12.2026, собственик - "колко
+  // нови кандидати с по-висок score не са допуснати... при недостатъчна
+  // телеметрия предложи минимално диагностично допълнение") - ЧИСТО
+  // observability добавка към ВЕЧЕ изчисления ranked/openSlots по-горе,
+  // нулева нова математика/нулево влияние върху kept/newPool/displaced.
+  // Разграничено от `displaced` (вече съществуващ unlockedSurvivor, изгонен
+  // от по-силен) - това тук е кандидат, който НИКОГА не е бил pool член,
+  // просто не му е останало място/ранг тоя тик. Caller-ът решава дали да го
+  // персистира (виж updateDiscoveryFullSlotsDiagnostic по-долу) - само когато
+  // openSlots===0 значението е еднозначно "нямаше свободен слот", иначе може
+  // да е обикновена загуба на ранкинг конкуренция с отворени слотове.
+  const rejectedNewCandidates = notKept
+    .filter((m) => !unlockedSurvivors.includes(m))
+    .map((m) => ({ symbol: m.symbol, lastScore: m.lastScore, lastDirection: m.lastDirection }));
 
-  return { newPool: [...lockedMembers, ...kept], exited: [...ttlOrWeakExited, ...displaced] };
+  return {
+    newPool: [...lockedMembers, ...kept], exited: [...ttlOrWeakExited, ...displaced],
+    openSlots, lockedCount: lockedMembers.length, lockedSymbols: lockedMembers.map((m) => m.symbol),
+    rejectedNewCandidates,
+  };
 }
 
 // Форматира периодичния TOP списък (виж updateDiscoveryPool по-долу) -
@@ -10034,6 +10083,48 @@ function buildDiscoveryTopListMessage(pool, trapBySymbol = {}, lockedDirectionBy
   return lines.join('\n');
 }
 
+// ═══ DISCOVERY FULL-SLOTS DIAGNOSTIC (задача №5, 24.12.2026, собственик -
+// "колко време DISCOVERY TOP 5 остава без свободен слот... колко по-силни
+// кандидати остават извън пула... при недостатъчна телеметрия предложи
+// минимално диагностично допълнение") ═══════════════════════════════════
+// ЧИСТО diagnostic/statistics слой - НУЛЕВА промяна в заключване/ранкинг/
+// MR/EARLY ENTRY/прагове/бюджет, нулеви нови пазарни заявки (производно
+// ИЗЦЯЛО от вече изчисленото openSlots/lockedSymbols/rejectedNewCandidates
+// в computeDiscoveryPoolUpdate по-горе). Reuse на established "active+
+// archive" шаблона (discoverywakeupactive/discoverywakeuparchive по-горе) -
+// един стрийк от последователни openSlots===0 тикове се трупа в
+// discoveryfullslotsactive, архивира се в discoveryfullslotsarchive:{startAt}
+// щом поне един слот се освободи. rejectedCandidates пази МАКСИМАЛНИЯ score,
+// наблюдаван за всеки символ ПРЕЗ ЦЕЛИЯ стрийк (не само последния тик).
+async function updateDiscoveryFullSlotsDiagnostic(env, { openSlots, lockedSymbols, rejectedNewCandidates }, now) {
+  if (!env.ALERT_STATE) return;
+  try {
+    const raw = await env.ALERT_STATE.get('discoveryfullslotsactive');
+    const active = raw ? JSON.parse(raw) : null;
+    if (openSlots === 0) {
+      const rejectedCandidates = active?.rejectedCandidates ? { ...active.rejectedCandidates } : {};
+      for (const c of (rejectedNewCandidates || [])) {
+        const prev = rejectedCandidates[c.symbol];
+        if (!prev || (c.lastScore ?? -Infinity) > (prev.maxScore ?? -Infinity)) {
+          rejectedCandidates[c.symbol] = { maxScore: c.lastScore ?? null, direction: c.lastDirection ?? null, lastSeenAt: now };
+        }
+      }
+      const updated = active
+        ? { ...active, lastSeenAt: now, ticks: (active.ticks || 0) + 1, lockedSymbols, rejectedCandidates }
+        : { startAt: now, lastSeenAt: now, ticks: 1, lockedSymbols, rejectedCandidates };
+      await env.ALERT_STATE.put('discoveryfullslotsactive', JSON.stringify(updated));
+    } else if (active) {
+      // Стрийкът приключва тоя тик (поне един слот вече е свободен) - архивираме.
+      const record = {
+        startAt: active.startAt, endAt: now, durationMin: (now - active.startAt) / 60000,
+        ticks: active.ticks, lockedSymbolsAtEnd: active.lockedSymbols, rejectedCandidates: active.rejectedCandidates,
+      };
+      await env.ALERT_STATE.put(`discoveryfullslotsarchive:${active.startAt}`, JSON.stringify(record));
+      await env.ALERT_STATE.delete('discoveryfullslotsactive');
+    }
+  } catch (e) { console.error(`DISCOVERY FULL-SLOTS diagnostic error: ${e.message}`); } // observability only - никога не бива да чупи DISCOVERY pool-а
+}
+
 // Wiring: чете/пише discoverypool в KV, чете sigstate само за текущите (макс.
 // DISCOVERY_POOL_MAX_SIZE) pool членове, за да прецени locked статуса им -
 // собствен try/catch, за да не завлече вече записаните score-ове по-горе,
@@ -10062,13 +10153,17 @@ async function updateDiscoveryPool(env, scoresBySymbol, now = Date.now(), wakeup
       if (sigstate && sigstate.trapSnapshot) trapBySymbol[member.symbol] = sigstate.trapSnapshot;
     }
 
-    const { newPool, exited } = computeDiscoveryPoolUpdate({
+    const { newPool, exited, openSlots, lockedSymbols: lockedSymbolsOut, rejectedNewCandidates } = computeDiscoveryPoolUpdate({
       currentPool, scoresBySymbol, lockedSymbols, now, wakeupBySymbol,
       config: {
         maxSize: DISCOVERY_POOL_MAX_SIZE, ttlMs: DISCOVERY_POOL_TTL_MS,
         weakScoreThreshold: DISCOVERY_WEAK_SCORE_THRESHOLD, weakTickLimit: DISCOVERY_WEAK_TICK_LIMIT,
       },
     });
+    // DISCOVERY FULL-SLOTS DIAGNOSTIC (виж коментара над
+    // updateDiscoveryFullSlotsDiagnostic по-горе) - собствен try/catch вътре,
+    // нулево влияние върху pool/известие логиката по-долу.
+    await updateDiscoveryFullSlotsDiagnostic(env, { openSlots, lockedSymbols: lockedSymbolsOut, rejectedNewCandidates }, now);
 
     await env.ALERT_STATE.put('discoverypool', JSON.stringify(newPool));
     if (exited.length) {
@@ -10999,6 +11094,11 @@ export {
   // за unit тестове (виж worker-mechanism-comparison.test.js).
   resolveEarlyEntryOutcome, classifyAdaptiveShortOutcomeNetR, buildMechanismStatRow,
   pickFirstValidPlanPerEpisode, buildMechanismComparisonSummary, MECHANISM_COMPARISON_LABELS,
+  // DISCOVERY TOP5 ЗАКЛЮЧЕНИ СЛОТОВЕ - МИНИМАЛНО ДИАГНОСТИЧНО ДОПЪЛНЕНИЕ
+  // (задача №5, 24.12.2026) - изложени само за unit тестове (виж
+  // worker-discovery-full-slots-diagnostic.test.js).
+  computeDiscoveryPoolUpdate, updateDiscoveryFullSlotsDiagnostic, buildMrLifecycleRearmStats,
+  isDiscoveryPoolMemberLocked, DISCOVERY_POOL_MAX_SIZE, DISCOVERY_WEAK_SCORE_THRESHOLD, DISCOVERY_WEAK_TICK_LIMIT,
   resolveMrPriceScale, MR_PRICE_SCALE_CANDIDATES, MR_PRICE_SCALE_SANE_PCT_BOUND,
   rankMrShadowF, rankMrShadowFBounded, MR_SHADOW_RANK_VARIANTS, computeMrPoolShadowDiff,
   MR_SHADOW_RANK_KV_KEY, MR_SHADOW_RANK_LOG_MAX, loadMrShadowRank, saveMrShadowRank,
@@ -20303,6 +20403,110 @@ export default {
       return new Response(JSON.stringify({
         symbol, count: records.length, truncated,
         records: records.slice(0, limit),
+      }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
+    }
+
+    // MR LIFECYCLE (задача №5, 24.12.2026, собственик - "има ли повторно
+    // ARMED без съществена нова ценова структура... при недостатъчна
+    // телеметрия предложи минимално диагностично допълнение") - read-only,
+    // огледален на /sigstat точно по-горе (същия token гейт, същия
+    // listKvKeysWithTruncation/fetchKeysBatched шаблон) - излага вече
+    // съществуващите mrlifecycle:{symbol}:{at}:{kind} записи
+    // (setup_created/armed_created/armed_reset, виж buildMrSetupCreatedRecord/
+    // buildMrArmedCreatedRecord/buildMrArmedResetRecord по-горе), плюс
+    // rearmStats (buildMrLifecycleRearmStats по-горе). Чисто diagnostic -
+    // нулева промяна в SETUP/ARMED/ENTRY логиката, нулеви нови пазарни заявки.
+    if (path === "/mr-lifecycle" && request.method === "GET") {
+      const corsHeaders = { "Access-Control-Allow-Origin": "*" };
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      if (!expectedToken || suppliedToken !== expectedToken) {
+        return new Response(JSON.stringify({ error: "Unauthorized" }), {
+          status: 401, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      if (!env.ALERT_STATE) {
+        return new Response(JSON.stringify({ error: "ALERT_STATE not configured" }), {
+          status: 500, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      const symbol = (url.searchParams.get("symbol") || "").trim().toUpperCase();
+      if (!symbol) {
+        return new Response(JSON.stringify({ error: "symbol query param required" }), {
+          status: 400, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      const kindFilter = url.searchParams.get("kind");
+      const since = url.searchParams.get("since") ? Number(url.searchParams.get("since")) : null;
+      const until = url.searchParams.get("until") ? Number(url.searchParams.get("until")) : null;
+      const limit = Math.min(parseInt(url.searchParams.get("limit") || "100", 10) || 100, 500);
+      const MAX_KEYS_SCANNED = 2000;
+      const { keys: allKeys, truncated } = await listKvKeysWithTruncation(env.ALERT_STATE, `mrlifecycle:${symbol}:`, MAX_KEYS_SCANNED);
+      const raws = await fetchKeysBatched(env, allKeys.map((k) => k.name));
+      let records = [];
+      for (const raw of raws) {
+        if (!raw) continue;
+        try { records.push(JSON.parse(raw)); } catch (e) { continue; }
+      }
+      records = records.filter((rec) => {
+        if (kindFilter && rec.kind !== kindFilter) return false;
+        if (since != null && (rec.at == null || rec.at < since)) return false;
+        if (until != null && (rec.at == null || rec.at > until)) return false;
+        return true;
+      });
+      records.sort((a, b) => (b.at ?? 0) - (a.at ?? 0));
+      const armedCreatedRecords = records.filter((r) => r.kind === 'armed_created');
+      return new Response(JSON.stringify({
+        symbol, count: records.length, truncated,
+        records: records.slice(0, limit),
+        rearmStats: buildMrLifecycleRearmStats(armedCreatedRecords),
+      }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
+    }
+
+    // DISCOVERY FULL-SLOTS (задача №5, 24.12.2026) - read-only, огледален
+    // на /discovery-wakeup по-горе - излага discoveryfullslotsactive (ако
+    // има текущ стрийк) + discoveryfullslotsarchive: записите (виж
+    // updateDiscoveryFullSlotsDiagnostic по-горе за пълния коментар).
+    if (path === "/discovery-full-slots" && request.method === "GET") {
+      const corsHeaders = { "Access-Control-Allow-Origin": "*" };
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      if (!expectedToken || suppliedToken !== expectedToken) {
+        return new Response(JSON.stringify({ error: "Unauthorized" }), {
+          status: 401, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      if (!env.ALERT_STATE) {
+        return new Response(JSON.stringify({ error: "ALERT_STATE not configured" }), {
+          status: 500, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      const since = url.searchParams.get("since") ? Number(url.searchParams.get("since")) : null;
+      const until = url.searchParams.get("until") ? Number(url.searchParams.get("until")) : null;
+      const limit = Math.min(parseInt(url.searchParams.get("limit") || "100", 10) || 100, 500);
+      const MAX_KEYS_SCANNED = 2000;
+
+      let active = null;
+      try {
+        const rawActive = await env.ALERT_STATE.get('discoveryfullslotsactive');
+        active = rawActive ? JSON.parse(rawActive) : null;
+      } catch (e) { /* observability only */ }
+
+      const { keys: allKeys, truncated } = await listKvKeysWithTruncation(env.ALERT_STATE, "discoveryfullslotsarchive:", MAX_KEYS_SCANNED);
+      const raws = await fetchKeysBatched(env, allKeys.map((k) => k.name));
+      let archiveRecords = [];
+      for (const raw of raws) {
+        if (!raw) continue;
+        try { archiveRecords.push(JSON.parse(raw)); } catch (e) { continue; }
+      }
+      archiveRecords = archiveRecords.filter((rec) => {
+        if (since != null && (rec.startAt == null || rec.startAt < since)) return false;
+        if (until != null && (rec.startAt == null || rec.startAt > until)) return false;
+        return true;
+      });
+      archiveRecords.sort((a, b) => (b.startAt ?? 0) - (a.startAt ?? 0));
+      return new Response(JSON.stringify({
+        active, archive: { count: archiveRecords.length, truncated, records: archiveRecords.slice(0, limit) },
       }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
     }
 

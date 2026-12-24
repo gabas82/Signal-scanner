@@ -118,10 +118,12 @@ describe('Структурна проверка - и 4-те endpoint-а вече
     // 10 общо в целия файл (4-те тук + 6-те по-стари, недокоснати endpoint-а) -
     // проверяваме само че никой от НАШИТЕ 4 вече не е >500.
     const highValues = matches.filter(v => v > 500);
-    // 7 = 6-те стари + /sigstat (19.12.2026, read-only достъп за "Joker") -
-    // MAX_KEYS_SCANNED=2000, СЪЩАТА стойност/обосновка като /discovery-episodes
-    // (символ-скопиран prefix scan, не глобален - безопасно под лимита).
-    expect(highValues.length).toBeLessThanOrEqual(7);
+    // 9 = 6-те стари + /sigstat (19.12.2026, read-only достъп за "Joker") +
+    // /mr-lifecycle + /discovery-full-slots (задача №5, 24.12.2026, DISCOVERY
+    // TOP5 диагностично допълнение) - и трите нови MAX_KEYS_SCANNED=2000,
+    // СЪЩАТА стойност/обосновка като /discovery-episodes (символ-/prefix-
+    // скопиран scan, не глобален - безопасно под лимита).
+    expect(highValues.length).toBeLessThanOrEqual(9);
   });
 });
 
