@@ -37,6 +37,30 @@ function buildLongImpulseCandles({ base = 1_800_000_000_000, rangeLow = 100, ran
   return { candles: [...quiet, ...impulse], impulseStartAt: atImpulseStart };
 }
 
+// Жокер одит т.3 (25.12.2026) - c5Closed връщаше СУРОВИТЕ c5Candles (вкл.
+// последната, ОЩЕ отворена 5м свещ), за разлика от c15Closed веднага под
+// него в buildQueueFastLookMarketResult, който правилно маха отворената
+// свещ. detectFreshImpulseAtr/обемния median по-долу очакват само
+// ЗАТВОРЕНИ свещи.
+describe('(A0) buildQueueFastLookMarketResult - c5Closed изключва последната (ОЩЕ отворена) 5м свещ, огледално на c15Closed', () => {
+  it('c5Closed има с 1 елемент по-малко от подадените c5Candles, последният затворен елемент е предпоследният вход', () => {
+    const c5 = [];
+    for (let i = 0; i < 10; i++) c5.push(candle(1_800_000_000_000 + i * 300000, 100, 100.5, 99.5, 100));
+    // последната (ОЩЕ отворена) свещ - умишлено различна, за да е различима от затворените
+    c5.push(candle(1_800_000_000_000 + 10 * 300000, 100, 150, 50, 123));
+    const r = buildQueueFastLookMarketResult(c5, []);
+    expect(r.c5Closed.length).toBe(c5.length - 1);
+    expect(r.c5Closed[r.c5Closed.length - 1]).toEqual(c5[c5.length - 2]); // последният ЗАТВОРЕН, не отворения
+    expect(r.c5Closed).not.toContainEqual(c5[c5.length - 1]); // отворената свещ НЕ присъства
+    expect(r.price).toBe(123); // price продължава да е спрямо последната (евентуално отворена) свещ - непроменено
+  });
+  it('празен c5Candles -> c5Closed:[] (не хвърля)', () => {
+    const r = buildQueueFastLookMarketResult([], []);
+    expect(r.c5Closed).toEqual([]);
+    expect(r.price).toBeNull();
+  });
+});
+
 describe('(A) classifyQueueTimelyEntryPlanType - т.2, разграничение pullback срещу continuation', () => {
   it('цената вече отвъд началото на импулса (LONG), далеч от структурно ниво -> continuation', () => {
     const r = classifyQueueTimelyEntryPlanType({ direction: 'long', currentPrice: 110, impulseStartPrice: 100, support: 90, resistance: null, vpVal: null, vpVah: null, atr: 1 });

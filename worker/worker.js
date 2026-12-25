@@ -18464,6 +18464,14 @@ async function runMrFastLook(env, candidates, now = Date.now(), onCandidateData 
 //   atr_fallback без него.
 function buildQueueFastLookMarketResult(c5Candles, c15Candles) {
   const price = c5Candles.length ? c5Candles[c5Candles.length - 1].close : null;
+  // Жокер одит т.3 (25.12.2026) - c5Closed по-долу връщаше СУРОВИТЕ
+  // c5Candles (вкл. последната, ОЩЕ отворена 5м свещ), за разлика от
+  // c15Closed веднага под него, който правилно маха отворената свещ.
+  // detectFreshImpulseAtr/обемния median и др. надолу по веригата ОЧАКВАТ
+  // само ЗАТВОРЕНИ свещи (огледално на активния ENTRY път) - price по-горе
+  // остава СПРЯМО последната (евентуално отворена) свещ, само c5Closed се
+  // ограничава до затворените.
+  const c5Closed = c5Candles.length ? c5Candles.slice(0, -1) : [];
   const c15Closed = c15Candles.length ? c15Candles.slice(0, -1) : [];
   const c1hSynthetic = aggregateCandlesToHigherTimeframe(c15Closed, 4);
   const atr1h = c1hSynthetic.length ? calcATR(c1hSynthetic, 14) : null;
@@ -18475,7 +18483,7 @@ function buildQueueFastLookMarketResult(c5Candles, c15Candles) {
   const targetScore = calcTargetScore({ price, poc: vpPoc, profileTotalVolume: volumeProfile ? volumeProfile.totalVolume : null });
   const targetMagnets = findNearestMagnets(price, targetScore.direction, targetScore.targetPrice, vpNodes.hvn);
   return {
-    price, c5Closed: c5Candles, sparkVolRatio: null,
+    price, c5Closed, sparkVolRatio: null,
     atr1h, support: sr.support, resistance: sr.resistance,
     vpVal: vpValueArea ? vpValueArea.val : null, vpVah: vpValueArea ? vpValueArea.vah : null,
     targetDirection: targetScore.direction, targetPrice: targetScore.targetPrice, targetMagnets,
