@@ -13579,7 +13579,7 @@ function buildAdaptiveShortSignal({ entryPrice, atr5m, mexcLivePrice, now }) {
   const netRewardPct = rewardPct - totalCostPct;
   const netRiskPct = riskPct + totalCostPct;
   const netRiskRewardRatio = netRiskPct > 0 ? netRewardPct / netRiskPct : null;
-  const mexcExecutable = calcMexcExecutionConfirmed(mexcLivePrice);
+  const mexcExecutable = calcMexcExecutionConfirmed(mexcLivePrice, now);
   return {
     direction: 'short', entryPrice, atr5m, slPrice, tpPrice,
     riskPct, rewardPct, riskRewardRatio: riskPct > 0 ? rewardPct / riskPct : null,
@@ -15492,10 +15492,20 @@ async function fetchMexcLivePrice(symbol, fetchImpl = fetch) {
 // при липса на калибрирани исторически данни - first-pass хевристика, не
 // изфабрикуван "точен" номер.
 const MR_MEXC_MIN_AMOUNT24_USDT = 100000;
-function calcMexcExecutionConfirmed(quote) {
+// Жокер одит т.7 (25.12.2026) - fetchMexcLivePrice връща candleAt (борсовия
+// timestamp на самата котировка), но никой consumer не го сравняваше
+// срещу Date.now() - закъсняла/кеширана котировка от MEXC можеше да се
+// третира като изпълнима. Прагът е умишлено скромен first-pass
+// хевристика (СЪЩИЯТ принцип като MR_MEXC_MIN_AMOUNT24_USDT веднага по-
+// горе) - нямаме калибрирани исторически данни за "типично закъснение",
+// 60с е консервативна горна граница за "жива" котировка непосредствено
+// преди реален LIVE вход.
+const MR_MEXC_QUOTE_MAX_AGE_MS = 60000;
+function calcMexcExecutionConfirmed(quote, now = Date.now()) {
   if (!quote || quote.venue !== 'mexc_futures') return false;
   if (quote.bid == null || quote.ask == null || !(quote.bid > 0) || !(quote.ask > quote.bid)) return false;
   if (quote.amount24 == null || quote.amount24 < MR_MEXC_MIN_AMOUNT24_USDT) return false;
+  if (quote.candleAt == null || (now - quote.candleAt) > MR_MEXC_QUOTE_MAX_AGE_MS) return false;
   return true;
 }
 
@@ -16318,7 +16328,7 @@ async function maybeRunMrRevaluation(env, episode, result, now) {
     // честно пада обратно към Binance аналитичната цена, executionConfirmed:false.
     const needsRrPrice = effectiveStatus === 'active' || effectiveStatus === 'max_chase_breached';
     const mexcQuote = needsRrPrice ? await fetchMexcLivePrice(episode.symbol) : null;
-    const mexcExecConfirmed = calcMexcExecutionConfirmed(mexcQuote);
+    const mexcExecConfirmed = calcMexcExecutionConfirmed(mexcQuote, now);
     const executableRefPrice = mexcExecConfirmed ? (exp.direction === 'long' ? mexcQuote.ask : mexcQuote.bid) : null;
 
     // riskReward - реални числа за active/max_chase_breached (виж
@@ -16682,7 +16692,7 @@ function evaluateQueueTimelyEntry({ direction, impulse, marketResult, mexcLivePr
   // Т.3 - РЕАЛНА ИЗПЪЛНИМОСТ + НЕТНО R:R - реюз на calcMexcExecutionConfirmed/
   // calcMrRevaluationRiskReward (established helper-и, виж по-горе), НЕ нова
   // математика за самата изпълнимост/разходи.
-  const executionConfirmed = calcMexcExecutionConfirmed(mexcLivePrice);
+  const executionConfirmed = calcMexcExecutionConfirmed(mexcLivePrice, now);
   const executableRefPrice = executionConfirmed ? (direction === 'long' ? mexcLivePrice.ask : mexcLivePrice.bid) : null;
   const slippagePctEstimate = (executionConfirmed && mexcLivePrice.bid != null && mexcLivePrice.ask != null && mexcLivePrice.price > 0)
     ? ((mexcLivePrice.ask - mexcLivePrice.bid) / mexcLivePrice.price * 100) / 2 : null;
@@ -16963,7 +16973,7 @@ function evaluateMrRegimeQuietReversalEntry({ direction, marketResult, mexcLiveP
     return { eligible: false, reason: 'no_valid_sl_or_tp', mechanism: 'quiet_reversal_mr' };
   }
 
-  const executionConfirmed = calcMexcExecutionConfirmed(mexcLivePrice);
+  const executionConfirmed = calcMexcExecutionConfirmed(mexcLivePrice, now);
   const executableRefPrice = executionConfirmed ? (direction === 'long' ? mexcLivePrice.ask : mexcLivePrice.bid) : null;
   const slippagePctEstimate = (executionConfirmed && mexcLivePrice.bid != null && mexcLivePrice.ask != null && mexcLivePrice.price > 0)
     ? ((mexcLivePrice.ask - mexcLivePrice.bid) / mexcLivePrice.price * 100) / 2 : null;
@@ -17813,7 +17823,7 @@ async function maybeSendQueueImpulseTop5Notification(env, candidate, rank, now) 
   }
   try {
     const mexcLivePrice = await fetchMexcLivePrice(candidate.symbol);
-    const mexcExecutionConfirmed = calcMexcExecutionConfirmed(mexcLivePrice);
+    const mexcExecutionConfirmed = calcMexcExecutionConfirmed(mexcLivePrice, now);
     const text = buildQueueImpulseTop5Message({ candidate, rank, mexcLivePrice, mexcExecutionConfirmed, now });
     const deliveryResult = await sendTelegram(env, text, env.MR_TOP5_TELEGRAM_CHAT_ID);
     // ПОТВЪРДЕНА ДОСТАВКА (т.3 от Жокер корекцията - "queueImpulseTop5Notified.at

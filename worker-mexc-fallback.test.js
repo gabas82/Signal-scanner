@@ -274,23 +274,39 @@ describe('fetchMexcLivePrice (2026-12-04, т.4; 2026-12-05 venue/candleAt; КО�
 });
 
 describe('calcMexcExecutionConfirmed (12.12.2026, AVAAI follow-up - "5m свещта е референтна, не гарантира изпълнимост")', () => {
-  it('futures venue, валиден bid<ask, достатъчен обем -> true', () => {
-    expect(calcMexcExecutionConfirmed({ venue: 'mexc_futures', bid: 99.9, ask: 100.1, amount24: 500000 })).toBe(true);
+  const NOW = 1_800_000_000_000;
+  it('futures venue, валиден bid<ask, достатъчен обем, прясна candleAt -> true', () => {
+    expect(calcMexcExecutionConfirmed({ venue: 'mexc_futures', bid: 99.9, ask: 100.1, amount24: 500000, candleAt: NOW }, NOW)).toBe(true);
   });
   it('spot venue (друг инструмент, basis риск) -> false, независимо от останалото', () => {
-    expect(calcMexcExecutionConfirmed({ venue: 'mexc_spot', bid: 99.9, ask: 100.1, amount24: 500000 })).toBe(false);
+    expect(calcMexcExecutionConfirmed({ venue: 'mexc_spot', bid: 99.9, ask: 100.1, amount24: 500000, candleAt: NOW }, NOW)).toBe(false);
   });
   it('липсващ bid/ask -> false', () => {
-    expect(calcMexcExecutionConfirmed({ venue: 'mexc_futures', bid: null, ask: 100.1, amount24: 500000 })).toBe(false);
+    expect(calcMexcExecutionConfirmed({ venue: 'mexc_futures', bid: null, ask: 100.1, amount24: 500000, candleAt: NOW }, NOW)).toBe(false);
   });
   it('обърнат bid>=ask (повредени данни) -> false', () => {
-    expect(calcMexcExecutionConfirmed({ venue: 'mexc_futures', bid: 100.2, ask: 100.1, amount24: 500000 })).toBe(false);
+    expect(calcMexcExecutionConfirmed({ venue: 'mexc_futures', bid: 100.2, ask: 100.1, amount24: 500000, candleAt: NOW }, NOW)).toBe(false);
   });
   it('недостатъчен 24ч обем -> false', () => {
-    expect(calcMexcExecutionConfirmed({ venue: 'mexc_futures', bid: 99.9, ask: 100.1, amount24: 1000 })).toBe(false);
+    expect(calcMexcExecutionConfirmed({ venue: 'mexc_futures', bid: 99.9, ask: 100.1, amount24: 1000, candleAt: NOW }, NOW)).toBe(false);
   });
   it('null quote -> false, никога не хвърля', () => {
-    expect(calcMexcExecutionConfirmed(null)).toBe(false);
+    expect(calcMexcExecutionConfirmed(null, NOW)).toBe(false);
+  });
+  // Жокер одит т.7 (25.12.2026) - candleAt (борсовия timestamp на самата
+  // котировка) сега СЕ сравнява срещу now - закъсняла/кеширана котировка
+  // не се третира като изпълнима.
+  it('липсваща candleAt -> false (неизвестна свежест, честно непотвърдено, НЕ мълчаливо прието)', () => {
+    expect(calcMexcExecutionConfirmed({ venue: 'mexc_futures', bid: 99.9, ask: 100.1, amount24: 500000, candleAt: null }, NOW)).toBe(false);
+  });
+  it('candleAt точно на прага (60000мс) -> все още true', () => {
+    expect(calcMexcExecutionConfirmed({ venue: 'mexc_futures', bid: 99.9, ask: 100.1, amount24: 500000, candleAt: NOW - 60000 }, NOW)).toBe(true);
+  });
+  it('candleAt отвъд прага (60001мс) -> false, остаряла котировка', () => {
+    expect(calcMexcExecutionConfirmed({ venue: 'mexc_futures', bid: 99.9, ask: 100.1, amount24: 500000, candleAt: NOW - 60001 }, NOW)).toBe(false);
+  });
+  it('без подаден now -> default Date.now(), прясна candleAt спрямо реалния часовник -> true', () => {
+    expect(calcMexcExecutionConfirmed({ venue: 'mexc_futures', bid: 99.9, ask: 100.1, amount24: 500000, candleAt: Date.now() })).toBe(true);
   });
 });
 

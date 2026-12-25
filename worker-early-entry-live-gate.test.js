@@ -73,11 +73,16 @@ function buildMaxChaseEligibleFixture() {
 // bid/ask spread срещу далечна аналитична цена чупи R:R изчислението,
 // виж discussion-а при тест D по-долу - 107.1 хардкод счупи netRR на
 // "тих обрат" фикстурата, чиято аналитична цена е ~99.5, не ~107).
-function mexcFetchRouter(price = 107.1) {
+// now (25.12.2026, Жокер одит т.7 follow-up) - мок timestamp-ът ТРЯБВА да е
+// близо до теста СОБСТВЕНИЯ синтетичен `now` (НЕ реалния wall-clock
+// Date.now(), след като calcMexcExecutionConfirmed вече сравнява candleAt
+// срещу подадения `now` за MR_MEXC_QUOTE_MAX_AGE_MS свежест) - default
+// Date.now() остава само за тестове, които НЕ подават собствен `now`.
+function mexcFetchRouter(price = 107.1, now = Date.now()) {
   return async (url) => {
     const s = String(url);
     if (s.includes('/contract/ticker')) {
-      return new Response(JSON.stringify({ success: true, data: { lastPrice: String(price), bid1: String(price - 0.1), ask1: String(price + 0.1), fundingRate: '0.0001', amount24: '500000', timestamp: Date.now() } }), { status: 200 });
+      return new Response(JSON.stringify({ success: true, data: { lastPrice: String(price), bid1: String(price - 0.1), ask1: String(price + 0.1), fundingRate: '0.0001', amount24: '500000', timestamp: now } }), { status: 200 });
     }
     if (s.includes('api.telegram.org')) return new Response(JSON.stringify({ ok: true }), { status: 200 });
     if (s.includes('api.textmebot.com')) return new Response('OK', { status: 200 });
@@ -203,7 +208,7 @@ describe('(C) attemptEarlyEntryLivePromotion - мех. А еднолично -> 
   // достатъчен - тези функции никога не четат global Date.now.
   it('всички 5 условия изпълнени -> episode.earlyEntry записан, notified с трите канала, дедуп записан', async () => {
     const { now, marketResult } = buildMaxChaseEligibleFixture();
-    globalThis.fetch = mexcFetchRouter(100.2);
+    globalThis.fetch = mexcFetchRouter(100.2, now);
     const episode = { id: 'evt-live-a', symbol: 'LIVEAUSDT', ss: {} };
     evaluateEarlyEntryShadowForMember(episode, marketResult, now); // замразява shadow.a.signal (мех. А eligible)
     expect(episode.earlyEntryShadow.a.signal).toBeTruthy();
@@ -238,7 +243,7 @@ describe('(C) attemptEarlyEntryLivePromotion - мех. А еднолично -> 
       earlyEntry: { at: now, direction: 'long', mechanism: 'a', entryPrice: 107, sl: 103.6, tp: 113, netRiskRewardRatio: 1.47, notified: { at: now, telegram: { ok: true }, whatsapp: { ok: true }, signalScanner: { ok: true } } },
     };
     let fetchCount = 0;
-    globalThis.fetch = async (...args) => { fetchCount++; return mexcFetchRouter()(...args); };
+    globalThis.fetch = async (...args) => { fetchCount++; return mexcFetchRouter(undefined, now + 60000)(...args); };
     const changed2 = await attemptEarlyEntryLivePromotion(NOTIFY_ENV, episode, marketResult, now + 60000);
     expect(changed2).toBe(false);
     expect(episode.earlyEntry.notified.at).toBe(now); // непроменено - никога повторно известие
@@ -261,7 +266,7 @@ describe('(C) attemptEarlyEntryLivePromotion - мех. А еднолично -> 
     const now = base + 49 * span + 180000;
     const marketResult = { price: 99, atr1h: 2, support: 90, resistance: null, vpVal: null, vpVah: null, targetDirection: 'long', targetPrice: 110, targetMagnets: [], c5Closed: c5 };
     let fetchCalled = false;
-    globalThis.fetch = async (...args) => { fetchCalled = true; return mexcFetchRouter()(...args); };
+    globalThis.fetch = async (...args) => { fetchCalled = true; return mexcFetchRouter(undefined, now)(...args); };
     // ИЗРИЧНО конструиран shadow - САМО a.signal, b напълно празен (null/null)
     // - изолира ТОЧНО гейт (1)+(2) проверката, без да зависи от автоматичната
     // (потенциално нееднозначна на почти плоски данни) детекция на мех. Б.
@@ -297,7 +302,7 @@ describe('(C) attemptEarlyEntryLivePromotion - мех. А еднолично -> 
   it('над 20 минути от началото на импулса -> earlyEntryGateMiss reason too_late (навремеността никога не се заобикаля)', async () => {
     const { marketResult } = buildLiveEligibleFixture();
     const lateNow = marketResult.c5Closed[80].openTime + 25 * 60000; // 25 мин СЛЕД impulseStartAt
-    globalThis.fetch = mexcFetchRouter();
+    globalThis.fetch = mexcFetchRouter(undefined, lateNow);
     const episode = {
       id: 'evt-late', symbol: 'LATEUSDT', ss: {},
       earlyEntryShadow: { a: { signal: { at: lateNow, direction: 'long', eligible: true }, lastMiss: null }, b: { long: { signal: null, lastMiss: null }, short: { signal: null, lastMiss: null } } },
@@ -334,7 +339,7 @@ function buildQuietReversalFixture() {
 describe('(D) attemptEarlyEntryLivePromotion - мех. Б еднолично -> LIVE ENTRY с mechanism:"b"', () => {
   it('само мех. Б eligible (мех. А без сигнал) -> episode.earlyEntry.mechanism === "b"', async () => {
     const { now, marketResult } = buildQuietReversalFixture();
-    globalThis.fetch = mexcFetchRouter(100.0); // котировка близо до marketResult.price=100.0 (виж коментара при mexcFetchRouter)
+    globalThis.fetch = mexcFetchRouter(100.0, now); // котировка близо до marketResult.price=100.0 (виж коментара при mexcFetchRouter)
     const episode = { id: 'evt-live-b', symbol: 'LIVEBUSDT', ss: {} };
     evaluateEarlyEntryShadowForMember(episode, marketResult, now); // замразява shadow.b.long.signal (мех. Б eligible), мех. А null
     expect(episode.earlyEntryShadow.a.signal).toBeFalsy();
@@ -351,7 +356,7 @@ describe('(D) attemptEarlyEntryLivePromotion - мех. Б еднолично -> 
     lowVolC5[lowVolC5.length - 1] = { ...lowVolC5[lowVolC5.length - 1], volume: 700 }; // под НОВИЯ 1.00x LIVE прага (медиана 1000) - само мех. Б-ската собствена 0.5x проверка е по-мека
     const weakerMarketResult = { ...marketResult, c5Closed: lowVolC5 };
     let fetchCalled = false;
-    globalThis.fetch = async (...args) => { fetchCalled = true; return mexcFetchRouter(100.0)(...args); };
+    globalThis.fetch = async (...args) => { fetchCalled = true; return mexcFetchRouter(100.0, now)(...args); };
     const episode = { id: 'evt-b-no-gate', symbol: 'BNOGATEUSDT', ss: {} };
     evaluateEarlyEntryShadowForMember(episode, weakerMarketResult, now);
     expect(episode.earlyEntryShadow.b.long.signal).toBeTruthy(); // мех. Б-ската СОБСТВЕНА детекция Е eligible тук
@@ -373,7 +378,7 @@ describe('(E) Конфликт - А и Б eligible за ПРОТИВОПОЛОЖ
   it('и двете посоки още в собствения си прозорец, никоя не минава гейта тоя тик -> earlyEntryConflict ЧАКА (expired:false), НЕ earlyEntry, НЕ известие, НЕ MEXC заявка', async () => {
     const { now, marketResult } = buildLiveEligibleFixture();
     let fetchCalled = false;
-    globalThis.fetch = async (...args) => { fetchCalled = true; return mexcFetchRouter()(...args); };
+    globalThis.fetch = async (...args) => { fetchCalled = true; return mexcFetchRouter(undefined, now)(...args); };
     // targetDirection:'short' тоя тик проваля 'long' кандидата по структурния
     // критерий (условие 3); 'short' кандидатът няма съответстващ импулс
     // (detectLocalImpulseMove пак намира само реалното 'long' движение в
@@ -395,7 +400,7 @@ describe('(E) Конфликт - А и Б eligible за ПРОТИВОПОЛОЖ
   it('конфликт вече pending от предходен тик, на тоя тик ЕДНАТА посока минава пълния гейт+жива оценка -> earlyEntry за нея, earlyEntryConflict.resolvedDirection, известие изпратено', async () => {
     const { now, marketResult } = buildMaxChaseEligibleFixture(); // targetDirection:'long', 'long' минава пълния гейт+MEXC+навременност+MAX CHASE
     let fetchCount = 0;
-    globalThis.fetch = async (...args) => { fetchCount++; return mexcFetchRouter(100.2)(...args); };
+    globalThis.fetch = async (...args) => { fetchCount++; return mexcFetchRouter(100.2, now)(...args); };
     const priorAt = now - 60000;
     const episode = {
       id: 'evt-conflict-resolve', symbol: 'CONFLICTRESUSDT', ss: {},
@@ -416,7 +421,7 @@ describe('(E) Конфликт - А и Б eligible за ПРОТИВОПОЛОЖ
   it('прозорците на ВСИЧКИ противоречиви посоки изтичат без разрешение -> earlyEntryConflict.expired=true, ЗАВИНАГИ, никога retry оттук нататък', async () => {
     const { now, marketResult } = buildLiveEligibleFixture();
     let fetchCalled = false;
-    globalThis.fetch = async (...args) => { fetchCalled = true; return mexcFetchRouter()(...args); };
+    globalThis.fetch = async (...args) => { fetchCalled = true; return mexcFetchRouter(undefined, now)(...args); };
     const episode = {
       id: 'evt-conflict-expired', symbol: 'CONFLICTEXPUSDT', ss: {},
       earlyEntryShadow: {
@@ -538,7 +543,7 @@ describe('(H) ФУНКЦИОНАЛЕН ТЕСТ - цялата последов�
   }
   it('Radar POST /mr-candidate -> pool admission -> FastLook тик (мех. А eligible) -> LIVE ENTRY записан + доставен до трите канала', async () => {
     const { now, marketResult } = buildMaxChaseEligibleFixture();
-    globalThis.fetch = mexcFetchRouter(100.2);
+    globalThis.fetch = mexcFetchRouter(100.2, now);
     const kv = makeKv();
     const env = { ALERT_STATE: kv, MIGRATION_RADAR_SS_SECRET: SECRET, ...NOTIFY_ENV };
 
@@ -604,7 +609,7 @@ describe('(I) MAX CHASE = 0.50 × ATR(14, 5м) от impulse.triggerLevel (24.12.
     expect(impulse.moveAtr).toBeGreaterThanOrEqual(0.60);
     expect(impulse.moveAtr).toBeLessThanOrEqual(0.80);
     expect(gate.criteriaMet).toEqual({ tier1: true, tier2: false, structureConfirmed: true });
-    globalThis.fetch = mexcFetchRouter(100.15); // ask=100.25 - под maxChase=triggerLevel(100.08)+0.5xATR
+    globalThis.fetch = mexcFetchRouter(100.15, now); // ask=100.25 - под maxChase=triggerLevel(100.08)+0.5xATR
     const episode = { id: 'evt-maxchase-pass', symbol: 'MAXCHASEPASSUSDT' };
     const liveResult = await evaluateEarlyEntryLiveEval(episode, marketResult, now, 'long', true, impulse, gate.atr5m);
     expect(liveResult.eligible).toBe(true);
@@ -614,7 +619,7 @@ describe('(I) MAX CHASE = 0.50 × ATR(14, 5м) от impulse.triggerLevel (24.12.
   it('цената е "преследвана" отвъд triggerLevel+0.50xATR (но нетно R:R иначе си остава >=1.3) -> MAX CHASE отхвърля, честна причина max_chase_exceeded', async () => {
     const { now, marketResult, impulse, gate } = buildMaxChaseUnitFixture();
     const maxChase = impulse.triggerLevel + EARLY_ENTRY_MAX_CHASE_ATR_MULT * gate.atr5m;
-    globalThis.fetch = mexcFetchRouter(100.3); // ask=100.4 - ЗНАЧИТЕЛНО отвъд maxChase
+    globalThis.fetch = mexcFetchRouter(100.3, now); // ask=100.4 - ЗНАЧИТЕЛНО отвъд maxChase
     const episode = { id: 'evt-maxchase-reject', symbol: 'MAXCHASEREJECTUSDT' };
     const liveResult = await evaluateEarlyEntryLiveEval(episode, marketResult, now, 'long', true, impulse, gate.atr5m);
     expect(liveResult.eligible).toBe(false);
@@ -661,7 +666,7 @@ describe('(I) MAX CHASE = 0.50 × ATR(14, 5м) от impulse.triggerLevel (24.12.
     globalThis.fetch = async (url) => {
       const s = String(url);
       if (s.includes('/contract/ticker')) {
-        return new Response(JSON.stringify({ success: true, data: { lastPrice: '100.21', bid1: '100.11', ask1: '100.21', fundingRate: '0.0001', amount24: '500000', timestamp: Date.now() } }), { status: 200 });
+        return new Response(JSON.stringify({ success: true, data: { lastPrice: '100.21', bid1: '100.11', ask1: '100.21', fundingRate: '0.0001', amount24: '500000', timestamp: now2 } }), { status: 200 });
       }
       return new Response(JSON.stringify({ code: -1 }), { status: 503 });
     };
@@ -702,7 +707,7 @@ describe('(I2) Жокер одит т.5 (25.12.2026) - "pullback" план (ме
   }
   it('pullback - evaluateQueueTimelyEntry самò е eligible:true/isActionableNow:false (контролна проверка на фикстурата)', () => {
     const { now, marketResult, impulse } = buildPullbackFixture();
-    const r = evaluateQueueTimelyEntry({ direction: 'long', impulse, marketResult, mexcLivePrice: { price: 108.5, venue: 'mexc_futures', bid: 108.4, ask: 108.6, amount24: 500000 }, now });
+    const r = evaluateQueueTimelyEntry({ direction: 'long', impulse, marketResult, mexcLivePrice: { price: 108.5, venue: 'mexc_futures', bid: 108.4, ask: 108.6, amount24: 500000, candleAt: now }, now });
     expect(r.eligible).toBe(true);
     expect(r.planType).toBe('pullback');
     expect(r.isActionableNow).toBe(false);
@@ -711,7 +716,7 @@ describe('(I2) Жокер одит т.5 (25.12.2026) - "pullback" план (ме
   });
   it('evaluateEarlyEntryLiveEval (мех. А, fromA=true) - отхвърля pullback плана, eligible:false, reason:"pullback_not_yet_actionable", НЕ произвежда LIVE ENTRY с историческо pullbackRef ниво', async () => {
     const { now, marketResult, impulse } = buildPullbackFixture();
-    globalThis.fetch = mexcFetchRouter(108.5);
+    globalThis.fetch = mexcFetchRouter(108.5, now);
     const episode = { id: 'evt-pullback-notlive', symbol: 'PULLBACKNOTLIVEUSDT' };
     const liveResult = await evaluateEarlyEntryLiveEval(episode, marketResult, now, 'long', true, impulse, 1);
     expect(liveResult.eligible).toBe(false);
@@ -766,7 +771,7 @@ describe('(K) Условие (5) - мех. Б навременност СПРЯ�
     // episode.earlyEntryCandidateLock, замразен от evaluateEarlyEntryDirectionCandidate
     // при ПЪРВОТО eligible потвърждение) - ПРЕСЕН, 10 мин.
     const freshImpulse = { impulseStartAt: now - 10 * 60000, direction: 'long', triggerLevel: 100.3, lastPrice: 100, startPrice: 98 };
-    globalThis.fetch = mexcFetchRouter(100.0);
+    globalThis.fetch = mexcFetchRouter(100.0, now);
     const episode = { id: 'evt-b-stale-swing', symbol: 'XMRLIKEUSDT' };
     const result = await evaluateEarlyEntryLiveEval(episode, marketResult, now, 'long', false, freshImpulse, 2);
     // Контролна проверка - мех. Б-ската СОБСТВЕНА детекция Е eligible, с
@@ -784,7 +789,7 @@ describe('(K) Условие (5) - мех. Б навременност СПРЯ�
     const swingAtOriginal = marketResult.c5Closed[70].openTime;
     const now = swingAtOriginal + 85 * 60000;
     const staleImpulse = { impulseStartAt: now - 25 * 60000, direction: 'long', triggerLevel: 100.3, lastPrice: 100, startPrice: 98 }; // 25 мин - над прозореца
-    globalThis.fetch = mexcFetchRouter(100.0);
+    globalThis.fetch = mexcFetchRouter(100.0, now);
     const episode = { id: 'evt-b-stale-impulse', symbol: 'XMRLIKE2USDT' };
     const result = await evaluateEarlyEntryLiveEval(episode, marketResult, now, 'long', false, staleImpulse, 2);
     expect(result.eligible).toBe(false);

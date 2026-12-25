@@ -137,9 +137,9 @@ describe('(C) evaluateQueueTimelyEntry - главният оценител, т.1
     expect(r.reason).toBe('insufficient_data');
   });
   it('т.3 - MEXC изпълнимост потвърдена -> executionConfirmed:true, priceBasis mexc_executable, netRRByVariant за 1.3/1.5/2.0', () => {
-    const mexcLivePrice = { price: 110, venue: 'mexc_futures', bid: 109.9, ask: 110.1, amount24: 500000 };
-    expect(calcMexcExecutionConfirmed(mexcLivePrice)).toBe(true);
     const now = impulse.impulseStartAt + 5 * 60000;
+    const mexcLivePrice = { price: 110, venue: 'mexc_futures', bid: 109.9, ask: 110.1, amount24: 500000, candleAt: now };
+    expect(calcMexcExecutionConfirmed(mexcLivePrice, now)).toBe(true);
     const r = evaluateQueueTimelyEntry({ direction: 'long', impulse, marketResult: marketResultBase, mexcLivePrice, now });
     expect(r.executionConfirmed).toBe(true);
     expect(r.priceBasis).toBe('mexc_executable');

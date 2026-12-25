@@ -241,11 +241,11 @@ describe('(E) buildAdaptiveShortSignal - SL/TP/netRR (1.5xATR/2.0xATR)', () => {
     expect(buildAdaptiveShortSignal({ entryPrice: 100, atr5m: null, now: 1 })).toBeNull();
   });
   it('MEXC цена/venue/изпълнимост се пренасят коректно от fetchMexcLivePrice-стайл обект', () => {
-    const mexcLivePrice = { price: 99.5, venue: 'mexc_futures', bid: 99.4, ask: 99.6, amount24: 500000 };
+    const mexcLivePrice = { price: 99.5, venue: 'mexc_futures', bid: 99.4, ask: 99.6, amount24: 500000, candleAt: 1000 };
     const s = buildAdaptiveShortSignal({ entryPrice: 100, atr5m: 2, mexcLivePrice, now: 1000 });
     expect(s.mexcPrice).toBe(99.5);
     expect(s.mexcVenue).toBe('mexc_futures');
-    expect(s.mexcExecutable).toBe(calcMexcExecutionConfirmed(mexcLivePrice));
+    expect(s.mexcExecutable).toBe(calcMexcExecutionConfirmed(mexcLivePrice, 1000));
     expect(s.mexcExecutable).toBe(true);
   });
   it('validUntil = now + ADAPTIVE_SHORT_VALID_HOURS часа', () => {
