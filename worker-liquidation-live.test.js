@@ -29,6 +29,7 @@ import {
   calcLiquidationCascade, accumulateLiquidationGravity, calcCapitulationExhaustionComposite,
   fetchSpotKlinesWorker, classifyMomentumAgreement, buildMarketBreadthLine, MARKET_BREADTH_NOTABLE_PCT,
   getMutedSignalTagsSet, isSoloMutedSignal,
+  calcLiqFreedNetRrGate, LIQ_FREED_MIN_NET_RR, calcMexcExecutionConfirmed,
 } from './worker/worker.js';
 const workerSrc = fs.readFileSync('./worker/worker.js', 'utf8');
 
@@ -818,8 +819,13 @@ describe('MEXC ИЗПЪЛНИМА ЦЕНА в ENTRY NOW CONFIRMED (12.12.2026, �
   it("fetchMexcLivePrice(pos.symbol) се вика ЕДНОКРАТНО, ПРЕДИ entryLines, вътре в entryResult.status==='entry' branch-а", () => {
     const idx = workerSrc.indexOf("if (entryResult.status === 'entry') {");
     expect(idx).toBeGreaterThan(-1);
-    const block = workerSrc.slice(idx, idx + 2900);
-    expect(block).toContain('const mexcLivePrice = await fetchMexcLivePrice(pos.symbol);');
+    // 25.12.2026, Жокер одит т.10 - прозорецът леко разширен (2900 -> 3100),
+    // за да побере новия ?? реюз коментар по-горе.
+    const block = workerSrc.slice(idx, idx + 3100);
+    // fetch-ът сега реюзва вече направен mexcLivePrice от
+    // calcLiqFreedNetRrGate, когато има такъв (LIQ-освободен вход) - ??
+    // fallback към fetchMexcLivePrice непроменен.
+    expect(block).toContain('const mexcLivePrice = entryResult.liqFreedMexcQuote ?? await fetchMexcLivePrice(pos.symbol);');
     const mexcIdx = block.indexOf('const mexcLivePrice');
     const entryLinesIdx = block.indexOf('const entryLines = [');
     expect(mexcIdx).toBeGreaterThan(-1);
@@ -871,8 +877,10 @@ describe('SL/TP в ENTRY NOW CONFIRMED - MEAN REVERSION И TREND CONTINUATION (1
   it('TREND CONTINUATION клон - симетрично на MEAN REVERSION (собствен mexcLivePrice fetch, mode="trend_continuation")', () => {
     const idx = workerSrc.lastIndexOf("trendEntryResult.status === 'entry' || trendEntryResult.status === 'missed'");
     expect(idx).toBeGreaterThan(-1);
-    const block = workerSrc.slice(idx, idx + 2200);
-    expect(block).toContain('const trendMexcLivePrice = await fetchMexcLivePrice(pos.symbol);');
+    // 25.12.2026, Жокер одит т.10 - прозорецът леко разширен (2200 -> 2400).
+    const block = workerSrc.slice(idx, idx + 2400);
+    // Огледално на mean_reversion fetch-а по-горе.
+    expect(block).toContain('const trendMexcLivePrice = trendEntryResult.liqFreedMexcQuote ?? await fetchMexcLivePrice(pos.symbol);');
     expect(block).toContain('const slTpForWhatsapp = buildMrExperimentalSignal({');
     expect(block).toContain("matureEntry: { mode: 'trend_continuation', direction: trendEntryResult.direction, triggerClose: trendEntryResult.triggerClose, structRef: trendEntryResult.structRef }");
     const slIdx = block.indexOf('🛑 SL:');
@@ -902,14 +910,16 @@ describe('ЛОКАЛЕН ИМПУЛС В ENTRY NOW (12.12.2026, т.3 - "дейс
   it('MEAN REVERSION клон - localImpulse смятан от detectLocalImpulseMove(ereScanResult.c5Closed, ...), условен ред само при съвпадение на посоката', () => {
     const idx = workerSrc.indexOf("if (entryResult.status === 'entry') {");
     expect(idx).toBeGreaterThan(-1);
-    const block = workerSrc.slice(idx, idx + 3800);
+    // 25.12.2026, Жокер одит т.10 - прозорецът леко разширен (3800 -> 4000).
+    const block = workerSrc.slice(idx, idx + 4000);
     expect(block).toContain('const localImpulse = detectLocalImpulseMove(ereScanResult.c5Closed, Date.now());');
     expect(block).toContain('...(localImpulse && localImpulse.direction === entryResult.direction ? [`💥 ЛОКАЛЕН ИМПУЛС:');
   });
   it('TREND CONTINUATION клон - симетрично, localImpulse.direction сравнен срещу trendEntryResult.direction', () => {
     const idx = workerSrc.lastIndexOf("trendEntryResult.status === 'entry' || trendEntryResult.status === 'missed'");
     expect(idx).toBeGreaterThan(-1);
-    const block = workerSrc.slice(idx, idx + 2500);
+    // 25.12.2026, Жокер одит т.10 - прозорецът леко разширен (2500 -> 2700).
+    const block = workerSrc.slice(idx, idx + 2700);
     expect(block).toContain('const localImpulse = detectLocalImpulseMove(ereScanResult.c5Closed, Date.now());');
     expect(block).toContain('...(localImpulse && localImpulse.direction === trendEntryResult.direction ? [`💥 ЛОКАЛЕН ИМПУЛС:');
   });
@@ -1031,5 +1041,156 @@ describe('(L) MUTED SIGNAL TAGS - обратим kill-switch за самосто
       expect(result.newFiredTypes.length).toBe(result.newFired.length);
       expect(isSoloMutedSignal(result.newFiredTypes, getMutedSignalTagsSet({}))).toBe(false);
     });
+  });
+});
+
+// LIQ-ОСВОБОДЕНИ ВХОДОВЕ - СОБСТВЕН R:R ГЕЙТ (25.12.2026, Жокер одит т.10 -
+// точен цитат: "LIQ — CASCADE защитата е запазена, GRAVITY е премахнат. Но
+// освободените LIQ входове минават през стария STANDARD праг за нетно R:R
+// 1.0, не 1.30. При липсващо R:R той не блокира."). calcLiqFreedNetRrGate е
+// чиста функция, извикана САМО когато liqFreedByExperimentalV2===true
+// (scanSymbolSignals, MEAN_REVERSION и TREND_CONTINUATION блоковете) -
+// директни unit тестове тук, по спецификацията от т.5 на поправката: LONG/
+// SHORT × двата режима, R:R 1.29 блокиран, R:R 1.30 допустим, липсващо R:R
+// блокиран, невалидна MEXC цена блокиран, CASCADE остава твърд VETO.
+describe('calcLiqFreedNetRrGate (25.12.2026, Жокер одит т.10)', () => {
+  const NOW = 1801000000000;
+  const mexcQuoteAt = (price) => ({ price, bid: price - 0.01, ask: price + 0.01, venue: 'mexc_futures', amount24: 1e7, candleAt: NOW });
+
+  // "Качествен сигнал" LONG фикстура (структурно SL=95, TP=110, maxChase=130,
+  // costs.totalCostPct=0.1 фиксиран - само taker fee x2, без funding/spread/
+  // slippage за тая фикстура) - реюзната 1-към-1 от (G) buildMrExperimentalSignal
+  // по-горе в worker-mr-integration.test.js, за да не изобретяваме нова структура.
+  const longResult = {
+    price: 100, atr1h: 2, support: 95, resistance: 140, vpVal: 93, vpVah: 150,
+    targetDirection: 'long', targetPrice: 115,
+    liqGravityDirection: 'long', liqGravityClusterPrice: 120, liqGravityClusterUsd: 500000,
+    targetMagnets: [{ price: 110 }],
+  };
+  const longBase = { direction: 'long', entryPrice: 100, structRef: 130, result: longResult, now: NOW };
+
+  // Огледална SHORT фикстура (SL=105, TP=90, maxChase=70, СЪЩОТО costs.totalCostPct=0.1).
+  const shortResult = {
+    price: 100, atr1h: 2, support: 60, resistance: 105, vpVal: 50, vpVah: 107,
+    targetDirection: 'short', targetPrice: 85,
+    liqGravityDirection: 'short', liqGravityClusterPrice: 80, liqGravityClusterUsd: 500000,
+    targetMagnets: [{ price: 90 }],
+  };
+  const shortBase = { direction: 'short', entryPrice: 100, structRef: 70, result: shortResult, now: NOW };
+
+  for (const mode of ['mean_reversion', 'trend_continuation']) {
+    describe(`режим: ${mode}`, () => {
+      // MEXC цените по-долу са намерени чрез бисекция на самата
+      // calcLiqFreedNetRrGate, така че netRiskRewardRatio да падне ТОЧНО на
+      // 1.30/1.29 (прага е LIQ_FREED_MIN_NET_RR=1.30, стриктно < блокира) -
+      // не произволни числа.
+      it('LONG - R:R 1.29 (под прага) - блокиран, reason=liq_freed_net_rr_below_threshold', () => {
+        const gate = calcLiqFreedNetRrGate({ ...longBase, mode, mexcLivePrice: mexcQuoteAt(101.41879954107026) });
+        expect(gate.passed).toBe(false);
+        expect(gate.reason).toBe('liq_freed_net_rr_below_threshold');
+        expect(gate.netRiskRewardRatio).toBeCloseTo(1.29, 6);
+        expect(gate.netRiskRewardRatio).toBeLessThan(LIQ_FREED_MIN_NET_RR);
+      });
+      it('LONG - R:R 1.30 (на прага) - допустим при изпълнени останали условия', () => {
+        const gate = calcLiqFreedNetRrGate({ ...longBase, mode, mexcLivePrice: mexcQuoteAt(101.3903487816531) });
+        expect(gate.passed).toBe(true);
+        expect(gate.reason).toBeNull();
+        expect(gate.netRiskRewardRatio).toBeCloseTo(1.30, 6);
+        expect(gate.primarySl).toBe(95);
+        expect(gate.primaryTp).toBe(110);
+        expect(gate.maxChase).toBe(130);
+      });
+      it('SHORT - R:R 1.29 (под прага) - блокиран, reason=liq_freed_net_rr_below_threshold', () => {
+        const gate = calcLiqFreedNetRrGate({ ...shortBase, mode, mexcLivePrice: mexcQuoteAt(98.57836001940808) });
+        expect(gate.passed).toBe(false);
+        expect(gate.reason).toBe('liq_freed_net_rr_below_threshold');
+        expect(gate.netRiskRewardRatio).toBeCloseTo(1.29, 6);
+      });
+      it('SHORT - R:R 1.30 (на прага) - допустим при изпълнени останали условия', () => {
+        const gate = calcLiqFreedNetRrGate({ ...shortBase, mode, mexcLivePrice: mexcQuoteAt(98.60686773730254) });
+        expect(gate.passed).toBe(true);
+        expect(gate.reason).toBeNull();
+        expect(gate.netRiskRewardRatio).toBeCloseTo(1.30, 6);
+        expect(gate.primarySl).toBe(105);
+        expect(gate.primaryTp).toBe(90);
+        expect(gate.maxChase).toBe(70);
+      });
+    });
+  }
+
+  // "Липсващо R:R - блокиран" (т.5) - без никаква структурна референция
+  // (support/resistance/VP/target/ATR/structRef всички null), SL/TP/MAX
+  // CHASE кандидатите остават празни -> нито R:R, нито вход.
+  it('липсваща структурна референция -> null SL/TP/maxChase -> блокиран, reason=liq_freed_missing_sl_tp_maxchase, R:R=null', () => {
+    const emptyResult = {
+      price: 100, atr1h: null, support: null, resistance: null, vpVal: null, vpVah: null,
+      targetDirection: null, targetPrice: null, targetMagnets: [],
+    };
+    const gate = calcLiqFreedNetRrGate({
+      direction: 'long', mode: 'mean_reversion', entryPrice: 100, structRef: null,
+      result: emptyResult, mexcLivePrice: mexcQuoteAt(100), now: NOW,
+    });
+    expect(gate.passed).toBe(false);
+    expect(gate.reason).toBe('liq_freed_missing_sl_tp_maxchase');
+    expect(gate.netRiskRewardRatio).toBeNull();
+    expect(gate.primarySl).toBeNull();
+    expect(gate.primaryTp).toBeNull();
+    expect(gate.maxChase).toBeNull();
+  });
+
+  // "Невалидна MEXC цена - блокиран" (т.5) - реюзва СЪЩАТА
+  // calcMexcExecutionConfirmed проверка като EARLY ENTRY (Жокер одит т.7),
+  // покрива всеки неин неуспешен клон поотделно.
+  describe('невалидна/липсваща MEXC цена -> блокиран, reason=liq_freed_mexc_price_unconfirmed', () => {
+    it('mexcLivePrice===null', () => {
+      const gate = calcLiqFreedNetRrGate({ ...longBase, mode: 'mean_reversion', mexcLivePrice: null });
+      expect(gate.passed).toBe(false);
+      expect(gate.reason).toBe('liq_freed_mexc_price_unconfirmed');
+      expect(gate.netRiskRewardRatio).toBeNull();
+    });
+    it('грешно venue (spot, не mexc_futures)', () => {
+      const gate = calcLiqFreedNetRrGate({ ...longBase, mode: 'mean_reversion', mexcLivePrice: { ...mexcQuoteAt(101), venue: 'mexc_spot' } });
+      expect(gate.passed).toBe(false);
+      expect(gate.reason).toBe('liq_freed_mexc_price_unconfirmed');
+    });
+    it('невалиден bid/ask (bid >= ask)', () => {
+      const gate = calcLiqFreedNetRrGate({ ...longBase, mode: 'mean_reversion', mexcLivePrice: { ...mexcQuoteAt(101), bid: 101.5, ask: 101.0 } });
+      expect(gate.passed).toBe(false);
+      expect(gate.reason).toBe('liq_freed_mexc_price_unconfirmed');
+    });
+    it('остаряла котировка (candleAt по-стар от MR_MEXC_QUOTE_MAX_AGE_MS)', () => {
+      const gate = calcLiqFreedNetRrGate({ ...longBase, mode: 'mean_reversion', mexcLivePrice: { ...mexcQuoteAt(101), candleAt: NOW - 120000 } });
+      expect(gate.passed).toBe(false);
+      expect(gate.reason).toBe('liq_freed_mexc_price_unconfirmed');
+    });
+    it('недостатъчен 24ч обем (amount24 под MR_MEXC_MIN_AMOUNT24_USDT)', () => {
+      const gate = calcLiqFreedNetRrGate({ ...longBase, mode: 'mean_reversion', mexcLivePrice: { ...mexcQuoteAt(101), amount24: 1 } });
+      expect(gate.passed).toBe(false);
+      expect(gate.reason).toBe('liq_freed_mexc_price_unconfirmed');
+    });
+  });
+
+  // "Противоположен CASCADE - VETO" (т.5) - calcLiqFreedNetRrGate НИКОГА не
+  // се извиква в тоя случай: liqFreedByExperimentalV2 е дефиниран (виж
+  // wiring-а по-долу) като `liqVetoV2.veto === false` - когато CASCADE
+  // VETO-ва (liqVetoV2.veto===true), liqFreedByExperimentalV2 е false И
+  // entryResult.status вече е 'veto' от СЪЩЕСТВУВАЩАТА (непроменена) LIQ
+  // VETO V2 логика по-горе - структурно невъзможно тая функция да omekчи/
+  // overwrite-не твърд CASCADE veto. Structural проверка на самия wiring,
+  // огледално на established прецедент другаде в тоя файл.
+  it('wiring: гейтът се вика САМО при liqFreedByExperimentalV2===true (което изисква liqVetoV2.veto===false) - CASCADE VETO е непроменен и печели', () => {
+    const idxMr = workerSrc.indexOf("if (entryResult.status === 'entry' && liqFreedByExperimentalV2) {");
+    const idxTc = workerSrc.indexOf("if (trendEntryResult.status === 'entry' && liqFreedByExperimentalV2) {");
+    expect(idxMr).toBeGreaterThan(-1);
+    expect(idxTc).toBeGreaterThan(-1);
+    const defMr = workerSrc.indexOf('const liqFreedByExperimentalV2 = liqLiveEnabled &&');
+    const defTc = workerSrc.indexOf('const liqFreedByExperimentalV2 = liqLiveEnabled &&', defMr + 1);
+    expect(defMr).toBeGreaterThan(-1);
+    expect(defTc).toBeGreaterThan(defMr);
+    expect(defMr).toBeLessThan(idxMr);
+    expect(defTc).toBeLessThan(idxTc);
+    // дефиницията изисква liqVetoV2.veto === false - CASCADE veto (true) го изключва
+    expect(workerSrc.slice(defMr, defMr + 200)).toContain('liqVetoV2.veto === false');
+    expect(workerSrc.slice(defTc, defTc + 200)).toContain('liqVetoV2.veto === false');
   });
 });

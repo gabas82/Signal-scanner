@@ -2970,6 +2970,11 @@ function buildTelemetryRecord({
   // НЕ блокира. Подава се от ВСИЧКИ 3 setupMode - null никога (за
   // adaptive_short винаги false, тъй като там живата логика непроменена).
   liqVetoV2, liqFreedByExperimentalV2,
+  // LIQ-ОСВОБОДЕНИ ВХОДОВЕ - СОБСТВЕН R:R ГЕЙТ (25.12.2026, Жокер одит т.10) -
+  // виж calcLiqFreedNetRrGate по-горе. null, когато liqFreedByExperimentalV2
+  // е false (гейтът изобщо не се извиква) - "Записвай конкретната причина за
+  // всеки отказ в телеметрията" (т.6 от поправката, дословно).
+  liqFreedNetRrGate,
   htfTrend4h, priceSource, momentumAgreement,
   // КАНАЛ НА ДОСТАВКА (14.12.2026, т.7 от директивата за наблюдение на
   // ADAPTIVE SHORT - "отделни резултати за WhatsApp и Telegram") - 'whatsapp'
@@ -3050,6 +3055,7 @@ function buildTelemetryRecord({
     // не подава стойност - там живата логика е непроменена).
     liqVetoV2: liqVetoV2 ?? null,
     liqFreedByExperimentalV2: liqFreedByExperimentalV2 === true,
+    liqFreedNetRrGate: liqFreedNetRrGate ?? null,
     // ПАЗАРЕН РЕЖИМ CONTEXT (VETO RETROSPECTIVE, точка 4 от директивата от
     // 2026-11-26) - снимка на вече изчислените (в СЪЩИЯ тик, без нови заявки)
     // gravity/cascade стойности, ВИДИМИ до сега единствено в ефимерните
@@ -8095,6 +8101,40 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
       candle15m: c15Closed.length ? c15Closed[c15Closed.length - 1] : null, atr15m,
       structRef, flowVeto, flowBoost, htfAligned, liqVeto,
     });
+    // LIQ-ОСВОБОДЕНИ ВХОДОВЕ - СОБСТВЕН R:R ГЕЙТ (25.12.2026, Жокер одит
+    // т.10 - виж calcLiqFreedNetRrGate по-горе за пълния цитат) - САМО
+    // когато ГЕЙТЪТ по-горе вече реши 'entry' И входът е ИМЕННО
+    // liqFreedByExperimentalV2 - нулев допълнителен мрежови разход за
+    // останалите хиляди символи/тикове, където тая комбинация не важи.
+    // Неуспешен гейт -> 'veto' (НЕ 'missed' - честно, твърд блок заради
+    // недостатъчна защита, не "цената избяга"), entryResult.status==='veto'
+    // вече е съществуващ, обработен клон по-долу (state.armed остава
+    // armed - следващ тик автоматично преоценява, точно като flow/liq veto).
+    if (entryResult.status === 'entry' && liqFreedByExperimentalV2) {
+      const liqFreedMexcQuote = await fetchMexcLivePrice(symbol);
+      const liqFreedGate = calcLiqFreedNetRrGate({
+        direction: entryDirection, mode: 'mean_reversion',
+        entryPrice: entryResult.triggerClose, structRef: entryResult.structRef,
+        result: {
+          support, resistance,
+          vpVal: vpValueArea ? vpValueArea.val : null, vpVah: vpValueArea ? vpValueArea.vah : null,
+          targetDirection: targetScore.direction, targetPrice: targetScore.targetPrice, targetMagnets,
+          atr1h,
+          liqGravityDirection, liqGravityClusterPrice: liqGravityScore.clusterPrice, liqGravityClusterUsd: liqGravityScore.clusterUsd,
+        },
+        mexcLivePrice: liqFreedMexcQuote, now: Date.now(),
+      });
+      if (!liqFreedGate.passed) {
+        entryResult.status = 'veto';
+        entryResult.vetoSource = liqFreedGate.reason;
+      }
+      entryResult.liqFreedNetRrGate = liqFreedGate;
+      // Реюз на вече извършения fetch по-долу (WhatsApp известието за
+      // CONFIRMED ENTRY иначе щеше да го направи ВТОРИ път за СЪЩИЯ символ/
+      // тик - "без допълнителни API заявки") - само когато гейтът МИНА
+      // (status остава 'entry'); при veto известието изобщо не се строи.
+      if (entryResult.status === 'entry') entryResult.liqFreedMexcQuote = liqFreedMexcQuote;
+    }
     // TELEMETRY - записва се за entry/missed/veto (виж buildTelemetryRecord
     // по-горе), НЕЗАВИСИМО от гейт логиката по-долу - чисто observability.
     if (entryResult.status === 'entry' || entryResult.status === 'missed' || entryResult.status === 'veto') {
@@ -8123,6 +8163,7 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
         liqConfirm: liqLiveEnabled ? liqConfirmStatus(liquidationCascade, liquidationHasData, entryDirection) : null,
         vetoSource: entryResult.vetoSource,
         liqVetoV2, liqFreedByExperimentalV2,
+        liqFreedNetRrGate: entryResult.liqFreedNetRrGate,
         // ПАЗАРЕН РЕЖИМ CONTEXT (виж коментара при buildTelemetryRecord по-горе) -
         // вече изчислени по-рано в тика стойности, нулева нова математика.
         liqGravityTier, liqGravityDirection, liqGravityDistancePct: liqGravityScore.distancePct,
@@ -8372,6 +8413,30 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
       candle15m: c15Closed.length ? c15Closed[c15Closed.length - 1] : null, atr15m,
       structRef, flowVeto, flowBoost, htfAligned, liqVeto,
     });
+    // LIQ-ОСВОБОДЕНИ ВХОДОВЕ - СОБСТВЕН R:R ГЕЙТ (25.12.2026, Жокер одит
+    // т.10) - огледално на MEAN REVERSION блока по-горе, виж коментара там
+    // и calcLiqFreedNetRrGate за пълната спецификация.
+    if (trendEntryResult.status === 'entry' && liqFreedByExperimentalV2) {
+      const liqFreedMexcQuote = await fetchMexcLivePrice(symbol);
+      const liqFreedGate = calcLiqFreedNetRrGate({
+        direction: entryDirection, mode: 'trend_continuation',
+        entryPrice: trendEntryResult.triggerClose, structRef: trendEntryResult.structRef,
+        result: {
+          support, resistance,
+          vpVal: vpValueArea ? vpValueArea.val : null, vpVah: vpValueArea ? vpValueArea.vah : null,
+          targetDirection: targetScore.direction, targetPrice: targetScore.targetPrice, targetMagnets,
+          atr1h,
+          liqGravityDirection, liqGravityClusterPrice: liqGravityScore.clusterPrice, liqGravityClusterUsd: liqGravityScore.clusterUsd,
+        },
+        mexcLivePrice: liqFreedMexcQuote, now: Date.now(),
+      });
+      if (!liqFreedGate.passed) {
+        trendEntryResult.status = 'veto';
+        trendEntryResult.vetoSource = liqFreedGate.reason;
+      }
+      trendEntryResult.liqFreedNetRrGate = liqFreedGate;
+      if (trendEntryResult.status === 'entry') trendEntryResult.liqFreedMexcQuote = liqFreedMexcQuote;
+    }
     // PR #105 - TC LIFECYCLE TELEMETRY: смята се веднага след calcEntryTrigger,
     // СПОДЕЛЕНО между ENTRY EVALUATION записа по-долу и терминалния ARMED
     // RESET запис (entry_confirmed/entry_missed, виж по-долу) - една смятана
@@ -8418,6 +8483,7 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
         liqSoftVetoed: liqVetoDetail.softened,
         liqSoftenedShadow012: { veto: liqSoftenedShadow012.wouldVeto, softened: liqSoftenedShadow012.wouldSoften },
         liqVetoV2, liqFreedByExperimentalV2,
+        liqFreedNetRrGate: trendEntryResult.liqFreedNetRrGate,
         // ПАЗАРЕН РЕЖИМ CONTEXT (виж коментара при buildTelemetryRecord по-горе) -
         // вече изчислени по-рано в тика стойности, нулева нова математика.
         liqGravityTier, liqGravityDirection, liqGravityDistancePct: liqGravityScore.distancePct,
@@ -9175,8 +9241,10 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
           // fetchMexcLivePrice, СЪЩАТА функция, реюзната тук без промяна).
           // Еднократен fetch ПРИ самия ENTRY момент (не на всеки тик) -
           // огледално на MR-овото собствено извикване. null при провал (пада
-          // честно - линия просто липсва, никога fabrikуван номер).
-          const mexcLivePrice = await fetchMexcLivePrice(pos.symbol);
+          // честно - линия просто липсва, никога fabrikуван номер). ??
+          // реюзва вече направения fetch от calcLiqFreedNetRrGate при LIQ-
+          // освободен вход (Жокер одит т.10, 25.12.2026) - без двоен fetch.
+          const mexcLivePrice = entryResult.liqFreedMexcQuote ?? await fetchMexcLivePrice(pos.symbol);
           // SL/TP (12.12.2026, спешен списък т.5 - "потвърди, че... TP и SL,
           // не само актуална цена"). "MAX CHASE" по-долу е structRef (chase-
           // limit референция - isTooExtended, НЕ стоп-лос) - тая линия беше
@@ -9322,8 +9390,9 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
           // CONFIRMED по-горе) - огледално, само MODE-редът е различен.
           const entryLiqLine = buildLiqConfirmLine(liqLiveEnabled, liquidationCascade, liquidationHasData, trendEntryResult.direction);
           // SL/TP + MEXC изпълнима цена (виж бележката при mean_reversion
-          // ENTRY по-горе - огледално, само mode-ът е различен).
-          const trendMexcLivePrice = await fetchMexcLivePrice(pos.symbol);
+          // ENTRY по-горе - огледално, само mode-ът е различен, вкл. ??
+          // реюза от Жокер одит т.10).
+          const trendMexcLivePrice = trendEntryResult.liqFreedMexcQuote ?? await fetchMexcLivePrice(pos.symbol);
           const slTpForWhatsapp = buildMrExperimentalSignal({
             matureEntry: { mode: 'trend_continuation', direction: trendEntryResult.direction, triggerClose: trendEntryResult.triggerClose, structRef: trendEntryResult.structRef },
             result: ereScanResult, mrEvent: null, now: Date.now(), mexcLivePrice: trendMexcLivePrice,
@@ -11308,6 +11377,9 @@ export {
   classifyMrDynamicRiskStatus, buildMrEntrySnapshot, MR_VOLUME_PROFILE_LOOKBACK_DAYS, formatPracticalZoneText,
   MR_SIGNAL_SL_ATR_MULT, MR_SIGNAL_TP_ATR_MULT, MR_SIGNAL_ENTRY_ZONE_ATR_MULT,
   MR_SIGNAL_VALID_HOURS, MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE, MR_SIGNAL_MIN_NET_RR,
+  // LIQ-ОСВОБОДЕНИ ВХОДОВЕ - СОБСТВЕН R:R ГЕЙТ (25.12.2026, Жокер одит т.10) -
+  // изложени само за unit тестове.
+  calcLiqFreedNetRrGate, LIQ_FREED_MIN_NET_RR,
   // ADAPTIVE SHORT (13.12.2026) - изложени само за unit тестове.
   isAdaptiveShortEnabled, detectAdaptiveShortMove, ADAPTIVE_SHORT_MOVE_WINDOW_MIN, ADAPTIVE_SHORT_MOVE_THRESHOLD_PCT,
   // MUTED SIGNAL TAGS (17.12.2026) - изложени само за unit тестове.
@@ -15879,6 +15951,71 @@ function buildMrExperimentalSignal({ matureEntry, result, mrEvent, now, liqRelay
     dataQuality,
     notificationSuppressed, notificationSuppressedReason,
   };
+}
+
+// ═══ LIQ-ОСВОБОДЕНИ ВХОДОВЕ - СОБСТВЕН R:R ГЕЙТ (25.12.2026, Жокер одит т.10)
+// ═══
+// Точен цитат от находката: "LIQ — CASCADE защитата е запазена, GRAVITY е
+// премахнат. Но освободените LIQ входове минават през стария STANDARD праг
+// за нетно R:R 1.0, не 1.30. При липсващо R:R той не блокира." Конкретната
+// поправка (дословно): (1) задължително нетно R:R>=1.30, изчислено СПРЯМО
+// АКТУАЛНАТА ИЗПЪЛНИМА MEXC Futures цена (НЕ Binance аналитичната -
+// buildMrExperimentalSignal.costs.netRiskRewardRatio по-горе е ИЗРИЧНО
+// 'binance_analytical' базиран, вижте riskRewardBasis полето - затова не го
+// реюзваме директно като финален резултат тук, само за SL/TP/MAX CHASE
+// кандидатите); (2) валидни SL, TP и MAX CHASE - липсващо/невалидно/
+// недостатъчно R:R значи НЯМА ENTRY; (3) CASCADE-against остава твърд LIQ
+// VETO (непроменено - liqVetoV2 по-горе вече го прави, GRAVITY остава чисто
+// информационен); (4) стандартните прагове за останалите входове/ADAPTIVE
+// SHORT НЕ се пипат - тая функция се извиква САМО когато
+// liqFreedByExperimentalV2===true, нигде другаде.
+const LIQ_FREED_MIN_NET_RR = 1.30;
+function calcLiqFreedNetRrGate({ direction, mode, entryPrice, structRef, result, mexcLivePrice, now }) {
+  // "Невалидна MEXC цена - блокиран" (т.5 от поправката) - реюзва СЪЩАТА
+  // проверка като EARLY ENTRY (calcMexcExecutionConfirmed, Жокер одит т.7) -
+  // venue/bid-ask/обем/свежест, НЕ нов, по-слаб критерий тук.
+  if (!calcMexcExecutionConfirmed(mexcLivePrice, now)) {
+    return { passed: false, reason: 'liq_freed_mexc_price_unconfirmed', netRiskRewardRatio: null, primarySl: null, primaryTp: null, maxChase: null };
+  }
+  // SL/TP/MAX CHASE кандидатите (структурни нива + ATR fallback) - реюзва
+  // 1-към-1 вече съществуващата селекция в buildMrExperimentalSignal, нулева
+  // дублирана логика. mexcLivePrice подаден тук само за да запише честно
+  // mexc.* diagnostic полетата в signal - НЕ участва в самия SL/TP избор.
+  const signal = buildMrExperimentalSignal({
+    matureEntry: { mode, direction, triggerClose: entryPrice, structRef },
+    result, mrEvent: null, now, mexcLivePrice,
+  });
+  if (!signal || signal.primarySl == null || signal.primaryTp == null || signal.maxChase == null) {
+    return { passed: false, reason: 'liq_freed_missing_sl_tp_maxchase', netRiskRewardRatio: null, primarySl: signal?.primarySl ?? null, primaryTp: signal?.primaryTp ?? null, maxChase: signal?.maxChase ?? null };
+  }
+  // НЕТНО R:R СПРЯМО АКТУАЛНАТА ИЗПЪЛНИМА MEXC ЦЕНА (т.1 от поправката,
+  // дословно "не спрямо Binance аналитичната") - СЪЩИТЕ structural primarySl/
+  // primaryTp избрани по-горе, но риск/печалба % спрямо mexcLivePrice.price,
+  // + СЪЩИЯ signal.costs.totalCostPct (вече смятан от ЖИВИЯ MEXC bid/ask
+  // спред, когато е наличен - виж buildMrExperimentalSignal по-горе).
+  // Знакова страна-проверка (НЕ Math.abs) - "WLFI" принципа, established
+  // другаде в тоя файл (classifyMrDynamicRiskStatus/calcDynamicMrRiskReward) -
+  // не представяме подвеждащо положително R:R, ако MEXC цената вече е
+  // отвъд SL/TP от погрешната страна.
+  const sign = direction === 'long' ? 1 : -1;
+  const mexcEntryPrice = mexcLivePrice.price;
+  const riskValidSide = sign * (mexcEntryPrice - signal.primarySl) > 0;
+  const rewardValidSide = sign * (signal.primaryTp - mexcEntryPrice) > 0;
+  if (!riskValidSide || !rewardValidSide) {
+    return { passed: false, reason: 'liq_freed_mexc_price_wrong_side', netRiskRewardRatio: null, primarySl: signal.primarySl, primaryTp: signal.primaryTp, maxChase: signal.maxChase };
+  }
+  const riskPct = Math.abs(mexcEntryPrice - signal.primarySl) / mexcEntryPrice * 100;
+  const rewardPct = Math.abs(signal.primaryTp - mexcEntryPrice) / mexcEntryPrice * 100;
+  const netRiskPct = riskPct + signal.costs.totalCostPct;
+  const netRewardPct = rewardPct - signal.costs.totalCostPct;
+  const netRiskRewardRatio = netRiskPct > 0 ? netRewardPct / netRiskPct : null;
+  if (netRiskRewardRatio == null) {
+    return { passed: false, reason: 'liq_freed_net_rr_unavailable', netRiskRewardRatio, primarySl: signal.primarySl, primaryTp: signal.primaryTp, maxChase: signal.maxChase };
+  }
+  if (netRiskRewardRatio < LIQ_FREED_MIN_NET_RR) {
+    return { passed: false, reason: 'liq_freed_net_rr_below_threshold', netRiskRewardRatio, primarySl: signal.primarySl, primaryTp: signal.primaryTp, maxChase: signal.maxChase };
+  }
+  return { passed: true, reason: null, netRiskRewardRatio, primarySl: signal.primarySl, primaryTp: signal.primaryTp, maxChase: signal.maxChase, mexcExecutablePrice: mexcEntryPrice };
 }
 
 // DYNAMIC NET R:R (2026-12-04, т.5 от директивата) - "запазваме оригиналното
