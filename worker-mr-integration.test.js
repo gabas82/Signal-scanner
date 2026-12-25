@@ -2928,16 +2928,32 @@ describe('(D4) MR EPISODE DAY INDEX (2026-12-04, находка на MR→SS р�
     const keys = mrEpisodeDayBucketKeysInRange(Date.parse('2026-12-03T22:00:00Z'), Date.parse('2026-12-04T02:00:00Z'));
     expect(keys).toEqual(['mrepdayidx:2026-12-03', 'mrepdayidx:2026-12-04']);
   });
-  it('appendMrEpisodeDayIndex - append-only, dedup, FIFO-cap при MR_EPISODE_DAY_INDEX_MAX_PER_DAY', async () => {
-    const kv = makeKv({ [mrEpisodeDayBucketKey(1000)]: JSON.stringify(Array.from({ length: MR_EPISODE_DAY_INDEX_MAX_PER_DAY }, (_, i) => `old-${i}`)) });
+  // 25.12.2026, Жокер одит т.6 ("race condition" - две конкурентни
+  // appendMrEpisodeDayIndex за РАЗЛИЧНИ episode-и в СЪЩИЯ ден можеха да си
+  // изгубят взаимно записа, защото и двете правеха GET на СЪЩИЯ стар масив,
+  // после PUT - последният печели, другият id изчезва трайно) - вече
+  // индивидуален ключ на episode, БЕЗ GET преди PUT -> конкурентните
+  // записи отиват към РАЗЛИЧНИ ключове, никога не могат да се конфликтират.
+  it('appendMrEpisodeDayIndex - индивидуален ключ на episode (НЕ read-modify-write), идемпотентно при повторен append', async () => {
+    const kv = makeKv({});
     await appendMrEpisodeDayIndex({ ALERT_STATE: kv }, 'new-1', 1000);
-    const ids = JSON.parse(await kv.get(mrEpisodeDayBucketKey(1000)));
-    expect(ids).toHaveLength(MR_EPISODE_DAY_INDEX_MAX_PER_DAY);
-    expect(ids[ids.length - 1]).toBe('new-1');
-    expect(ids).not.toContain('old-0'); // най-старият изпадна
-    await appendMrEpisodeDayIndex({ ALERT_STATE: kv }, 'new-1', 1000); // повторен append - без дублиране
-    const idsAfter = JSON.parse(await kv.get(mrEpisodeDayBucketKey(1000)));
-    expect(idsAfter.filter(id => id === 'new-1')).toHaveLength(1);
+    expect(await kv.get(`${mrEpisodeDayBucketKey(1000)}:new-1`)).toBe('1');
+    await appendMrEpisodeDayIndex({ ALERT_STATE: kv }, 'new-1', 1000); // повторен append - идемпотентно, без грешка
+    expect(await kv.get(`${mrEpisodeDayBucketKey(1000)}:new-1`)).toBe('1');
+    expect([...kv.m.keys()].filter(k => k.startsWith(mrEpisodeDayBucketKey(1000)))).toHaveLength(1);
+  });
+  it('appendMrEpisodeDayIndex - две "конкурентни" заявки за РАЗЛИЧНИ episode-и в СЪЩИЯ ден НЕ си губят записите (старият read-modify-write бъг е отстранен)', async () => {
+    const kv = makeKv({});
+    // симулира конкурентност - двете "заявки" тръгват паралелно, без да
+    // изчакват една друга (Promise.all), точно сценарият, в който старата
+    // GET-modify-PUT схема губеше единия запис.
+    await Promise.all([
+      appendMrEpisodeDayIndex({ ALERT_STATE: kv }, 'evt-a', 1000),
+      appendMrEpisodeDayIndex({ ALERT_STATE: kv }, 'evt-b', 1000),
+    ]);
+    const prefix = `${mrEpisodeDayBucketKey(1000)}:`;
+    const indexedIds = [...kv.m.keys()].filter(k => k.startsWith(prefix)).map(k => k.slice(prefix.length)).sort();
+    expect(indexedIds).toEqual(['evt-a', 'evt-b']); // и двата запазени - нито един изгубен
   });
   it('loadMrEpisodesByDayRange - намира записи ОТВЪД MAX_KEYS_SCANNED=500 (регресионен тест за truncation фикса, огледално на tag-outcome/cluster/rotation/telemetry прецедента)', async () => {
     const seed = {};

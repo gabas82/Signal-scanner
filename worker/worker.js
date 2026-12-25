@@ -13140,25 +13140,43 @@ function mrEpisodeDayBucketKeysInRange(sinceMs, untilMs) {
   }
   return keys;
 }
+// ИНДИВИДУАЛЕН КЛЮЧ на episode (25.12.2026, Жокер одит т.6 - "race
+// condition" - две конкурентни заявки, създаващи episode-и в СЪЩИЯ ден,
+// можеха да изгубят взаимно записа си: GET четеше СЪЩИЯ стар масив, всяка
+// добавяше своя id, последният PUT печелеше и трайно губеше другия id от
+// индекса - без атомарен read-modify-write примитив върху Workers KV, това
+// е единственият НАДЕЖДЕН начин да се премахне напълно, НЕ само да се
+// стесни прозорецът) - PUT към УНИКАЛЕН ключ за episode, БЕЗ предходен GET
+// -> две конкурентни заявки пишат към РАЗЛИЧНИ ключове, никога не могат да
+// си конфликтират. Идемпотентно (повторен запис на същия episode е просто
+// презапис на СЪЩАТА стойност - безопасно).
 async function appendMrEpisodeDayIndex(env, episodeId, atMs) {
   if (!env?.ALERT_STATE || !episodeId || atMs == null) return;
   const bucketKey = mrEpisodeDayBucketKey(atMs);
-  const raw = await env.ALERT_STATE.get(bucketKey);
-  let ids = raw ? JSON.parse(raw) : [];
-  if (ids.includes(episodeId)) return;
-  ids.push(episodeId);
-  if (ids.length > MR_EPISODE_DAY_INDEX_MAX_PER_DAY) ids = ids.slice(ids.length - MR_EPISODE_DAY_INDEX_MAX_PER_DAY);
-  await env.ALERT_STATE.put(bucketKey, JSON.stringify(ids));
+  await env.ALERT_STATE.put(`${bucketKey}:${episodeId}`, '1');
 }
 async function loadMrEpisodesByDayRange(env, sinceMs, untilMs, maxRecords = MR_EPISODE_DAY_RANGE_READ_MAX) {
   if (!env?.ALERT_STATE || sinceMs == null || untilMs == null) return { records: [], truncated: false, totalIndexed: 0 };
   const bucketKeys = mrEpisodeDayBucketKeysInRange(sinceMs, untilMs);
-  const bucketRaws = await fetchKeysBatched(env, bucketKeys);
   let allIds = [];
-  for (const raw of bucketRaws) {
+  // СТАР формат (преди 25.12.2026 поправката) - един общ JSON масив на ден,
+  // все още валиден за дни, индексирани ПРЕДИ деплоя - "запазваме натрупаните
+  // данни", не разчитаме само на новата схема.
+  const legacyBucketRaws = await fetchKeysBatched(env, bucketKeys);
+  for (const raw of legacyBucketRaws) {
     if (!raw) continue;
     try { allIds = allIds.concat(JSON.parse(raw)); } catch (e) { /* damaged bucket - skip */ }
   }
+  // НОВ формат - индивидуален ключ на episode (виж appendMrEpisodeDayIndex
+  // по-горе) - изброяваме с .list({prefix}) вместо един голям GET.
+  for (const bucketKey of bucketKeys) {
+    const { keys } = await listKvKeysWithTruncation(env.ALERT_STATE, `${bucketKey}:`, MR_EPISODE_DAY_INDEX_MAX_PER_DAY);
+    for (const k of keys) {
+      const id = k.name.slice(bucketKey.length + 1);
+      if (id) allIds.push(id);
+    }
+  }
+  allIds = [...new Set(allIds)]; // дедуп (граничен ден с данни и в двата формата)
   const totalIndexed = allIds.length;
   const truncated = totalIndexed > maxRecords;
   const ids = truncated ? allIds.slice(allIds.length - maxRecords) : allIds;
