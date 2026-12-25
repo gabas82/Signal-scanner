@@ -345,9 +345,12 @@ describe('(E) ПЪЛНА ИЗОЛАЦИЯ - byte-for-byte сравнение С 
     expect(episodeWith).toEqual(episodeWithout); // episode записите идентични
 
     // С FastLook - ДОПЪЛНИТЕЛНО mrfastlook:evt-A И ЕДИН mrfastlookarchive:
-    // {bucket} (находка №11а) съществуват, но нищо друго.
+    // {bucket}:{callId} (находка №11а, callId е динамичен - виж
+    // mrFastLookArchiveCallId) съществуват, но нищо друго.
     const extraKeysWith = [...kvWith.m.keys()].filter(k => !kvWithout.m.has(k)).sort();
-    expect(extraKeysWith).toEqual(['mrfastlook:evt-A', 'mrfastlookarchive:0']);
+    expect(extraKeysWith).toHaveLength(2);
+    expect(extraKeysWith).toContain('mrfastlook:evt-A');
+    expect(extraKeysWith.find(k => k !== 'mrfastlook:evt-A')).toMatch(/^mrfastlookarchive:0:/);
     const missingKeysWith = [...kvWithout.m.keys()].filter(k => !kvWith.m.has(k));
     expect(missingKeysWith).toEqual([]); // нищо изгубено
   });
