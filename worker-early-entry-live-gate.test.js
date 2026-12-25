@@ -612,14 +612,44 @@ describe('(F2) attemptEarlyEntryDelivery - retry/timeout/expire (Жокер од
     expect(episode.earlyEntry.delivery.telegram.status).toBe('unknown');
     expect(episode.earlyEntry.delivery.telegram.attempts).toBe(1);
   });
-  it('"unknown" статус НИКОГА не се ретрай-ва автоматично (т.4) - следващ тик, дори след cooldown, е no-op', async () => {
+  // ПОПРАВКА 25.12.2026 (реален случай XLM/HIVE - "The operation was
+  // aborted", delivery.telegram остана "unknown" завинаги, съобщението
+  // реално никога не пристигна в Telegram) - "unknown" вече СЕ ретрай-ва,
+  // със СЪЩИЯ ограничен attempts/cooldown модел като "failed" (отменя
+  // предходния т.4 тест по-горе, който твърдеше вечна терминалност).
+  it('"unknown" статус преди EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS -> НЕ се ретрай-ва (контролиран retry, не веднага)', async () => {
     let calls = 0;
-    globalThis.fetch = async () => { calls++; throw new Error('should not be called'); };
-    const episode = makeEpisode({ status: 'unknown', attempts: 1, lastAttemptAt: 1800000000000, lastError: 'timeout simulat', sentAt: null });
-    const changed = await attemptEarlyEntryDelivery(NOTIFY_ENV, episode, 1800000000000 + EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS * 5);
+    globalThis.fetch = async () => { calls++; return new Response(JSON.stringify({ ok: true }), { status: 200 }); };
+    const lastAttemptAt = 1800000000000;
+    const episode = makeEpisode({ status: 'unknown', attempts: 1, lastAttemptAt, lastError: 'The operation was aborted', sentAt: null }, lastAttemptAt);
+    const changed = await attemptEarlyEntryDelivery(NOTIFY_ENV, episode, lastAttemptAt + EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS - 1000);
     expect(changed).toBe(false);
     expect(calls).toBe(0);
     expect(episode.earlyEntry.delivery.telegram.status).toBe('unknown'); // непроменено
+  });
+  it('"unknown" статус СЛЕД EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS -> retry, успешен -> "sent"', async () => {
+    let calls = 0;
+    globalThis.fetch = async () => { calls++; return new Response(JSON.stringify({ ok: true }), { status: 200 }); };
+    const lastAttemptAt = 1800000000000;
+    const episode = makeEpisode({ status: 'unknown', attempts: 1, lastAttemptAt, lastError: 'The operation was aborted', sentAt: null }, lastAttemptAt);
+    const retryAt = lastAttemptAt + EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS + 1000;
+    const changed = await attemptEarlyEntryDelivery(NOTIFY_ENV, episode, retryAt);
+    expect(changed).toBe(true);
+    expect(calls).toBe(1);
+    expect(episode.earlyEntry.delivery.telegram.status).toBe('sent');
+    expect(episode.earlyEntry.delivery.telegram.attempts).toBe(2);
+    expect(episode.earlyEntry.delivery.telegram.sentAt).toBe(retryAt);
+  });
+  it(`"unknown" с attempts>=EARLY_ENTRY_DELIVERY_MAX_ATTEMPTS (${EARLY_ENTRY_DELIVERY_MAX_ATTEMPTS}) -> опитите са изчерпани, остава "unknown" в диагностиката, никога повече retry`, async () => {
+    let calls = 0;
+    globalThis.fetch = async () => { calls++; return new Response(JSON.stringify({ ok: true }), { status: 200 }); };
+    const lastAttemptAt = 1800000000000;
+    const episode = makeEpisode({ status: 'unknown', attempts: EARLY_ENTRY_DELIVERY_MAX_ATTEMPTS, lastAttemptAt, lastError: 'The operation was aborted', sentAt: null }, lastAttemptAt);
+    const changed = await attemptEarlyEntryDelivery(NOTIFY_ENV, episode, lastAttemptAt + EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS * 10);
+    expect(changed).toBe(false);
+    expect(calls).toBe(0);
+    expect(episode.earlyEntry.delivery.telegram.status).toBe('unknown'); // непроменено
+    expect(episode.earlyEntry.delivery.telegram.attempts).toBe(EARLY_ENTRY_DELIVERY_MAX_ATTEMPTS);
   });
 
   // т.3 - "при потвърден неуспех правим контролиран retry само за канала с

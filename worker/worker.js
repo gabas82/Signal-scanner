@@ -20370,15 +20370,25 @@ async function attemptEarlyEntryDelivery(env, episode, now) {
   const channels = [['telegram', () => sendTelegram(env, text)], ['whatsapp', () => sendWhatsApp(env, text)]];
   for (const [channel, sendFn] of channels) {
     const d = e.delivery[channel];
-    if (d.status === 'sent' || d.status === 'expired' || d.status === 'unknown') continue; // терминално/неизвестно - никога автоматичен повторен опит
+    if (d.status === 'sent' || d.status === 'expired') continue; // терминално - никога повторен опит
     if (expired) {
       // т.5 - "изтеклите входове остават в диагностиката, без закъсняло ENTRY известие"
       d.status = 'expired';
       changed = true;
       continue;
     }
-    if (d.status === 'failed') {
-      if (d.attempts >= EARLY_ENTRY_DELIVERY_MAX_ATTEMPTS) continue; // таван на опитите изчерпан - остава failed, видимо в диагностиката
+    if (d.status === 'failed' || d.status === 'unknown') {
+      // ПОПРАВКА 25.12.2026 (реален случай XLM/HIVE - "The operation was
+      // aborted", 0 ретрая, Telegram никога не пристигна) - "unknown" вече
+      // НЕ е вечно терминално (отменя т.4 по-горе). Същият ограничен
+      // retry/cooldown като "failed" (EARLY_ENTRY_DELIVERY_MAX_ATTEMPTS,
+      // EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS) - честен компромис:
+      // малък риск от дублирано съобщение, ако "aborted" опитът реално Е
+      // стигнал до Telegram въпреки локалния abort, срещу сигурност, че
+      // реален сигнал никога не се губи мълчаливо само защото fetch-ът е
+      // бил прекъснат. НЕ е entry/veto логика - чисто доставка на вече
+      // взето решение.
+      if (d.attempts >= EARLY_ENTRY_DELIVERY_MAX_ATTEMPTS) continue; // таван на опитите изчерпан - остава видимо в диагностиката
       if (d.lastAttemptAt != null && (now - d.lastAttemptAt) < EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS) continue; // контролиран retry (т.3), не веднага
     }
     const result = await sendFn();
