@@ -19904,13 +19904,8 @@ async function runMrFastLookBackstopForPool(env, pool, now = Date.now()) {
     const episode = await loadMrEpisode(env, m.id);
     // EARLY ENTRY LIVE (25.12.2026) - episode.earlyEntry (LIVE ENTRY вече
     // излязъл) е ТЕРМИНАЛНО СЪСТОЯНИЕ, СЪЩИЯТ принцип като episode.ss?.entry -
-    // разходът спира естествено. episode.earlyEntryConflict САМО с
-    // expired:true е терминален (прозорците на ВСИЧКИ противоречиви посоки
-    // изтекли без разрешение) - ПОКА Е pending (expired:false), FastLook
-    // ПРОДЪЛЖАВА да тика тоя член (25.12.2026, собственик - "последващо
-    // потвърждение в рамките на първоначалния времеви прозорец" изисква
-    // именно тия продължаващи тикове, виж attemptEarlyEntryConflictResolution).
-    if (!episode || episode.ss?.entry || episode.earlyEntry || episode.earlyEntryConflict?.expired) continue;
+    // разходът спира естествено.
+    if (!episode || episode.ss?.entry || episode.earlyEntry) continue;
     const cUnresolved = !episode.queueShadowSignal;
     // EARLY ENTRY ENGINE SHADOW (24.12.2026) - мех. А/Б се замразяват
     // НЕЗАВИСИМО от мех. С (виж evaluateEarlyEntryShadowForMember по-долу) -
@@ -19922,7 +19917,22 @@ async function runMrFastLookBackstopForPool(env, pool, now = Date.now()) {
     const shadow = episode.earlyEntryShadow;
     const aUnresolved = !shadow || !shadow.a.signal;
     const bUnresolved = !shadow || !shadow.b.long.signal || !shadow.b.short.signal;
-    if (cUnresolved || aUnresolved || bUnresolved) stillUnresolved.push(m);
+    // Жокер одит т.13, ДОПЪЛНЕНИЕ НА СОБСТВЕНИКА (25.12.2026) - "активните и
+    // чакащите кандидати трябва да имат еднаква логика за разпознаване на
+    // нов импулс след изтекла възможност". episode.earlyEntryConflict САМО
+    // с expired:true вече НЕ спира FastLook тиковете тук - членът остава в
+    // stillUnresolved (СЪЩИЯТ MR_FASTLOOK_MAX_BATCH таван, само различен
+    // избор кои кандидати го изчерпват, нулево ново мрежово извикване),
+    // докато attemptEarlyEntryLivePromotion (извикано от
+    // evaluateQueueImpulseForQueuedMember по-долу, със СЪЩИТЕ вече изтеглени
+    // c5Candles на тоя тик) не освободи opportunity-то чрез
+    // maybeResetExpiredEarlyEntryOpportunity, или episode.ss?.entry/
+    // episode.earlyEntry не стане терминално. Огледално на активния пул
+    // (processMrPoolMember вика attemptEarlyEntryLivePromotion БЕЗ никакъв
+    // предварителен филтър на всеки обикновен тик) - СЪЩАТА логика, само
+    // през бюджетно ограничения FastLook механизъм тук, не отделен lookup.
+    const conflictExpiredRetry = episode.earlyEntryConflict?.expired === true;
+    if (cUnresolved || aUnresolved || bUnresolved || conflictExpiredRetry) stillUnresolved.push(m);
   }
   const needsFastLook = [...neverLookedAt, ...stillUnresolved];
   if (needsFastLook.length) {

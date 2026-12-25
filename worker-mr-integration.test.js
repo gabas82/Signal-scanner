@@ -2761,6 +2761,83 @@ describe('ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически пр
       expect(fetchCallCount).toBeGreaterThan(0); // А/Б все още unresolved -> FastLook продължава
       globalThis.fetch = undefined;
     });
+
+    // ЖОКЕР ОДИТ Т.13, ВТОРО ДОПЪЛНЕНИЕ НА СОБСТВЕНИКА (25.12.2026) -
+    // "активните и чакащите кандидати трябва да имат еднаква логика за
+    // разпознаване на нов импулс след изтекла възможност" - СЪЩАТА
+    // фикстура като предходния тест ("НЕ се връща за повторен FastLook"),
+    // но с episode.earlyEntryConflict.expired:true - преди поправката,
+    // членът би бил изключен ОЩЕ в горния guard, без шанс за
+    // attemptEarlyEntryLivePromotion/maybeResetExpiredEarlyEntryOpportunity.
+    it('wiring - член с ВЕЧЕ captured С+А+Б, НО с episode.earlyEntryConflict.expired:true -> ВСЕ ПАК се връща за FastLook (еднаква логика с активния пул, СЪЩИЯТ MR_FASTLOOK_MAX_BATCH таван, нулев нов тип заявка)', async () => {
+      const kv = makeKv();
+      let fetchCallCount = 0;
+      globalThis.fetch = async (...args) => { fetchCallCount++; return fastlookRouter(100)(...args); };
+      const env = { ALERT_STATE: kv, RELAY_URL: 'https://relay.mock', RELAY_TOKEN: 'secret' };
+      const episode = buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-expconflict' }), 'EXPCONFLICTUSDT', FIXED_NOW);
+      episode.queueShadowSignal = {
+        at: FIXED_NOW, direction: 'long', movePctAtDetection: 4, impulseStartAt: FIXED_NOW, volumeSupport: null,
+        anomalyContext: {}, experimental: { direction: 'long', entryPriceBinance: 100, primarySl: 95, primaryTp: 115, validUntil: FIXED_NOW + 3600000, costs: { netRiskRewardRatio: 2 }, notificationSuppressed: false },
+      };
+      episode.earlyEntryShadow = {
+        a: { signal: { at: FIXED_NOW, direction: 'long', eligible: true, minutesSinceImpulseStart: 25 }, lastMiss: null },
+        b: {
+          long: { signal: null, lastMiss: null },
+          short: { signal: { at: FIXED_NOW - 26 * 60000, direction: 'short', eligible: true }, lastMiss: null },
+        },
+      };
+      episode.earlyEntryConflict = { at: FIXED_NOW - 2 * 60000, directions: ['long', 'short'], expired: true };
+      await kv.put('mrepisode:evt-expconflict', JSON.stringify(episode));
+      await kv.put('mrfastlook:evt-expconflict', JSON.stringify({ status: 'ok', at: FIXED_NOW - 300000, symbol: 'EXPCONFLICTUSDT' }));
+      const pool = [{ id: 'evt-expconflict', symbol: 'EXPCONFLICTUSDT', active: false, lastPrice: 100, firstAnalysisPrice: null, priority: 2 }];
+      Date.now = () => FIXED_NOW;
+      await runMrFastLookBackstopForPool(env, pool, FIXED_NOW);
+      // ПРЕДИ поправката - тоя член щеше да е изключен ОЩЕ в горния guard
+      // (fetchCallCount===0, огледално на съседния "НЕ се връща" тест).
+      expect(fetchCallCount).toBeGreaterThan(0);
+    });
+
+    it('evaluateQueueImpulseForQueuedMember - чакащ кандидат с изтекъл конфликт + ДЕЙСТВИТЕЛНО нов потвърден импулс в СЪЩИТЕ вече получени FastLook 5м свещи (нулев отделен lookup) -> освобождава opportunity-то, архивира историята', async () => {
+      Date.now = () => FIXED_NOW;
+      const kv = makeKv();
+      const env = { ALERT_STATE: kv };
+      const episode = buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-queued-resume' }), 'QUEUEDRESUMEUSDT', FIXED_NOW);
+      const oldAnchorAt = FIXED_NOW - 25 * 60000; // >20 мин - прозорецът на 'long' вече изтекъл
+      episode.earlyEntryShadow = {
+        a: { signal: { at: FIXED_NOW, direction: 'long', minutesSinceImpulseStart: 25 }, lastMiss: null },
+        b: { long: { signal: null, lastMiss: null }, short: { signal: { at: FIXED_NOW - 26 * 60000, direction: 'short' }, lastMiss: null } },
+      };
+      episode.earlyEntryConflict = { at: FIXED_NOW - 2 * 60000, directions: ['long', 'short'], expired: true };
+      await kv.put('mrepisode:evt-queued-resume', JSON.stringify(episode));
+      const queuedMember = { id: 'evt-queued-resume', symbol: 'QUEUEDRESUMEUSDT', active: false, lastPrice: 101.6 };
+      // ДЕЙСТВИТЕЛНА корекция (>=0.5xATR от реалния synthetic 1ч ATR на
+      // build15mFlatCandles по-долу) + потвърдено възобновяване СЛЕД
+      // oldAnchorAt - СЪЩИТЕ c5 свещи, които FastLook И БЕЗ ТОВА тегли за
+      // евентуален нов QUEUE IMPULSE опит, нулев отделен lookup само за
+      // reset проверката.
+      const c5 = [
+        { openTime: oldAnchorAt, open: 100.8, high: 101, low: 100.5, close: 100.8, volume: 1000 },
+        { openTime: oldAnchorAt + 300000, open: 100.8, high: 100.9, low: 100.0, close: 100.2, volume: 1000 }, // корекция
+        { openTime: oldAnchorAt + 600000, open: 100.2, high: 101.6, low: 100.1, close: 101.5, volume: 1000 }, // възобновяване - close>101
+        { openTime: oldAnchorAt + 900000, open: 101.5, high: 101.7, low: 101.4, close: 101.6, volume: 1000 },
+        { openTime: oldAnchorAt + 1200000, open: 101.6, high: 101.8, low: 101.5, close: 101.7, volume: 1000 }, // "отворена" - маха се от buildQueueFastLookMarketResult
+      ];
+      const c15 = build15mFlatCandles(88, 101, 0.3, FIXED_NOW); // реален synthetic 1ч ATR, нулев отделен lookup
+      let fetchCallCount = 0;
+      globalThis.fetch = async () => { fetchCallCount++; return new Response(JSON.stringify({ code: -1 }), { status: 503 }); };
+      await evaluateQueueImpulseForQueuedMember(env, queuedMember, c5, c15, FIXED_NOW);
+      globalThis.fetch = undefined;
+      const saved = JSON.parse(kv.m.get('mrepisode:evt-queued-resume'));
+      // освободено - старото изтекло 'long' opportunity вече НЕ е заклещено
+      expect(saved.earlyEntryConflict == null || saved.earlyEntryConflict.expired === false).toBe(true);
+      expect(saved.earlyEntryOpportunityHistory).toBeTruthy();
+      expect(saved.earlyEntryOpportunityHistory.some(h => h.direction === 'long')).toBe(true);
+      // ако reset-ът отвори нов LIVE гейт опит, той минава през СЪЩИЯ вече
+      // позволен (мокнат) fetch - 0 МЕХАНИЧНО забранен отделен lookup е
+      // нарушен само ако fetchCallCount>0 ЗА ДРУГ домейн - тук просто
+      // потвърждаваме, че НЕ chrash-ва и episode се персистира коректно.
+      expect(saved.id).toBe('evt-queued-resume');
+    });
   });
 
   describe('т.2 - Telegram действително отделен канал (chat_id), не стария чат', () => {
