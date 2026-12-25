@@ -85,6 +85,24 @@ describe('(A) calcMrRevaluationRiskReward - локален recompute, ВИНАГ
     expect(r.riskPct).toBeCloseTo((105 - 98) / 98 * 100, 6);
     expect(r.rewardPct).toBeCloseTo((98 - 90) / 98 * 100, 6);
   });
+  // Жокер одит т.2 (25.12.2026) - netRiskRewardRatio трябва да пада на null
+  // СИМЕТРИЧНО с гросс riskRewardRatio, когато riskPct<=0 (SL от грешната
+  // страна на входа), дори ако totalCostPct е достатъчно голям да "обърне"
+  // netRiskPct положителен - такса не може да легитимира невалиден SL.
+  it('LONG - SL погрешно НАД текущата цена (riskPct отрицателен) + достатъчно голям totalCostPct, за да обърне netRiskPct положителен -> и двете R:R полета null (такса не легитимира невалиден SL)', () => {
+    const r = calcMrRevaluationRiskReward({ direction: 'long', currentPrice: 100, primarySl: 100.5, primaryTp: 110, totalCostPct: 1 });
+    expect(r.riskPct).toBeCloseTo(-0.5, 6);
+    expect(r.riskRewardRatio).toBeNull(); // гросс вече коректно null
+    expect(r.netRiskPct).toBeCloseTo(0.5, 6); // такса "обръща" само netRiskPct, НЕ самия факт, че SL е погрешен
+    expect(r.netRiskRewardRatio).toBeNull(); // ПРЕДИ поправката: невалидно положително число тук
+  });
+  it('SHORT симетрично - SL погрешно ПОД текущата цена -> и двете R:R полета null', () => {
+    const r = calcMrRevaluationRiskReward({ direction: 'short', currentPrice: 100, primarySl: 99.5, primaryTp: 90, totalCostPct: 1 });
+    expect(r.riskPct).toBeCloseTo(-0.5, 6);
+    expect(r.riskRewardRatio).toBeNull();
+    expect(r.netRiskPct).toBeCloseTo(0.5, 6);
+    expect(r.netRiskRewardRatio).toBeNull();
+  });
 });
 
 describe('(A2) calcMexcExecutionConfirmed - вече тестван директно в worker-mexc-fallback.test.js; тук само wiring-а на calcMrRevaluationRiskReward', () => {

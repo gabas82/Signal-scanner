@@ -15937,7 +15937,11 @@ function calcDynamicMrRiskReward(episode, result) {
   const totalCostPct = exp.costs?.totalCostPct ?? null;
   const netRewardPct = (isActive && totalCostPct != null) ? rewardPct - totalCostPct : null;
   const netRiskPct = (isActive && totalCostPct != null) ? riskPct + totalCostPct : null;
-  const netRiskRewardRatio = (netRiskPct != null && netRiskPct > 0) ? netRewardPct / netRiskPct : null;
+  // Жокер одит т.2 (25.12.2026) - виж огледалния коментар в
+  // calcMrRevaluationRiskReward по-долу: netRiskRewardRatio трябва да пази
+  // СЪЩИЯ riskPct>0 guard като riskRewardRatio веднага по-горе, иначе такса
+  // може да "обърне" отрицателен gross риск в привидно валидно net R:R.
+  const netRiskRewardRatio = (isActive && riskPct > 0 && netRiskPct != null && netRiskPct > 0) ? netRewardPct / netRiskPct : null;
   const entryPrice = episode.ss.entry.price;
   const priceMovedSinceEntryPct = (entryPrice != null && entryPrice > 0) ? (currentPrice - entryPrice) / entryPrice * 100 : null;
   return {
@@ -16022,7 +16026,14 @@ function calcMrRevaluationRiskReward({ direction, currentPrice, primarySl, prima
   const riskRewardRatio = riskPct > 0 ? rewardPct / riskPct : null;
   const netRewardPct = totalCostPct != null ? rewardPct - totalCostPct : null;
   const netRiskPct = totalCostPct != null ? riskPct + totalCostPct : null;
-  const netRiskRewardRatio = (netRiskPct != null && netRiskPct > 0) ? netRewardPct / netRiskPct : null;
+  // Жокер одит т.2 (25.12.2026) - netRiskRewardRatio проверяваше САМО
+  // netRiskPct>0, не и riskPct>0 (за разлика от гросс riskRewardRatio
+  // веднага по-горе) - такса (totalCostPct), добавена към ОТРИЦАТЕЛЕН
+  // riskPct (SL от грешната страна на входа), можеше да "обърне" резултата
+  // положителен и да произведе невалидно R:R за SL, стоящ погрешно. Сега и
+  // двата guard-а са еднакви - нулев gross риск означава нулево net R:R,
+  // симетрично LONG/SHORT.
+  const netRiskRewardRatio = (riskPct > 0 && netRiskPct != null && netRiskPct > 0) ? netRewardPct / netRiskPct : null;
   return {
     riskPct, rewardPct, riskRewardRatio, netRiskPct, netRewardPct, netRiskRewardRatio,
     executionConfirmed: confirmed, priceBasis: confirmed ? 'mexc_executable' : 'binance_analytical',
