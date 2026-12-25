@@ -1974,6 +1974,97 @@ describe('LOCAL IMPULSE WIRING В processMrPoolMember (12.12.2026, директ�
   });
 });
 
+// EARLY ENTRY ПОКРИТИЕ НА АКТИВНИЯ MR ПУЛ (Жокер одит т.1, 25.12.2026 -
+// "attemptEarlyEntryLivePromotion/evaluateEarlyEntryShadowForMember се
+// извикват САМО от evaluateQueueImpulseForQueuedMember, с изричен guard
+// if (member.active) return - активните members НИКОГА не достигат до
+// EARLY ENTRY оценка"). Тестовете тук доказват обратното СЛЕД поправката:
+// processMrPoolMember (ACTIVE пътят) вече извиква мех. А/Б SHADOW
+// запис + LIVE промоция опит за всеки тик, СЪС СЪЩИЯ вече изтеглен
+// scanSymbolSignals резултат (нулев нов fetch) - виж klines() router-а,
+// идентичен на "LOCAL IMPULSE WIRING" прецедента по-горе.
+describe('EARLY ENTRY ПОКРИТИЕ НА АКТИВНИЯ ПУЛ (Жокер одит т.1, 25.12.2026 - "активните members никога не достигат до EARLY ENTRY оценка")', () => {
+  const FIXED_NOW = 1800000000000;
+  const IV = { '5m': 300000, '15m': 900000, '1h': 3600000, '4h': 14400000, '1d': 86400000 };
+  function flatKlines(interval, limit) {
+    const step = IV[interval] || 60000;
+    const out = [];
+    for (let i = limit - 1; i >= 0; i--) {
+      const t = FIXED_NOW - (i + 1) * step;
+      out.push([t, '100', '100.1', '99.9', '100', '1234.5', t + step - 1, '123450000', 1000, '600', '60000000', '0']);
+    }
+    return out;
+  }
+  function router() {
+    return async (url) => {
+      const s = String(url);
+      if (s.includes('/klines')) {
+        const u = new URL(s);
+        return new Response(JSON.stringify(flatKlines(u.searchParams.get('interval'), Number(u.searchParams.get('limit')))), { status: 200 });
+      }
+      return new Response(JSON.stringify({ code: -1, msg: 'mock unavailable' }), { status: 503 });
+    };
+  }
+  function freshMember(id, symbol, overrides = {}) {
+    return {
+      id, symbol, priority: 2, kind: 'anomaly', enteredAt: FIXED_NOW, active: true,
+      lastScore: null, lastPrice: null, weakStreak: 0, everHadSetup: false, everHadEntry: false,
+      setupInvalidatedCount: 0, firstAnalysisPrice: null, firstAnalysisAtr1h: null,
+      lastCheckedAt: null, nextCheckAt: FIXED_NOW, ...overrides,
+    };
+  }
+
+  it('structural - evaluateEarlyEntryShadowForMember/attemptEarlyEntryLivePromotion се извикват ВЪТРЕ в if(episode) блока на processMrPoolMember, веднага СЛЕД resolveEarlyEntryOutcome, ПРЕДИ lastCandleHigh/lastCandleLow', () => {
+    const fnIdx = workerSrc.indexOf('async function processMrPoolMember(');
+    const outcomeIdx = workerSrc.indexOf('resolveEarlyEntryOutcome(episode, result, now);', fnIdx);
+    expect(outcomeIdx).toBeGreaterThan(fnIdx);
+    const coverageIdx = workerSrc.indexOf('evaluateEarlyEntryShadowForMember(episode, result, now);', fnIdx);
+    expect(coverageIdx).toBeGreaterThan(outcomeIdx);
+    const liveIdx = workerSrc.indexOf('await attemptEarlyEntryLivePromotion(env, episode, result, now);', fnIdx);
+    expect(liveIdx).toBeGreaterThan(coverageIdx);
+    const lastCandleIdx = workerSrc.indexOf('const lastClosed5mCandle =', fnIdx);
+    expect(lastCandleIdx).toBeGreaterThan(liveIdx);
+  });
+
+  it('АКТИВЕН member (без setup/armed/entry, плосък пазар) - episode.earlyEntryShadow вече СЕ инициализира и записва честен lastMiss за мех. А и Б (ПРЕДИ поправката полето оставаше завинаги undefined за активни members)', async () => {
+    Date.now = () => FIXED_NOW;
+    globalThis.fetch = router();
+    const kv = makeKv();
+    const env = { ALERT_STATE: kv, RELAY_URL: 'https://relay.mock', RELAY_TOKEN: 'secret' };
+    await kv.put('mrepisode:evt-active-ee', JSON.stringify(buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-active-ee' }), 'ACTIVEEEUSDT', FIXED_NOW)));
+    await processMrPoolMember(env, freshMember('evt-active-ee', 'ACTIVEEEUSDT'), FIXED_NOW);
+    const episode = JSON.parse(kv.m.get('mrepisode:evt-active-ee'));
+    expect(episode.earlyEntryShadow).toBeTruthy();
+    expect(episode.earlyEntryShadow.a.signal).toBeNull();
+    expect(typeof episode.earlyEntryShadow.a.lastMiss?.reason).toBe('string'); // плосък пазар - честен miss (конкретната причина зависи от детектора), НЕ мълчаливо пропуснат кандидат
+    // мех. Б (detectMrRegimeQuietReversal) е "затишие" детектор - плоският
+    // тест-пазар на практика Е точно условието, което търси (не "липса на
+    // данни") - LONG страната реално замразява SHADOW сигнал.
+    expect(episode.earlyEntryShadow.b.long.signal).toBeTruthy();
+    expect(episode.earlyEntryShadow.b.short.lastMiss?.reason).toBe('net_rr_below_threshold');
+    // ДОКАЗАТЕЛСТВО, че attemptEarlyEntryLivePromotion реално продължава
+    // отвъд SHADOW записа за активен member (ПРЕДИ поправката тая функция
+    // никога не се извикваше за тях) - мех. Б LONG достига до ОБЩИЯ ENTRY
+    // гейт и честно отчита конкретната причина за отказ (не мълчи, не влиза).
+    expect(episode.earlyEntryGateMiss).toBeTruthy();
+    expect(episode.earlyEntryGateMiss.mechanism).toBe('b');
+    expect(episode.earlyEntry).toBeUndefined(); // гейтът правилно отказа - нулев фалшив LIVE вход
+  });
+
+  it('episode.ss.entry вече налично (реален STANDARD ENTRY) - SHADOW guard-ът спира мех. А/Б дори за активен member (симетрично на queued пътя, нулево дублиране)', async () => {
+    Date.now = () => FIXED_NOW;
+    globalThis.fetch = router();
+    const kv = makeKv();
+    const env = { ALERT_STATE: kv, RELAY_URL: 'https://relay.mock', RELAY_TOKEN: 'secret' };
+    const episode = buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-active-entered' }), 'ACTIVEENTEREDUSDT', FIXED_NOW);
+    episode.ss.entry = { direction: 'long', price: 100, at: FIXED_NOW - 60000, mode: 'mean_reversion' };
+    await kv.put('mrepisode:evt-active-entered', JSON.stringify(episode));
+    await processMrPoolMember(env, freshMember('evt-active-entered', 'ACTIVEENTEREDUSDT', { everHadEntry: true }), FIXED_NOW);
+    const saved = JSON.parse(kv.m.get('mrepisode:evt-active-entered'));
+    expect(saved.earlyEntryShadow).toBeUndefined();
+  });
+});
+
 // SHADOW СИГНАЛ ОЩЕ В ОПАШКАТА (20.12.2026, изрично поискано от собственика -
 // "докато са в опашката... да излизат като сигнали, които да тестваме... в
 // началото може само да се записват"). Три одобрени параметъра: праг=2%

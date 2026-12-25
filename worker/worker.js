@@ -17228,6 +17228,23 @@ async function processMrPoolMember(env, member, now) {
   if (episode && episode.earlyEntry) {
     resolveEarlyEntryOutcome(episode, result, now);
   }
+  // EARLY ENTRY ПОКРИТИЕ НА АКТИВНИЯ ПУЛ (Жокер одит, т.1, 25.12.2026 -
+  // "attemptEarlyEntryLivePromotion/evaluateEarlyEntryShadowForMember се
+  // извикват САМО от evaluateQueueImpulseForQueuedMember, с изричен guard
+  // if (member.active) return - активните members никога не достигат до
+  // EARLY ENTRY оценка, само до вече съществуващ episode.earlyEntry resolve
+  // (виж веднага по-горе)") - result тук е ТОЧНО СЪЩИЯТ обект (price/
+  // c5Closed/atr1h/support/resistance/vpVal/vpVah/sparkVolRatio/
+  // targetDirection/targetPrice/targetMagnets), вече консумиран 1:1 като
+  // marketResult от evaluateQueueImpulseForMember по-горе - нулев нов fetch/
+  // нулева нова структура. evaluateEarlyEntryShadowForMember/
+  // attemptEarlyEntryLivePromotion пазят собствените си терминални guard-ове
+  // (episode.ss?.entry/episode.earlyEntry/episode.earlyEntryConflict?.expired) -
+  // симетрично LONG/SHORT, без промяна в самите мех. А/Б/гейт функции.
+  if (episode) {
+    evaluateEarlyEntryShadowForMember(episode, result, now);
+    await attemptEarlyEntryLivePromotion(env, episode, result, now);
+  }
   // lastCandleHigh/lastCandleLow (20.12.2026, Жокер корекция т.4) - последната
   // ЗАТВОРЕНА 5м свещ (result.c5Closed, нулев нов fetch) - нужни на
   // runQueueImpulseTop5Ranking-ия candleHigh/candleLow TP/SL еднозначен
