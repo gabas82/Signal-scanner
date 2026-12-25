@@ -13,7 +13,7 @@ import worker, {
   evaluateEarlyEntryShadowForMember, buildEarlyEntryShadowSummary,
   loadMrEpisode, saveMrEpisode,
   detectFreshImpulseAtr, evaluateEarlyEntryLiveEval, EARLY_ENTRY_MAX_CHASE_ATR_MULT,
-  evaluateQueueTimelyEntry, evaluateEarlyEntry15mStructureConfirmed,
+  evaluateQueueTimelyEntry, evaluateEarlyEntry15mStructureConfirmed, EARLY_ENTRY_LOGIC_VERSION,
 } from './worker/worker.js';
 
 const realFetch = globalThis.fetch;
@@ -903,6 +903,37 @@ describe('(I) MAX CHASE = 0.50 × ATR(14, 5м) от impulse.triggerLevel (24.12.
     // скрипт) - доказва, че референцията НЕ се измества напред.
     expect(episode.earlyEntryGateMiss.maxChase).toBeCloseTo(100.19834183673468, 4);
     expect(episode.earlyEntryCandidateLock.long.impulse.triggerLevel).toBeCloseTo(100.05, 6); // все още замразено, непроменено
+  });
+});
+
+// GATE VERSION (25.12.2026, Жокер одит т.25) - episode-ите живеят в KV ПРЕЗ
+// деплойове; ако evaluateEarlyEntryGateLive се промени ПОКА даден episode е
+// заключен, нямаше начин честно да се различи "одобрено под сегашния гейт"
+// от "одобрено под стар, вече заменен гейт" - виж evaluateEarlyEntryDirectionCandidate.
+describe('(I3) earlyEntryCandidateLock носи gateVersion (Жокер одит т.25)', () => {
+  it('замразеният кандидат пази EARLY_ENTRY_LOGIC_VERSION в самата брава, непроменен при следващи тикове', async () => {
+    const base = 1_800_000_000_000, span = 300000;
+    const c5 = [];
+    for (let i = 0; i < 76; i++) c5.push(candle(base + i * span, 100, 100.2, 99.9, 100, 1000));
+    c5.push(candle(base + 76 * span, 100, 100.05, 99.8, 99.9, 1000));
+    c5.push(candle(base + 77 * span, 99.9, 100.15, 99.85, 100.15, 1500));
+    const marketResult = { price: 100.15, atr1h: 2, support: 97, resistance: null, vpVal: null, vpVah: null, targetDirection: 'long', targetPrice: 110, targetMagnets: [], c5Closed: c5 };
+    const now = base + 77 * span + 60000;
+    const episode = { id: 'evt-gate-version', symbol: 'GATEVERUSDT', ss: {} };
+
+    globalThis.fetch = async () => new Response(JSON.stringify({ success: false }), { status: 200 });
+    evaluateEarlyEntryShadowForMember(episode, marketResult, now);
+    episode.earlyEntryShadow.b.long.signal = null;
+    await attemptEarlyEntryLivePromotion(NOTIFY_ENV, episode, marketResult, now);
+    expect(episode.earlyEntryCandidateLock.long.gateVersion).toBe(EARLY_ENTRY_LOGIC_VERSION);
+
+    // следващ тик - бравата РЕЮЗВА непроменения резултат, вкл. gateVersion-а,
+    // не го пресмята наново.
+    const c5_2 = [...c5, candle(base + 78 * span, 100.15, 100.2, 100.1, 100.15, 1000)];
+    const marketResult2 = { ...marketResult, c5Closed: c5_2 };
+    const now2 = base + 78 * span + 60000;
+    await attemptEarlyEntryLivePromotion(NOTIFY_ENV, episode, marketResult2, now2);
+    expect(episode.earlyEntryCandidateLock.long.gateVersion).toBe(EARLY_ENTRY_LOGIC_VERSION);
   });
 });
 

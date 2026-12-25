@@ -19135,7 +19135,16 @@ function evaluateEarlyEntryDirectionCandidate(episode, marketResult, now, direct
   const shadowStrictGate = evaluateEarlyEntryGate({ direction, impulse, marketResult });
   const shadowFlexGate = evaluateEarlyEntryGateFlexible({ direction, impulse, marketResult });
   if (!gate.eligible) return { eligible: false, mechanism, impulse, gate, shadowStrictGate, shadowFlexGate, reason: gate.reason, criteriaMet: gate.criteriaMet };
-  const result = { eligible: true, impulse, gate, shadowStrictGate, shadowFlexGate };
+  // GATE VERSION (25.12.2026, Жокер одит т.25) - бравата замразява
+  // кандидата до 20 мин, но episode-ите живеят в KV ПРЕЗ деплойове -
+  // ако evaluateEarlyEntryGateLive се промени (нови прагове/критерии) ПОКА
+  // даден episode е заключен под старата версия, нямаше начин честно да се
+  // различи "одобрено под СЕГАШНИЯ гейт" от "одобрено под СТАР, вече
+  // заменен гейт". Записваме СЪЩАТА вече поддържана EARLY_ENTRY_LOGIC_VERSION
+  // (виж известията по-долу) върху самата брава - чисто диагностично поле,
+  // НЕ автоматично обезсилване на вече заключени кандидати (би било
+  // промяна в живата ENTRY логика, извън обхвата на тая находка).
+  const result = { eligible: true, impulse, gate, shadowStrictGate, shadowFlexGate, gateVersion: EARLY_ENTRY_LOGIC_VERSION };
   episode.earlyEntryCandidateLock[direction] = result; // замразено от тук нататък
   return { ...result, mechanism };
 }
