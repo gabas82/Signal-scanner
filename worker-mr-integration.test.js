@@ -3196,6 +3196,28 @@ describe('(D4) MR EPISODE DAY INDEX (2026-12-04, находка на MR→SS р�
     expect(truncated).toBe(false);
     expect(totalIndexed).toBe(0);
   });
+  it('МНОГОДНЕВНО отрязване пази ЦЕЛИЯ най-нов ден (дори "азбучно ранния" в него), реже ЦЕЛИ по-стари дни, НЕ произволно азбучно подмножество от днешния (поправка, 27.12.2026 - откритa при реален пропуснат BANDUSDT запис)', async () => {
+    const dayOld = Date.parse('2026-12-03T00:00:00Z');
+    const dayNew = Date.parse('2026-12-04T00:00:00Z');
+    const seed = {};
+    for (let i = 0; i < 10; i++) {
+      seed[`mrepisode:old-${i}`] = JSON.stringify({ id: `old-${i}`, symbol: 'OLDUSDT', status: 'queued', ss: { received: dayOld + i * 1000 } });
+      seed[`${mrEpisodeDayBucketKey(dayOld)}:old-${i}`] = '1';
+    }
+    // "aaa-newest" нарочно азбучно ПЪРВО сред днешните - старата (буг) логика
+    // режеше точно такива, щом срезът паднеше по средата на днешния ден.
+    const newIds = ['aaa-newest', ...Array.from({ length: 9 }, (_, i) => `zzz-${i}`)];
+    for (const id of newIds) {
+      seed[`mrepisode:${id}`] = JSON.stringify({ id, symbol: 'NEWUSDT', status: 'queued', ss: { received: dayNew + 1000 } });
+      seed[`${mrEpisodeDayBucketKey(dayNew)}:${id}`] = '1';
+    }
+    const kv = makeKv(seed);
+    const { records, truncated } = await loadMrEpisodesByDayRange({ ALERT_STATE: kv }, dayOld, dayNew + 86400000, 12);
+    const ids = records.map(r => r.id).sort();
+    expect(ids).toEqual([...newIds].sort()); // ЦЕЛИЯТ нов ден, включително aaa-newest
+    expect(ids.some(id => id.startsWith('old-'))).toBe(false); // НИТО един от стария ден
+    expect(truncated).toBe(true);
+  });
 });
 
 describe('(D4) POST /mr-episode-day-index-backfill - еднократна поддръжка за ИСТОРИЧЕСКИ епизоди отпреди дневния индекс', () => {

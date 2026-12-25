@@ -13254,31 +13254,51 @@ async function appendMrEpisodeDayIndex(env, episodeId, atMs) {
   const bucketKey = mrEpisodeDayBucketKey(atMs);
   await env.ALERT_STATE.put(`${bucketKey}:${episodeId}`, '1');
 }
+// ЦЕЛИ ДНИ, ОТ НАЙ-НОВИЯ КЪМ НАЙ-СТАРИЯ, НИКОГА ЧАСТИЧНО (поправка,
+// 27.12.2026 - открита чрез реален пропуснат BANDUSDT EARLY ENTRY запис в
+// /early-entry-shadow без ?symbol= филтър, в деня на DEPLOY-а). Старата
+// версия трупаше ВСИЧКИ id-та от ВСИЧКИ дни в ЕДИН плосък масив (дните в
+// хронологичен ред, но id-тата ВЪТРЕ във всеки ден - от .list({prefix}) -
+// в АЗБУЧЕН ред по episode.id, който е opaque/случаен, НЕ времево
+// сортируем), после режеше ОПАШКАТА на тоя масив при totalIndexed>maxRecords.
+// Щом натрупаният обем над ПОВЕЧЕ дни (напр. подразбиращия се 30-дневен
+// прозорец) надхвърли maxRecords, срезът падаше по средата на ПОСЛЕДНИЯ
+// (днешния) ден - запазваше ПРОИЗВОЛНО азбучно подмножество от днешните
+// епизоди, не наистина "най-новите" - точно тая, вече веднъж фиксирана на
+// endpoint ниво (Жокер одит т.20), категория бъг, една стъпка по-дълбоко.
+// Честен фикс: обхождаме дните от НАЙ-НОВИЯ назад, добавяме ЦЕЛИ дни, докато
+// бюджетът позволява - НИКОГА не режем ВЪТРЕ в един ден по азбучен ред; ако
+// цял ден не се събира, целият отпада (по-стар), вместо да режем произволно
+// подмножество от него.
 async function loadMrEpisodesByDayRange(env, sinceMs, untilMs, maxRecords = MR_EPISODE_DAY_RANGE_READ_MAX) {
   if (!env?.ALERT_STATE || sinceMs == null || untilMs == null) return { records: [], truncated: false, totalIndexed: 0 };
-  const bucketKeys = mrEpisodeDayBucketKeysInRange(sinceMs, untilMs);
-  let allIds = [];
-  // СТАР формат (преди 25.12.2026 поправката) - един общ JSON масив на ден,
-  // все още валиден за дни, индексирани ПРЕДИ деплоя - "запазваме натрупаните
-  // данни", не разчитаме само на новата схема.
-  const legacyBucketRaws = await fetchKeysBatched(env, bucketKeys);
-  for (const raw of legacyBucketRaws) {
-    if (!raw) continue;
-    try { allIds = allIds.concat(JSON.parse(raw)); } catch (e) { /* damaged bucket - skip */ }
-  }
-  // НОВ формат - индивидуален ключ на episode (виж appendMrEpisodeDayIndex
-  // по-горе) - изброяваме с .list({prefix}) вместо един голям GET.
-  for (const bucketKey of bucketKeys) {
+  const bucketKeys = mrEpisodeDayBucketKeysInRange(sinceMs, untilMs); // най-стар -> най-нов ред
+  let totalIndexed = 0;
+  let truncated = false;
+  const keptIds = [];
+  for (let i = bucketKeys.length - 1; i >= 0; i--) {
+    const bucketKey = bucketKeys[i];
+    let dayIds = [];
+    // СТАР формат (преди 25.12.2026 поправката) - един общ JSON масив на ден,
+    // все още валиден за дни, индексирани ПРЕДИ деплоя - "запазваме натрупаните
+    // данни", не разчитаме само на новата схема.
+    const legacyRaw = (await fetchKeysBatched(env, [bucketKey]))[0];
+    if (legacyRaw) {
+      try { dayIds = dayIds.concat(JSON.parse(legacyRaw)); } catch (e) { /* damaged bucket - skip */ }
+    }
+    // НОВ формат - индивидуален ключ на episode (виж appendMrEpisodeDayIndex
+    // по-горе) - изброяваме с .list({prefix}) вместо един голям GET.
     const { keys } = await listKvKeysWithTruncation(env.ALERT_STATE, `${bucketKey}:`, MR_EPISODE_DAY_INDEX_MAX_PER_DAY);
     for (const k of keys) {
       const id = k.name.slice(bucketKey.length + 1);
-      if (id) allIds.push(id);
+      if (id) dayIds.push(id);
     }
+    dayIds = [...new Set(dayIds)]; // дедуп (граничен ден с данни и в двата формата)
+    totalIndexed += dayIds.length;
+    if (keptIds.length + dayIds.length > maxRecords) { truncated = true; break; } // ЦЯЛ ден отпада, не частично
+    keptIds.push(...dayIds);
   }
-  allIds = [...new Set(allIds)]; // дедуп (граничен ден с данни и в двата формата)
-  const totalIndexed = allIds.length;
-  const truncated = totalIndexed > maxRecords;
-  const ids = truncated ? allIds.slice(allIds.length - maxRecords) : allIds;
+  const ids = [...new Set(keptIds)];
   const recordRaws = await fetchKeysBatched(env, ids.map(id => `mrepisode:${id}`));
   const records = [];
   for (const raw2 of recordRaws) {
