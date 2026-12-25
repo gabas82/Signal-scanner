@@ -8,10 +8,11 @@
 // другаде в тия тестове - само wiring-ът проверява independence от тях).
 import { describe, it, expect } from 'vitest';
 import {
-  computeMrMapConditions, updateMrMapFlags, MR_MAP_HISTORY_MAX,
+  computeMrMapConditions, updateMrMapFlags, MR_MAP_HISTORY_MAX, computeMrMapImpulseCondition,
 } from './worker/worker.js';
 
 const NOW = 1_800_000_000_000;
+const SPAN = 300000;
 
 function baseEpisode(overrides = {}) {
   return {
@@ -23,66 +24,118 @@ function baseEpisode(overrides = {}) {
 function baseResult(overrides = {}) {
   return { priceSource: 'binance', setupDirection: null, trendSetupDirection: null, ...overrides };
 }
+// Флет 5м серия, недостатъчна/ирелевантна за реален импулс - condition Б
+// трябва честно да остане met=false за тях (тестовете А/В/Г не я проверяват).
+function flatCandles(n = 20, price = 1.0) {
+  return Array.from({ length: n }, (_, i) => ({ openTime: NOW - (n - i) * SPAN, open: price, high: price + 0.001, low: price - 0.001, close: price, volume: 100 }));
+}
+// Реален пресен импулс, покриващ ОДОБРЕНИТЕ критерии (25.12.2026, собственик
+// - "0.50×ATR и 1.00× медиана") - 15 флет свещи (ATR база) + екстремум +
+// силно движение (>>0.50xATR) + обем над медианата на последната свещ.
+function impulseCandles() {
+  const base = flatCandles(15, 1.0); // ATR база ~0.002
+  const extreme = { openTime: NOW - 4 * SPAN, open: 1.0, high: 1.001, low: 0.999, close: 1.0, volume: 100 };
+  const confirm1 = { openTime: NOW - 3 * SPAN, open: 1.0, high: 1.05, low: 1.0, close: 1.04, volume: 100 };
+  const confirm2 = { openTime: NOW - 2 * SPAN, open: 1.04, high: 1.08, low: 1.03, close: 1.07, volume: 100 };
+  const last = { openTime: NOW - SPAN, open: 1.07, high: 1.1, low: 1.06, close: 1.09, volume: 500 }; // обем 5x медианата
+  return [...base, extreme, confirm1, confirm2, last];
+}
 
 describe('computeMrMapConditions - А (RADAR)', () => {
   it('episode с mr.detected -> met=true', () => {
-    const r = computeMrMapConditions({ episode: baseEpisode(), result: baseResult(), hasSetupOrArmed: false, liveImpulse: null });
+    const r = computeMrMapConditions({ episode: baseEpisode(), result: baseResult(), hasSetupOrArmed: false, c5Closed: [], now: NOW });
     expect(r.a.met).toBe(true);
     expect(r.a.detail.detectedAt).toBe(NOW - 30000);
   });
   it('без episode -> met=false (не null - липсата на самия episode не е "няма данни", а отсъствие)', () => {
-    const r = computeMrMapConditions({ episode: null, result: baseResult(), hasSetupOrArmed: false, liveImpulse: null });
+    const r = computeMrMapConditions({ episode: null, result: baseResult(), hasSetupOrArmed: false, c5Closed: [], now: NOW });
     expect(r.a.met).toBe(false);
   });
 });
 
-describe('computeMrMapConditions - Б (ИМПУЛС) - независимо от episode.localImpulseDetected', () => {
-  it('liveImpulse наличен -> met=true, с посока+%+начало', () => {
-    const liveImpulse = { direction: 'long', movePct: 6.2, impulseStartAt: NOW - 600000, detectedAt: NOW, lastPrice: 1.05 };
-    const r = computeMrMapConditions({ episode: baseEpisode(), result: baseResult(), hasSetupOrArmed: false, liveImpulse });
+// ЖОКЕР ОДИТ - МР КАРТА Б (25.12.2026, собственик - "потвърди, че
+// одобрените 0.50×ATR и 1.00× медиана са приложени, без стария
+// задължителен праг 5%") - заменя detectLocalImpulseMove (фиксиран % праг)
+// с computeMrMapImpulseCondition (detectFreshImpulseAtr + обемна медиана).
+describe('computeMrMapConditions - Б (ИМПУЛС, одобрени критерии 0.50xATR + 1.00x медиана) - независимо от episode.localImpulseDetected', () => {
+  it('реален пресен импулс (>=0.50xATR движение + обем >=1.00x медианата) -> met=true, с посока+детайли', () => {
+    const r = computeMrMapConditions({ episode: baseEpisode(), result: baseResult(), hasSetupOrArmed: false, c5Closed: impulseCandles(), now: NOW });
     expect(r.b.met).toBe(true);
-    expect(r.b.detail).toEqual({ direction: 'long', movePct: 6.2, impulseStartAt: NOW - 600000 });
+    expect(r.b.detail.direction).toBe('long');
+    expect(r.b.source).toContain('0.50xATR');
   });
-  it('liveImpulse=null (движението е отшумяло тоя тик) -> met=false, не се влияе от episode.localImpulseDetected', () => {
+  it('напълно плоски свещи (нулев диапазон, ATR=0) -> met=false, не се влияе от episode.localImpulseDetected', () => {
     const episode = baseEpisode({ localImpulseDetected: { direction: 'long', movePct: 7, impulseStartAt: NOW - 900000, detectedAt: NOW - 900000 } });
-    const r = computeMrMapConditions({ episode, result: baseResult(), hasSetupOrArmed: false, liveImpulse: null });
+    const zeroRange = Array.from({ length: 20 }, (_, i) => ({ openTime: NOW - (20 - i) * SPAN, open: 1.0, high: 1.0, low: 1.0, close: 1.0, volume: 100 }));
+    const r = computeMrMapConditions({ episode, result: baseResult(), hasSetupOrArmed: false, c5Closed: zeroRange, now: NOW });
     expect(r.b.met).toBe(false);
     expect(r.b.detail).toBeNull();
+  });
+  it('движение под 0.50xATR (скорошното 20-мин движение е малко спрямо по-голямата историческа волатилност) -> met=false, дори с достатъчен обем', () => {
+    // 15 "исторически" свещи (ИЗВЪН 20-мин/4-свещния lookback прозорец на
+    // detectFreshImpulseAtr) с ГОЛЯМ истински диапазон -> голям ATR база.
+    const hist = Array.from({ length: 15 }, (_, i) => {
+      const t = NOW - (19 - i) * SPAN, up = i % 2 === 0;
+      return { openTime: t, open: 1.0, high: up ? 1.05 : 1.0, low: up ? 1.0 : 0.95, close: up ? 1.04 : 0.96, volume: 100 };
+    });
+    // 4 скорошни свещи (В lookback прозореца) с МАЛЪК диапазон -> малко
+    // движение спрямо голямата историческа ATR база.
+    const recent = [
+      { openTime: NOW - 3 * SPAN, open: 1.0, high: 1.001, low: 0.999, close: 1.0, volume: 100 },
+      { openTime: NOW - 2 * SPAN, open: 1.0, high: 1.0015, low: 0.9995, close: 1.001, volume: 100 },
+      { openTime: NOW - SPAN, open: 1.001, high: 1.002, low: 1.0, close: 1.0015, volume: 100 },
+      { openTime: NOW, open: 1.0015, high: 1.003, low: 1.001, close: 1.002, volume: 500 }, // достатъчен обем
+    ];
+    const r = computeMrMapConditions({ episode: baseEpisode(), result: baseResult(), hasSetupOrArmed: false, c5Closed: [...hist, ...recent], now: NOW });
+    expect(r.b.met).toBe(false);
+  });
+  it('силно движение, НО обем под медианата -> met=false (и двете условия са задължителни)', () => {
+    const base = flatCandles(15, 1.0);
+    const extreme = { openTime: NOW - 4 * SPAN, open: 1.0, high: 1.001, low: 0.999, close: 1.0, volume: 100 };
+    const confirm1 = { openTime: NOW - 3 * SPAN, open: 1.0, high: 1.05, low: 1.0, close: 1.04, volume: 100 };
+    const confirm2 = { openTime: NOW - 2 * SPAN, open: 1.04, high: 1.08, low: 1.03, close: 1.07, volume: 100 };
+    const last = { openTime: NOW - SPAN, open: 1.07, high: 1.1, low: 1.06, close: 1.09, volume: 50 }; // обем ПОД медианата
+    const r = computeMrMapConditions({ episode: baseEpisode(), result: baseResult(), hasSetupOrArmed: false, c5Closed: [...base, extreme, confirm1, confirm2, last], now: NOW });
+    expect(r.b.met).toBe(false);
+  });
+  it('computeMrMapImpulseCondition - чистата функция, честен met=false при недостатъчна история (не хвърля)', () => {
+    expect(computeMrMapImpulseCondition([], NOW)).toEqual({ met: false, detail: null });
+    expect(computeMrMapImpulseCondition(null, NOW)).toEqual({ met: false, detail: null });
   });
 });
 
 describe('computeMrMapConditions - В (SCANNER структура/SETUP)', () => {
   it('hasSetupOrArmed=true -> met=true, с mode', () => {
-    const r = computeMrMapConditions({ episode: baseEpisode(), result: baseResult({ trendSetupDirection: 'long' }), hasSetupOrArmed: true, liveImpulse: null });
+    const r = computeMrMapConditions({ episode: baseEpisode(), result: baseResult({ trendSetupDirection: 'long' }), hasSetupOrArmed: true, c5Closed: [], now: NOW });
     expect(r.c.met).toBe(true);
     expect(r.c.detail.mode).toBe('trend_continuation');
   });
   it('hasSetupOrArmed=false -> met=false', () => {
-    const r = computeMrMapConditions({ episode: baseEpisode(), result: baseResult(), hasSetupOrArmed: false, liveImpulse: null });
+    const r = computeMrMapConditions({ episode: baseEpisode(), result: baseResult(), hasSetupOrArmed: false, c5Closed: [], now: NOW });
     expect(r.c.met).toBe(false);
   });
 });
 
 describe('computeMrMapConditions - Г (MEXC котировка+ликвидност)', () => {
   it('priceSource mexc_futures -> met=true', () => {
-    const r = computeMrMapConditions({ episode: baseEpisode(), result: baseResult({ priceSource: 'mexc_futures' }), hasSetupOrArmed: false, liveImpulse: null });
+    const r = computeMrMapConditions({ episode: baseEpisode(), result: baseResult({ priceSource: 'mexc_futures' }), hasSetupOrArmed: false, c5Closed: [], now: NOW });
     expect(r.d.met).toBe(true);
     expect(r.d.detail.liquidityForSize).toBe('unknown');
   });
   it('priceSource mexc_spot -> met=true', () => {
-    const r = computeMrMapConditions({ episode: baseEpisode(), result: baseResult({ priceSource: 'mexc_spot' }), hasSetupOrArmed: false, liveImpulse: null });
+    const r = computeMrMapConditions({ episode: baseEpisode(), result: baseResult({ priceSource: 'mexc_spot' }), hasSetupOrArmed: false, c5Closed: [], now: NOW });
     expect(r.d.met).toBe(true);
   });
   it('priceSource binance (прясна котировка съществува, но НЕ е MEXC-специфична) -> met=null, НЕ false ("няма данни" != "условието не е изпълнено")', () => {
-    const r = computeMrMapConditions({ episode: baseEpisode(), result: baseResult({ priceSource: 'binance' }), hasSetupOrArmed: false, liveImpulse: null });
+    const r = computeMrMapConditions({ episode: baseEpisode(), result: baseResult({ priceSource: 'binance' }), hasSetupOrArmed: false, c5Closed: [], now: NOW });
     expect(r.d.met).toBeNull();
   });
   it('priceSource липсва изцяло -> met=null', () => {
-    const r = computeMrMapConditions({ episode: baseEpisode(), result: baseResult({ priceSource: undefined }), hasSetupOrArmed: false, liveImpulse: null });
+    const r = computeMrMapConditions({ episode: baseEpisode(), result: baseResult({ priceSource: undefined }), hasSetupOrArmed: false, c5Closed: [], now: NOW });
     expect(r.d.met).toBeNull();
   });
   it('истинска дълбочина на книгата никога не се представя като позната', () => {
-    const r = computeMrMapConditions({ episode: baseEpisode(), result: baseResult({ priceSource: 'mexc_futures' }), hasSetupOrArmed: false, liveImpulse: null });
+    const r = computeMrMapConditions({ episode: baseEpisode(), result: baseResult({ priceSource: 'mexc_futures' }), hasSetupOrArmed: false, c5Closed: [], now: NOW });
     expect(r.d.detail.liquidityForSize).toBe('unknown');
   });
 });

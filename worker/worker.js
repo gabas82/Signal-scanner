@@ -11308,7 +11308,7 @@ export {
   MR_IMPULSE_MIN_MOVE_PCT, MR_IMPULSE_LOOKBACK_MIN, detectLocalImpulseMove, deriveMrMatureEntry,
   MR_CONFIRMATION_GATE_MIN_APPLIED,
   // MR MAP - ЖИВА КАРТА (19.12.2026) - изложени за unit тестове.
-  MR_MAP_HISTORY_MAX, computeMrMapConditions, updateMrMapFlags,
+  MR_MAP_HISTORY_MAX, computeMrMapConditions, updateMrMapFlags, computeMrMapImpulseCondition,
   loadMrPool, saveMrPool, buildMrEpisodeFromEvent, saveMrEpisode, loadMrEpisode,
   MR_EPISODE_SYMBOL_INDEX_MAX, mrEpisodeSymbolIndexKey, appendMrEpisodeSymbolIndex, loadMrEpisodesBySymbol,
   buildMrLifecycleTrace, buildDiscoveryLifecycleTrace,
@@ -17606,12 +17606,11 @@ async function processMrPoolMember(env, member, now) {
   }
 
   if (episode) {
-    // MR MAP (19.12.2026) - виж computeMrMapConditions/updateMrMapFlags
-    // по-горе. liveImpulse се пресмята НАНОВО тук (НЕ episode.localImpulse
-    // Detected, виж коментара над computeMrMapConditions защо) върху
-    // result.c5Closed - вече изтеглени свещи, нулев нов fetch.
-    const liveImpulse = detectLocalImpulseMove(result.c5Closed, now);
-    episode.map = updateMrMapFlags(episode, computeMrMapConditions({ episode, result, hasSetupOrArmed, liveImpulse }), now);
+    // MR MAP (19.12.2026) - виж computeMrMapConditions/computeMrMapImpulseCondition/
+    // updateMrMapFlags по-горе. Условие Б (ИМПУЛС) се пресмята НАНОВО тук (НЕ
+    // episode.localImpulseDetected, виж коментара над computeMrMapConditions
+    // защо) върху result.c5Closed - вече изтеглени свещи, нулев нов fetch.
+    episode.map = updateMrMapFlags(episode, computeMrMapConditions({ episode, result, hasSetupOrArmed, c5Closed: result.c5Closed, now }), now);
     // OI/PRICE CROSS SHADOW (2026-12-04, т.2 от директивата - "допълнителен
     // аналитичен контекст, симетрично за LONG/SHORT") - result.oiCross (виж
     // interpretOiPriceCross/export-а по-горе) вече се смята всеки тик, нулев
@@ -20118,9 +20117,8 @@ async function evaluateQueueImpulseForQueuedMember(env, member, c5Candles, c15Ca
   // данни"), НЕ fabrication - точно поведението, което собственикът поиска.
   const qSigstate = await loadSymbolState(env, member.symbol, 'mrsigstate');
   const qHasSetupOrArmed = !!(qSigstate.setup || qSigstate.armed || qSigstate.trendSetup || qSigstate.trendArmed);
-  const qLiveImpulse = detectLocalImpulseMove(marketResult.c5Closed, now);
   const qPrevMap = episode.map;
-  episode.map = updateMrMapFlags(episode, computeMrMapConditions({ episode, result: marketResult, hasSetupOrArmed: qHasSetupOrArmed, liveImpulse: qLiveImpulse }), now);
+  episode.map = updateMrMapFlags(episode, computeMrMapConditions({ episode, result: marketResult, hasSetupOrArmed: qHasSetupOrArmed, c5Closed: marketResult.c5Closed, now }), now);
   // changedMap пази СЪЩИЯТ "пиши KV само при реална промяна" бюджетен принцип
   // като останалата тая функция (changedC/changedEarly/...) - за разлика от
   // active пътя (processMrPoolMember, който и бездруго save-ва episode ВСЕКИ
@@ -20635,7 +20633,36 @@ function detectLocalImpulseMove(candles, now, opts = {}) {
 // тик на processMrPoolMember (result/sigstate/episode), виж wiring-а там.
 const MR_MAP_HISTORY_MAX = 60; // таван на историята на флиповете - "запазвай историята", но не неограничено (виж MAX_KEYS_SCANNED/TELEMETRY_DAY_INDEX_MAX_PER_DAY прецедента за капване другаде във файла)
 
-function computeMrMapConditions({ episode, result, hasSetupOrArmed, liveImpulse }) {
+// МР КАРТА Б - ОДОБРЕНИ КРИТЕРИИ (25.12.2026, собственик - "потвърди, че
+// одобрените 0.50×ATR и 1.00× медиана са приложени, без стария задължителен
+// праг 5%") - СЪЩИТЕ критерии, вече одобрени и използвани от EARLY ENTRY
+// LIVE гейта (EARLY_ENTRY_GATE_LIVE_IMPULSE_ATR_MULT=0.50,
+// EARLY_ENTRY_GATE_LIVE_VOLUME_MEDIAN_MULT=1.00, виж evaluateEarlyEntryGateLive
+// по-горе), заместват detectLocalImpulseMove (фиксиран % праг,
+// MR_IMPULSE_MIN_MOVE_PCT=5, без обемна проверка изобщо) - старата функция
+// остава непипната за собствената си друга употреба (missed-opportunity
+// диагностика другаде), само МР КАРТА Б вече не я вика. БЕЗ 15м структурна
+// проверка тук (condition В на картата вече покрива структура/setup
+// отделно - собственикът поиска само импулс+обем критериите, не дублиране
+// на структурата). detectFreshImpulseAtr/calcMedian - чисти функции, нулев
+// нов мрежов разход (вече изтеглени свещи от ТОЗИ СЪЩ тик).
+function computeMrMapImpulseCondition(c5Closed, now) {
+  const impulse = detectFreshImpulseAtr(c5Closed, now);
+  if (!impulse) return { met: false, detail: null };
+  const list = Array.isArray(c5Closed) ? c5Closed : [];
+  const impulseMove = Math.abs(impulse.lastPrice - impulse.startPrice);
+  const impulseAtrOk = impulse.atr > 0 && impulseMove >= EARLY_ENTRY_GATE_LIVE_IMPULSE_ATR_MULT * impulse.atr;
+  const lookback = list.slice(-(EARLY_ENTRY_GATE_VOLUME_LOOKBACK + 1), -1);
+  const medianVol = calcMedian(lookback.map(c => c.volume));
+  const lastVolume = list[list.length - 1]?.volume;
+  const volumeOk = medianVol != null && medianVol > 0 && Number.isFinite(lastVolume) && lastVolume >= EARLY_ENTRY_GATE_LIVE_VOLUME_MEDIAN_MULT * medianVol;
+  return {
+    met: impulseAtrOk && volumeOk,
+    detail: { direction: impulse.direction, impulseMove, atr: impulse.atr, moveAtr: impulse.moveAtr, impulseStartAt: impulse.impulseStartAt, medianVol: medianVol ?? null, lastVolume: lastVolume ?? null },
+  };
+}
+
+function computeMrMapConditions({ episode, result, hasSetupOrArmed, c5Closed, now }) {
   // А - RADAR: самото съществуване на episode вече значи засечена аномалия
   // (mrepisode се създава точно при MR detection, виж buildMrEpisodeFromEvent).
   const a = {
@@ -20643,17 +20670,17 @@ function computeMrMapConditions({ episode, result, hasSetupOrArmed, liveImpulse 
     detail: episode && episode.mr ? { detectedAt: episode.mr.detected, price: episode.mr.price } : null,
     source: 'mrepisode.mr',
   };
-  // Б - ИМПУЛС: liveImpulse се подава ПРЯСНО пресметнат всеки тик (виж
-  // wiring-а в processMrPoolMember) - НЕ episode.localImpulseDetected,
+  // Б - ИМПУЛС: пресмята се НАНОВО всеки тик от вече изтеглените свещи (виж
+  // computeMrMapImpulseCondition по-горе) - НЕ episode.localImpulseDetected,
   // което е умишлено монотонно/"веднъж засечено" за ДРУГА, по-ранна цел
   // (т.3 от 12.12.2026 директивата - "начало на импулса трябва да е
   // стабилен факт"). За картата собственикът изрично поиска обратимост
-  // ("не постоянно натрупващи се") - затова тук пресмятаме НАНОВО всеки
-  // тик (detectLocalImpulseMove е чиста функция, нулев нов разход).
+  // ("не постоянно натрупващи се") - затова тук НЕ ползваме episode полето.
+  const impulseCondition = computeMrMapImpulseCondition(c5Closed, now);
   const b = {
-    met: !!liveImpulse,
-    detail: liveImpulse ? { direction: liveImpulse.direction, movePct: liveImpulse.movePct, impulseStartAt: liveImpulse.impulseStartAt } : null,
-    source: 'detectLocalImpulseMove(live)',
+    met: impulseCondition.met,
+    detail: impulseCondition.detail,
+    source: 'detectFreshImpulseAtr(live)+volume_median(0.50xATR/1.00xmedian)',
   };
   // В - SCANNER: hasSetupOrArmed е ВЕЧЕ пресмятано тоя тик в
   // processMrPoolMember (четено от mrsigstate СЛЕД scanSymbolSignals) -

@@ -2526,7 +2526,22 @@ describe('ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически пр
       const episode = buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-jqmap1' }), 'JQMAP1USDT', FIXED_NOW);
       await kv.put('mrepisode:evt-jqmap1', JSON.stringify(episode));
       const queuedMember = { id: 'evt-jqmap1', symbol: 'JQMAP1USDT', active: false, lastPrice: 100 };
-      const c5 = build5mImpulseCandles(FIXED_NOW, 100, 106); // 6% >= MR_IMPULSE_MIN_MOVE_PCT(5%) -> реален пресен импулс, Б трябва да е met:true
+      // ЖОКЕР одит (25.12.2026, собственик) - МР КАРТА Б вече ползва
+      // computeMrMapImpulseCondition (detectFreshImpulseAtr >=0.50xATR +
+      // обем >=1.00x медианата), НЕ старото detectLocalImpulseMove(5%).
+      // 15 "исторически" свещи (извън 20-мин/4-свещния lookback прозорец)
+      // с голям диапазон -> голяма ATR база; после реален пресен пробив в
+      // последните 4 свещи + обем над медианата на последната свещ; +1
+      // "текуща отворена" свещ накрая, която buildQueueFastLookMarketResult
+      // маха (.slice(0,-1)), огледално на останалите тестове в тоя файл.
+      const SPAN5M = 300000;
+      const histBase = Array.from({ length: 15 }, (_, i) => ({ openTime: FIXED_NOW - (19 - i) * SPAN5M, open: 100, high: 100.1, low: 99.9, close: 100, volume: 1 }));
+      const extremeC = { openTime: FIXED_NOW - 4 * SPAN5M, open: 100, high: 100.1, low: 99.9, close: 100, volume: 1 };
+      const confirm1 = { openTime: FIXED_NOW - 3 * SPAN5M, open: 100, high: 105, low: 100, close: 104, volume: 1 };
+      const confirm2 = { openTime: FIXED_NOW - 2 * SPAN5M, open: 104, high: 108, low: 103, close: 107, volume: 1 };
+      const lastClosed = { openTime: FIXED_NOW - SPAN5M, open: 107, high: 110, low: 106, close: 109, volume: 500 };
+      const stillOpen = { openTime: FIXED_NOW, open: 109, high: 109.5, low: 108.5, close: 109.2, volume: 1 };
+      const c5 = [...histBase, extremeC, confirm1, confirm2, lastClosed, stillOpen];
       const c15 = build15mFlatCandles(88, 103, 0.3, FIXED_NOW);
       await evaluateQueueImpulseForQueuedMember(env, queuedMember, c5, c15, FIXED_NOW);
       const saved = JSON.parse(kv.m.get('mrepisode:evt-jqmap1'));
