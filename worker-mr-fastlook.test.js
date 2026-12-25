@@ -158,8 +158,12 @@ describe('(D) runMrFastLook - оркестрация, покрива услов�
     expect(r1.status).toBe('ok');
     expect(r2.status).toBe('ok');
     // УСЛОВИЕ 1 - никакви mrepisode:/mrpool/mrsigstate/sigstate ключове записани.
-    const otherKeys = [...kv.m.keys()].filter(k => !k.startsWith('mrfastlook:'));
+    // mrfastlookarchive: (находка №11а, 25.12.2026) е изричното, документирано
+    // изключение - ЕДИН допълнителен запис/цикъл за ЦЕЛИЯ архив, собствен
+    // namespace, никога mrepisode:/mrpool/mrsigstate/sigstate.
+    const otherKeys = [...kv.m.keys()].filter(k => !k.startsWith('mrfastlook:') && !k.startsWith('mrfastlookarchive:'));
     expect(otherKeys).toEqual([]);
+    expect([...kv.m.keys()].filter(k => k.startsWith('mrfastlookarchive:'))).toHaveLength(1);
   });
 
   it('партида над MAX_BATCH=25 - излишните изрично status=skipped_batch_capacity, влизат в summary (условие 2)', async () => {
@@ -340,9 +344,10 @@ describe('(E) ПЪЛНА ИЗОЛАЦИЯ - byte-for-byte сравнение С 
     const episodeWith = await loadMrEpisode(envWith, 'evt-A');
     expect(episodeWith).toEqual(episodeWithout); // episode записите идентични
 
-    // С FastLook - ДОПЪЛНИТЕЛНО mrfastlook:evt-A съществува, но нищо друго.
-    const extraKeysWith = [...kvWith.m.keys()].filter(k => !kvWithout.m.has(k));
-    expect(extraKeysWith).toEqual(['mrfastlook:evt-A']);
+    // С FastLook - ДОПЪЛНИТЕЛНО mrfastlook:evt-A И ЕДИН mrfastlookarchive:
+    // {bucket} (находка №11а) съществуват, но нищо друго.
+    const extraKeysWith = [...kvWith.m.keys()].filter(k => !kvWithout.m.has(k)).sort();
+    expect(extraKeysWith).toEqual(['mrfastlook:evt-A', 'mrfastlookarchive:0']);
     const missingKeysWith = [...kvWithout.m.keys()].filter(k => !kvWith.m.has(k));
     expect(missingKeysWith).toEqual([]); // нищо изгубено
   });

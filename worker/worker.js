@@ -11433,6 +11433,9 @@ export {
   MR_FASTLOOK_MAX_BATCH, mrFastLookKey, saveMrFastLook, loadMrFastLook,
   fetchFastLookKlines, computeMrFastLookSharedMetrics, computeMrFastLookForCandidate,
   runMrFastLook, loadMrFastLookByIds,
+  // АРХИВ ЗА ПЪЛНОТО 24Ч НАБЛЮДЕНИЕ (находка №11а, 25.12.2026) - изложени само за unit тестове.
+  MR_FASTLOOK_ARCHIVE_VERSION, MR_FASTLOOK_ARCHIVE_TTL_SEC, mrFastLookArchiveKey,
+  mrFastLookArchiveQueueState, buildMrFastLookArchiveDecision,
   // СПРАВЕДЛИВА РОТАЦИЯ (Жокер одит т.15, 25.12.2026) - изложени само за unit тестове.
   MR_FASTLOOK_AGING_THRESHOLD_MS, sortMrFastLookCandidatesWithFairness,
   mrFastLookSinceLastAttempt, mrFastLookIsOverdue,
@@ -18471,6 +18474,76 @@ const MR_FASTLOOK_MAX_BATCH = 25;
 // само добавя aging/fairness към реда на класацията, виж
 // sortMrFastLookCandidatesWithFairness по-долу.
 const MR_FASTLOOK_AGING_THRESHOLD_MS = 10 * 60000;
+// АРХИВ ЗА ПЪЛНОТО 24Ч НАБЛЮДЕНИЕ (находка №11а, одобрено от собственика
+// 25.12.2026 - точен текст "1 запис на 5-минутен цикъл, с TTL 72 часа...
+// Записвай всички разглеждани кандидати, включително тези, пропуснати
+// заради капацитет"). За разлика от mrfastlook:{id} (ЕДИН запис ЗА ВСЕКИ
+// кандидат, презаписван всеки цикъл - виж коментара над mrFastLookKey) -
+// тук е ЕДИН запис ЗА ЦЕЛИЯ цикъл (mrfastlookarchive:{bucket5m}), за да
+// остане разходът +1 KV write/цикъл (~288/ден), НЕ +1/кандидат - точно
+// причината собственикът поиска "1 запис на 5-минутен цикъл", а не архив
+// по кандидат. TTL 72ч (не 24ч - собственикът изрично поиска по-дълго,
+// "за да останат данните достъпни и след края на 24-часовото наблюдение").
+const MR_FASTLOOK_ARCHIVE_VERSION = 1; // ръчно увеличаван при промяна на схемата - четецът различава версиите честно, не предполага
+const MR_FASTLOOK_ARCHIVE_TTL_SEC = 72 * 3600;
+// ВРЪЗКА С CORE/DISCOVERY/SPARK/MR ЗА ОБЩИЯ 24Ч ДОКЛАД (находка №11а, т.4
+// от одобрението - "Провери как архивът ще се свързва със съществуващите
+// CORE, DISCOVERY, SPARK и MR записи") - ПРОВЕРЕНО, НЕ построено (собственикът
+// поиска проверка на връзката, не нов обединен доклад извън обхвата тук):
+// - archiveItem.id е ТОЧНО candidate.id = event.id = mrepisode:{id} ключа
+//   (виж processMrCandidateEvent/mrFastLookKey по-горе) - бъдещ обединен
+//   доклад може да join-не архивния запис директно към mrepisode:{id} и към
+//   всеки друг MR diagnostic endpoint, БЕЗ нова индексираща схема.
+// - archiveItem.symbol е СЪЩИЯТ Binance USDM символ формат, ползван от
+//   sigstate:{symbol}/mrsigstate:{symbol} (CORE/DISCOVERY/MR конвенцията) -
+//   директно сравним, нулево преобразуване нужно.
+// - addMrShadowEntry/runMrShadowTracking (виж по-долу) вече е established
+//   прецедент ТОЧНО за тая нужда - read-only snapshot на sigstate:{symbol}
+//   (CORE/DISCOVERY state), без да дублира анализа - архивът тук следва
+//   СЪЩИЯ принцип (read-only наблюдение на вече смятани FastLook данни),
+//   съвместим с него - двата механизма не се конкурират за никой ключ.
+// - Самият обединен "CORE+DISCOVERY+SPARK+MR 24ч доклад" endpoint е ИЗВЪН
+//   обхвата на находка №11а (тя поиска архива + проверка на връзката, не
+//   нов обединен report) - бъдещо отделно решение, ако собственикът го поиска.
+function mrFastLookArchiveKey(bucket5m) {
+  return `mrfastlookarchive:${bucket5m}`;
+}
+// "състояние в опашката/пула" (находка №11а) - четем САМО вече
+// съществуващото candidate.active поле (вече носено от mrpool member/
+// processMrCandidateEvent-ния candidate обект, виж coментара над
+// buildMrEpisodeFromEvent-a candidate() builder-a) - нулево ново поле,
+// нулево ново изчисление. Не различава "вече приет в пула, чакащ слот" от
+// "току-що приет, предстои писане в пула" (и двете носят active:false) -
+// честно призната грубост, не фабрикувана по-фина категория без реално
+// поле зад нея.
+function mrFastLookArchiveQueueState(c) {
+  if (c && c.active === true) return 'active';
+  if (c && c.active === false) return 'queued';
+  return null;
+}
+// АРХИВНО РЕШЕНИЕ ЗА QUEUED ЧЛЕН (находка №11а) - четем САМО вече
+// изчислени тоя тик episode полета (earlyEntry/queueShadowSignal/
+// earlyEntryGateMiss, виж evaluateQueueImpulseForQueuedMember по-долу,
+// където това се извиква) - нулев нов KV read, нулево ново изчисление.
+// "ENTRY решение и точна причина за отказ, когато са известни" -
+// direction/rejectReason остават честно null, когато нищо все още не е
+// решено за тоя episode. Приоритет earlyEntry (реален LIVE вход) ->
+// queueShadowSignal (замразен shadow план) -> earlyEntryGateMiss
+// (последният неуспешен опит) -> нищо, огледално на реалния ред, в който
+// тия полета се населяват в attemptEarlyEntryLivePromotion/writeEarlyEntry.
+function buildMrFastLookArchiveDecision(episode) {
+  if (!episode) return null;
+  if (episode.earlyEntry) {
+    return { direction: episode.earlyEntry.direction ?? null, entryDecision: 'live_entry', rejectReason: null };
+  }
+  if (episode.queueShadowSignal) {
+    return { direction: episode.queueShadowSignal.direction ?? null, entryDecision: 'shadow_only', rejectReason: episode.earlyEntryGateMiss?.reason ?? null };
+  }
+  if (episode.earlyEntryGateMiss) {
+    return { direction: episode.earlyEntryGateMiss.direction ?? null, entryDecision: 'no_signal', rejectReason: episode.earlyEntryGateMiss.reason ?? null };
+  }
+  return { direction: null, entryDecision: 'no_signal', rejectReason: null };
+}
 
 function mrFastLookKey(id) {
   return `mrfastlook:${id}`;
@@ -18649,6 +18722,12 @@ async function runMrFastLook(env, candidates, now = Date.now(), onCandidateData 
   };
   if (!env.ALERT_STATE || !candidates || !candidates.length) return summary;
   const startedAt = Date.now();
+  // АРХИВ (находка №11а) - СЪБИРА СЕ успоредно с вече съществуващите per-
+  // кандидат mrfastlook: записи по-долу (нулево допълнително изчисление -
+  // всяко archiveItems.push тук чете САМО вече смятани за записа стойности),
+  // но се ПЕРСИСТИРА само ВЕДНЪЖ, в самия край на функцията - виж записа
+  // там за защо (точно "1 запис на 5-минутен цикъл", не по кандидат).
+  const archiveItems = [];
   try {
     // т.3 от поправката - aging/fairness ПРЕДИ пазарния приоритет, виж
     // sortMrFastLookCandidatesWithFairness по-горе; т.1 - 25-кандидатният
@@ -18661,6 +18740,16 @@ async function runMrFastLook(env, candidates, now = Date.now(), onCandidateData 
 
     await Promise.all(skipped.map(c => {
       summary.kvWrites++;
+      // находка №11а - именно тия пропуснати-заради-капацитет кандидати
+      // досега оставаха БЕЗ никаква следа отвъд текущия цикъл (собствения
+      // им mrfastlook:{id} запис просто щеше да бъде презаписан следващия
+      // път) - archiveItems по-долу ги прави видими в 24/72ч архива.
+      archiveItems.push({
+        id: c.id, symbol: c.symbol, status: 'skipped_batch_capacity',
+        price: c.lastPrice ?? null, score: c.priority ?? null, direction: null,
+        criteria: null, queueState: mrFastLookArchiveQueueState(c),
+        entryDecision: null, rejectReason: 'batch_capacity',
+      });
       return saveMrFastLook(env, c.id, {
         status: 'skipped_batch_capacity', at: now, symbol: c.symbol,
         batchSize: candidates.length, maxBatch: MR_FASTLOOK_MAX_BATCH,
@@ -18702,9 +18791,30 @@ async function runMrFastLook(env, candidates, now = Date.now(), onCandidateData 
           if (hasData) summary.ok++; else summary.noData++;
           summary.kvWrites++;
           const record = computeMrFastLookForCandidate(shared, c.lastPrice ?? null);
+          // enrichment (находка №11а) - onCandidateData (evaluateQueueImpulseForQueuedMember
+          // за queued пътя, виж caller-а) вече знае episode-ово решение
+          // (earlyEntry/queueShadowSignal/earlyEntryGateMiss) ТОЧНО тоя тик -
+          // ако върне обект, archiveItems по-долу го ползва за direction/
+          // entryDecision/rejectReason. Admitted пътя (другия caller) не
+          // подава callback -> enrichment остава null -> честно null полета
+          // (никакво решение все още не е взето на тоя етап), не фабрикация.
+          let enrichment = null;
           if (hasData && onCandidateData) {
-            try { await onCandidateData(c, c5Candles, c15Candles); } catch (e) { /* никога не чупи FastLook записа - виж ERE прецедента другаде */ }
+            try { enrichment = await onCandidateData(c, c5Candles, c15Candles); } catch (e) { /* никога не чупи FastLook записа - виж ERE прецедента другаде */ }
           }
+          archiveItems.push({
+            id: c.id, symbol: c.symbol, status: hasData ? 'ok' : 'no_data',
+            price: record.price ?? c.lastPrice ?? null, score: c.priority ?? null,
+            direction: enrichment?.direction ?? null,
+            criteria: hasData ? {
+              squeeze: shared.live.squeeze, dumpSqueeze: shared.live.dumpSqueeze,
+              rsi15: shared.confirmed.rsi15, atr15: shared.confirmed.atr15,
+              priceChangePct15m: shared.confirmed.priceChangePct15m,
+            } : null,
+            queueState: mrFastLookArchiveQueueState(c),
+            entryDecision: enrichment?.entryDecision ?? null,
+            rejectReason: enrichment?.rejectReason ?? (hasData ? null : 'no_data'),
+          });
           return saveMrFastLook(env, c.id, {
             status: hasData ? 'ok' : 'no_data', at: now, symbol, attempts: fetched.attempts,
             dedup: groupIds.length > 1 ? { sharedFetchWithIds: groupIds.filter(id => id !== c.id) } : null,
@@ -18729,6 +18839,12 @@ async function runMrFastLook(env, candidates, now = Date.now(), onCandidateData 
         await Promise.all(group.map(c => {
           if (isTimeout) summary.timeout++; else summary.error++;
           summary.kvWrites++;
+          archiveItems.push({
+            id: c.id, symbol: c.symbol, status: isTimeout ? 'timeout' : 'error',
+            price: c.lastPrice ?? null, score: c.priority ?? null, direction: null,
+            criteria: null, queueState: mrFastLookArchiveQueueState(c), entryDecision: null,
+            rejectReason: isTimeout ? 'timeout' : String(e && e.message || e).slice(0, 100),
+          });
           return saveMrFastLook(env, c.id, {
             status: isTimeout ? 'timeout' : 'error', at: now, symbol,
             attempts, error: String(e && e.message || e).slice(0, 300),
@@ -18745,6 +18861,52 @@ async function runMrFastLook(env, candidates, now = Date.now(), onCandidateData 
     }));
   } catch (e) {
     console.error(`MR INTEGRATION fastlook error: ${e.message}`);
+  }
+  // находка №11а - ЕДИН допълнителен KV write ТУК, за ЦЕЛИЯ цикъл (не по
+  // кандидат) - archiveItems вече носи ВСИЧКИ разгледани тоя цикъл
+  // кандидати (вкл. skipped_batch_capacity/timeout/error, не само
+  // успешните). Собствен try/catch - архивирането НИКОГА не бива да чупи
+  // вече работещия FastLook резултат/връщания summary.
+  //
+  // МЕРДЖ, НЕ СЛЯП ПРЕЗАПИС - runMrFastLook се вика от ДВА независими пътя
+  // (webhook admitted - при ВСЯКО POST /mr-candidate, И queued backstop -
+  // веднъж на 5-мин cron тик, виж двата call site-а), които МОГАТ да
+  // паднат в ЕДИН И СЪЩ 5-мин бъкет (напр. webhook пристига по средата на
+  // cron тика). Сляп env.ALERT_STATE.put тук би ЗАГУБИЛ предишния запис на
+  // тоя бъкет - точно противоречи на "записвай ВСИЧКИ разглеждани
+  // кандидати". Затова - прочит на вече съществуващия бъкет (ако има) и
+  // сливане, вместо презапис. Това добавя +1 KV read/извикване на
+  // runMrFastLook (НЕ +1/кандидат) спрямо първоначалния план "0 допълнителни
+  // четения" - честно отчетено в доклада, не премълчано.
+  if (archiveItems.length) {
+    try {
+      const bucket5m = Math.floor(now / V2_CANDLE_SPAN_MS);
+      const archiveKey = mrFastLookArchiveKey(bucket5m);
+      const existingRaw = await env.ALERT_STATE.get(archiveKey);
+      let mergedItems = archiveItems;
+      let mergedTotals = { totalCandidates: summary.processed, kept: summary.kept, skippedCapacity: summary.skippedCapacity };
+      if (existingRaw) {
+        try {
+          const existingRecord = JSON.parse(existingRaw);
+          if (Array.isArray(existingRecord.items)) {
+            mergedItems = existingRecord.items.concat(archiveItems);
+            mergedTotals = {
+              totalCandidates: (existingRecord.totalCandidates ?? 0) + summary.processed,
+              kept: (existingRecord.kept ?? 0) + summary.kept,
+              skippedCapacity: (existingRecord.skippedCapacity ?? 0) + summary.skippedCapacity,
+            };
+          }
+        } catch (e) { /* повреден предишен запис - пишем самостоятелно нашите items, не хвърляме */ }
+      }
+      await env.ALERT_STATE.put(archiveKey, JSON.stringify({
+        v: MR_FASTLOOK_ARCHIVE_VERSION, at: now, cycleBucket: bucket5m,
+        ...mergedTotals,
+        items: mergedItems,
+      }), { expirationTtl: MR_FASTLOOK_ARCHIVE_TTL_SEC });
+      summary.kvWrites++; // честно преброен - +1 write/извикване, виж коментара над MR_FASTLOOK_ARCHIVE_VERSION
+    } catch (e) {
+      console.error(`MR FASTLOOK ARCHIVE write error: ${e.message}`);
+    }
   }
   summary.durationMs = Date.now() - startedAt;
   return summary;
@@ -20137,6 +20299,11 @@ async function evaluateQueueImpulseForQueuedMember(env, member, c5Candles, c15Ca
   // на всеки следващ тик, дори СЛЕД собствения си EARLY ENTRY.
   const changedDelivery = episode.earlyEntry ? await attemptEarlyEntryDelivery(env, episode, now) : false;
   if (changedMap || changedC || changedEarly || changedLive || changedDelivery) await saveMrEpisode(env, episode);
+  // находка №11а - връщаме ТОЧНО вече актуализирания episode (всички
+  // по-горни стъпки за тоя тик вече приключиха) на runMrFastLook-овия
+  // onCandidateData caller, за да обогати архивния запис с direction/
+  // entryDecision/rejectReason - виж buildMrFastLookArchiveDecision.
+  return buildMrFastLookArchiveDecision(episode);
 }
 
 // ЖОКЕР КОРЕКЦИЯ Т.2 (20.12.2026, "реална повторна оценка") - FastLook вече
@@ -20202,7 +20369,10 @@ async function runMrFastLookBackstopForPool(env, pool, now = Date.now()) {
   const needsFastLook = [...neverLookedAt, ...stillUnresolved];
   if (needsFastLook.length) {
     await runMrFastLook(env, needsFastLook, now, async (c, c5Candles, c15Candles) => {
-      await evaluateQueueImpulseForQueuedMember(env, c, c5Candles, c15Candles, now);
+      // находка №11а - връщаме стойността нагоре (вместо да я изхвърляме) -
+      // runMrFastLook-овия archiveItems.push я ползва за direction/
+      // entryDecision/rejectReason, виж buildMrFastLookArchiveDecision.
+      return evaluateQueueImpulseForQueuedMember(env, c, c5Candles, c15Candles, now);
     });
   }
   return { scanned: unanalyzed.length, attempted: needsFastLook.length };
@@ -21682,6 +21852,69 @@ export default {
           earlyEntryGateMiss: r.earlyEntryGateMiss ?? null,
         })),
         summary: buildEarlyEntryShadowSummary(records),
+      }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
+    }
+
+    // АРХИВ ЗА ПЪЛНОТО 24Ч НАБЛЮДЕНИЕ (находка №11а, одобрено от
+    // собственика 25.12.2026) - четем ДИРЕКТНО очакваните mrfastlookarchive:
+    // {bucket5m} ключове за прозореца (fetchKeysBatched bulk read, НЕ KV
+    // .list() scan - бъкетите са детерминирани от since/until, нямаме нужда
+    // от индекс). "Липсващ цикъл или непълни данни да са видими в отчета" -
+    // ВСЕКИ очакван бъкет без запис влиза explicit в gaps по-долу, никога
+    // не се прескача мълчаливо; полетата вътре в намерените записи минават
+    // непипнати (включително честните null-ове).
+    if (path === "/mr-fastlook-archive" && request.method === "GET") {
+      const corsHeaders = { "Access-Control-Allow-Origin": "*" };
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      if (!expectedToken || suppliedToken !== expectedToken) {
+        return new Response(JSON.stringify({ error: "Unauthorized" }), {
+          status: 401, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      if (!env.ALERT_STATE) {
+        return new Response(JSON.stringify({ error: "ALERT_STATE not configured" }), {
+          status: 500, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      const nowQ = Date.now();
+      const until = url.searchParams.get("until") ? Number(url.searchParams.get("until")) : nowQ;
+      // Подразбиращ се 24ч прозорец ("пълното 24-часово наблюдение", СЪЩАТА
+      // честа конвенция като другите since/until endpoint-и в тоя файл) -
+      // MR_FASTLOOK_ARCHIVE_TTL_SEC (72ч) така или иначе е твърдият таван
+      // докъде назад изобщо има какво да се намери.
+      const since = url.searchParams.get("since") ? Number(url.searchParams.get("since")) : (until - 24 * 3600000);
+      const limit = Math.min(parseInt(url.searchParams.get("limit") || "288", 10) || 288, 1000);
+
+      const sinceBucket = Math.floor(since / V2_CANDLE_SPAN_MS);
+      const untilBucket = Math.floor(until / V2_CANDLE_SPAN_MS);
+      const allBuckets = [];
+      for (let b = sinceBucket; b <= untilBucket; b++) allBuckets.push(b);
+      // Ако прозорецът обхваща повече бъкети от limit - режем от НАЙ-СТАРИЯ
+      // край (най-скорошните цикли остават, honest truncatedByLimit флаг,
+      // не мълчаливо произволно подмножество).
+      const truncatedByLimit = allBuckets.length > limit;
+      const scannedBuckets = truncatedByLimit ? allBuckets.slice(allBuckets.length - limit) : allBuckets;
+      const raws = await fetchKeysBatched(env, scannedBuckets.map(mrFastLookArchiveKey));
+      const records = [];
+      const gaps = [];
+      for (let i = 0; i < scannedBuckets.length; i++) {
+        const bucket = scannedBuckets[i];
+        const expectedAt = bucket * V2_CANDLE_SPAN_MS;
+        if (!raws[i]) { gaps.push({ bucket, expectedAt }); continue; }
+        try { records.push(JSON.parse(raws[i])); } catch (e) { gaps.push({ bucket, expectedAt, damaged: true }); }
+      }
+      records.sort((a, b) => b.at - a.at);
+      const statusCounts = { ok: 0, no_data: 0, timeout: 0, error: 0, skipped_batch_capacity: 0 };
+      for (const rec of records) {
+        for (const item of (rec.items ?? [])) {
+          if (statusCounts[item.status] != null) statusCounts[item.status]++;
+        }
+      }
+      return new Response(JSON.stringify({
+        since, until, scannedBuckets: scannedBuckets.length, truncatedByLimit,
+        recordsFound: records.length, gapsCount: gaps.length, gaps,
+        statusCounts, records,
       }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
     }
 
