@@ -11349,7 +11349,11 @@ export {
   // РЕВИЗИЯ (24.12.2026, собственик) - изложени само за unit тестове.
   FRESH_IMPULSE_ATR_PERIOD, FRESH_IMPULSE_LOOKBACK_MIN, detectFreshImpulseAtr,
   EARLY_ENTRY_MAX_CHASE_ATR_MULT, evaluateEarlyEntryLiveEval,
-  attemptEarlyEntryLivePromotion, buildEarlyEntryNotificationText, dispatchEarlyEntryNotifications,
+  attemptEarlyEntryLivePromotion, buildEarlyEntryNotificationText,
+  // ДОСТАВКА С RETRY (Жокер одит т.18/19, 25.12.2026) - заменя старото
+  // dispatchEarlyEntryNotifications (еднократен дедуп, никога retry).
+  attemptEarlyEntryDelivery, buildInitialEarlyEntryDelivery, classifyEarlyEntryDeliveryOutcome,
+  EARLY_ENTRY_DELIVERY_MAX_ATTEMPTS, EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS, EARLY_ENTRY_DELIVERY_EXPIRE_MS,
   // ЕДИННА МЕТОДОЛОГИЯ ЗА СРАВНЕНИЕ (задача №5, 26.12.2026) - изложени само
   // за unit тестове (виж worker-mechanism-comparison.test.js).
   resolveEarlyEntryOutcome, classifyAdaptiveShortOutcomeNetR, buildMechanismStatRow,
@@ -17460,6 +17464,11 @@ async function processMrPoolMember(env, member, now) {
   // в края на тая функция.
   if (episode && episode.earlyEntry) {
     resolveEarlyEntryOutcome(episode, result, now);
+    // КОНТРОЛИРАН RETRY ЗА PENDING/FAILED КАНАЛИ (Жокер одит т.18,
+    // 25.12.2026) - виж коментара над attemptEarlyEntryDelivery. Мутира
+    // episode direct, персистирано от СЪЩИЯ saveMrEpisode в края на тая
+    // функция - нулево допълнително условие нужно тук.
+    await attemptEarlyEntryDelivery(env, episode, now);
   }
   // EARLY ENTRY ПОКРИТИЕ НА АКТИВНИЯ ПУЛ (Жокер одит, т.1, 25.12.2026 -
   // "attemptEarlyEntryLivePromotion/evaluateEarlyEntryShadowForMember се
@@ -19233,11 +19242,21 @@ async function evaluateEarlyEntryLiveEval(episode, marketResult, now, direction,
 function writeEarlyEntry(episode, now, direction, candidate, liveResult, fromA, marketResult) {
   const liveEval = liveResult.liveEval;
   episode.earlyEntry = {
+    // Уникален идентификатор НА САМИЯ ENTRY (Жокер одит т.19, поправка т.1 -
+    // "записваме трайно ENTRY, неговия уникален идентификатор...") -
+    // детерминиран (episode.id+direction+at), не нужен crypto.randomUUID -
+    // episode.id вече е уникален per епизод, direction+at прави записа
+    // уникален и при хипотетичен бъдещ А+Б->А конфликт preempt.
+    id: `${episode.id}:${direction}:${now}`,
     at: now, direction, mechanism: candidate.mechanism,
     entryPrice: liveEval.entryPrice, sl: liveEval.primarySl, tp: liveEval.primaryTp, maxChase: liveResult.maxChase,
     netRiskRewardRatio: liveEval.netRiskRewardRatio,
     criteriaMet: { ...candidate.gate.criteriaMet, executableRR: true, timely: true },
-    minutesSinceImpulseStart: liveResult.minutesSinceImpulseStart, notified: null,
+    minutesSinceImpulseStart: liveResult.minutesSinceImpulseStart,
+    // delivery (т.18/19) - ЗАДЪЛЖИТЕЛНО 'pending' за двата канала ВЕДНАГА,
+    // ПРЕДИ какъвто и да е опит за изпращане - виж attemptEarlyEntryDelivery
+    // по-горе и caller-ите (saveMrEpisode СЛЕД тая функция, ПРЕДИ dispatch).
+    delivery: buildInitialEarlyEntryDelivery(),
     gateVariant: 'experimental_live',
     // SHADOW СРАВНЕНИЕ (собственик, 24.12/25.12.2026 - "измерваме резултатите
     // при еднакви условия") - биха ли допуснали старите гейтове СЪЩИЯ
@@ -19312,8 +19331,11 @@ async function attemptEarlyEntryConflictResolution(env, episode, shadow, marketR
 
   writeEarlyEntry(episode, now, winner.direction, winner.candidate, winner.liveResult, winner.fromA, marketResult);
   episode.earlyEntryConflict = { at: episode.earlyEntryConflict?.at ?? now, directions: sortedDirections, expired: false, resolvedDirection: winner.direction, resolvedAt: now };
-  await dispatchEarlyEntryNotifications(env, episode, now);
-  return true;
+  // ПЪРВО перзистираме ENTRY+план+pending delivery, ПРЕДИ изпращане (Жокер
+  // одит т.19) - виж коментара над attemptEarlyEntryDelivery.
+  await saveMrEpisode(env, episode);
+  await attemptEarlyEntryDelivery(env, episode, now);
+  return true; // caller-ът ще персистира финалния delivery резултат
 }
 
 async function attemptEarlyEntryLivePromotion(env, episode, marketResult, now) {
@@ -19359,8 +19381,11 @@ async function attemptEarlyEntryLivePromotion(env, episode, marketResult, now) {
   }
 
   writeEarlyEntry(episode, now, direction, candidate, liveResult, fromA, marketResult);
-  await dispatchEarlyEntryNotifications(env, episode, now);
-  return true;
+  // ПЪРВО перзистираме ENTRY+план+pending delivery, ПРЕДИ изпращане (Жокер
+  // одит т.19) - виж коментара над attemptEarlyEntryDelivery.
+  await saveMrEpisode(env, episode);
+  await attemptEarlyEntryDelivery(env, episode, now);
+  return true; // caller-ът ще персистира финалния delivery резултат
 }
 
 // ═══ EARLY ENTRY OUTCOME TRACKER (задача №5, 26.12.2026, собственик -
@@ -19572,19 +19597,86 @@ function buildEarlyEntryNotificationText(episode) {
   ].filter(Boolean).join('\n');
 }
 
-async function dispatchEarlyEntryNotifications(env, episode, now) {
-  if (episode.earlyEntry.notified) return; // дедуп - никога повторно известие за СЪЩИЯ episode
+// EARLY ENTRY ДОСТАВКА - ОТДЕЛЕН СТАТУС ЗА ВСЕКИ КАНАЛ + КОНТРОЛИРАН RETRY
+// (25.12.2026, Жокер одит т.18/19). Точен цитат от находките: "18.
+// Неуспешна доставка в Telegram или WhatsApp се записва, но няма надежден
+// повторен опит. Възможно е сигналът да остане недоставен." / "19. EARLY
+// ENTRY се изпраща преди окончателния запис на епизода. При прекъсване
+// има риск от повторно известие." Старият eднократен episode.earlyEntry.
+// notified дедуп-пазач (само {at, signalScanner, telegram:{ok}, whatsapp:{ok}})
+// блокираше ВСЯКО повторно известие завинаги, щом веднъж бъде зададен -
+// включително при явен неуспех (ok:false) - точно бъгът от т.18. Новият
+// episode.earlyEntry.delivery пази ОТДЕЛЕН жизнен цикъл на канал:
+// 'pending' (чака/подлежи на опит) -> 'sent' (терминално, никога повторно)
+// / 'failed' (потвърден неуспех - получен е HTTP отговор - подлежи на
+// контролиран retry до таван от опити, с cooldown между опитите) /
+// 'unknown' (мрежово изключение/timeout - НЕ знаем дали е стигнало -
+// НИКОГА автоматичен повторен опит, т.4 "не приемаме автоматично, че
+// съобщението не е изпратено") -> 'expired' (прекалено остаряло - вече не
+// пращаме закъсняло известие, т.5, но остава видимо в диагностиката).
+// "Signal Scanner каналът" няма собствен delivery запис - самият
+// episode.earlyEntry (веднъж персистиран) Е известието за собствения UI.
+const EARLY_ENTRY_DELIVERY_MAX_ATTEMPTS = 3;
+const EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS = 5 * 60 * 1000;
+const EARLY_ENTRY_DELIVERY_EXPIRE_MS = 60 * 60 * 1000;
+function buildInitialEarlyEntryDelivery() {
+  const pending = () => ({ status: 'pending', attempts: 0, lastAttemptAt: null, lastError: null, sentAt: null });
+  return { telegram: pending(), whatsapp: pending() };
+}
+// "Потвърден неуспех" (т.3) = получен е РЕАЛЕН HTTP отговор от доставчика
+// (дори грешен - result.status присъства) - retry-ваем. "Неизвестен
+// резултат" (т.4) = мрежово изключение/timeout, НИКОГА HTTP отговор
+// (sendTelegram/sendWhatsAppSerialized catch клоновете - само result.error,
+// без result.status) - НЕ знаем дали е стигнало, честно 'unknown', никога
+// третирано като потвърдено "не е изпратено".
+function classifyEarlyEntryDeliveryOutcome(result) {
+  if (result && result.ok) return 'sent';
+  if (result && result.status != null) return 'failed';
+  return 'unknown';
+}
+// ЗАЩИТА СРЕЩУ ПАРАЛЕЛНИ ЦИКЛИ/РЕСТАРТ (т.5) - episode.earlyEntry вече е
+// ПЕРСИСТИРАН (виж caller-ите по-долу - saveMrEpisode СЛЕД writeEarlyEntry,
+// ПРЕДИ тая функция) още преди първия опит за изпращане, затова повторно
+// извикване (следващ тик, рестарт на Worker) НИКОГА не създава нов сигнал -
+// само продължава/ретрай-ва СЪЩИЯ вече записан delivery статус per канал.
+// Честно ограничение: тая защита покрива рестарт и последователни тикове
+// (processMrPoolMember/evaluateQueueImpulseForQueuedMember обхождат пула
+// СТРИКТНО последователно, for-await, никога Promise.all паралелно за
+// episode-и - виж извикващите цикли), НЕ покрива хипотетично ДВЕ
+// ПЪРЕКРИВАЩИ СЕ cron invocation-а на целия Worker (ако сканирането отнеме
+// по-дълго от cron интервала) - това би изисквало атомарен KV CAS/Durable
+// Object lock, извън обхвата на тая поправка (инфраструктурна промяна,
+// нужна е изрична преценка на собственика, не добавена тук мълчаливо).
+async function attemptEarlyEntryDelivery(env, episode, now) {
+  const e = episode.earlyEntry;
+  if (!e) return false;
+  if (!e.delivery) e.delivery = buildInitialEarlyEntryDelivery(); // стари записи отпреди тая поправка (обратна съвместимост)
   const text = buildEarlyEntryNotificationText(episode);
-  const [telegramResult, whatsappResult] = await Promise.all([
-    sendTelegram(env, text),
-    sendWhatsApp(env, text),
-  ]);
-  episode.earlyEntry.notified = {
-    at: now,
-    signalScanner: { at: now, ok: true }, // episode.earlyEntry записът Е самото Signal Scanner известие
-    telegram: { at: now, ok: !!(telegramResult && telegramResult.ok) },
-    whatsapp: { at: now, ok: !!(whatsappResult && whatsappResult.ok) },
-  };
+  const expired = (now - e.at) > EARLY_ENTRY_DELIVERY_EXPIRE_MS;
+  let changed = false;
+  const channels = [['telegram', () => sendTelegram(env, text)], ['whatsapp', () => sendWhatsApp(env, text)]];
+  for (const [channel, sendFn] of channels) {
+    const d = e.delivery[channel];
+    if (d.status === 'sent' || d.status === 'expired' || d.status === 'unknown') continue; // терминално/неизвестно - никога автоматичен повторен опит
+    if (expired) {
+      // т.5 - "изтеклите входове остават в диагностиката, без закъсняло ENTRY известие"
+      d.status = 'expired';
+      changed = true;
+      continue;
+    }
+    if (d.status === 'failed') {
+      if (d.attempts >= EARLY_ENTRY_DELIVERY_MAX_ATTEMPTS) continue; // таван на опитите изчерпан - остава failed, видимо в диагностиката
+      if (d.lastAttemptAt != null && (now - d.lastAttemptAt) < EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS) continue; // контролиран retry (т.3), не веднага
+    }
+    const result = await sendFn();
+    d.attempts += 1;
+    d.lastAttemptAt = now;
+    d.status = classifyEarlyEntryDeliveryOutcome(result);
+    d.lastError = (result && !result.ok) ? (result.error ?? (result.status != null ? `HTTP ${result.status}` : null)) : null;
+    if (d.status === 'sent') d.sentAt = now;
+    changed = true;
+  }
+  return changed;
 }
 
 async function evaluateQueueImpulseForQueuedMember(env, member, c5Candles, c15Candles, now) {
@@ -19599,7 +19691,12 @@ async function evaluateQueueImpulseForQueuedMember(env, member, c5Candles, c15Ca
   // SHADOW оценката, В СЪЩИЯ тик - "незабавен ENTRY при изпълнение на
   // условията", никога отложено за следващ цикъл.
   const changedLive = await attemptEarlyEntryLivePromotion(env, episode, marketResult, now);
-  if (changedC || changedEarly || changedLive) await saveMrEpisode(env, episode);
+  // КОНТРОЛИРАН RETRY ЗА PENDING/FAILED КАНАЛИ (Жокер одит т.18,
+  // 25.12.2026) - симетрично на processMrPoolMember по-горе, нужно и тук,
+  // защото still-queued членове продължават да се обхождат от тая функция
+  // на всеки следващ тик, дори СЛЕД собствения си EARLY ENTRY.
+  const changedDelivery = episode.earlyEntry ? await attemptEarlyEntryDelivery(env, episode, now) : false;
+  if (changedC || changedEarly || changedLive || changedDelivery) await saveMrEpisode(env, episode);
 }
 
 // ЖОКЕР КОРЕКЦИЯ Т.2 (20.12.2026, "реална повторна оценка") - FastLook вече

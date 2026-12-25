@@ -8,7 +8,8 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import worker, {
   evaluateEarlyEntryGate, evaluateEarlyEntryGateFlexible, evaluateEarlyEntryGateLive,
-  attemptEarlyEntryLivePromotion, buildEarlyEntryNotificationText, dispatchEarlyEntryNotifications,
+  attemptEarlyEntryLivePromotion, buildEarlyEntryNotificationText,
+  attemptEarlyEntryDelivery, EARLY_ENTRY_DELIVERY_MAX_ATTEMPTS, EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS, EARLY_ENTRY_DELIVERY_EXPIRE_MS,
   evaluateEarlyEntryShadowForMember, buildEarlyEntryShadowSummary,
   loadMrEpisode, saveMrEpisode,
   detectFreshImpulseAtr, evaluateEarlyEntryLiveEval, EARLY_ENTRY_MAX_CHASE_ATR_MULT,
@@ -206,7 +207,7 @@ describe('(C) attemptEarlyEntryLivePromotion - мех. А еднолично -> 
   // vitest-овия testTimeout. `now`-ят, подаден ЕКСПЛИЦИТНО на
   // attemptEarlyEntryLivePromotion/evaluateEarlyEntryShadowForMember, е
   // достатъчен - тези функции никога не четат global Date.now.
-  it('всички 5 условия изпълнени -> episode.earlyEntry записан, notified с трите канала, дедуп записан', async () => {
+  it('всички 5 условия изпълнени -> episode.earlyEntry записан (ПЪРВО персистиран, виж т.19), delivery=sent за двата канала', async () => {
     const { now, marketResult } = buildMaxChaseEligibleFixture();
     globalThis.fetch = mexcFetchRouter(100.2, now);
     const episode = { id: 'evt-live-a', symbol: 'LIVEAUSDT', ss: {} };
@@ -224,9 +225,12 @@ describe('(C) attemptEarlyEntryLivePromotion - мех. А еднолично -> 
     expect(episode.earlyEntry.direction).toBe('long');
     expect(episode.earlyEntry.mechanism).toBe('a');
     expect(episode.earlyEntry.netRiskRewardRatio).toBeGreaterThanOrEqual(1.3);
-    expect(episode.earlyEntry.notified.telegram.ok).toBe(true);
-    expect(episode.earlyEntry.notified.whatsapp.ok).toBe(true);
-    expect(episode.earlyEntry.notified.signalScanner.ok).toBe(true);
+    expect(episode.earlyEntry.delivery.telegram.status).toBe('sent');
+    expect(episode.earlyEntry.delivery.whatsapp.status).toBe('sent');
+    // "Signal Scanner каналът" няма собствен delivery запис (т.18/19,
+    // коментар над attemptEarlyEntryDelivery) - самият персистиран
+    // episode.earlyEntry Е известието за собствения UI.
+    expect(episode.earlyEntry.id).toBe(`${episode.id}:long:${now}`);
     // 25.12.2026, собственик, "ОКОНЧАТЕЛНА АКТУАЛИЗАЦИЯ" - evaluateEarlyEntryGateLive
     // (0.50xATR/1.00x обем) е РЕАЛНИЯТ LIVE гейт тук; тази фикстура минава
     // лесно и по стария строг (SHADOW), затова true.
@@ -235,18 +239,23 @@ describe('(C) attemptEarlyEntryLivePromotion - мех. А еднолично -> 
   }, 20000);
   it('втори опит СЛЕД вече записан earlyEntry -> changed:false, НЕ презаписва/преизпраща известие', async () => {
     const { now, marketResult } = buildLiveEligibleFixture();
-    // earlyEntry/notified ФОРСИРАНИ директно (без реален dispatch) - тоя тест
-    // изолира САМО дедуп-пазача в началото на attemptEarlyEntryLivePromotion,
-    // не повтаря реалния WhatsApp rate-limit разход от предходния тест.
+    // earlyEntry/delivery ФОРСИРАНИ директно (без реален dispatch) - тоя тест
+    // изолира САМО дедуп-пазача в началото на attemptEarlyEntryLivePromotion
+    // (episode.ss?.entry || episode.earlyEntry || ... -> return false, виж
+    // guard-а в самото начало на функцията), не повтаря реалния WhatsApp
+    // rate-limit разход от предходния тест - attemptEarlyEntryDelivery (т.18
+    // retry) се вика от ОТДЕЛЕН caller (processMrPoolMember/
+    // evaluateQueueImpulseForQueuedMember), НЕ от самата
+    // attemptEarlyEntryLivePromotion, затова тук изобщо не се достига.
     const episode = {
       id: 'evt-live-a2', symbol: 'LIVEA2USDT', ss: {},
-      earlyEntry: { at: now, direction: 'long', mechanism: 'a', entryPrice: 107, sl: 103.6, tp: 113, netRiskRewardRatio: 1.47, notified: { at: now, telegram: { ok: true }, whatsapp: { ok: true }, signalScanner: { ok: true } } },
+      earlyEntry: { at: now, direction: 'long', mechanism: 'a', entryPrice: 107, sl: 103.6, tp: 113, netRiskRewardRatio: 1.47, delivery: { telegram: { status: 'sent', attempts: 1, lastAttemptAt: now, lastError: null, sentAt: now }, whatsapp: { status: 'sent', attempts: 1, lastAttemptAt: now, lastError: null, sentAt: now } } },
     };
     let fetchCount = 0;
     globalThis.fetch = async (...args) => { fetchCount++; return mexcFetchRouter(undefined, now + 60000)(...args); };
     const changed2 = await attemptEarlyEntryLivePromotion(NOTIFY_ENV, episode, marketResult, now + 60000);
     expect(changed2).toBe(false);
-    expect(episode.earlyEntry.notified.at).toBe(now); // непроменено - никога повторно известие
+    expect(episode.earlyEntry.delivery.telegram.sentAt).toBe(now); // непроменено - никога повторно известие
     expect(fetchCount).toBe(0); // нулев допълнителен мрежови разход при вече записан вход
   });
   it('гейт неуспешен (импулс под 0.50xATR) -> episode.earlyEntryGateMiss с честна причина, НИКОГА earlyEntry/известие', async () => {
@@ -421,7 +430,8 @@ describe('(E) Конфликт - А и Б eligible за ПРОТИВОПОЛОЖ
     expect(episode.earlyEntry).toBeDefined();
     expect(episode.earlyEntry.direction).toBe('long');
     expect(episode.earlyEntryConflict).toEqual({ at: priorAt, directions: ['long', 'short'], expired: false, resolvedDirection: 'long', resolvedAt: now });
-    expect(episode.earlyEntry.notified).toBeTruthy();
+    expect(episode.earlyEntry.delivery.telegram.status).toBe('sent');
+    expect(episode.earlyEntry.delivery.whatsapp.status).toBe('sent');
     expect(fetchCount).toBeGreaterThan(0); // 'short' няма съответстващ импулс -> само ЕДНА MEXC заявка (за 'long')
   }, 20000);
   it('прозорците на ВСИЧКИ противоречиви посоки изтичат без разрешение -> earlyEntryConflict.expired=true, ЗАВИНАГИ, никога retry оттук нататък', async () => {
@@ -457,7 +467,7 @@ describe('(E) Конфликт - А и Б eligible за ПРОТИВОПОЛОЖ
   });
 });
 
-describe('(F) buildEarlyEntryNotificationText / dispatchEarlyEntryNotifications - едно и също съдържание за трите канала, с "EARLY ENTRY - EXPERIMENTAL" етикет (25.12.2026 директива)', () => {
+describe('(F) buildEarlyEntryNotificationText / attemptEarlyEntryDelivery - едно и също съдържание за трите канала, с "EARLY ENTRY - EXPERIMENTAL" етикет (25.12.2026 директива)', () => {
   it('текстът носи LONG/SHORT, ENTRY/TP/SL/MAX CHASE, нетно R:R, критерии, време от импулса, механизъм - С думата EXPERIMENTAL', () => {
     const episode = { symbol: 'TEXTUSDT', earlyEntry: { at: 1800000000000, direction: 'long', mechanism: 'a', entryPrice: 107, sl: 103.6, tp: 113, maxChase: 115, netRiskRewardRatio: 1.47, minutesSinceImpulseStart: 18 } };
     const text = buildEarlyEntryNotificationText(episode);
@@ -471,12 +481,187 @@ describe('(F) buildEarlyEntryNotificationText / dispatchEarlyEntryNotifications 
     expect(text).toContain('Механизъм');
     expect(text).toContain('EXPERIMENTAL');
   });
-  it('dispatchEarlyEntryNotifications е НЕ-ИДЕМПОТЕНТНО извикан ПОВТОРНО (notified вече зададено) -> no-op, нулев допълнителен fetch', async () => {
+  // 25.12.2026, Жокер одит т.18 - замества старото "notified веднъж
+  // зададено -> завинаги no-op" (точно бъгът от находката). Новото
+  // attemptEarlyEntryDelivery е ИДЕМПОТЕНТНО ПЕР КАНАЛ - 'sent' е
+  // терминално (никога повторен опит), но статусът се проверява поотделно
+  // за telegram/whatsapp, не чрез един общ guard.
+  it('attemptEarlyEntryDelivery - двата канала вече "sent" -> no-op, нулев допълнителен fetch', async () => {
     let fetchCount = 0;
     globalThis.fetch = async (...args) => { fetchCount++; return mexcFetchRouter()(...args); };
-    const episode = { symbol: 'DEDUPUSDT', earlyEntry: { at: 1800000000000, direction: 'long', mechanism: 'a', entryPrice: 100, sl: 95, tp: 110, maxChase: null, netRiskRewardRatio: 1.5, minutesSinceImpulseStart: 5, notified: { at: 1800000000000, telegram: { ok: true }, whatsapp: { ok: true }, signalScanner: { ok: true } } } };
-    await dispatchEarlyEntryNotifications(NOTIFY_ENV, episode, 1800000005000);
+    const episode = {
+      symbol: 'DEDUPUSDT',
+      earlyEntry: {
+        at: 1800000000000, direction: 'long', mechanism: 'a', entryPrice: 100, sl: 95, tp: 110, maxChase: null, netRiskRewardRatio: 1.5, minutesSinceImpulseStart: 5,
+        delivery: {
+          telegram: { status: 'sent', attempts: 1, lastAttemptAt: 1800000000000, lastError: null, sentAt: 1800000000000 },
+          whatsapp: { status: 'sent', attempts: 1, lastAttemptAt: 1800000000000, lastError: null, sentAt: 1800000000000 },
+        },
+      },
+    };
+    const changed = await attemptEarlyEntryDelivery(NOTIFY_ENV, episode, 1800000005000);
+    expect(changed).toBe(false);
     expect(fetchCount).toBe(0);
+  });
+  it('attemptEarlyEntryDelivery - telegram вече "sent", whatsapp все още "pending" -> ретраi САМО whatsapp, telegram не се пипа', async () => {
+    let waCalls = 0, tgCalls = 0;
+    globalThis.fetch = async (url, ...rest) => {
+      const u = String(url);
+      if (u.includes('textmebot')) waCalls++; else if (u.includes('telegram.org')) tgCalls++;
+      return mexcFetchRouter()(url, ...rest);
+    };
+    const episode = {
+      symbol: 'PARTIALUSDT',
+      earlyEntry: {
+        at: 1800000000000, direction: 'long', mechanism: 'a', entryPrice: 100, sl: 95, tp: 110, maxChase: null, netRiskRewardRatio: 1.5, minutesSinceImpulseStart: 5,
+        delivery: {
+          telegram: { status: 'sent', attempts: 1, lastAttemptAt: 1800000000000, lastError: null, sentAt: 1800000000000 },
+          whatsapp: { status: 'pending', attempts: 0, lastAttemptAt: null, lastError: null, sentAt: null },
+        },
+      },
+    };
+    const changed = await attemptEarlyEntryDelivery(NOTIFY_ENV, episode, 1800000005000);
+    expect(changed).toBe(true);
+    expect(tgCalls).toBe(0);
+    expect(waCalls).toBe(1);
+    expect(episode.earlyEntry.delivery.whatsapp.status).toBe('sent');
+    expect(episode.earlyEntry.delivery.telegram.attempts).toBe(1); // непроменено
+  }, 20000);
+});
+
+// RETRY/TIMEOUT/EXPIRE СЕМАНТИКА (Жокер одит т.18/19, поправка т.3/т.4/т.5,
+// 25.12.2026). За скорост всички тук форсират whatsapp="sent" предварително
+// и манипулират САМО telegram канала (sendTelegram няма собствен вътрешен
+// retry-loop за разлика от sendWhatsAppSerialized - СЪЩАТА state machine в
+// attemptEarlyEntryDelivery важи еднакво и за двата канала, виж теста
+// "частична доставка" по-горе).
+describe('(F2) attemptEarlyEntryDelivery - retry/timeout/expire (Жокер одит т.18/19)', () => {
+  function sentWhatsapp(now) {
+    return { status: 'sent', attempts: 1, lastAttemptAt: now, lastError: null, sentAt: now };
+  }
+  function makeEpisode(deliveryTelegram, at = 1800000000000) {
+    return {
+      symbol: 'RETRYUSDT',
+      earlyEntry: {
+        at, direction: 'long', mechanism: 'a', entryPrice: 100, sl: 95, tp: 110, maxChase: null, netRiskRewardRatio: 1.5, minutesSinceImpulseStart: 5,
+        delivery: { telegram: deliveryTelegram, whatsapp: sentWhatsapp(at) },
+      },
+    };
+  }
+
+  // т.4 - "при timeout с неизвестен резултат не приемаме автоматично, че
+  // съобщението не е изпратено" - мрежово изключение (sendTelegram catch
+  // клона, НЕ HTTP отговор) -> 'unknown', НЕ 'failed'.
+  it('мрежово изключение/timeout (без HTTP отговор) -> delivery.telegram.status="unknown", НЕ "failed"', async () => {
+    globalThis.fetch = async () => { throw new Error('timeout simulat'); };
+    const episode = makeEpisode({ status: 'pending', attempts: 0, lastAttemptAt: null, lastError: null, sentAt: null });
+    const changed = await attemptEarlyEntryDelivery(NOTIFY_ENV, episode, 1800000005000);
+    expect(changed).toBe(true);
+    expect(episode.earlyEntry.delivery.telegram.status).toBe('unknown');
+    expect(episode.earlyEntry.delivery.telegram.attempts).toBe(1);
+  });
+  it('"unknown" статус НИКОГА не се ретрай-ва автоматично (т.4) - следващ тик, дори след cooldown, е no-op', async () => {
+    let calls = 0;
+    globalThis.fetch = async () => { calls++; throw new Error('should not be called'); };
+    const episode = makeEpisode({ status: 'unknown', attempts: 1, lastAttemptAt: 1800000000000, lastError: 'timeout simulat', sentAt: null });
+    const changed = await attemptEarlyEntryDelivery(NOTIFY_ENV, episode, 1800000000000 + EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS * 5);
+    expect(changed).toBe(false);
+    expect(calls).toBe(0);
+    expect(episode.earlyEntry.delivery.telegram.status).toBe('unknown'); // непроменено
+  });
+
+  // т.3 - "при потвърден неуспех правим контролиран retry само за канала с
+  // неуспешна доставка" - HTTP отговор (дори грешен) = потвърден неуспех,
+  // retry-ваем след cooldown.
+  it('потвърден неуспех (HTTP 500) -> "failed", attempts=1', async () => {
+    globalThis.fetch = async () => new Response('server error', { status: 500 });
+    const episode = makeEpisode({ status: 'pending', attempts: 0, lastAttemptAt: null, lastError: null, sentAt: null });
+    const changed = await attemptEarlyEntryDelivery(NOTIFY_ENV, episode, 1800000005000);
+    expect(changed).toBe(true);
+    expect(episode.earlyEntry.delivery.telegram.status).toBe('failed');
+    expect(episode.earlyEntry.delivery.telegram.attempts).toBe(1);
+    expect(episode.earlyEntry.delivery.telegram.lastError).toBe('HTTP 500');
+  });
+  it('"failed" преди да изтече EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS -> НЕ се ретрай-ва (контролиран retry, не веднага)', async () => {
+    let calls = 0;
+    globalThis.fetch = async () => { calls++; return new Response('server error', { status: 500 }); };
+    const lastAttemptAt = 1800000000000;
+    const episode = makeEpisode({ status: 'failed', attempts: 1, lastAttemptAt, lastError: 'HTTP 500', sentAt: null }, lastAttemptAt);
+    const changed = await attemptEarlyEntryDelivery(NOTIFY_ENV, episode, lastAttemptAt + EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS - 1000);
+    expect(changed).toBe(false);
+    expect(calls).toBe(0);
+    expect(episode.earlyEntry.delivery.telegram.attempts).toBe(1); // непроменено
+  });
+  it('"failed" СЛЕД EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS -> retry, успешен -> "sent"', async () => {
+    let calls = 0;
+    globalThis.fetch = async () => { calls++; return new Response(JSON.stringify({ ok: true }), { status: 200 }); };
+    const lastAttemptAt = 1800000000000;
+    const episode = makeEpisode({ status: 'failed', attempts: 1, lastAttemptAt, lastError: 'HTTP 500', sentAt: null }, lastAttemptAt);
+    const retryAt = lastAttemptAt + EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS + 1000;
+    const changed = await attemptEarlyEntryDelivery(NOTIFY_ENV, episode, retryAt);
+    expect(changed).toBe(true);
+    expect(calls).toBe(1);
+    expect(episode.earlyEntry.delivery.telegram.status).toBe('sent');
+    expect(episode.earlyEntry.delivery.telegram.attempts).toBe(2);
+    expect(episode.earlyEntry.delivery.telegram.sentAt).toBe(retryAt);
+  });
+  it(`"failed" с attempts>=EARLY_ENTRY_DELIVERY_MAX_ATTEMPTS (${EARLY_ENTRY_DELIVERY_MAX_ATTEMPTS}) -> опитите са изчерпани, остава "failed" в диагностиката, никога повече retry`, async () => {
+    let calls = 0;
+    globalThis.fetch = async () => { calls++; return new Response('server error', { status: 500 }); };
+    const lastAttemptAt = 1800000000000;
+    const episode = makeEpisode({ status: 'failed', attempts: EARLY_ENTRY_DELIVERY_MAX_ATTEMPTS, lastAttemptAt, lastError: 'HTTP 500', sentAt: null }, lastAttemptAt);
+    const changed = await attemptEarlyEntryDelivery(NOTIFY_ENV, episode, lastAttemptAt + EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS * 10);
+    expect(changed).toBe(false);
+    expect(calls).toBe(0);
+    expect(episode.earlyEntry.delivery.telegram.status).toBe('failed');
+    expect(episode.earlyEntry.delivery.telegram.attempts).toBe(EARLY_ENTRY_DELIVERY_MAX_ATTEMPTS); // непроменено
+  });
+
+  // т.5 - "изтеклите входове остават в диагностиката, без закъсняло ENTRY известие"
+  it('"pending" СЛЕД EARLY_ENTRY_DELIVERY_EXPIRE_MS от самия ENTRY сигнал -> "expired", НИКОГА закъсняло изпращане', async () => {
+    let calls = 0;
+    globalThis.fetch = async () => { calls++; return new Response(JSON.stringify({ ok: true }), { status: 200 }); };
+    const at = 1800000000000;
+    const episode = makeEpisode({ status: 'pending', attempts: 0, lastAttemptAt: null, lastError: null, sentAt: null }, at);
+    const changed = await attemptEarlyEntryDelivery(NOTIFY_ENV, episode, at + EARLY_ENTRY_DELIVERY_EXPIRE_MS + 1000);
+    expect(changed).toBe(true);
+    expect(calls).toBe(0); // НИКОГА изпратено - закъсняло ENTRY известие не се пуска
+    expect(episode.earlyEntry.delivery.telegram.status).toBe('expired');
+  });
+  it('"failed" СЛЕД EARLY_ENTRY_DELIVERY_EXPIRE_MS -> "expired" (не продължава retry цикъла безкрайно)', async () => {
+    let calls = 0;
+    globalThis.fetch = async () => { calls++; return new Response('server error', { status: 500 }); };
+    const at = 1800000000000;
+    const episode = makeEpisode({ status: 'failed', attempts: 1, lastAttemptAt: at + 60000, lastError: 'HTTP 500', sentAt: null }, at);
+    const changed = await attemptEarlyEntryDelivery(NOTIFY_ENV, episode, at + EARLY_ENTRY_DELIVERY_EXPIRE_MS + 1000);
+    expect(changed).toBe(true);
+    expect(calls).toBe(0);
+    expect(episode.earlyEntry.delivery.telegram.status).toBe('expired');
+  });
+  it('"sent" и "expired" са терминални - никога не се пипат повторно, независимо от времето', async () => {
+    let calls = 0;
+    globalThis.fetch = async () => { calls++; return new Response(JSON.stringify({ ok: true }), { status: 200 }); };
+    const at = 1800000000000;
+    const episode = makeEpisode({ status: 'sent', attempts: 1, lastAttemptAt: at, lastError: null, sentAt: at }, at);
+    const changed = await attemptEarlyEntryDelivery(NOTIFY_ENV, episode, at + EARLY_ENTRY_DELIVERY_EXPIRE_MS * 10);
+    expect(changed).toBe(false);
+    expect(calls).toBe(0);
+  });
+
+  // "ВЪЗСТАНОВЯВАНЕ СЛЕД ПРЕКЪСВАНЕ/РЕСТАРТ" (т.19, т.5) - episode вече
+  // персистиран с delivery="pending" (симулира "Worker спря точно СЛЕД
+  // saveMrEpisode, ПРЕДИ изпращане") - следващото извикване (нов тик/
+  // рестарт) довършва изпращането, БЕЗ да минава през
+  // attemptEarlyEntryLivePromotion/writeEarlyEntry отново (виж guard-а му -
+  // episode.earlyEntry вече съществува, нулев нов сигнал).
+  it('възстановяване след прекъсване - "pending" от предходен (прекъснат) тик довършва изпращането на следващия', async () => {
+    let calls = 0;
+    globalThis.fetch = async () => { calls++; return new Response(JSON.stringify({ ok: true }), { status: 200 }); };
+    const episode = makeEpisode({ status: 'pending', attempts: 0, lastAttemptAt: null, lastError: null, sentAt: null });
+    const changed = await attemptEarlyEntryDelivery(NOTIFY_ENV, episode, 1800000005000);
+    expect(changed).toBe(true);
+    expect(calls).toBe(1);
+    expect(episode.earlyEntry.delivery.telegram.status).toBe('sent');
   });
 });
 
@@ -585,9 +770,41 @@ describe('(H) ФУНКЦИОНАЛЕН ТЕСТ - цялата последов�
     const finalEpisode = await loadMrEpisode(env, 'evt-functional');
     expect(finalEpisode.earlyEntry).toBeTruthy();
     expect(finalEpisode.earlyEntry.direction).toBe('long');
-    expect(finalEpisode.earlyEntry.notified.telegram.ok).toBe(true);
-    expect(finalEpisode.earlyEntry.notified.whatsapp.ok).toBe(true);
-  }, 20000); // реален dispatchEarlyEntryNotifications - module-scope WhatsApp throttle (12с) може да изчака реално между тестовете на тоя файл
+    expect(finalEpisode.earlyEntry.delivery.telegram.status).toBe('sent');
+    expect(finalEpisode.earlyEntry.delivery.whatsapp.status).toBe('sent');
+  }, 20000); // реален attemptEarlyEntryDelivery - module-scope WhatsApp throttle (12с) може да изчака реално между тестовете на тоя файл
+
+  // ПЕРСИСТ-ПРЕДИ-ИЗПРАЩАНЕ (Жокер одит т.19, 25.12.2026) - буквален цитат:
+  // "EARLY ENTRY се изпраща преди окончателния запис на епизода. При
+  // прекъсване има риск от повторно известие." Тоя тест доказва точно
+  // обратния ред сега - episode.earlyEntry (с delivery='pending' за двата
+  // канала) е ВЕЧЕ в KV преди първия мрежови fetch, НЕ след него.
+  it('персист-преди-изпращане - episode.earlyEntry (delivery=pending) е ВЕЧЕ в KV преди първия Telegram/WhatsApp fetch', async () => {
+    const { now, marketResult } = buildMaxChaseEligibleFixture();
+    const kv = makeKv();
+    const env = { ALERT_STATE: kv, ...NOTIFY_ENV };
+    const episode = { id: 'evt-persist-order', symbol: 'PERSISTORDERUSDT', ss: {} };
+    evaluateEarlyEntryShadowForMember(episode, marketResult, now);
+    episode.earlyEntryShadow.b.long.signal = null; // изолираме мех. А, огледално на теста в (C)
+    const firstFetchSeenDelivery = [];
+    globalThis.fetch = async (url, ...rest) => {
+      const u = String(url);
+      // снимка на KV СЪС ЗАПИСАНИЯ episode В МОМЕНТА на ПЪРВАТА заявка към
+      // САМИЯ канал за изпращане (Telegram/WhatsApp, НЕ MEXC котировката -
+      // тя предхожда самото ENTRY решение, винаги нужна преди да знаем дали
+      // изобщо има вход) - ако персист-ът беше СЛЕД изпращането (старият
+      // бъг, т.19), KV все още нямаше да носи episode.earlyEntry тук.
+      if ((u.includes('textmebot') || u.includes('telegram.org')) && firstFetchSeenDelivery.length === 0) {
+        const raw = await kv.get('mrepisode:evt-persist-order');
+        firstFetchSeenDelivery.push(raw ? JSON.parse(raw).earlyEntry : null);
+      }
+      return mexcFetchRouter(100.2, now)(url, ...rest);
+    };
+    const changed = await attemptEarlyEntryLivePromotion(env, episode, marketResult, now);
+    expect(changed).toBe(true);
+    expect(firstFetchSeenDelivery[0]).toBeTruthy(); // episode.earlyEntry ВЕЧЕ персистиран при самата първа мрежова заявка
+    expect(firstFetchSeenDelivery[0].direction).toBe('long');
+  }, 20000);
 });
 
 // (I) MAX CHASE (24.12.2026, собственик - "Добави функционален тест,
