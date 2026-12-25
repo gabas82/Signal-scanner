@@ -186,4 +186,26 @@ describe('(B) evaluateMrRegimeQuietReversalEntry - SL/TP/изпълнимост 
     expect(r.eligible).toBe(false);
     expect(r.reason).toBe('insufficient_data');
   });
+
+  // Жокер одит т.8 (25.12.2026, собственик, "еднакво за А и Б") - SL/TP
+  // по-горе вече ползва reversal.atr (5м, вътрешно смятан от
+  // detectMrRegimeQuietReversal), НЕ marketResult.atr1h - доказваме с
+  // КРАЙНО различен (абсурден) atr1h, че SL остава напълно непроменен.
+  it('SL е ИНВАРИАНТЕН спрямо marketResult.atr1h (само reversal.atr 5м го определя) - mechanism Б огледално на mechanism А', () => {
+    const idx = TLM_CANDLES.findIndex(c => fmt(c.openTime) === '20:45');
+    const upto = TLM_CANDLES.slice(0, idx + 1);
+    const baseMarket = {
+      price: TLM_CANDLES[idx].close,
+      support: 0.000744, resistance: null, vpVal: 0.000744, vpVah: null,
+      targetDirection: 'long', targetPrice: 0.000806, targetMagnets: [],
+      c5Closed: upto,
+    };
+    const now = TLM_CANDLES[idx].openTime + 300000;
+    const normalAtr1h = evaluateMrRegimeQuietReversalEntry({ direction: 'long', marketResult: { ...baseMarket, atr1h: 0.00001327 }, mexcLivePrice: null, now });
+    const absurdAtr1h = evaluateMrRegimeQuietReversalEntry({ direction: 'long', marketResult: { ...baseMarket, atr1h: 999 }, mexcLivePrice: null, now });
+    expect(normalAtr1h.eligible).toBe(true);
+    expect(absurdAtr1h.eligible).toBe(true);
+    expect(absurdAtr1h.primarySl).toBe(normalAtr1h.primarySl); // SL непроменен - независим от atr1h
+    expect(absurdAtr1h.shadowSlTp1h.primarySl).not.toBe(normalAtr1h.shadowSlTp1h.primarySl); // SHADOW (1ч) вариантът, обратно, РЕАЛНО зависи от atr1h
+  });
 });

@@ -99,9 +99,73 @@ describe('(B) buildQueueTimelyEntrySlTp - структурен SL/TP, ATR fallba
   });
 });
 
+// (B2) Жокер одит т.8 (25.12.2026, собственик, "ОБЩО УТОЧНЕНИЕ ЗА EARLY
+// ENTRY, ЗАДАЧА №46", дословно) - "SL не трябва да се определя механично
+// нито от 5м, нито от 1ч ATR... Използваме действителното ниво на
+// структурно обезсилване": LONG SL=min(support-0.20xATR5m, entry-1.00xATR5m);
+// SHORT SL=max(resistance+0.20xATR5m, entry+1.00xATR5m) - ТОЧНО СЪЩАТА
+// формула/константи като съществуващия (B) блок по-горе (QUEUE_TIMELY_
+// ENTRY_SL_STRUCT_BUFFER_ATR_MULT=0.2/QUEUE_TIMELY_ENTRY_SL_MIN_DISTANCE_
+// ATR_MULT=1.0, непроменени) - тук единствено доказваме, че `atr` вече е
+// 5м (impulse.atr/reversal.atr), НЕ 1ч (marketResult.atr1h), и че TP
+// fallback-ът остава на СВОЯ ОТДЕЛЕН `tpAtr` (1ч, непроменена калибровка,
+// споделена с ADAPTIVE SHORT - виж MR_SIGNAL_TP_ATR_MULT). "При липсваща
+// референция не измисляме защитено ниво" - чисто ATR-базиран SL, когато
+// support/resistance отсъства.
+describe('(B2) buildQueueTimelyEntrySlTp - SL от 5м ATR, TP fallback от ОТДЕЛЕН (1ч) tpAtr (Жокер одит т.8, "ОБЩО УТОЧНЕНИЕ", 25.12.2026)', () => {
+  it('LONG - SL=min(support-0.2xATR5m, entry-1.0xATR5m) с РЕАЛИСТИЧНО по-малък 5м ATR от 1ч tpAtr - структурният кандидат печели (по-широк)', () => {
+    // ATR5m=0.3 (реалистично МНОГО по-малък от 1ч), support=99 близо до входа.
+    // structuralSl=99-0.2*0.3=98.94; minDistanceSl=100-1.0*0.3=99.7 - по-широкото е structuralSl(98.94).
+    const r = buildQueueTimelyEntrySlTp({ direction: 'long', entryPrice: 100, atr: 0.3, tpAtr: 2, support: 99, resistance: null, vpVal: null, vpVah: null, targetDirection: null, targetPrice: null, targetMagnets: [] });
+    expect(r.primarySl).toBeCloseTo(98.94, 6);
+    expect(r.primaryTp).toBeCloseTo(106, 6); // ATR fallback TP = 100 + 3.0*tpAtr(2) = 106, НЕ 100.9 (3.0*0.3)
+  });
+  it('SHORT - огледално: SL=max(resistance+0.2xATR5m, entry+1.0xATR5m)', () => {
+    const r = buildQueueTimelyEntrySlTp({ direction: 'short', entryPrice: 100, atr: 0.3, tpAtr: 2, support: null, resistance: 101, vpVal: null, vpVah: null, targetDirection: null, targetPrice: null, targetMagnets: [] });
+    expect(r.primarySl).toBeCloseTo(101.06, 6); // resistance(101)+0.2*0.3=101.06, по-широко от entry+1.0*0.3=100.3
+    expect(r.primaryTp).toBeCloseTo(94, 6); // 100 - 3.0*2
+  });
+  it('липсваща структурна референция (support/resistance:null) -> SL ЧИСТО от ATR-анкора (entry∓1.0xATR5m), "не измисляме защитено ниво"', () => {
+    const long = buildQueueTimelyEntrySlTp({ direction: 'long', entryPrice: 100, atr: 0.3, tpAtr: 2, support: null, resistance: null, vpVal: null, vpVah: null, targetDirection: null, targetPrice: null, targetMagnets: [] });
+    expect(long.primarySl).toBeCloseTo(99.7, 6);
+    const short = buildQueueTimelyEntrySlTp({ direction: 'short', entryPrice: 100, atr: 0.3, tpAtr: 2, support: null, resistance: null, vpVal: null, vpVah: null, targetDirection: null, targetPrice: null, targetMagnets: [] });
+    expect(short.primarySl).toBeCloseTo(100.3, 6);
+  });
+  it('tpAtr пропуснат (undefined) -> fallback към `atr` (запазва старото 1-ATR-за-всичко поведение, established SHADOW/стар механизъм пътя)', () => {
+    const r = buildQueueTimelyEntrySlTp({ direction: 'long', entryPrice: 100, atr: 2, support: 95, resistance: null, vpVal: null, vpVah: null, targetDirection: null, targetPrice: null, targetMagnets: [] });
+    expect(r.primaryTp).toBeCloseTo(106, 6); // 100 + 3.0*2 - СЪЩОТО като преди tpAtr да съществуваше
+  });
+  it('невалидна/липсваща MEXC котировка (чрез evaluateQueueTimelyEntry) -> executionConfirmed:false, НО SL/TP пресметнати от 5м ATR остават same (SL/TP не зависят от MEXC)', () => {
+    const marketResult = { price: 110, atr1h: 2, support: 108, resistance: null, vpVal: null, vpVah: null, targetDirection: 'long', targetPrice: 120, targetMagnets: [], c5Closed: [] };
+    const impulse = { direction: 'long', startPrice: 100, impulseStartAt: 1_800_000_000_000, atr: 0.3 };
+    const now = impulse.impulseStartAt + 5 * 60000;
+    const r = evaluateQueueTimelyEntry({ direction: 'long', impulse, marketResult, mexcLivePrice: null, now });
+    expect(r.executionConfirmed).toBe(false);
+    expect(r.priceBasis).toBe('binance_analytical');
+    expect(r.primarySl).toBeCloseTo(107.94, 6); // min(108-0.2*0.3, 110-1.0*0.3) = min(107.94, 109.7)
+    expect(r.primaryTp).toBeCloseTo(116, 6); // ATR fallback (без targetPrice/magnets по-близо): 110+3.0*2(tpAtr=atr1h)
+    expect(r.shadowSlTp1h.primarySl).toBeCloseTo(107.6, 6); // СЪЩАТА формула, но И двете ATR-та=1ч(2): min(108-0.4, 110-2)
+  });
+  it('различен bid/ask спред (широк) -> по-висок slippage/totalCostPct, SL/TP от 5м ATR остават непроменени - само нетното R:R пада', () => {
+    const marketResult = { price: 110, atr1h: 2, support: 108, resistance: null, vpVal: null, vpVah: null, targetDirection: 'long', targetPrice: 120, targetMagnets: [], c5Closed: [] };
+    const impulse = { direction: 'long', startPrice: 100, impulseStartAt: 1_800_000_000_000, atr: 0.3 };
+    const now = impulse.impulseStartAt + 5 * 60000;
+    const tightSpread = evaluateQueueTimelyEntry({ direction: 'long', impulse, marketResult, mexcLivePrice: { price: 110, venue: 'mexc_futures', bid: 109.95, ask: 110.05, amount24: 500000, candleAt: now }, now });
+    const wideSpread = evaluateQueueTimelyEntry({ direction: 'long', impulse, marketResult, mexcLivePrice: { price: 110, venue: 'mexc_futures', bid: 109.0, ask: 111.0, amount24: 500000, candleAt: now }, now });
+    expect(tightSpread.primarySl).toBe(wideSpread.primarySl); // SL/TP геометрията е независима от спреда
+    expect(tightSpread.primaryTp).toBe(wideSpread.primaryTp);
+    expect(wideSpread.netRiskRewardRatio).toBeLessThan(tightSpread.netRiskRewardRatio);
+  });
+});
+
 describe('(C) evaluateQueueTimelyEntry - главният оценител, т.1+2+3', () => {
   const marketResultBase = { price: 110, atr1h: 2, support: 95, resistance: null, vpVal: null, vpVah: null, targetDirection: 'long', targetPrice: 120, targetMagnets: [], c5Closed: [] };
-  const impulse = { direction: 'long', startPrice: 100, impulseStartAt: 1_800_000_000_000 };
+  // atr (25.12.2026, Жокер одит т.8 follow-up - SL/TP вече ползва
+  // impulse.atr/reversal.atr (5м), НЕ marketResult.atr1h) - СЪЩАТА стойност
+  // като marketResultBase.atr1h, за да останат числовите SL/TP очаквания
+  // по-долу непроменени (тестът не цели да провери КОЙ ATR timeframe, виж
+  // отделния (B2)/(C2) блок за това).
+  const impulse = { direction: 'long', startPrice: 100, impulseStartAt: 1_800_000_000_000, atr: 2 };
 
   // support по-близо до входа (108, не 95) - за да издържи одобрения
   // 24.12.2026 твърд netR:R>=1.3 праг при по-широкото SL правило (с
@@ -155,7 +219,7 @@ describe('(C) evaluateQueueTimelyEntry - главният оценител, т.1
   it('РЕАЛНИЯТ TLM случай (23.12.2026, собственик) - "не представяй отдалечена цена за актуален ENTRY": стар статичен план показва ВХОД далеч под текущата цена - новият механизъм за continuation НИКОГА не връща тая отдалечена цена като вход', () => {
     // Снимка от реалния пример: план ВХОД=0.000706, текуща цена=0.000781 (+10.6%)
     const tlmMarket = { price: 0.000781, atr1h: 0.00001, support: 0.000706, resistance: null, vpVal: null, vpVah: null, targetDirection: 'long', targetPrice: 0.000867, targetMagnets: [], c5Closed: [] };
-    const tlmImpulse = { direction: 'long', startPrice: 0.000696, impulseStartAt: 1_800_000_000_000 };
+    const tlmImpulse = { direction: 'long', startPrice: 0.000696, impulseStartAt: 1_800_000_000_000, atr: 0.00001 };
     const now = tlmImpulse.impulseStartAt + 8 * 60000;
     const r = evaluateQueueTimelyEntry({ direction: 'long', impulse: tlmImpulse, marketResult: tlmMarket, mexcLivePrice: null, now });
     expect(r.planType).toBe('continuation');
@@ -187,7 +251,16 @@ describe('(D) findAlternativeQueueEntry - т.4, нов план, НЕ механ
   });
   it('ДЕЙСТВИТЕЛНА корекция (>=0.5×ATR назад) СЛЕДВАНА от потвърдено възобновяване -> found:true, нов SL/TP, запазен originalImpulseStartAt + missedReason', () => {
     const base = 1_800_000_000_000, span = 300000;
+    // 20 "подплатяващи" свещи ПРЕДИ base (25.12.2026, Жокер одит т.8
+    // follow-up - findAlternativeQueueEntry вече смята СОБСТВЕН ATR(14) от
+    // marketResult.c5Closed за SL/TP сайзинг, реалистично - production
+    // c5Closed винаги носи ~200 свещи) - detectConfirmedCorrectionResumption
+    // филтрира на openTime>=firstImpulseStartAt(base), затова тия 20 НЕ
+    // влияят на самата корекционна детекция, само дават на calcATR(14)
+    // достатъчна история.
+    const padding = Array.from({ length: 20 }, (_, i) => candle(base - (20 - i) * span, 100, 101, 99, 100));
     const c5Closed = [
+      ...padding,
       candle(base, 100, 101, 99.8, 100.5), // начало
       candle(base + span, 100.5, 103, 100.4, 102.5), // връх ~103
       candle(base + 2 * span, 102.5, 102.6, 100.0, 100.3), // РЕАЛНА корекция надолу (103->100.0 = 1.5×ATR(2))

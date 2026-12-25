@@ -16634,8 +16634,18 @@ function classifyQueueTimelyEntryPlanType({ direction, currentPrice, impulseStar
 // посоката за SL, VP POC/HVN магнити по посока за TP, ATR fallback винаги
 // наличен) - НЕ дублирана математика, само приложена към `entryPrice`,
 // който тук може да е pullbackRef (бъдещ план), не само текущата цена.
-function buildQueueTimelyEntrySlTp({ direction, entryPrice, atr, support, resistance, vpVal, vpVah, targetDirection, targetPrice, targetMagnets }) {
+// tpAtr (25.12.2026, Жокер одит т.8 follow-up, собственик - SL формулата
+// по-долу премина на 5м ATR, "TP се определя от реално достижимото
+// структурно ниво, не от механично умножение на ATR") - ATR-FALLBACK TP
+// кандидатът (единствено когато НЯМА структурна/magnet цел) остава на
+// СЪЩИЯТ timeframe/калибровка каквато винаги е имал (MR_SIGNAL_TP_ATR_MULT
+// е СПОДЕЛЕНА константа с ADAPTIVE SHORT/главния MR сигнал, калибрирана за
+// 1ч ATR - НЕ я пипаме тук) - `tpAtr` е ОТДЕЛЕН вход от `atr` (SL-сайзинг),
+// по подразбиране = `atr` (запазва старото поведение за SHADOW/стария
+// механизъм, където двете са едно и също 1ч ATR).
+function buildQueueTimelyEntrySlTp({ direction, entryPrice, atr, tpAtr, support, resistance, vpVal, vpVah, targetDirection, targetPrice, targetMagnets }) {
   const sign = direction === 'long' ? 1 : -1;
+  const effectiveTpAtr = tpAtr ?? atr;
 
   // Т.1 ОДОБРЕНО SL ПРАВИЛО - ПО-ШИРОКОТО от структурно+буфер срещу
   // минимална ATR дистанция (виж константите по-горе) - НЕ просто "най-
@@ -16657,7 +16667,7 @@ function buildQueueTimelyEntrySlTp({ direction, entryPrice, atr, support, resist
   const pushTp = (p) => { if (p != null && Number.isFinite(p) && sign * (p - entryPrice) > 0) tpCandidates.push(p); };
   if (targetDirection === direction) pushTp(targetPrice);
   for (const m of (targetMagnets || [])) pushTp(m.price);
-  if (atr > 0) pushTp(entryPrice + sign * MR_SIGNAL_TP_ATR_MULT * atr);
+  if (effectiveTpAtr > 0) pushTp(entryPrice + sign * MR_SIGNAL_TP_ATR_MULT * effectiveTpAtr);
   const primaryTp = tpCandidates.sort((a, b) => sign * (a - b))[0] ?? null;
 
   return { primarySl, primaryTp };
@@ -16688,14 +16698,30 @@ function evaluateQueueTimelyEntry({ direction, impulse, marketResult, mexcLivePr
   // 'pullback' -> самото структурно ниво, ЯВНО обозначено по-долу (isActionableNow:false)
   // като условен бъдещ план, не моментален вход.
   const entryPrice = planClass.planType === 'continuation' ? marketResult.price : planClass.pullbackRef;
+  // SL/TP ATR (25.12.2026, Жокер одит т.8, собственик - "SL не трябва да се
+  // определя механично нито от 5м, нито от 1ч ATR... Използваме
+  // действителното ниво на структурно обезсилване" + "5м ATR осигурява
+  // минимална защитна дистанция и локален буфер") - impulse.atr Е ATR(14)
+  // на 5м (виж detectFreshImpulseAtr/FRESH_IMPULSE_ATR_PERIOD), СЪЩИЯТ вече
+  // смятан за самата импулс/MAX CHASE квалификация - ЗАМЕСТВА marketResult.
+  // atr1h (1ч ATR, разминаващ се timeframe) тук. shadowSlTp1h по-долу пази
+  // СТАРИЯ 1ч вариант САМО за SHADOW сравнение ("Досегашният вариант с 1ч
+  // ATR за SL/TP остава в SHADOW") - никога не участва в eligible/entryPrice/
+  // primarySl/primaryTp/netRiskRewardRatio тук.
   const { primarySl, primaryTp } = buildQueueTimelyEntrySlTp({
+    direction, entryPrice, atr: impulse.atr, tpAtr: marketResult.atr1h,
+    support: marketResult.support, resistance: marketResult.resistance,
+    vpVal: marketResult.vpVal, vpVah: marketResult.vpVah,
+    targetDirection: marketResult.targetDirection, targetPrice: marketResult.targetPrice, targetMagnets: marketResult.targetMagnets,
+  });
+  const shadowSlTp1h = buildQueueTimelyEntrySlTp({
     direction, entryPrice, atr: marketResult.atr1h,
     support: marketResult.support, resistance: marketResult.resistance,
     vpVal: marketResult.vpVal, vpVah: marketResult.vpVah,
     targetDirection: marketResult.targetDirection, targetPrice: marketResult.targetPrice, targetMagnets: marketResult.targetMagnets,
   });
   if (primarySl == null || primaryTp == null) {
-    return { eligible: false, reason: 'no_valid_sl_or_tp', planType: planClass.planType, withinTimelyWindow, minutesSinceImpulseStart };
+    return { eligible: false, reason: 'no_valid_sl_or_tp', planType: planClass.planType, withinTimelyWindow, minutesSinceImpulseStart, shadowSlTp1h };
   }
 
   // Т.3 - РЕАЛНА ИЗПЪЛНИМОСТ + НЕТНО R:R - реюз на calcMexcExecutionConfirmed/
@@ -16722,7 +16748,7 @@ function evaluateQueueTimelyEntry({ direction, impulse, marketResult, mexcLivePr
   const common = {
     planType: planClass.planType, withinTimelyWindow, minutesSinceImpulseStart,
     isActionableNow: planClass.planType === 'continuation', // 'pullback' е условен бъдещ план, НЕ текущ вход
-    entryPrice, primarySl, primaryTp,
+    entryPrice, primarySl, primaryTp, shadowSlTp1h,
     executionConfirmed: riskReward.executionConfirmed, priceBasis: riskReward.priceBasis,
     netRiskRewardRatio: riskReward.netRiskRewardRatio, netRRByVariant, totalCostPct,
   };
@@ -16802,7 +16828,11 @@ function findAlternativeQueueEntry({ direction, marketResult, mexcLivePrice, now
   const correction = detectConfirmedCorrectionResumption(marketResult.c5Closed, direction, firstImpulseStartAt, marketResult.atr1h);
   if (!correction.found) return { found: false, reason: correction.reason, originalImpulseStartAt: firstImpulseStartAt, missedReason: missedReason ?? null };
 
-  const reImpulse = { direction, startPrice: correction.troughVal, impulseStartAt: correction.resumedAt };
+  // reImpulse.atr (25.12.2026, Жокер одит т.8 follow-up) - ATR(14) на 5м
+  // (СЪЩИЯТ период/timeframe като detectFreshImpulseAtr.atr) - evaluateQueueTimelyEntry
+  // по-долу вече ползва impulse.atr за SL/TP сайзинг (НЕ marketResult.atr1h) -
+  // пресмятаме го тук ПУРНО от вече наличните c5Closed, нулев нов мрежови разход.
+  const reImpulse = { direction, startPrice: correction.troughVal, impulseStartAt: correction.resumedAt, atr: calcATR(marketResult.c5Closed, EARLY_ENTRY_GATE_ATR_PERIOD) };
   const evalResult = evaluateQueueTimelyEntry({ direction, impulse: reImpulse, marketResult, mexcLivePrice, now, netRRVariants });
   if (!evalResult.eligible) {
     return { found: false, reason: evalResult.reason, originalImpulseStartAt: firstImpulseStartAt, missedReason: missedReason ?? null, correctionAtr: correction.correctionAtr };
@@ -16949,6 +16979,11 @@ function detectMrRegimeQuietReversal(candles, direction, opts = {}) {
   return {
     found: true, direction, swingAt, swingPrice: extremeVal, lastPrice: lastClose,
     recoveryAtr, candlesSinceSwing: afterSwing.length, volumeRatio,
+    // atr (25.12.2026, Жокер одит т.8, "SL/TP от действителното ниво на
+    // структурно обезсилване" - виж evaluateMrRegimeQuietReversalEntry
+    // по-долу) - вече смятан по-горе (ATR(14) на 5м c5Closed), само изложен
+    // навън - нулево ново изчисление/заявка, огледално на detectFreshImpulseAtr.atr.
+    atr,
   };
 }
 
@@ -16970,16 +17005,26 @@ function evaluateMrRegimeQuietReversalEntry({ direction, marketResult, mexcLiveP
   // resistance (който може да е далечен VAL/VAH ниво, несвързано с конкретния
   // тих обрат) - предпочитаме я, с honest fallback към generic нивата, ако
   // swing липсва/е от грешната страна (проверено вътре в buildQueueTimelyEntrySlTp).
+  // SL/TP ATR (25.12.2026, Жокер одит т.8, "еднакво за А и Б") -
+  // reversal.atr е ATR(14) на 5м (виж detectMrRegimeQuietReversal), СЪЩИЯТ
+  // вече смятан за recoveryAtr - ЗАМЕСТВА marketResult.atr1h тук, огледално
+  // на evaluateQueueTimelyEntry по-горе. shadowSlTp1h - САМО SHADOW сравнение.
   const swingAsSupport = direction === 'long' ? reversal.swingPrice : marketResult.support;
   const swingAsResistance = direction === 'short' ? reversal.swingPrice : marketResult.resistance;
   const { primarySl, primaryTp } = buildQueueTimelyEntrySlTp({
+    direction, entryPrice, atr: reversal.atr, tpAtr: marketResult.atr1h,
+    support: swingAsSupport, resistance: swingAsResistance,
+    vpVal: marketResult.vpVal, vpVah: marketResult.vpVah,
+    targetDirection: marketResult.targetDirection, targetPrice: marketResult.targetPrice, targetMagnets: marketResult.targetMagnets,
+  });
+  const shadowSlTp1h = buildQueueTimelyEntrySlTp({
     direction, entryPrice, atr: marketResult.atr1h,
     support: swingAsSupport, resistance: swingAsResistance,
     vpVal: marketResult.vpVal, vpVah: marketResult.vpVah,
     targetDirection: marketResult.targetDirection, targetPrice: marketResult.targetPrice, targetMagnets: marketResult.targetMagnets,
   });
   if (primarySl == null || primaryTp == null) {
-    return { eligible: false, reason: 'no_valid_sl_or_tp', mechanism: 'quiet_reversal_mr' };
+    return { eligible: false, reason: 'no_valid_sl_or_tp', mechanism: 'quiet_reversal_mr', shadowSlTp1h };
   }
 
   const executionConfirmed = calcMexcExecutionConfirmed(mexcLivePrice, now);
@@ -16999,7 +17044,7 @@ function evaluateMrRegimeQuietReversalEntry({ direction, marketResult, mexcLiveP
   const common = {
     mechanism: 'quiet_reversal_mr', swingAt: reversal.swingAt, swingPrice: reversal.swingPrice,
     recoveryAtr: reversal.recoveryAtr, candlesSinceSwing: reversal.candlesSinceSwing, volumeRatio: reversal.volumeRatio,
-    entryPrice, primarySl, primaryTp,
+    entryPrice, primarySl, primaryTp, shadowSlTp1h,
     executionConfirmed: riskReward.executionConfirmed, priceBasis: riskReward.priceBasis,
     netRiskRewardRatio: riskReward.netRiskRewardRatio, netRRByVariant, totalCostPct,
   };
@@ -17092,7 +17137,10 @@ function simulateQueueEntryMechanismComparison({ symbol, direction, candles, imp
   // на active слот) - evaluateQueueTimelyEntry, с findAlternativeQueueEntry
   // fallback, ако първоначалният не е eligible/timely.
   const { marketResult: newMarketResult, now: newNow } = decisionAt(impulseStartIdx);
-  const impulse = { direction, startPrice, impulseStartAt };
+  // impulse.atr (25.12.2026, Жокер одит т.8 follow-up) - ATR(14) на 5м
+  // (СЪЩИЯТ период като реалния detectFreshImpulseAtr.atr) - evaluateQueueTimelyEntry
+  // вече ползва impulse.atr за SL/TP сайзинг, НЕ marketResult.atr1h.
+  const impulse = { direction, startPrice, impulseStartAt, atr: calcATR(newMarketResult.c5Closed, EARLY_ENTRY_GATE_ATR_PERIOD) };
   let newEval = evaluateQueueTimelyEntry({ direction, impulse, marketResult: newMarketResult, mexcLivePrice: null, now: newNow, netRRVariants: [netRRThreshold] });
   let usedAlternative = false;
   if (!newEval.eligible) {
