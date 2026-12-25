@@ -2830,13 +2830,26 @@ describe('ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически пр
           const result = await revalidateEarlyEntryBeforeRetry(episode, now);
           expect(result).toEqual({ ok: true });
         });
-        it('стар запис БЕЗ maxChase/sl/tp (legacy, отпреди тая поправка) -> честно ok:true, нулев MEXC fetch (нямаме база за проверка, НЕ блокираме заради липсваща диагностика)', async () => {
+        // ПОПРАВКА 25.12.2026, втори кръг (собственик - "връща ok:true при
+        // липсващи SL/TP/MAX CHASE. Липсващ час на импулса също заобикаля
+        // срока. Това трябва да блокира доставката.") - липсваща
+        // диагностика вече БЛОКИРА (fail-closed), не пропуска проверката.
+        it('стар запис БЕЗ maxChase/sl/tp (legacy, отпреди тая поправка) -> ok:false, reason missing_revalidation_fields, нулев MEXC fetch (не можем да докажем валидност -> не блокираме чрез заобикаляне)', async () => {
           const now = FIXED_NOW;
           let mexcCalls = 0;
           globalThis.fetch = async (url) => { if (String(url).includes('/contract/ticker')) mexcCalls++; return new Response(JSON.stringify({ code: -1 }), { status: 503 }); };
           const episode = fixtureEpisode(now, { maxChase: null, sl: null, tp: null });
           const result = await revalidateEarlyEntryBeforeRetry(episode, now);
-          expect(result).toEqual({ ok: true });
+          expect(result).toEqual({ ok: false, reason: 'missing_revalidation_fields' });
+          expect(mexcCalls).toBe(0);
+        });
+        it('липсващ час на импулса (minutesSinceImpulseStart:null) -> ok:false, reason missing_impulse_start, нулев MEXC fetch (не заобикаля 20-мин прозореца)', async () => {
+          const now = FIXED_NOW;
+          let mexcCalls = 0;
+          globalThis.fetch = async (url) => { if (String(url).includes('/contract/ticker')) mexcCalls++; return new Response(JSON.stringify({ code: -1 }), { status: 503 }); };
+          const episode = fixtureEpisode(now, { minutesSinceImpulseStart: null });
+          const result = await revalidateEarlyEntryBeforeRetry(episode, now);
+          expect(result).toEqual({ ok: false, reason: 'missing_impulse_start' });
           expect(mexcCalls).toBe(0);
         });
       });

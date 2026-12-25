@@ -11367,6 +11367,7 @@ export {
   // ДОСТАВКА С RETRY (Жокер одит т.18/19, 25.12.2026) - заменя старото
   // dispatchEarlyEntryNotifications (еднократен дедуп, никога retry).
   attemptEarlyEntryDelivery, buildInitialEarlyEntryDelivery, classifyEarlyEntryDeliveryOutcome, revalidateEarlyEntryBeforeRetry,
+  isEarlyEntryImpulseWindowExpired,
   EARLY_ENTRY_DELIVERY_MAX_ATTEMPTS, EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS, EARLY_ENTRY_DELIVERY_EXPIRE_MS,
   // ЕДИННА МЕТОДОЛОГИЯ ЗА СРАВНЕНИЕ (задача №5, 26.12.2026) - изложени само
   // за unit тестове (виж worker-mechanism-comparison.test.js).
@@ -20283,13 +20284,18 @@ function buildMechanismComparisonSummary({ adaptiveShortItems, mrStandardItems, 
 // канал. Етикет "EARLY ENTRY - EXPERIMENTAL" (25.12.2026, собственик,
 // "ОКОНЧАТЕЛНА ДИРЕКТИВА" - отменя предходното "без експериментален
 // етикет" решение).
-function buildEarlyEntryNotificationText(episode) {
+function buildEarlyEntryNotificationText(episode, { isRetry = false } = {}) {
   const e = episode.earlyEntry;
   const symbolNoUsdt = episode.symbol.replace('USDT', '');
   const dirIcon = e.direction === 'long' ? '🟢 LONG' : '🔴 SHORT';
   const mechLabel = e.mechanism === 'a' ? 'А (QUEUE TIMELY ENTRY)' : e.mechanism === 'b' ? 'Б (ТИХ ОБРАТ)' : 'А+Б (и двата независимо)';
   return [
     '⚡ EARLY ENTRY - EXPERIMENTAL',
+    // ПОПРАВКА 25.12.2026 (собственик - "ако се прави ограничен retry,
+    // маркирай го като повторение на същия сигнал/ID") - ако оригиналният
+    // "unknown" опит реално Е стигнал въпреки локалния abort, получателят
+    // вижда ЧЕСТНО, че двете съобщения са СЪЩИЯТ сигнал, не нова възможност.
+    isRetry ? `🔁 ПОВТОРЕН ОПИТ ЗА ИЗВЕСТИЕ (същият сигнал, не нов) · ID: ${e.id}` : null,
     `${symbolNoUsdt} - ${dirIcon}`,
     `Механизъм: ${mechLabel}`,
     `ENTRY: ${formatPrice(e.entryPrice)}`,
@@ -20371,19 +20377,29 @@ function classifyEarlyEntryDeliveryOutcome(result) {
 // взето/персистирано, тая функция НЕ е entry/veto логика) - само честно
 // решава дали ОЩЕ Е коректно да известим за него, или пазарът вече е
 // отминал условията, при които е бил валиден.
+// ПОПРАВКА 25.12.2026 (собственик, втори кръг - "revalidateEarlyEntryBeforeRetry
+// връща ok:true при липсващи SL/TP/MAX CHASE. Липсващ час на импулса също
+// заобикаля срока. Това трябва да блокира доставката.") - чисто, без мрежа,
+// ПРЕДПОЛАГАНЕ НА ПРОВАЛ: липсваща диагностика (час на импулса ИЛИ
+// SL/TP/MAX CHASE) вече НЕ пропуска проверката мълчаливо - честно
+// БЛОКИРА доставката, защото нямаме база да твърдим, че сигналът още е
+// валиден. Използва се и универсално (не само при retry) - виж
+// attemptEarlyEntryDelivery по-долу, "закъснял pending пръв опит".
+function isEarlyEntryImpulseWindowExpired(e, now) {
+  if (e.minutesSinceImpulseStart == null) return true;
+  const impulseStartAt = e.at - e.minutesSinceImpulseStart * 60000;
+  return (now - impulseStartAt) > QUEUE_TIMELY_ENTRY_WINDOW_MIN * 60000;
+}
 async function revalidateEarlyEntryBeforeRetry(episode, now) {
   const e = episode.earlyEntry;
-  if (e.minutesSinceImpulseStart != null) {
-    const impulseStartAt = e.at - e.minutesSinceImpulseStart * 60000;
-    if ((now - impulseStartAt) > QUEUE_TIMELY_ENTRY_WINDOW_MIN * 60000) {
-      return { ok: false, reason: 'stale_impulse_window' };
-    }
+  if (isEarlyEntryImpulseWindowExpired(e, now)) {
+    return { ok: false, reason: e.minutesSinceImpulseStart == null ? 'missing_impulse_start' : 'stale_impulse_window' };
   }
   if (e.maxChase == null || e.sl == null || e.tp == null) {
-    // стар запис отпреди тия полета - честно нямаме база за проверка на
-    // MEXC/MAX CHASE/RR, НЕ блокираме заради липсваща диагностика
-    // (различно от провалена проверка).
-    return { ok: true };
+    // ПОПРАВКА - липсваща база за проверка на MEXC/MAX CHASE/RR вече
+    // БЛОКИРА (fail-closed), не пропуска: не можем да докажем, че сигналът
+    // още е валиден, значи честно не го смятаме за валиден.
+    return { ok: false, reason: 'missing_revalidation_fields' };
   }
   const mexcLivePrice = await fetchMexcLivePrice(episode.symbol);
   const executionConfirmed = calcMexcExecutionConfirmed(mexcLivePrice, now);
@@ -20404,11 +20420,10 @@ async function attemptEarlyEntryDelivery(env, episode, now) {
   const e = episode.earlyEntry;
   if (!e) return false;
   if (!e.delivery) e.delivery = buildInitialEarlyEntryDelivery(); // стари записи отпреди тая поправка (обратна съвместимост)
-  const text = buildEarlyEntryNotificationText(episode);
   const expired = (now - e.at) > EARLY_ENTRY_DELIVERY_EXPIRE_MS;
   let changed = false;
   let retryRevalidation = null; // кеш за двата канала в СЪЩИЯ тик - нулев дублиран MEXC fetch
-  const channels = [['telegram', () => sendTelegram(env, text)], ['whatsapp', () => sendWhatsApp(env, text)]];
+  const channels = [['telegram', (txt) => sendTelegram(env, txt)], ['whatsapp', (txt) => sendWhatsApp(env, txt)]];
   for (const [channel, sendFn] of channels) {
     const d = e.delivery[channel];
     if (d.status === 'sent' || d.status === 'expired') continue; // терминално - никога повторен опит
@@ -20417,6 +20432,20 @@ async function attemptEarlyEntryDelivery(env, episode, now) {
       d.status = 'expired';
       changed = true;
       continue;
+    }
+    // ПОПРАВКА 25.12.2026 (собственик, втори кръг - "закъснял pending пръв
+    // опит също може да заобиколи 20 мин. Проверявай актуалния час преди
+    // всяко забавено изпращане.") - преди ВСЯКО реално изпращане (не само
+    // retry на failed/unknown) - чиста, без мрежа, проверка дали 20-мин
+    // прозорецът от началото на импулса вече е изтекъл. Покрива случая,
+    // когато дори ПЪРВИЯТ опит (status:'pending') се случва със закъснение
+    // (напр. Worker тик е пропуснат/забавен) - предположението "същия тик
+    // като създаването" вече не се приема мълчаливо.
+    if (isEarlyEntryImpulseWindowExpired(e, now)) {
+      d.status = 'expired';
+      d.lastError = `stale_at_send:${e.minutesSinceImpulseStart == null ? 'missing_impulse_start' : 'stale_impulse_window'}`;
+      changed = true;
+      continue; // никога не изпращаме остарял сигнал
     }
     if (d.status === 'failed' || d.status === 'unknown') {
       // ПОПРАВКА 25.12.2026 (реален случай XLM/HIVE - "The operation was
@@ -20442,7 +20471,12 @@ async function attemptEarlyEntryDelivery(env, episode, now) {
         continue; // никога не изпращаме остарял сигнал
       }
     }
-    const result = await sendFn();
+    // ПОПРАВКА 25.12.2026 (собственик - "ако се прави ограничен retry,
+    // маркирай го като повторение на същия сигнал/ID") - d.attempts>0 тук
+    // значи имаме поне един предходен опит (failed/unknown) за тоя канал,
+    // т.е. текущото изпращане е RETRY, не оригиналният пръв опит.
+    const text = buildEarlyEntryNotificationText(episode, { isRetry: d.attempts > 0 });
+    const result = await sendFn(text);
     d.attempts += 1;
     d.lastAttemptAt = now;
     d.status = classifyEarlyEntryDeliveryOutcome(result);

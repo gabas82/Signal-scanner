@@ -591,11 +591,17 @@ describe('(F2) attemptEarlyEntryDelivery - retry/timeout/expire (Жокер од
   function sentWhatsapp(now) {
     return { status: 'sent', attempts: 1, lastAttemptAt: now, lastError: null, sentAt: now };
   }
+  // ПОПРАВКА 25.12.2026, втори кръг (собственик - missing SL/TP/MAX CHASE
+  // вече БЛОКИРА retry revalidation, не го пропуска) - maxChase вече Е
+  // реално число (не null), за да могат retry-to-"sent" тестовете по-долу
+  // да минат честно през revalidateEarlyEntryBeforeRetry с валидни данни,
+  // не заради заобиколена проверка.
   function makeEpisode(deliveryTelegram, at = 1800000000000) {
     return {
       symbol: 'RETRYUSDT',
       earlyEntry: {
-        at, direction: 'long', mechanism: 'a', entryPrice: 100, sl: 95, tp: 110, maxChase: null, netRiskRewardRatio: 1.5, minutesSinceImpulseStart: 5,
+        id: `evt-retry-f2:long:${at}`,
+        at, direction: 'long', mechanism: 'a', entryPrice: 100, sl: 95, tp: 110, maxChase: 101, totalCostPct: 0.1, netRiskRewardRatio: 1.5, minutesSinceImpulseStart: 5,
         delivery: { telegram: deliveryTelegram, whatsapp: sentWhatsapp(at) },
       },
     };
@@ -627,25 +633,35 @@ describe('(F2) attemptEarlyEntryDelivery - retry/timeout/expire (Жокер од
     expect(calls).toBe(0);
     expect(episode.earlyEntry.delivery.telegram.status).toBe('unknown'); // непроменено
   });
-  it('"unknown" статус СЛЕД EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS -> retry, успешен -> "sent"', async () => {
-    let calls = 0;
-    globalThis.fetch = async () => { calls++; return new Response(JSON.stringify({ ok: true }), { status: 200 }); };
+  it('"unknown" статус СЛЕД EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS, условията ОЩЕ валидни (revalidateEarlyEntryBeforeRetry минава) -> retry, успешен -> "sent", текстът маркира ПОВТОРЕНИЕ на същия ID', async () => {
     const lastAttemptAt = 1800000000000;
-    const episode = makeEpisode({ status: 'unknown', attempts: 1, lastAttemptAt, lastError: 'The operation was aborted', sentAt: null }, lastAttemptAt);
     const retryAt = lastAttemptAt + EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS + 1000;
+    let telegramText = null;
+    const router = mexcFetchRouter(100.1, retryAt); // ask~100.2 < maxChase 101 - revalidation минава честно
+    globalThis.fetch = async (url, opts) => {
+      if (String(url).includes('api.telegram.org') && opts?.body) {
+        try { telegramText = JSON.parse(opts.body).text; } catch { /* noop */ }
+      }
+      return router(url, opts);
+    };
+    const episode = makeEpisode({ status: 'unknown', attempts: 1, lastAttemptAt, lastError: 'The operation was aborted', sentAt: null }, lastAttemptAt);
     const changed = await attemptEarlyEntryDelivery(NOTIFY_ENV, episode, retryAt);
     expect(changed).toBe(true);
-    expect(calls).toBe(1);
     expect(episode.earlyEntry.delivery.telegram.status).toBe('sent');
     expect(episode.earlyEntry.delivery.telegram.attempts).toBe(2);
     expect(episode.earlyEntry.delivery.telegram.sentAt).toBe(retryAt);
+    expect(telegramText).toContain('ПОВТОРЕН ОПИТ');
+    expect(telegramText).toContain(episode.earlyEntry.id);
   });
   it(`"unknown" с attempts>=EARLY_ENTRY_DELIVERY_MAX_ATTEMPTS (${EARLY_ENTRY_DELIVERY_MAX_ATTEMPTS}) -> опитите са изчерпани, остава "unknown" в диагностиката, никога повече retry`, async () => {
     let calls = 0;
     globalThis.fetch = async () => { calls++; return new Response(JSON.stringify({ ok: true }), { status: 200 }); };
     const lastAttemptAt = 1800000000000;
     const episode = makeEpisode({ status: 'unknown', attempts: EARLY_ENTRY_DELIVERY_MAX_ATTEMPTS, lastAttemptAt, lastError: 'The operation was aborted', sentAt: null }, lastAttemptAt);
-    const changed = await attemptEarlyEntryDelivery(NOTIFY_ENV, episode, lastAttemptAt + EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS * 10);
+    // "now" нарочно остава В 20-мин прозореца - целта на тоя тест е ИЗОЛИРАНО
+    // "опитите са изчерпани" блокиране, не взаимодействие с по-новата
+    // window-staleness проверка (виж отделните stale_at_send тестове по-долу).
+    const changed = await attemptEarlyEntryDelivery(NOTIFY_ENV, episode, lastAttemptAt + EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS + 1000);
     expect(changed).toBe(false);
     expect(calls).toBe(0);
     expect(episode.earlyEntry.delivery.telegram.status).toBe('unknown'); // непроменено
@@ -674,15 +690,13 @@ describe('(F2) attemptEarlyEntryDelivery - retry/timeout/expire (Жокер од
     expect(calls).toBe(0);
     expect(episode.earlyEntry.delivery.telegram.attempts).toBe(1); // непроменено
   });
-  it('"failed" СЛЕД EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS -> retry, успешен -> "sent"', async () => {
-    let calls = 0;
-    globalThis.fetch = async () => { calls++; return new Response(JSON.stringify({ ok: true }), { status: 200 }); };
+  it('"failed" СЛЕД EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS, условията ОЩЕ валидни -> retry, успешен -> "sent"', async () => {
     const lastAttemptAt = 1800000000000;
-    const episode = makeEpisode({ status: 'failed', attempts: 1, lastAttemptAt, lastError: 'HTTP 500', sentAt: null }, lastAttemptAt);
     const retryAt = lastAttemptAt + EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS + 1000;
+    globalThis.fetch = mexcFetchRouter(100.1, retryAt); // ask~100.2 < maxChase 101 - revalidation минава честно
+    const episode = makeEpisode({ status: 'failed', attempts: 1, lastAttemptAt, lastError: 'HTTP 500', sentAt: null }, lastAttemptAt);
     const changed = await attemptEarlyEntryDelivery(NOTIFY_ENV, episode, retryAt);
     expect(changed).toBe(true);
-    expect(calls).toBe(1);
     expect(episode.earlyEntry.delivery.telegram.status).toBe('sent');
     expect(episode.earlyEntry.delivery.telegram.attempts).toBe(2);
     expect(episode.earlyEntry.delivery.telegram.sentAt).toBe(retryAt);
@@ -692,7 +706,9 @@ describe('(F2) attemptEarlyEntryDelivery - retry/timeout/expire (Жокер од
     globalThis.fetch = async () => { calls++; return new Response('server error', { status: 500 }); };
     const lastAttemptAt = 1800000000000;
     const episode = makeEpisode({ status: 'failed', attempts: EARLY_ENTRY_DELIVERY_MAX_ATTEMPTS, lastAttemptAt, lastError: 'HTTP 500', sentAt: null }, lastAttemptAt);
-    const changed = await attemptEarlyEntryDelivery(NOTIFY_ENV, episode, lastAttemptAt + EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS * 10);
+    // "now" нарочно остава В 20-мин прозореца - виж коментара над аналогичния
+    // "unknown" тест по-горе.
+    const changed = await attemptEarlyEntryDelivery(NOTIFY_ENV, episode, lastAttemptAt + EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS + 1000);
     expect(changed).toBe(false);
     expect(calls).toBe(0);
     expect(episode.earlyEntry.delivery.telegram.status).toBe('failed');
@@ -744,6 +760,48 @@ describe('(F2) attemptEarlyEntryDelivery - retry/timeout/expire (Жокер од
     expect(changed).toBe(true);
     expect(calls).toBe(1);
     expect(episode.earlyEntry.delivery.telegram.status).toBe('sent');
+  });
+
+  // ПОПРАВКА 25.12.2026, втори кръг (собственик - "закъснял pending пръв
+  // опит също може да заобиколи 20 мин. Проверявай актуалния час преди
+  // всяко забавено изпращане.") - до сега проверката за 20-мин прозореца
+  // се извикваше САМО при retry (failed/unknown). Пример: ако самият
+  // ПЪРВ опит (status:'pending') закъснее (пропуснат/забавен Worker тик),
+  // предположението "същия тик като създаването" вече не е вярно.
+  it('ЗАКЪСНЯЛ "pending" пръв опит (>20 мин от началото на импулса, НЕ от самия ENTRY сигнал) -> блокиран, "expired", stale_at_send, НИКОГА изпратен като закъснял ENTRY', async () => {
+    let calls = 0;
+    globalThis.fetch = async () => { calls++; return new Response(JSON.stringify({ ok: true }), { status: 200 }); };
+    const at = 1800000000000;
+    // minutesSinceImpulseStart:5 -> impulseStartAt = at-5мин. Закъснение от
+    // 17 мин СЛЕД самия ENTRY сигнал (все още доста под EARLY_ENTRY_DELIVERY_EXPIRE_MS
+    // от 60 мин, значи не е хванато от по-широката expired проверка) означава
+    // 22 мин от НАЧАЛОТО на импулса - вече извън 20-мин прозореца.
+    const lateNow = at + 17 * 60000;
+    const episode = makeEpisode({ status: 'pending', attempts: 0, lastAttemptAt: null, lastError: null, sentAt: null }, at);
+    const changed = await attemptEarlyEntryDelivery(NOTIFY_ENV, episode, lateNow);
+    expect(changed).toBe(true);
+    expect(calls).toBe(0); // никога не изпратен закъснял сигнал
+    expect(episode.earlyEntry.delivery.telegram.status).toBe('expired');
+    expect(episode.earlyEntry.delivery.telegram.lastError).toBe('stale_at_send:stale_impulse_window');
+  });
+
+  // Реален случай (собственик, 25.12.2026) - "XLM и HIVE вече са
+  // просрочени... да не се доизпращат като нови ENTRY". Потвърждава, че
+  // точно тоя сценарий (стар "unknown" Telegram delivery, значително
+  // просрочен 20-мин прозорец) вече честно спира, вместо да се опита
+  // повторно да достави остарял сигнал.
+  it('реален случай XLM/HIVE - стар "unknown" Telegram delivery, 20-мин прозорецът отдавна изтекъл -> retry блокиран, НЕ се доизпраща като ENTRY', async () => {
+    let calls = 0;
+    globalThis.fetch = async () => { calls++; return new Response(JSON.stringify({ ok: true }), { status: 200 }); };
+    const at = 1800000000000;
+    const lastAttemptAt = at; // първият (неуспешен) опит е бил в СЪЩИЯ тик като създаването
+    const muchLaterNow = at + 45 * 60000; // 45 мин по-късно - отвъд cooldown-а, НО и отвъд 20-мин прозореца
+    const episode = makeEpisode({ status: 'unknown', attempts: 1, lastAttemptAt, lastError: 'The operation was aborted', sentAt: null }, at);
+    const changed = await attemptEarlyEntryDelivery(NOTIFY_ENV, episode, muchLaterNow);
+    expect(changed).toBe(true);
+    expect(calls).toBe(0);
+    expect(episode.earlyEntry.delivery.telegram.status).toBe('expired');
+    expect(episode.earlyEntry.delivery.telegram.lastError).toBe('stale_at_send:stale_impulse_window');
   });
 });
 
