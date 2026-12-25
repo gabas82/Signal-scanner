@@ -483,11 +483,47 @@ describe('(G) GET /mr-fastlook-archive - list+обединяване по бък
     );
     const body = await res.json();
     expect(body.listTruncated).toBe(true);
+    expect(body.nextCursor).toBeTruthy();
+    expect(body.unscannedCount).toBeGreaterThan(0); // бъкети над scanCompleteThroughBucket - "още непрочетено", НЕ gap
+    expect(body.gaps.every(g => body.unscanned.indexOf(g.bucket) === -1)).toBe(true); // gaps и unscanned никога не се припокриват
+  });
+
+  it('четене на части през /mr-fastlook-archive endpoint-а - подаден обратно ?cursor= довършва прозореца без загуба', async () => {
+    const SPAN = 300000;
+    const baseBucket = 10000;
+    const seed = {};
+    for (let i = 0; i < 600; i++) seed[mrFastLookArchiveKey(baseBucket + i, `c${i}`)] = JSON.stringify({
+      v: MR_FASTLOOK_ARCHIVE_VERSION, cycleBucket: baseBucket + i, at: (baseBucket + i) * SPAN, callId: `c${i}`,
+      heartbeat: true, candidateCount: 0,
+    });
+    const kv = makeKv(seed);
+    const url1 = `https://w.mock/mr-fastlook-archive?token=main-secret&since=${baseBucket * SPAN}&until=${(baseBucket + 599) * SPAN}&limit=600`;
+    const res1 = await worker.fetch(new Request(url1), { ALERT_STATE: kv, TELEMETRY_TOKEN: 'main-secret' }, { waitUntil() {} });
+    const body1 = await res1.json();
+    expect(body1.listTruncated).toBe(true);
+    expect(body1.unscannedCount).toBe(100); // 600 бъкета - 500 прочетени = 100 все още непрочетени
+
+    const res2 = await worker.fetch(
+      new Request(`${url1}&cursor=${encodeURIComponent(body1.nextCursor)}`),
+      { ALERT_STATE: kv, TELEMETRY_TOKEN: 'main-secret' }, { waitUntil() {} },
+    );
+    const body2 = await res2.json();
+    expect(body2.listTruncated).toBe(false);
+    // body2 само ДОВЪРШВА прозореца (10500-10599) - бъкетите 10000-10499 не
+    // са пипнати ОТ ТОВА извикване (вече потвърдени от body1) - честно
+    // unscanned-by-this-call, НЕ твърдим фалшива пълнота само защото ТАЗИ
+    // страница вижда list_complete.
+    expect(body2.unscannedCount).toBe(500);
+    expect(body2.gapsCount).toBe(0);
+    // обединени резултати от двете страници = всичките 600 бъкета, всеки точно веднъж, 0 gaps
+    const combinedBuckets = new Set([...body1.records.map(r => r.cycleBucket), ...body2.records.map(r => r.cycleBucket)]);
+    expect(combinedBuckets.size).toBe(600);
+    expect(body1.gaps.length + body2.gaps.length).toBe(0);
   });
 });
 
 describe('(H) listMrFastLookArchiveKeysInRange/aggregateMrFastLookArchiveBucket - директни unit тестове', () => {
-  it('listMrFastLookArchiveKeysInRange филтрира по бъкет диапазон, игнорира извън него (реюзва listKvKeysWithTruncation - виж worker-diagnostics-pagination.test.js)', async () => {
+  it('listMrFastLookArchiveKeysInRange филтрира по бъкет диапазон, игнорира извън него', async () => {
     const kv = makeKv({
       [mrFastLookArchiveKey(100, 'a')]: '{}',
       [mrFastLookArchiveKey(101, 'b')]: '{}',
@@ -502,8 +538,23 @@ describe('(H) listMrFastLookArchiveKeysInRange/aggregateMrFastLookArchiveBucket 
     const seed = {};
     for (let i = 0; i < 600; i++) seed[mrFastLookArchiveKey(7000 + i, `c${i}`)] = '{}';
     const kv = makeKv(seed);
-    const { truncated } = await listMrFastLookArchiveKeysInRange({ ALERT_STATE: kv }, 7000, 7599);
+    const { truncated, keys, nextCursor } = await listMrFastLookArchiveKeysInRange({ ALERT_STATE: kv }, 7000, 7599);
     expect(truncated).toBe(true);
+    expect(keys.length).toBe(500);
+    expect(nextCursor).toBeTruthy();
+  });
+
+  it('четене на части (собственик, 27.12.2026) - подаден обратно nextCursor продължава БЕЗ загуба/дублиране на ключове през 500-лимита', async () => {
+    const seed = {};
+    for (let i = 0; i < 600; i++) seed[mrFastLookArchiveKey(9000 + i, `c${i}`)] = '{}';
+    const kv = makeKv(seed);
+    const page1 = await listMrFastLookArchiveKeysInRange({ ALERT_STATE: kv }, 9000, 9599);
+    expect(page1.truncated).toBe(true);
+    const page2 = await listMrFastLookArchiveKeysInRange({ ALERT_STATE: kv }, 9000, 9599, page1.nextCursor);
+    expect(page2.truncated).toBe(false); // втората страница стига до list_complete
+    const allKeys = [...page1.keys, ...page2.keys].sort();
+    const expected = Array.from({ length: 600 }, (_, i) => mrFastLookArchiveKey(9000 + i, `c${i}`)).sort();
+    expect(allKeys).toEqual(expected); // нито един изгубен, нито един дублиран
   });
 
   it('aggregateMrFastLookArchiveBucket - сумира totals/items от МНОГО items-записи в бъкета', () => {

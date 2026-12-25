@@ -18594,29 +18594,65 @@ function buildMrFastLookArchiveDecision(episode) {
 // преработка) - всяко извикване на runMrFastLook/writeMrFastLookArchiveHeartbeat
 // пише на СВОЙ уникален ключ (mrFastLookArchiveKey(bucket, callId)) - затова
 // ТУК, за да намерим ВСИЧКИ ключове на даден бъкет, трябва list({prefix}),
-// не детерминиран GET. Реюзва listKvKeysWithTruncation (СЪЩИЯТ helper като
-// /cme-gap-diagnostics и /tag-outcome-diagnostics, виж worker-diagnostics-
-// pagination.test.js) вместо собствен ad-hoc do/while - пагиниран,
-// курсор-воден, И честно докладва truncated, ако keys-ите в прозореца
-// надхвърлят MR_FASTLOOK_ARCHIVE_MAX_KEYS_SCANNED (пропагирано в
-// listTruncated в endpoint отговора - "непълни данни да са видими").
-// Филтрира client-side по bucket диапазон СЛЕД като листнем ЦЕЛИЯ
-// `mrfastlookarchive:` namespace - НЕ list()/бъкет (би бил 288+ list
-// извиквания за 24ч прозорец). Разходът тук е ИЗКЛЮЧИТЕЛНО при реално
-// извикване на GET /mr-fastlook-archive (рядко - диагностичен endpoint),
-// НЕ на всеки cron тик - приемлив компромис за премахване на write-side race-а.
-const MR_FASTLOOK_ARCHIVE_MAX_KEYS_SCANNED = 500; // същия безопасен марж като останалите listKvKeysWithTruncation ползватели (виж worker-diagnostics-pagination.test.js)
-async function listMrFastLookArchiveKeysInRange(env, sinceBucket, untilBucket) {
-  const { keys, truncated } = await listKvKeysWithTruncation(env.ALERT_STATE, 'mrfastlookarchive:', MR_FASTLOOK_ARCHIVE_MAX_KEYS_SCANNED);
+// не детерминиран GET.
+//
+// ЧЕТЕНЕ НА ЧАСТИ, БЕЗ ЗАГУБА ЗАРАДИ ЛИМИТА 500 (собственик, 27.12.2026) -
+// ЕДНА страница на извикване, с resumable cursor, подаден обратно от
+// caller-а (/mr-fastlook-archive?cursor=...) - СЪЩИЯТ модел като
+// backfill endpoint-ите (1)-(9) в worker-diagnostics-pagination.test.js,
+// НЕ listKvKeysWithTruncation (той прави ЕДИН while-цикъл до truncation,
+// без резюмируем cursor обратно към caller-а - подхожда за "честна
+// снимка", не за "изчерпай ВСИЧКО накрая"). KV listva лексикографски ==
+// хронологично за еднакво-широки bucket номера, затова: (1) веднъж
+// надминем ли untilBucket - спираме РАНО (pastWindow), всичко оттатък е
+// по-ново, извън прозореца, НЕ труncation; (2) ако list_complete - целият
+// namespace е изчерпан, НЕ truncation; (3) спрем ли заради
+// MR_FASTLOOK_ARCHIVE_MAX_KEYS_SCANNED, БЕЗ да сме стигнали нито (1), нито
+// (2) - това Е truncation, връщаме nextCursor за следващото извикване.
+// scanCompleteThroughBucket маркира ДОКЪДЕ реално сме потвърдили данни -
+// endpoint-ът по-долу различава "потвърден gap" (бъкет <= тази граница,
+// без намерен ключ) от "все още непрочетено" (бъкет над границата) - не
+// лъже за непроверено като "липсващо".
+const MR_FASTLOOK_ARCHIVE_MAX_KEYS_SCANNED = 500; // същия безопасен марж като listKvKeysWithTruncation ползвателите (виж worker-diagnostics-pagination.test.js)
+async function listMrFastLookArchiveKeysInRange(env, sinceBucket, untilBucket, inputCursor) {
   const matched = [];
-  for (const k of keys) {
-    const parts = k.name.split(':'); // ['mrfastlookarchive', bucket, callId]
-    const bucket = Number(parts[1]);
-    if (Number.isFinite(bucket) && bucket >= sinceBucket && bucket <= untilBucket) {
-      matched.push(k.name);
+  let cursor = inputCursor || undefined;
+  let rawScanned = 0;
+  let pastWindow = false;
+  let listComplete = false;
+  let firstBucketSeen = null;
+  let lastBucketSeen = null;
+  do {
+    // limit на САМАТА страница = остатъка до капацитета - гарантира, че
+    // rawScanned никога не прехвърля MR_FASTLOOK_ARCHIVE_MAX_KEYS_SCANNED
+    // в средата на страница (без половинчато отрязване вътре в for-а по-долу).
+    const pageLimit = Math.min(1000, MR_FASTLOOK_ARCHIVE_MAX_KEYS_SCANNED - rawScanned);
+    const page = await env.ALERT_STATE.list({ prefix: 'mrfastlookarchive:', cursor, limit: pageLimit });
+    for (const k of page.keys) {
+      rawScanned++;
+      const parts = k.name.split(':'); // ['mrfastlookarchive', bucket, callId]
+      const bucket = Number(parts[1]);
+      if (!Number.isFinite(bucket)) continue;
+      if (bucket > untilBucket) { pastWindow = true; break; }
+      if (firstBucketSeen == null) firstBucketSeen = bucket;
+      lastBucketSeen = bucket;
+      if (bucket >= sinceBucket) matched.push(k.name);
     }
-  }
-  return { keys: matched, truncated };
+    listComplete = !!page.list_complete;
+    cursor = listComplete ? undefined : page.cursor;
+  } while (cursor && !pastWindow && rawScanned < MR_FASTLOOK_ARCHIVE_MAX_KEYS_SCANNED);
+  const truncated = !pastWindow && !listComplete;
+  const scanCompleteThroughBucket = (pastWindow || listComplete) ? untilBucket : (lastBucketSeen ?? sinceBucket - 1);
+  // scanStartBucket - ЛЯВАТА граница на потвърденото от ТОВА извикване.
+  // БЕЗ подаден cursor - скенерът тръгва от самото начало на префикса,
+  // затова sinceBucket самият е безопасна лява граница (всичко под него
+  // също е минато, просто извън диапазона). СЪС подаден cursor (resumed
+  // страница) - скенерът тръгва от МЯСТОТО, където предишното извикване
+  // спря, не от sinceBucket - бъкети МЕЖДУ sinceBucket и firstBucketSeen
+  // НЕ са пипнати от ТОВА извикване (вероятно вече потвърдени от
+  // предишното) - честно ги маркираме unscanned-by-this-call, НЕ gap.
+  const scanStartBucket = inputCursor ? (firstBucketSeen ?? (untilBucket + 1)) : sinceBucket;
+  return { keys: matched, truncated, nextCursor: truncated ? (cursor ?? null) : null, scanCompleteThroughBucket, scanStartBucket };
 }
 // ОБЕДИНЯВА всички намерени per-call записи ЗА ЕДИН бъкет в ЕДИН отчетен
 // запис - "запази точния час на всеки опит" (т.3 от преработката) се пази
@@ -21986,7 +22022,14 @@ export default {
       const truncatedByLimit = allBuckets.length > limit;
       const scannedBuckets = truncatedByLimit ? allBuckets.slice(allBuckets.length - limit) : allBuckets;
 
-      const { keys: matchedKeys, truncated: listTruncated } = await listMrFastLookArchiveKeysInRange(env, scannedBuckets[0] ?? 0, scannedBuckets[scannedBuckets.length - 1] ?? -1);
+      // Четене на части (собственик, 27.12.2026) - ?cursor= подаден от
+      // ПРЕДИШЕН отговор (nextCursor), продължава listMrFastLookArchiveKeysInRange
+      // от там, БЕЗ да пропуска/дублира ключове - "без загуба заради лимита
+      // 500". Клиентът повтаря: взема nextCursor, вика пак със cursor=...,
+      // докато listTruncated:false.
+      const inputCursor = url.searchParams.get("cursor") || undefined;
+      const { keys: matchedKeys, truncated: listTruncated, nextCursor, scanCompleteThroughBucket, scanStartBucket } =
+        await listMrFastLookArchiveKeysInRange(env, scannedBuckets[0] ?? 0, scannedBuckets[scannedBuckets.length - 1] ?? -1, inputCursor);
       const matchedRaws = await fetchKeysBatched(env, matchedKeys);
       const byBucket = new Map();
       for (let i = 0; i < matchedKeys.length; i++) {
@@ -21998,9 +22041,18 @@ export default {
         byBucket.get(bucket).push(parsed);
       }
 
+      // gaps = ПОТВЪРДЕН липсващ бъкет (в [scanStartBucket, scanCompleteThroughBucket],
+      // нито един ключ намерен). unscanned = бъкет ИЗВЪН тоя диапазон - или
+      // над scanCompleteThroughBucket (ОЩЕ не сме стигнали, при listTruncated:true),
+      // или под scanStartBucket (при resumed ?cursor= - ТОВА извикване не го е
+      // пипало, вероятно вече потвърдено от предишна страница) - НИКОГА не
+      // водим някое от двете за gap, за да не "излъжем" непроверено като
+      // липсващо (собственик, 27.12.2026).
       const records = [];
       const gaps = [];
+      const unscanned = [];
       for (const bucket of scannedBuckets) {
+        if (bucket > scanCompleteThroughBucket || bucket < scanStartBucket) { unscanned.push(bucket); continue; }
         const entries = byBucket.get(bucket);
         if (!entries || !entries.length) { gaps.push({ bucket, expectedAt: bucket * V2_CANDLE_SPAN_MS }); continue; }
         records.push(aggregateMrFastLookArchiveBucket(bucket, entries));
@@ -22014,17 +22066,19 @@ export default {
           if (statusCounts[item.status] != null) statusCounts[item.status]++;
         }
       }
-      // listTruncated (находка №11а) - честно разкрива, когато самото
-      // listMrFastLookArchiveKeysInRange е засякло повече ключове в
-      // `mrfastlookarchive:` namespace-а, отколкото MR_FASTLOOK_ARCHIVE_MAX_
-      // KEYS_SCANNED позволява да прочетем безопасно (виж коментара там) -
-      // в тоя случай gaps по-долу МОГАТ да са погрешни (ключ реално
-      // съществува, но не е стигнал до скенера) - затова е отделно поле,
-      // НЕ скрито в truncatedByLimit (който е за друго - режещия ефект на
+      // listTruncated (находка №11а, 27.12.2026 - "да се чете на части") -
+      // честно разкрива, когато тая страница спря заради
+      // MR_FASTLOOK_ARCHIVE_MAX_KEYS_SCANNED, преди да стигне края на
+      // заявения прозорец. nextCursor -> подай го обратно като ?cursor= за
+      // СЛЕДВАЩАТА страница - НУЛЕВА загуба, само нужда от повече от едно
+      // извикване при голям обем. unscanned - бъкетите над
+      // scanCompleteThroughBucket, за които ОЩЕ нямаме отговор (НЕ gaps -
+      // разлика от truncatedByLimit, който е за друго - режещия ефект на
       // ?limit= върху заявения прозорец, не на самия KV scan).
       return new Response(JSON.stringify({
-        since, until, scannedBuckets: scannedBuckets.length, truncatedByLimit, listTruncated,
+        since, until, scannedBuckets: scannedBuckets.length, truncatedByLimit, listTruncated, nextCursor,
         recordsFound: records.length, emptyCycleCount, gapsCount: gaps.length, gaps,
+        unscannedCount: unscanned.length, unscanned,
         statusCounts, records,
       }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
     }

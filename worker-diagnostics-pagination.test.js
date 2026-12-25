@@ -110,8 +110,14 @@ describe('Структурна проверка - и 4-те endpoint-а вече
     // (v393-ия fastlookpending: WAL do/while, (14) по-горе, бе премахнат
     // 19.12.2026 - виж runMrFastLookBackstopForPool в worker.js, вече
     // проверява самия mrpool/mrfastlook:, без отделен WAL префикс/списък.)
+    // (14, НОВО) listMrFastLookArchiveKeysInRange (/mr-fastlook-archive,
+    // находка №11а, 27.12.2026 - "четене на части, без загуба заради
+    // лимита 500") - СЪЩИЯТ модел като (1)-(9): ЕДНА страница на
+    // извикване, resumable cursor подаден ОБРАТНО от caller-а
+    // (?cursor=nextCursor), НЕ listKvKeysWithTruncation (той прави
+    // еднократен пълен while до truncation, без резюмируем cursor навън).
     const bareListMatches = [...workerSrc.matchAll(/\.list\(\{\s*prefix:(?!\s*,\s*cursor)/g)];
-    expect(bareListMatches.length).toBe(13);
+    expect(bareListMatches.length).toBe(14);
   });
   it('MAX_KEYS_SCANNED за всичките 4 е безопасно под Cloudflare subrequest лимита (500, не 10000/5000/2000 както при първия, счупен опит)', () => {
     const matches = [...workerSrc.matchAll(/const MAX_KEYS_SCANNED = (\d+);/g)].map(m => Number(m[1]));
