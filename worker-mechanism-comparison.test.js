@@ -101,6 +101,35 @@ describe('resolveEarlyEntryOutcome (задача №5 - нова резолюц�
     expect(episode.earlyEntryOutcome).toMatchObject({ resolved: true, status: 'unconfirmed_sequence', reliable: false, reason: 'insufficient_candle_history' });
   });
 
+  // ЖОКЕР ОДИТ Т.9, допълнение на собственика (25.12.2026) - "Проверката
+  // 'пропуск >300 секунди' НЕ решава оригиналния дефект. Точно пропускът от
+  // 299 секунди беше възпроизведен с reliable=true." entryAt пада 1мс след
+  // границата на свещта, съдържаща входа - тая свещ (openTime=base-1000,
+  // затваря на base+299000) преди поправката се пропускаше МЪЛЧАЛИВО
+  // (филтрирана от `>= e.at`), оставяйки 299 секунди СЛЕД самия вход
+  // непроверени.
+  it('ЕНТРИ свещта (съдържаща самия вход, 299 сек пропуск до следващата) показва TP пробив в цялата си височина -> unconfirmed_sequence, НЕ незаслужено reliable:true', () => {
+    const episode = { earlyEntry: { at: base, direction: 'long', sl: 95, tp: 110 } };
+    const entryCandle = candle(base - 1000, 111, 100); // high>=110(TP) - неясно дали преди или след входа
+    const result = { c5Closed: [entryCandle, candle(base + 299000, 101, 100), candle(base + 10 * span, 101, 100)] };
+    expect(resolveEarlyEntryOutcome(episode, result, base + 11 * span)).toBe(true);
+    expect(episode.earlyEntryOutcome).toMatchObject({ resolved: true, status: 'unconfirmed_sequence', reliable: false, reason: 'entry_candle_ambiguous_touch' });
+  });
+  it('ЕНТРИ свещта присъства и е ДОКАЗАНО безопасна (нито SL, нито TP в цялата ѝ височина) -> продължава нормално, засича реалния TP в следващата свещ', () => {
+    const episode = { earlyEntry: { at: base, direction: 'long', sl: 95, tp: 110 } };
+    const entryCandle = candle(base - 1000, 101, 100); // далеч от SL(95)/TP(110) - доказано безопасна
+    const tpCandle = candle(base + 299000, 111, 105);
+    const result = { c5Closed: [entryCandle, tpCandle, candle(base + 10 * span, 101, 100)] };
+    expect(resolveEarlyEntryOutcome(episode, result, base + 11 * span)).toBe(true);
+    expect(episode.earlyEntryOutcome).toMatchObject({ resolved: true, status: 'tp_reached', reliable: true, firstHitAt: tpCandle.openTime });
+  });
+  it('ЕНТРИ свещта изобщо ЛИПСВА (нито една свещ не покрива самия ENTRY момент), дори МАЛЪК пропуск -> insufficient_candle_history, НЕ подразбиращо reliable:true', () => {
+    const episode = { earlyEntry: { at: base, direction: 'long', sl: 95, tp: 110 } };
+    const result = { c5Closed: [candle(base + 1000, 101, 100), candle(base + 10 * span, 101, 100)] };
+    expect(resolveEarlyEntryOutcome(episode, result, base + 11 * span)).toBe(true);
+    expect(episode.earlyEntryOutcome).toMatchObject({ resolved: true, status: 'unconfirmed_sequence', reliable: false, reason: 'insufficient_candle_history' });
+  });
+
   it('остава false, докато нищо не е докоснато (status active)', () => {
     const episode = { earlyEntry: { at: base, direction: 'long', sl: 95, tp: 110 } };
     const result = { c5Closed: [candle(base, 101, 100), candle(base + span, 102, 101)] };

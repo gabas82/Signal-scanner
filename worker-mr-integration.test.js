@@ -2519,6 +2519,59 @@ describe('ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически пр
       expect(saved.queueShadowSignal || saved.queueImpulseNoEntry).toBeTruthy();
     });
 
+    it('МР КАРТА А/Б/В/Г - РАВНИ УСЛОВИЯ queued/active (т.2, 25.12.2026 план) - queued член получава episode.map СЪЩО, не само active (computeMrMapConditions/updateMrMapFlags вече се викат и от evaluateQueueImpulseForQueuedMember)', async () => {
+      Date.now = () => FIXED_NOW;
+      const kv = makeKv();
+      const env = { ALERT_STATE: kv };
+      const episode = buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-jqmap1' }), 'JQMAP1USDT', FIXED_NOW);
+      await kv.put('mrepisode:evt-jqmap1', JSON.stringify(episode));
+      const queuedMember = { id: 'evt-jqmap1', symbol: 'JQMAP1USDT', active: false, lastPrice: 100 };
+      const c5 = build5mImpulseCandles(FIXED_NOW, 100, 106); // 6% >= MR_IMPULSE_MIN_MOVE_PCT(5%) -> реален пресен импулс, Б трябва да е met:true
+      const c15 = build15mFlatCandles(88, 103, 0.3, FIXED_NOW);
+      await evaluateQueueImpulseForQueuedMember(env, queuedMember, c5, c15, FIXED_NOW);
+      const saved = JSON.parse(kv.m.get('mrepisode:evt-jqmap1'));
+      expect(saved.map).toBeTruthy();
+      expect(saved.map.a.met).toBe(true); // А (RADAR) - самото съществуване на episode.mr
+      expect(saved.map.b.met).toBe(true); // Б (ИМПУЛС) - пресен liveImpulse от FastLook свещите
+      expect(saved.map.c.met).toBe(false); // В (SCANNER) - никога не е минал през scanSymbolSignals, честно false (без mrsigstate запис)
+      expect(saved.map.d.met).toBeNull(); // Г (MEXC) - marketResult няма priceSource -> честно "нямаме данни", НЕ фабрикация
+      expect(saved.map.countMet).toBe(2);
+    });
+
+    it('МР КАРТА - queued член БЕЗ реален импулс/MEXC данни -> buildQueueImpulseTop5Message показва ✓/✗/? коректно, НЕ фиксираното "----" от преди поправката', async () => {
+      Date.now = () => FIXED_NOW;
+      const kv = makeKv();
+      const env = { ALERT_STATE: kv };
+      const episode = buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-jqmap2' }), 'JQMAP2USDT', FIXED_NOW);
+      await kv.put('mrepisode:evt-jqmap2', JSON.stringify(episode));
+      const queuedMember = { id: 'evt-jqmap2', symbol: 'JQMAP2USDT', active: false, lastPrice: 100 };
+      const c5 = build5mImpulseCandles(FIXED_NOW, 100, 104);
+      const c15 = build15mFlatCandles(88, 103, 0.3, FIXED_NOW);
+      await evaluateQueueImpulseForQueuedMember(env, queuedMember, c5, c15, FIXED_NOW);
+      const saved = JSON.parse(kv.m.get('mrepisode:evt-jqmap2'));
+      expect(saved.queueShadowSignal).toBeTruthy();
+      const text = buildQueueImpulseTop5Message({
+        candidate: { episode: saved, symbol: 'JQMAP2USDT', direction: 'long', currentPrice: 104, impulseStartAt: FIXED_NOW, netRiskRewardRatio: 1.5, movePctAtDetection: 4, volumeSupport: true },
+        rank: 1, mexcLivePrice: null, mexcExecutionConfirmed: false, now: FIXED_NOW,
+      });
+      // 4% < MR_IMPULSE_MIN_MOVE_PCT(5%) -> Б честно ✗ (не фабрикуван импулс); В ✗ (без mrsigstate); Г ? (без MEXC priceSource) -> само А ✓
+      expect(text).toContain('Карта А/Б/В/Г: ✓✗✗? (1/4)');
+    });
+
+    it('МР КАРТА - episode.map изцяло отсъстващ (никога нито един тик) -> buildQueueImpulseTop5Message показва "????" (ЕДИНЕН "?" език), НЕ стария отделен "----" символ', () => {
+      const fakeEpisode = {
+        queueShadowSignal: {
+          experimental: { entryPriceBinance: 100, primarySl: 98, primarySlSource: 'atr', primaryTp: 106, primaryTpSource: 'atr', costs: { netRiskRewardRatio: 1.5 } },
+          anomalyContext: { kind: 'spike', detectedAt: 1000, initialPrice: 100 },
+        },
+      };
+      const text = buildQueueImpulseTop5Message({
+        candidate: { episode: fakeEpisode, symbol: 'NOMAPUSDT', direction: 'long', currentPrice: 100, impulseStartAt: FIXED_NOW, netRiskRewardRatio: 1.5, movePctAtDetection: 4, volumeSupport: true },
+        rank: 1, mexcLivePrice: null, mexcExecutionConfirmed: false, now: FIXED_NOW,
+      });
+      expect(text).toContain('Карта А/Б/В/Г: ???? (0/4)');
+    });
+
     it('ВАЛИДЕН ENTRY ОТ СТРУКТУРНИ НИВА (не само ATR fallback) - FastLook 15м флет база под пробива дава реален support/ATR -> primarySl идва от "support", зоната е admissible, нетно R:R >= 1', async () => {
       Date.now = () => FIXED_NOW;
       const kv = makeKv();

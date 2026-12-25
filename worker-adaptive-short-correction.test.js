@@ -17,6 +17,7 @@ import worker, {
   resolveOrphanSymbolPendingOutcomes, planMrQueueShadowOrphanSweep, sweepOrphanedMrPoolPendingOutcomes,
   fetchDeepKlinesForOrphanSweep, ADAPTIVE_SHORT_ORPHAN_SWEEP_5M_LIMIT, summarizeAdaptiveShortOutcomeClasses,
   planEarlyEntryOutcomeOrphanSweep, resolveOrphanEarlyEntryOutcome, sweepOrphanedEarlyEntryOutcomes,
+  findEntryCandleAmbiguousBreach,
 } from './worker/worker.js';
 
 const origFetch = global.fetch;
@@ -258,6 +259,86 @@ describe('(C) resolveAdaptiveShortFirstTouch - реален ред на дост
   it('липсващи основни полета (entryPrice/atr5m/entryAt) -> null с missing_pending_fields, никога не хвърля', () => {
     expect(resolveAdaptiveShortFirstTouch({}, [])).toMatchObject({ firstTouch: null, firstTouchReliable: false, firstTouchGapReason: 'missing_pending_fields' });
     expect(resolveAdaptiveShortFirstTouch(null, [])).toMatchObject({ firstTouch: null, firstTouchGapReason: 'missing_pending_fields' });
+  });
+
+  // ЖОКЕР ОДИТ Т.9, допълнение на собственика (25.12.2026) - "Проверката
+  // 'пропуск >300 секунди' НЕ решава оригиналния дефект. Точно пропускът от
+  // 299 секунди беше възпроизведен с reliable=true. В този интервал може да
+  // е ударен SL... При непокрит интервал от ENTRY до първата свещ не
+  // допускаме надежден TP/SL без доказателство за ценовата последователност."
+  // entryAt пада 1мс след границата на свещта, съдържаща самия вход (тая
+  // свещ затваря 299000мс по-късно) - преди поправката се пропускаше
+  // МЪЛЧАЛИВО (филтрирана от `>= entryAt`), старият праг (>300000мс) никога
+  // не я хващаше.
+  describe('ЕНТРИ свещта (findEntryCandleAmbiguousBreach) - непокрит интервал от ENTRY до първата анализирана свещ', () => {
+    it('ЕНТРИ свещта показва SL пробив в цялата си височина -> unconfirmed_sequence, НЕ незаслужено reliable:true', () => {
+      const entryCandleOpen = entryAt - 1000;
+      const candles = [
+        { openTime: entryCandleOpen, high: 104, low: 99, open: 100, close: 100 }, // high>=103(SL за short) - неясно преди/след входа
+        { openTime: entryAt + 299000, high: 100, low: 99, open: 100, close: 100 },
+        candle(355, 95, 90),
+      ];
+      const pending = { entryPrice, atr5m, entryAt, direction: 'short' };
+      const r = resolveAdaptiveShortFirstTouch(pending, candles);
+      expect(r.firstTouch).toBe('unconfirmed_sequence');
+      expect(r.firstTouchReliable).toBe(false);
+      expect(r.firstTouchGapReason).toBe('entry_candle_ambiguous_touch');
+    });
+    it('ЕНТРИ свещта присъства и е ДОКАЗАНО безопасна (нито SL, нито TP в цялата ѝ височина) -> продължава нормално, засича реалния TP в следващата свещ', () => {
+      const entryCandleOpen = entryAt - 1000;
+      const candles = [
+        { openTime: entryCandleOpen, high: 100.5, low: 99.5, open: 100, close: 100 }, // далеч от SL(103)/TP(96) - доказано безопасна
+        { openTime: entryAt + 299000, high: 100, low: 94, open: 99, close: 95 }, // TP(96) пробит тук
+        candle(355, 95, 90),
+      ];
+      const pending = { entryPrice, atr5m, entryAt, direction: 'short' };
+      const r = resolveAdaptiveShortFirstTouch(pending, candles);
+      expect(r.firstTouch).toBe('tp_reached');
+      expect(r.firstTouchReliable).toBe(true);
+      expect(r.firstTouchAt).toBe(entryAt + 299000);
+      expect(r.firstTouchGapReason).toBeNull();
+    });
+    it('ЕНТРИ свещта изобщо ЛИПСВА (нито една свещ не покрива самия ENTRY момент), дори МАЛЪК пропуск -> insufficient_candle_history, НЕ подразбиращо reliable:true', () => {
+      const candles = [{ openTime: entryAt + 1000, high: 100, low: 99, open: 100, close: 100 }, candle(355, 95, 90)];
+      const pending = { entryPrice, atr5m, entryAt, direction: 'short' };
+      const r = resolveAdaptiveShortFirstTouch(pending, candles);
+      expect(r.firstTouchReliable).toBe(false);
+      expect(r.firstTouchGapReason).toBe('insufficient_candle_history');
+    });
+    it('ЕНТРИ свещта е безопасна, НО допълнителна дупка СЛЕД нейното затваряне преди следващата свещ -> insufficient_candle_history', () => {
+      const entryCandleOpen = entryAt - 1000;
+      const candles = [
+        { openTime: entryCandleOpen, high: 100.5, low: 99.5, open: 100, close: 100 }, // безопасна, затваря на entryAt+299000
+        { openTime: entryAt + 299000 + 300000, high: 100, low: 99, open: 100, close: 100 }, // ОЩЕ един пропуснат интервал
+        candle(355, 95, 90),
+      ];
+      const pending = { entryPrice, atr5m, entryAt, direction: 'short' };
+      const r = resolveAdaptiveShortFirstTouch(pending, candles);
+      expect(r.firstTouchReliable).toBe(false);
+      expect(r.firstTouchGapReason).toBe('insufficient_candle_history');
+    });
+    it('точно на границата (entryAt == openTime на първата свещ, НУЛЕВ пропуск) -> старото поведение непроменено, никаква специална обработка', () => {
+      const candles = [candle(0, 100, 99), candle(5, 99, 94), candle(355, 95, 90)];
+      const pending = { entryPrice, atr5m, entryAt, direction: 'short' };
+      const r = resolveAdaptiveShortFirstTouch(pending, candles);
+      expect(r.firstTouch).toBe('tp_reached');
+      expect(r.firstTouchReliable).toBe(true);
+    });
+    it('чистата findEntryCandleAmbiguousBreach - LONG посока, симетрично на SHORT', () => {
+      const safeLong = findEntryCandleAmbiguousBreach({
+        allCandles: [{ openTime: entryAt - 1000, high: 101, low: 99 }],
+        entryAt, direction: 'long', primarySl: 95, primaryTp: 110,
+      });
+      expect(safeLong.safe).toBe(true);
+      const breachLong = findEntryCandleAmbiguousBreach({
+        allCandles: [{ openTime: entryAt - 1000, high: 111, low: 99 }], // high>=110(TP)
+        entryAt, direction: 'long', primarySl: 95, primaryTp: 110,
+      });
+      expect(breachLong.safe).toBe(false);
+      expect(breachLong.entryCandle).not.toBeNull();
+      const noData = findEntryCandleAmbiguousBreach({ allCandles: [], entryAt, direction: 'long', primarySl: 95, primaryTp: 110 });
+      expect(noData).toMatchObject({ entryCandle: null, safe: false });
+    });
   });
   it('свещ, която ОТВАРЯ преди 360-ата минута, но СЕ ЗАТВАРЯ след нея -> изключена изцяло, дори да носи TP докосване (23.12.2026, собственик - "крайната свещ се затваря до 360-ата минута, а не само отваря преди нея")', () => {
     // Непрекъсната поредица 0..355мин (затваря точно НА 360-ата минута, на

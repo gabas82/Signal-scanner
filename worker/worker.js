@@ -11373,6 +11373,7 @@ export {
   resolveEarlyEntryOutcome, EARLY_ENTRY_OUTCOME_HORIZON_MS, classifyAdaptiveShortOutcomeNetR, buildMechanismStatRow,
   pickFirstValidPlanPerEpisode, buildMechanismComparisonSummary, MECHANISM_COMPARISON_LABELS, calcSymmetricLossNetR,
   planEarlyEntryOutcomeOrphanSweep, resolveOrphanEarlyEntryOutcome, sweepOrphanedEarlyEntryOutcomes, earlyEntryShadowRelevantAt,
+  findEntryCandleAmbiguousBreach,
   // DISCOVERY TOP5 ЗАКЛЮЧЕНИ СЛОТОВЕ - МИНИМАЛНО ДИАГНОСТИЧНО ДОПЪЛНЕНИЕ
   // (задача №5, 24.12.2026) - изложени само за unit тестове (виж
   // worker-discovery-full-slots-diagnostic.test.js).
@@ -14062,6 +14063,35 @@ function classifyAdaptiveShortOutcomeRLegacy(record, slAtrMult, tpAtrMult) {
 // честна диагностика ВИНАГИ, независимо от pass/fail прага; null, когато
 // изобщо няма свещ на/след entryAt (startGapSec) или преди horizonDueAt
 // (endGapSec) в наличните данни.
+// НАХОДКА №9 ОТ ЖОКЕР ОДИТА, допълнение на собственика (25.12.2026) -
+// "Проверката 'пропуск >300 секунди' НЕ решава оригиналния дефект. Точно
+// пропускът от 299 секунди беше възпроизведен с reliable=true. В този
+// интервал може да е ударен SL... При непокрит интервал от ENTRY до
+// първата свещ не допускаме надежден TP/SL без доказателство за ценовата
+// последователност." Корен на бъга: entryAt почти никога не пада точно на
+// 5м границата, затова СВЕЩТА, СЪДЪРЖАЩА самия ENTRY момент (openTime <=
+// entryAt < openTime+span), системно отпадаше от `relevant` масивите и в
+// двата резолвъра (филтрирани по `>= entryAt`) - до 299 секунди СЛЕД входа
+// оставаха НЕПРОВЕРЕНИ, докато старият праг (`> V2_CANDLE_SPAN_MS`) никога
+// не хващаше точно тоя случай (гап < един свещен интервал по конструкция).
+// Чиста функция: намира тая "ENTRY свещ" в ВЕЧЕ изтеглените свещи (нулев
+// нов мрежов разход) и проверява дали ЦЯЛАТА ѝ височина/дълбочина (която по
+// конструкция покрива целия период СЛЕД входа до затварянето ѝ, не само
+// частта преди) би докоснала SL/TP. Пробив в нея -> НЕ можем да докажем дали
+// е станал преди или след самия вход (5м грануларност, не 1м достъпна тук)
+// -> safe:false. Липсваща ENTRY свещ изобщо (данните не стигат дотам) ->
+// също safe:false (нямаме никакво доказателство) - НЕ reliable:true по
+// подразбиране.
+function findEntryCandleAmbiguousBreach({ allCandles, entryAt, direction, primarySl, primaryTp }) {
+  const entryCandle = (allCandles || []).find((c) => c && c.openTime != null && c.high != null && c.low != null
+    && c.openTime <= entryAt && c.openTime + V2_CANDLE_SPAN_MS > entryAt) ?? null;
+  if (!entryCandle) return { entryCandle: null, safe: false };
+  const sign = direction === 'long' ? 1 : -1;
+  const slBreach = sign > 0 ? entryCandle.low <= primarySl : entryCandle.high >= primarySl;
+  const tpBreach = sign > 0 ? entryCandle.high >= primaryTp : entryCandle.low <= primaryTp;
+  return { entryCandle, safe: !slBreach && !tpBreach };
+}
+
 function resolveAdaptiveShortFirstTouch(pending, c5Closed) {
   if (!pending || pending.entryPrice == null || pending.atr5m == null || pending.entryAt == null) {
     return { firstTouch: null, firstTouchAt: null, firstTouchReliable: false, firstTouchGapReason: 'missing_pending_fields', outcomeClass: 'PARTIAL', startGapSec: null, endGapSec: null };
@@ -14091,18 +14121,25 @@ function resolveAdaptiveShortFirstTouch(pending, c5Closed) {
   if (!relevant.length) {
     return { firstTouch: null, firstTouchAt: null, firstTouchReliable: false, firstTouchGapReason: 'no_candles_in_window', outcomeClass: 'PARTIAL', startGapSec, endGapSec };
   }
-  // Покритие в НАЧАЛОТО - най-ранната налична свещ трябва да е в рамките на
-  // точно един свещен интервал от entryAt (same принцип като V2_STALE_
-  // COVERAGE_GAP_MS - над 1 span е вече реална дупка, не само ENTRY-candle
-  // мисаланмънт), иначе по-ранно докосване в непокрития период може да е
-  // пропуснато мълчаливо.
-  if (relevant[0].openTime - pending.entryAt > V2_CANDLE_SPAN_MS) {
-    return { firstTouch: null, firstTouchAt: null, firstTouchReliable: false, firstTouchGapReason: 'insufficient_candle_history', outcomeClass: 'PARTIAL', startGapSec, endGapSec };
-  }
   const direction = pending.direction || 'short';
   const sign = direction === 'long' ? 1 : -1;
   const primarySl = pending.entryPrice - sign * ADAPTIVE_SHORT_SL_ATR_MULT * pending.atr5m;
   const primaryTp = pending.entryPrice + sign * ADAPTIVE_SHORT_TP_ATR_MULT * pending.atr5m;
+  // Покритие в НАЧАЛОТО (ЖОКЕР одит т.9, 25.12.2026 - виж коментара над
+  // findEntryCandleAmbiguousBreach по-горе) - при гап между entryAt и
+  // relevant[0], доказваме безопасност САМО през самата ENTRY свещ, не чрез
+  // произволен времеви праг.
+  if (relevant[0].openTime > pending.entryAt) {
+    const { entryCandle, safe } = findEntryCandleAmbiguousBreach({ allCandles, entryAt: pending.entryAt, direction, primarySl, primaryTp });
+    if (!safe) {
+      return entryCandle
+        ? { firstTouch: 'unconfirmed_sequence', firstTouchAt: null, firstTouchReliable: false, firstTouchGapReason: 'entry_candle_ambiguous_touch', outcomeClass: 'AMBIGUOUS', startGapSec, endGapSec }
+        : { firstTouch: null, firstTouchAt: null, firstTouchReliable: false, firstTouchGapReason: 'insufficient_candle_history', outcomeClass: 'PARTIAL', startGapSec, endGapSec };
+    }
+    if (entryCandle.openTime + V2_CANDLE_SPAN_MS < relevant[0].openTime) {
+      return { firstTouch: null, firstTouchAt: null, firstTouchReliable: false, firstTouchGapReason: 'insufficient_candle_history', outcomeClass: 'PARTIAL', startGapSec, endGapSec };
+    }
+  }
   const result = classifyMrPathStatus({ direction, candles: relevant, entryAt: pending.entryAt, primarySl, invalidation: null, primaryTp });
   // НЕПРЕКЪСНАТОСТ (23.12.2026, собственик - "firstTouch се приема за
   // надежден само при достатъчно непрекъснато ценово покритие от ENTRY до
@@ -18012,9 +18049,13 @@ function buildQueueImpulseTop5Message({ candidate, rank, mexcLivePrice, mexcExec
   const dirIcon = candidate.direction === 'long' ? '🟢 LONG' : '🔴 SHORT';
   const symbolNoUsdt = candidate.symbol.replace(/USDT$/, '');
   const freshMin = candidate.impulseStartAt != null ? Math.round((now - candidate.impulseStartAt) / 60000) : null;
+  // '?' за ВСЕКИ липсващ флаг (не отделен '-' символ) - т.2 от плана,
+  // "UNKNOWN(?) за липсващи данни" важи и за случая "картата изобщо не е
+  // смятана още" (episode.map отсъства), не само за отделно неизвестно
+  // условие - еднакъв визуален език, честно "нямаме данни", не фабрикация.
   const mapFlags = episode.map
     ? ['a', 'b', 'c', 'd'].map(k => episode.map[k]?.met === true ? '✓' : (episode.map[k]?.met === false ? '✗' : '?')).join('')
-    : '----';
+    : '????';
   return [
     '🧪 MR — TOP 5 POTENTIAL | EXPERIMENTAL',
     `${symbolNoUsdt} - ${dirIcon} · #${rank}/5`,
@@ -19665,14 +19706,25 @@ function resolveEarlyEntryOutcome(episode, result, now) {
     .filter((c) => c && c.openTime != null && c.high != null && c.low != null && c.openTime >= e.at && (c.openTime + V2_CANDLE_SPAN_MS) <= horizonDueAt)
     .sort((a, b) => a.openTime - b.openTime);
   if (!relevant.length) return false; // още няма свещи след входа - пробваме пак
-  // ПРОЗОРЕЦЪТ Е ПРЕМИНАЛ ВХОДА БЕЗ ДА УЛОВИМ НЕГОВОТО НАЧАЛО (огледално на
-  // resolveAdaptiveShortFirstTouch/resolveHorizonMetricsFromClosedCandles
-  // по-горе) - c5Closed е ограничен назад прозорец; ако вече сме пропуснали
+  // ПРОЗОРЕЦЪТ Е ПРЕМИНАЛ ВХОДА БЕЗ ДА УЛОВИМ НЕГОВОТО НАЧАЛО (ЖОКЕР одит т.9,
+  // 25.12.2026 - виж findEntryCandleAmbiguousBreach по-горе за пълния контекст
+  // на бъга) - c5Closed е ограничен назад прозорец; ако вече сме пропуснали
   // най-ранните свещи след входа, НИКОГА не можем да възстановим реда занапред
-  // (без нова заявка, забранена тук) - завинаги непотвърден, спира повторните опити.
-  if (relevant[0].openTime - e.at > V2_CANDLE_SPAN_MS) {
-    episode.earlyEntryOutcome = { resolved: true, status: 'unconfirmed_sequence', reliable: false, reason: 'insufficient_candle_history', firstHitAt: null, resolvedAt: now };
-    return true;
+  // (без нова заявка, забранена тук) - завинаги непотвърден, спира повторните
+  // опити. При гап между e.at и relevant[0], доказваме безопасност САМО през
+  // самата ENTRY свещ, не чрез произволен времеви праг.
+  if (relevant[0].openTime > e.at) {
+    const { entryCandle, safe } = findEntryCandleAmbiguousBreach({ allCandles: c5, entryAt: e.at, direction: e.direction, primarySl: e.sl, primaryTp: e.tp });
+    if (!safe) {
+      episode.earlyEntryOutcome = entryCandle
+        ? { resolved: true, status: 'unconfirmed_sequence', reliable: false, reason: 'entry_candle_ambiguous_touch', firstHitAt: null, resolvedAt: now }
+        : { resolved: true, status: 'unconfirmed_sequence', reliable: false, reason: 'insufficient_candle_history', firstHitAt: null, resolvedAt: now };
+      return true;
+    }
+    if (entryCandle.openTime + V2_CANDLE_SPAN_MS < relevant[0].openTime) {
+      episode.earlyEntryOutcome = { resolved: true, status: 'unconfirmed_sequence', reliable: false, reason: 'insufficient_candle_history', firstHitAt: null, resolvedAt: now };
+      return true;
+    }
   }
   const pathResult = classifyMrPathStatus({ direction: e.direction, candles: relevant, entryAt: e.at, primarySl: e.sl, invalidation: null, primaryTp: e.tp });
   // НЕПРЕКЪСНАТОСТ ДО COVEREDUNTIL (СЪЩИЯТ принцип като resolveAdaptiveShortFirstTouch) -
@@ -20051,6 +20103,30 @@ async function evaluateQueueImpulseForQueuedMember(env, member, c5Candles, c15Ca
   if (!episode) return;
   const marketResult = buildQueueFastLookMarketResult(c5Candles, c15Candles || []);
   if (marketResult.price == null) return;
+  // MR КАРТА А/Б/В/Г - РАВНИ УСЛОВИЯ queued/active (т.2, 25.12.2026 план) -
+  // ДОСЕГА computeMrMapConditions/updateMrMapFlags се викаха САМО от
+  // processMrPoolMember (active-only, виж guard-а на тая функция по-горе),
+  // затова всеки still-queued кандидат в TOP 5 POTENTIAL показваше постоянно
+  // "----" (0/4) в buildQueueImpulseTop5Message - НЕ защото условията реално
+  // липсват, а защото картата никога не е била пресметната за него. Тук
+  // огледално на processMrPoolMember: liveImpulse върху marketResult.c5Closed
+  // (вече изтеглени свещи тоя FastLook тик, нулев нов мрежов разход) и
+  // mrsigstate (СЪЩИЯТ KV read, вече правен за active членове - не нов тип
+  // разход). marketResult (buildQueueFastLookMarketResult) няма priceSource
+  // поле (само пълният scanSymbolSignals резултат на active пътя го има) -
+  // computeMrMapConditions вече го третира честно като met=null ("нямаме
+  // данни"), НЕ fabrication - точно поведението, което собственикът поиска.
+  const qSigstate = await loadSymbolState(env, member.symbol, 'mrsigstate');
+  const qHasSetupOrArmed = !!(qSigstate.setup || qSigstate.armed || qSigstate.trendSetup || qSigstate.trendArmed);
+  const qLiveImpulse = detectLocalImpulseMove(marketResult.c5Closed, now);
+  const qPrevMap = episode.map;
+  episode.map = updateMrMapFlags(episode, computeMrMapConditions({ episode, result: marketResult, hasSetupOrArmed: qHasSetupOrArmed, liveImpulse: qLiveImpulse }), now);
+  // changedMap пази СЪЩИЯТ "пиши KV само при реална промяна" бюджетен принцип
+  // като останалата тая функция (changedC/changedEarly/...) - за разлика от
+  // active пътя (processMrPoolMember, който и бездруго save-ва episode ВСЕКИ
+  // тик по други причини), тук save се случва САМО когато нещо решение-
+  // значимо реално се е променило, не за чист timestamp refresh.
+  const changedMap = !qPrevMap || ['a', 'b', 'c', 'd'].some(k => qPrevMap[k]?.met !== episode.map[k].met);
   const changedC = await evaluateQueueImpulseForMember(env, episode, member, marketResult, now);
   const changedEarly = evaluateEarlyEntryShadowForMember(episode, marketResult, now);
   // EARLY ENTRY LIVE (24.12.2026, собственик, ОКОНЧАТЕЛНО РЕШЕНИЕ) - СЛЕД
@@ -20062,7 +20138,7 @@ async function evaluateQueueImpulseForQueuedMember(env, member, c5Candles, c15Ca
   // защото still-queued членове продължават да се обхождат от тая функция
   // на всеки следващ тик, дори СЛЕД собствения си EARLY ENTRY.
   const changedDelivery = episode.earlyEntry ? await attemptEarlyEntryDelivery(env, episode, now) : false;
-  if (changedC || changedEarly || changedLive || changedDelivery) await saveMrEpisode(env, episode);
+  if (changedMap || changedC || changedEarly || changedLive || changedDelivery) await saveMrEpisode(env, episode);
 }
 
 // ЖОКЕР КОРЕКЦИЯ Т.2 (20.12.2026, "реална повторна оценка") - FastLook вече
