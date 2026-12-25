@@ -14,6 +14,8 @@ import worker, {
   loadMrEpisode, saveMrEpisode,
   detectFreshImpulseAtr, evaluateEarlyEntryLiveEval, EARLY_ENTRY_MAX_CHASE_ATR_MULT,
   evaluateQueueTimelyEntry, evaluateEarlyEntry15mStructureConfirmed, EARLY_ENTRY_LOGIC_VERSION,
+  earlyEntryConflictWindowAnchor, earlyEntryConflictWindowOpen,
+  evaluateEarlyEntryIndependentAB, maybeResetExpiredEarlyEntryOpportunity,
 } from './worker/worker.js';
 
 const realFetch = globalThis.fetch;
@@ -434,15 +436,28 @@ describe('(E) Конфликт - А и Б eligible за ПРОТИВОПОЛОЖ
     expect(episode.earlyEntry.delivery.whatsapp.status).toBe('sent');
     expect(fetchCount).toBeGreaterThan(0); // 'short' няма съответстващ импулс -> само ЕДНА MEXC заявка (за 'long')
   }, 20000);
-  it('прозорците на ВСИЧКИ противоречиви посоки изтичат без разрешение -> earlyEntryConflict.expired=true, ЗАВИНАГИ, никога retry оттук нататък', async () => {
-    const { now, marketResult } = buildLiveEligibleFixture();
+  it('прозорците на ВСИЧКИ противоречиви посоки изтичат без разрешение -> earlyEntryConflict.expired=true; без РЕАЛНА нова корекция+възобновяване СЛЕД анкора - остава блокиран на следващия тик (Жокер одит т.13, допълнение)', async () => {
+    const { now: fixtureNow, marketResult } = buildLiveEligibleFixture();
+    // oldAnchorAt - НАРОЧНО СЛЕД последната свещ от фикстурата (нулеви нови
+    // свещи след анкора) - detectConfirmedCorrectionResumption (т.13 опит
+    // за "нова реална възможност") няма КАКВО да намери (insufficient_candles),
+    // честно СТРУКТУРНО, не защото теста го забранява изкуствено. now - 120
+    // сек. след последната свещ + 30 мин по-късно -> >20 мин, прозорецът
+    // затворен, но БЕЗ да навлиза в самите impulse свещи (за разлика от
+    // хардкоднато "25 мин" спрямо fixtureNow, което погрешно би приземило
+    // анкора ПРЕДИ импулса, вътре в samите impulse свещи - виж detectConfirmedCorrectionResumption).
+    const oldAnchorAt = fixtureNow + 120000;
+    const now = oldAnchorAt + 30 * 60000;
     let fetchCalled = false;
     globalThis.fetch = async (...args) => { fetchCalled = true; return mexcFetchRouter(undefined, now)(...args); };
     const episode = {
       id: 'evt-conflict-expired', symbol: 'CONFLICTEXPUSDT', ss: {},
       earlyEntryShadow: {
-        a: { signal: { at: now, direction: 'long', minutesSinceImpulseStart: 25 }, lastMiss: null }, // >20 мин - прозорецът вече затворен
-        b: { long: { signal: null, lastMiss: null }, short: { signal: { at: now, direction: 'short', swingAt: now - 25 * 60000 }, lastMiss: null } }, // >20 мин - затворен
+        a: { signal: { at: now, direction: 'long', minutesSinceImpulseStart: 30 }, lastMiss: null }, // >20 мин - прозорецът вече затворен
+        // 25.12.2026, Жокер одит т.12, допълнение - конфликтният прозорец
+        // вече чете ЗАМРАЗЕНИЯ shadow.b[direction].signal.at директно (не
+        // старото swingAt поле, вече непипнато от earlyEntryConflictWindowAnchor).
+        b: { long: { signal: null, lastMiss: null }, short: { signal: { at: oldAnchorAt, direction: 'short' }, lastMiss: null } }, // >20 мин - затворен
       },
     };
     const changed = await attemptEarlyEntryLivePromotion(NOTIFY_ENV, episode, marketResult, now);
@@ -450,7 +465,8 @@ describe('(E) Конфликт - А и Б eligible за ПРОТИВОПОЛОЖ
     expect(episode.earlyEntry).toBeUndefined();
     expect(episode.earlyEntryConflict).toEqual({ at: now, directions: ['long', 'short'], expired: true });
     expect(fetchCalled).toBe(false);
-    // следващ тик - вече ЗАВИНАГИ блокиран, никога retry
+    // следващ тик - без НИКАКВА нова свещ след анкора (т.13 "реална нова
+    // корекция+възобновяване" структурно липсва) - остава блокиран
     const changed2 = await attemptEarlyEntryLivePromotion(NOTIFY_ENV, episode, marketResult, now + 60000);
     expect(changed2).toBe(false);
     expect(episode.earlyEntry).toBeUndefined();
@@ -1103,4 +1119,226 @@ describe('(K) Условие (5) - мех. Б навременност СПРЯ�
     expect(result.reason).toBe('too_late');
     expect(result.minutesSinceImpulseStart).toBeCloseTo(25, 1);
   });
+});
+
+// ═══ ЖОКЕР ОДИТ Т.12/13/24 (25.12.2026, допълнение от собственика -
+// "да се установи защо предишната поправка не е обхванала конфликтната
+// логика... да се докладва за решение от собственика, без самоволно
+// въвеждане на нова логика" - точното правило за т.24 е предоставено от
+// собственика, виж описанието в самия worker.js над съответните функции) ═
+
+describe('(G) Жокер одит т.12 - ФИКСИРАН конфликтен прозорец (мех. Б вече НЕ преизчислява анкора на всеки тик)', () => {
+  it('анкорът идва от ЗАМРАЗЕН shadow.b[direction].signal.at - НЕ от преизчисление, остава неподвижен през "следващи тикове"', () => {
+    const now = 1_800_000_000_000;
+    const shadow = {
+      a: { signal: null, lastMiss: null },
+      b: { long: { signal: { at: now, direction: 'long' }, lastMiss: null }, short: { signal: null, lastMiss: null } },
+    };
+    const episode = { earlyEntryCandidateLock: {} };
+    expect(earlyEntryConflictWindowAnchor(episode, shadow, 'long')).toBe(now);
+    // "следващ тик" - НИКАКЪВ нов marketResult/детекция не достига до
+    // функцията изобщо (вече няма такъв параметър) - анкорът структурно не
+    // може да се премести напред.
+    expect(earlyEntryConflictWindowAnchor(episode, shadow, 'long')).toBe(now);
+    expect(earlyEntryConflictWindowOpen(episode, shadow, 'long', now + 10 * 60000)).toBe(true); // 10 мин < 20
+    expect(earlyEntryConflictWindowOpen(episode, shadow, 'long', now + 25 * 60000)).toBe(false); // 25 мин > 20 - анкорът не помръдна
+  });
+  it('ако earlyEntryCandidateLock вече е заключен - анкорът идва ОТТАМ (най-авторитетният източник), не от shadow сигнала', () => {
+    const now = 1_800_000_000_000;
+    const lockedImpulseStartAt = now - 5 * 60000;
+    const episode = { earlyEntryCandidateLock: { long: { impulse: { impulseStartAt: lockedImpulseStartAt } } } };
+    const shadow = {
+      a: { signal: { at: now, direction: 'long' }, lastMiss: null },
+      b: { long: { signal: null, lastMiss: null }, short: { signal: null, lastMiss: null } },
+    };
+    expect(earlyEntryConflictWindowAnchor(episode, shadow, 'long')).toBe(lockedImpulseStartAt);
+  });
+  it('мех. А приносът остава замразен спрямо shadow.a.signal.at-minutesSinceImpulseStart (непроменено поведение)', () => {
+    const now = 1_800_000_000_000;
+    const episode = { earlyEntryCandidateLock: {} };
+    const shadow = {
+      a: { signal: { at: now, direction: 'long', minutesSinceImpulseStart: 12 }, lastMiss: null },
+      b: { long: { signal: null, lastMiss: null }, short: { signal: null, lastMiss: null } },
+    };
+    expect(earlyEntryConflictWindowAnchor(episode, shadow, 'long')).toBe(now - 12 * 60000);
+  });
+});
+
+describe('(H) Жокер одит т.13 - "нова реална възможност" само при ДЕЙСТВИТЕЛНА корекция+възобновяване СЛЕД анкора (без възкресяване на стария изтекъл импулс)', () => {
+  it('ДЕЙСТВИТЕЛНА корекция (>=0.5xATR) + потвърдено възобновяване СЛЕД анкора -> освобождава опортюнитито, архивира историята', () => {
+    const T0 = 1_800_000_000_000;
+    const c5Closed = [
+      { openTime: T0, open: 99.8, high: 100, low: 99.5, close: 99.8, volume: 1000 },
+      { openTime: T0 + 300000, open: 99.8, high: 99.9, low: 99.0, close: 99.2, volume: 1000 }, // корекция >=0.5xATR
+      { openTime: T0 + 600000, open: 99.2, high: 100.6, low: 99.1, close: 100.5, volume: 1000 }, // възобновяване - close пробива обратно над 100
+      { openTime: T0 + 900000, open: 100.5, high: 100.7, low: 100.3, close: 100.6, volume: 1000 },
+    ];
+    const marketResult = { atr1h: 1, c5Closed };
+    const now = T0 + 900000;
+    const shadow = {
+      a: { signal: { at: T0, direction: 'long', minutesSinceImpulseStart: 0 }, lastMiss: null },
+      b: { long: { signal: null, lastMiss: null }, short: { signal: null, lastMiss: null } },
+    };
+    const episode = { earlyEntryCandidateLock: {} };
+    const reset = maybeResetExpiredEarlyEntryOpportunity(episode, shadow, marketResult, now, 'long');
+    expect(reset).toBe(true);
+    // без възстановяване на стария изтекъл импулс - старият сигнал е нулиран, не преизползван
+    expect(shadow.a.signal).toBeNull();
+    // т.5 от правилото - запазваме диагностиката и историята на всяка възможност
+    expect(episode.earlyEntryOpportunityHistory).toHaveLength(1);
+    expect(episode.earlyEntryOpportunityHistory[0].direction).toBe('long');
+    expect(episode.earlyEntryOpportunityHistory[0].expiredImpulseStartAt).toBe(T0);
+    expect(episode.earlyEntryOpportunityHistory[0].resumptionConfirmedAt).toBe(T0 + 600000);
+  });
+  it('БЕЗ реална корекция (монотонно движение, никакво връщане назад) - изтеклата възможност НЕ се реактивира', () => {
+    const T0 = 1_800_000_000_000;
+    const c5Closed = [
+      { openTime: T0, open: 99.8, high: 100, low: 99.8, close: 100, volume: 1000 },
+      { openTime: T0 + 300000, open: 100, high: 100.3, low: 100, close: 100.3, volume: 1000 },
+      { openTime: T0 + 600000, open: 100.3, high: 100.6, low: 100.3, close: 100.6, volume: 1000 },
+      { openTime: T0 + 900000, open: 100.6, high: 100.9, low: 100.6, close: 100.9, volume: 1000 },
+    ];
+    const marketResult = { atr1h: 1, c5Closed };
+    const now = T0 + 900000;
+    const shadow = {
+      a: { signal: { at: T0, direction: 'long', minutesSinceImpulseStart: 0 }, lastMiss: null },
+      b: { long: { signal: null, lastMiss: null }, short: { signal: null, lastMiss: null } },
+    };
+    const episode = { earlyEntryCandidateLock: {} };
+    const reset = maybeResetExpiredEarlyEntryOpportunity(episode, shadow, marketResult, now, 'long');
+    expect(reset).toBe(false);
+    expect(shadow.a.signal).toBeTruthy(); // непипнато - старото изтекло състояние се пази
+    expect(episode.earlyEntryOpportunityHistory).toBeUndefined();
+  });
+  it('attemptEarlyEntryLivePromotion - вече expired конфликт БЕЗ реална нова корекция остава блокиран (вижда се в (E) по-горе); оттук проверяваме САМО прекия помощник за НЯМА anchorAt изобщо -> false', () => {
+    const episode = { earlyEntryCandidateLock: {} };
+    const shadow = { a: { signal: null, lastMiss: null }, b: { long: { signal: null, lastMiss: null }, short: { signal: null, lastMiss: null } } };
+    expect(maybeResetExpiredEarlyEntryOpportunity(episode, shadow, { c5Closed: [], atr1h: 1 }, 1_800_000_000_000, 'long')).toBe(false);
+  });
+});
+
+describe('(I) Жокер одит т.24 - НЕЗАВИСИМА ОЦЕНКА на мех. А/Б при съвпадение на посоката + точното правило за избор (допълнение на собственика, "без самоволно въвеждане на нова логика")', () => {
+  it('(т.2) И двата (А и Б) имат валиден LIVE план -> печели А като временен контролен приоритет; планът на Б се пази в SHADOW (т.3), с честна причина (т.5)', async () => {
+    const { now, marketResult } = buildMaxChaseEligibleFixture();
+    globalThis.fetch = mexcFetchRouter(100.2, now);
+    const episode = { id: 'evt-ab-tie', symbol: 'ABTIEUSDT', ss: {} };
+    // Собствената SHADOW детекция и на двата механизма - НЕЗАВИСИМО eligible
+    // на СЪЩАТА "градираща" фикстура (виж коментара над теста в блок (А),
+    // "тихото" движение тук е валидно и за мех. Б-ската собствена quiet-
+    // reversal детекция - вече НЕ изкуствено изолирано тук).
+    evaluateEarlyEntryShadowForMember(episode, marketResult, now);
+    expect(episode.earlyEntryShadow.a.signal).toBeTruthy();
+    expect(episode.earlyEntryShadow.b.long.signal).toBeTruthy();
+    const changed = await attemptEarlyEntryLivePromotion(NOTIFY_ENV, episode, marketResult, now);
+    expect(changed).toBe(true);
+    expect(episode.earlyEntry).toBeTruthy();
+    expect(episode.earlyEntry.direction).toBe('long');
+    expect(episode.earlyEntry.mechanism).toBe('a');
+    expect(episode.earlyEntry.mechanismChoiceReason).toBe('both_valid_a_temporary_priority');
+    expect(episode.earlyEntry.shadowAlternateMechanismPlan).toBeTruthy();
+    expect(episode.earlyEntry.shadowAlternateMechanismPlan.mechanism).toBe('b');
+    expect(episode.earlyEntry.shadowAlternateMechanismPlan.entryPrice).toBeGreaterThan(0);
+    expect(episode.earlyEntry.shadowAlternateMechanismPlan.netRiskRewardRatio).toBeGreaterThan(0);
+    // т.5 - само ЕДНО ENTRY, без двойно известяване
+    expect(episode.earlyEntry.delivery.telegram.status).toBe('sent');
+    expect(episode.earlyEntry.delivery.whatsapp.status).toBe('sent');
+  }, 20000);
+
+  it('(т.4) НЕ избираме по най-високото R:R - дори Б да показва по-добро нетно R:R, А печели само защото е ПЪРВИ по приоритет (не защото R:R-то му е по-добро)', async () => {
+    const { now, marketResult } = buildMaxChaseEligibleFixture();
+    globalThis.fetch = mexcFetchRouter(100.2, now);
+    const episode = { id: 'evt-ab-rr', symbol: 'ABRRUSDT', ss: {} };
+    evaluateEarlyEntryShadowForMember(episode, marketResult, now);
+    await attemptEarlyEntryLivePromotion(NOTIFY_ENV, episode, marketResult, now);
+    // честно документираме и двете R:R числа - тестът НЕ твърди кое е по-
+    // голямо (зависи от фикстурата), само че изборът НЕ е направен по тях.
+    expect(episode.earlyEntry.mechanism).toBe('a');
+    expect(episode.earlyEntry.mechanismChoiceReason).toBe('both_valid_a_temporary_priority');
+  }, 20000);
+
+  it('(т.1) мех. А невалиден (собственият му план не минава - нито pullback, нито continuation), мех. Б валиден -> Б влиза като ENTRY', async () => {
+    const { marketResult: baseMarketResult } = buildMaxChaseEligibleFixture();
+    const impulse = detectFreshImpulseAtr(baseMarketResult.c5Closed, baseMarketResult.c5Closed[baseMarketResult.c5Closed.length - 1].openTime + 60000);
+    const now = baseMarketResult.c5Closed[baseMarketResult.c5Closed.length - 1].openTime + 60000;
+    // price под impulse.startPrice (не continuation) + support далеч извън
+    // обхват (не pullback) -> А: 'neither_pullback_nor_continuation'; мех.
+    // Б (detectMrRegimeQuietReversal) не чете marketResult.price/support за
+    // мех. А-related проверки - остава незасегнат.
+    const marketResult = { ...baseMarketResult, price: 99.75, support: 50 };
+    globalThis.fetch = mexcFetchRouter(99.75, now);
+    const episode = { id: 'evt-a-invalid', symbol: 'AINVALIDUSDT', ss: {} };
+    evaluateEarlyEntryShadowForMember(episode, marketResult, now);
+    expect(episode.earlyEntryShadow.b.long.signal).toBeTruthy();
+    const candidate = { impulse, gate: { atr5m: impulse.atr } };
+    const ab = await evaluateEarlyEntryIndependentAB(episode, marketResult, now, 'long', candidate);
+    expect(ab.winner).toBeTruthy();
+    expect(ab.chosenMechanism).toBe('b');
+    expect(ab.chosenReason).toBe('only_b_valid');
+    expect(ab.shadowOtherPlan).toBeNull();
+  }, 20000);
+
+  it('мех. А невалиден, мех. Б валиден -> ЦЯЛОСТНО през attemptEarlyEntryLivePromotion (не само директния helper) записва mechanism="b"', async () => {
+    const { marketResult: baseMarketResult } = buildMaxChaseEligibleFixture();
+    const now = baseMarketResult.c5Closed[baseMarketResult.c5Closed.length - 1].openTime + 60000;
+    const marketResult = { ...baseMarketResult, price: 99.75, support: 50 };
+    globalThis.fetch = mexcFetchRouter(99.75, now);
+    const episode = { id: 'evt-a-invalid-e2e', symbol: 'AINVE2EUSDT', ss: {} };
+    evaluateEarlyEntryShadowForMember(episode, marketResult, now);
+    const changed = await attemptEarlyEntryLivePromotion(NOTIFY_ENV, episode, marketResult, now);
+    expect(changed).toBe(true);
+    expect(episode.earlyEntry).toBeTruthy();
+    expect(episode.earlyEntry.mechanism).toBe('b');
+    // mechanismChoiceReason (т.5 от правилото) е ЧЕСТНО null тук - А-вата
+    // собствена SHADOW детекция (findAlternativeQueueEntry fallback-ът,
+    // извикан вътре в evaluateEarlyEntryShadowForMember) изобщо НЕ замрази
+    // сигнал при тая конкретна фикстура (fromA=false от самото начало) -
+    // затова пътят е простият единствен-механизъм, не независимата А/Б
+    // оценка - виж директния unit тест по-горе ("(т.1) мех. А невалиден...")
+    // за ИЗРИЧНО constructed fromA&&fromB сценарий с chosenReason:'only_b_valid'.
+    expect(episode.earlyEntry.shadowAlternateMechanismPlan).toBeNull();
+  }, 20000);
+
+  it('(т.1) мех. Б невалиден (структурата на тихия обрат се чупи), мех. А валиден -> А влиза като ENTRY', async () => {
+    const { marketResult: baseMarketResult } = buildMaxChaseEligibleFixture();
+    const impulse = detectFreshImpulseAtr(baseMarketResult.c5Closed, baseMarketResult.c5Closed[baseMarketResult.c5Closed.length - 1].openTime + 60000);
+    const now = baseMarketResult.c5Closed[baseMarketResult.c5Closed.length - 1].openTime + 60000;
+    // спайк НАДОЛУ далеч под swing нивото, достатъчно рано да НЕ е в
+    // 20-минутния прозорец на мех. А (A чете само последните ~4 свещи) -
+    // чупи САМО Б-вата структура/нетно R:R.
+    const spikedC5 = baseMarketResult.c5Closed.map((c, i) => (i === 63 ? { ...c, high: 105, low: 95 } : c));
+    const marketResult = { ...baseMarketResult, c5Closed: spikedC5 };
+    globalThis.fetch = mexcFetchRouter(100.2, now);
+    const candidate = { impulse, gate: { atr5m: impulse.atr } };
+    const ab = await evaluateEarlyEntryIndependentAB({ symbol: 'BINVALIDUSDT' }, marketResult, now, 'long', candidate);
+    expect(ab.winner).toBeTruthy();
+    expect(ab.chosenMechanism).toBe('a');
+    expect(ab.chosenReason).toBe('only_a_valid');
+    expect(ab.shadowOtherPlan).toBeNull();
+  }, 20000);
+
+  it('(т.5, "общ защитен отказ") нито мех. А, нито мех. Б имат валиден LIVE план -> няма ENTRY, winner=null', async () => {
+    const { marketResult: baseMarketResult } = buildMaxChaseEligibleFixture();
+    const impulse = detectFreshImpulseAtr(baseMarketResult.c5Closed, baseMarketResult.c5Closed[baseMarketResult.c5Closed.length - 1].openTime + 60000);
+    const now = baseMarketResult.c5Closed[baseMarketResult.c5Closed.length - 1].openTime + 60000;
+    // И двете счупвания едновременно - нито pullback/continuation за А,
+    // нито здрава структура за Б.
+    const spikedC5 = baseMarketResult.c5Closed.map((c, i) => (i === 63 ? { ...c, high: 105, low: 95 } : c));
+    const marketResult = { ...baseMarketResult, c5Closed: spikedC5, price: 99.75, support: 50 };
+    globalThis.fetch = mexcFetchRouter(99.75, now);
+    const candidate = { impulse, gate: { atr5m: impulse.atr } };
+    const ab = await evaluateEarlyEntryIndependentAB({ symbol: 'NEITHERUSDT' }, marketResult, now, 'long', candidate);
+    expect(ab.winner).toBeNull();
+    expect(ab.aResult.eligible).toBe(false);
+    expect(ab.bResult.eligible).toBe(false);
+  }, 20000);
+
+  it('ЕДИН споделен MEXC fetch за двете независими оценки - "Без допълнителни API заявки"', async () => {
+    const { now, marketResult } = buildMaxChaseEligibleFixture();
+    let fetchCount = 0;
+    globalThis.fetch = async (...args) => { fetchCount++; return mexcFetchRouter(100.2, now)(...args); };
+    const impulse = detectFreshImpulseAtr(marketResult.c5Closed, now);
+    const candidate = { impulse, gate: { atr5m: impulse.atr } };
+    await evaluateEarlyEntryIndependentAB({ symbol: 'ONEFETCHUSDT' }, marketResult, now, 'long', candidate);
+    expect(fetchCount).toBe(1); // ЕДИН MEXC contract/ticker fetch, не два (по един на мех.)
+  }, 20000);
 });

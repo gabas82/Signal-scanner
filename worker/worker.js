@@ -11350,6 +11350,12 @@ export {
   FRESH_IMPULSE_ATR_PERIOD, FRESH_IMPULSE_LOOKBACK_MIN, detectFreshImpulseAtr,
   EARLY_ENTRY_MAX_CHASE_ATR_MULT, evaluateEarlyEntryLiveEval,
   attemptEarlyEntryLivePromotion, buildEarlyEntryNotificationText,
+  // ФИКСИРАН КОНФЛИКТЕН ПРОЗОРЕЦ + НЕЗАВИСИМА ОЦЕНКА НА А/Б + "НОВА
+  // ВЪЗМОЖНОСТ СЛЕД ИЗТИЧАНЕ" (Жокер одит т.12/13/24, 25.12.2026,
+  // допълнение от собственика) - изложени само за unit тестове.
+  earlyEntryConflictWindowAnchor, earlyEntryConflictWindowOpen,
+  evaluateEarlyEntryIndependentAB, maybeResetExpiredEarlyEntryOpportunity,
+  attemptEarlyEntryConflictResolution,
   // ДОСТАВКА С RETRY (Жокер одит т.18/19, 25.12.2026) - заменя старото
   // dispatchEarlyEntryNotifications (еднократен дедуп, никога retry).
   attemptEarlyEntryDelivery, buildInitialEarlyEntryDelivery, classifyEarlyEntryDeliveryOutcome,
@@ -19156,8 +19162,11 @@ function evaluateEarlyEntryDirectionCandidate(episode, marketResult, now, direct
 // заявка точно при самия ENTRY" принцип като стандартния MR мех., виж
 // fetchMexcLivePrice другаде - нулево ново НЕПРЕКЪСНАТО мрежово
 // натоварване, само при реален опит за LIVE ENTRY, не на всеки тик).
-async function evaluateEarlyEntryLiveEval(episode, marketResult, now, direction, fromA, impulse, atr5m) {
-  const mexcLivePrice = await fetchMexcLivePrice(episode.symbol);
+async function evaluateEarlyEntryLiveEval(episode, marketResult, now, direction, fromA, impulse, atr5m, mexcLivePriceOverride) {
+  // mexcLivePriceOverride (25.12.2026, Жокер одит т.24) - evaluateEarlyEntryIndependentAB
+  // по-долу оценява А и Б НЕЗАВИСИМО за СЪЩАТА посока в СЪЩИЯ тик - ЕДИН
+  // споделен MEXC fetch за двете оценки, "Без допълнителни API заявки".
+  const mexcLivePrice = mexcLivePriceOverride ?? await fetchMexcLivePrice(episode.symbol);
   let liveEval;
   if (fromA) {
     liveEval = evaluateQueueTimelyEntry({ direction, impulse, marketResult, mexcLivePrice, now });
@@ -19248,7 +19257,7 @@ async function evaluateEarlyEntryLiveEval(episode, marketResult, now, direction,
   return { eligible: true, liveEval, minutesSinceImpulseStart, maxChase };
 }
 
-function writeEarlyEntry(episode, now, direction, candidate, liveResult, fromA, marketResult) {
+function writeEarlyEntry(episode, now, direction, candidate, liveResult, fromA, marketResult, chosenMechanism, chosenReason, shadowOtherPlan) {
   const liveEval = liveResult.liveEval;
   episode.earlyEntry = {
     // Уникален идентификатор НА САМИЯ ENTRY (Жокер одит т.19, поправка т.1 -
@@ -19257,7 +19266,14 @@ function writeEarlyEntry(episode, now, direction, candidate, liveResult, fromA, 
     // episode.id вече е уникален per епизод, direction+at прави записа
     // уникален и при хипотетичен бъдещ А+Б->А конфликт preempt.
     id: `${episode.id}:${direction}:${now}`,
-    at: now, direction, mechanism: candidate.mechanism,
+    // mechanism (Жокер одит т.24, допълнение на собственика - точният
+    // текст на правилото) - chosenMechanism (когато е подаден от
+    // evaluateEarlyEntryIndependentAB по-долу, ЕДИНСТВЕНОТО място, където А
+    // и Б реално се надпреварват за СЪЩАТА посока) НАДМЕСТВА
+    // candidate.mechanism ('both' е само ЕТИКЕТ за показване там, никога
+    // реален избор между два плана - виж коментара над
+    // evaluateEarlyEntryIndependentAB).
+    at: now, direction, mechanism: chosenMechanism ?? candidate.mechanism,
     entryPrice: liveEval.entryPrice, sl: liveEval.primarySl, tp: liveEval.primaryTp, maxChase: liveResult.maxChase,
     netRiskRewardRatio: liveEval.netRiskRewardRatio,
     criteriaMet: { ...candidate.gate.criteriaMet, executableRR: true, timely: true },
@@ -19272,50 +19288,144 @@ function writeEarlyEntry(episode, now, direction, candidate, liveResult, fromA, 
     // кандидат? ЧИСТО observability - никога не участват в самото решение.
     shadowStrictGateWouldPass: candidate.shadowStrictGate?.eligible === true,
     shadowFlexGateWouldPass: candidate.shadowFlexGate?.eligible === true,
+    // т.24, допълнение, т.5 от правилото - "Отчитаме кой механизъм е избран
+    // и защо" - само когато реално е имало избор (И двата валидни); null
+    // иначе (един единствен валиден план, няма истински избор).
+    mechanismChoiceReason: chosenReason ?? null,
+    // т.3 от правилото - "Записваме и плана на Б в SHADOW за сравнение при
+    // същия момент, цена, риск и разходи" - ЗАГУБИЛИЯТ (невлязъл) план,
+    // чисто observability, никога не участва в решението.
+    shadowAlternateMechanismPlan: shadowOtherPlan ?? null,
   };
 }
 
 // "При противоречиви посоки ENTRY се блокира до потвърждение, БЕЗ
 // удължаване или нулиране на първоначалния времеви прозорец" (25.12.2026,
 // собственик, последно уточнение - отменя предходното "завинаги
-// блокирано от първия тик"). Прозорецът на мех. А кандидат-посока е
-// анкориран към НЕЙНОТО СОБСТВЕНО замразено SHADOW откриване (shadow.a.
-// signal.at-minutesSinceImpulseStart) - НИКОГА не се премества напред.
-// 25.12.2026, собственик, "ОКОНЧАТЕЛНА АКТУАЛИЗАЦИЯ" - "При механизъм Б не
-// измерваме свежестта от старото swing дъно или връх" - мех. Б приносът
-// ВЕЧЕ НЕ идва от bSig.swingAt (много по-стара собствена swing точка,
-// candlesSinceSwing често >>20мин по конструкция, виж
-// detectMrRegimeQuietReversal) - идва от СЪЩИЯ споделен detectFreshImpulseAtr
-// (impulse.impulseStartAt), "действително новия импулс", еднакво с мех. А.
-// Докато поне един от прозорците е отворен, проверяваме на всеки тик дали
-// точно ЕДНА от посоките вече минава ПЪЛНИЯ гейт+жива оценка
-// (detectFreshImpulseAtr връща само по-силната посока на дадения тик -
-// "насрещната" естествено отпада на този тик, без изкуствена логика). Щом
-// едната бъде потвърдена - тя влиза, другата мълчаливо отпада ("един
-// епизод = един план"). Щом прозорците на ВСИЧКИ кандидат-посоки изтекат
-// без нито една потвърдена - earlyEntryConflict.expired=true, ЗАВИНАГИ
-// (никога ENTRY).
-function earlyEntryConflictWindowAnchor(shadow, direction, marketResult, now) {
+// блокирано от първия тик").
+//
+// ЖОКЕР ОДИТ Т.12, ДОПЪЛНЕНИЕ ОТ СОБСТВЕНИКА (25.12.2026, "защо предишната
+// поправка не обхвана конфликтната логика") - проверка потвърди: по-
+// ранната тоя ден поправка смени ИЗТОЧНИКА на мех. Б приноса от
+// bSig.swingAt (стара, собствена swing точка) на СПОДЕЛЕНИЯ
+// detectFreshImpulseAtr, но остави СЪЩАТА тая функция да го ПРЕИЗЧИСЛЯВА
+// НА ВСЕКИ ТИК (detectFreshImpulseAtr(marketResult.c5Closed, now) вътре в
+// самата нея) - мех. А вече правилно четеше ЗАМРАЗЕНА стойност
+// (shadow.a.signal.at-minutesSinceImpulseStart), но мех. Б продължаваше да
+// "плава" напред с всяка нова свещ, точно обратното на намерението.
+// Поправка: НУЛЕВО преизчисляване тук вече - четем ИЗКЛЮЧИТЕЛНО вече
+// замразени стойности: episode.earlyEntryCandidateLock[direction] (ако
+// гейтът вече е минал поне веднъж - най-авторитетният източник, СЪЩИЯТ
+// impulseStartAt, ползван от evaluateEarlyEntryLiveEval условие (5)), или -
+// преди да е заключен - собствения FROZEN detection tick на всеки
+// механизъм (shadow.a.signal.at-minutesSinceImpulseStart /
+// shadow.b[direction].signal.at) - и двата вече записани ВЕДНЪЖ, никога
+// презаписвани.
+function earlyEntryConflictWindowAnchor(episode, shadow, direction) {
+  const locked = episode.earlyEntryCandidateLock?.[direction];
+  if (locked?.impulse?.impulseStartAt != null) return locked.impulse.impulseStartAt;
   const aSig = shadow.a.signal?.direction === direction ? shadow.a.signal : null;
   const bSig = shadow.b[direction]?.signal ?? null;
   const anchors = [];
   if (aSig && aSig.minutesSinceImpulseStart != null) anchors.push(aSig.at - aSig.minutesSinceImpulseStart * 60000);
-  if (bSig) {
-    const impulse = detectFreshImpulseAtr(marketResult?.c5Closed, now);
-    if (impulse && impulse.direction === direction) anchors.push(impulse.impulseStartAt);
-  }
+  if (bSig) anchors.push(bSig.at);
   if (!anchors.length) return null;
   return Math.max(...anchors); // по-скорошният анкор печели, ако И двата мех. сочат СЪЩАТА посока
 }
-function earlyEntryConflictWindowOpen(shadow, direction, marketResult, now) {
-  const anchorAt = earlyEntryConflictWindowAnchor(shadow, direction, marketResult, now);
+function earlyEntryConflictWindowOpen(episode, shadow, direction, now) {
+  const anchorAt = earlyEntryConflictWindowAnchor(episode, shadow, direction);
   if (anchorAt == null) return false;
   const minutesSince = (now - anchorAt) / 60000;
   return minutesSince >= 0 && minutesSince <= QUEUE_TIMELY_ENTRY_WINDOW_MIN;
 }
+
+// НЕЗАВИСИМА ОЦЕНКА НА МЕХ. А И Б ПРИ СЪВПАДЕНИЕ НА ПОСОКАТА + ТОЧНОТО
+// ПРАВИЛО ЗА ИЗБОР (25.12.2026, Жокер одит т.24, допълнение от собственика -
+// проверка потвърди, че кодът проверяваше САМО плана на А:
+// mechanism:'both' в evaluateEarlyEntryDirectionCandidate е САМО етикет за
+// показване, НИКОГА реален избор между два различни плана; и че НЯМА
+// съществуващо правило за тоя избор другаде в кода - затова собственикът
+// предостави точния текст на правилото, вместо да го измисляме сами):
+// 1. Първият напълно валиден LIVE ENTRY печели, независимо дали е от мех.
+//    А или Б - не чакаме другия механизъм.
+// 2. Ако И двата плана минат всички условия В ЕДИН цикъл - избираме А като
+//    ВРЕМЕНЕН контролен приоритет.
+// 3. Записваме и плана на Б в SHADOW за сравнение при същия момент, цена,
+//    риск и разходи (виж writeEarlyEntry.shadowAlternateMechanismPlan).
+// 4. НЕ избираме автоматично по най-високо R:R, защото то не доказва
+//    по-достижима цел.
+// 5. Изпращаме само ЕДИН ENTRY; отчитаме кой механизъм е избран и защо,
+//    без двойно броене.
+// ЕДИН споделен MEXC fetch за двете независими оценки - "Без допълнителни
+// API заявки".
+async function evaluateEarlyEntryIndependentAB(episode, marketResult, now, direction, candidate) {
+  const mexcLivePrice = await fetchMexcLivePrice(episode.symbol);
+  const aResult = await evaluateEarlyEntryLiveEval(episode, marketResult, now, direction, true, candidate.impulse, candidate.gate.atr5m, mexcLivePrice);
+  const bResult = await evaluateEarlyEntryLiveEval(episode, marketResult, now, direction, false, candidate.impulse, candidate.gate.atr5m, mexcLivePrice);
+  if (aResult.eligible && bResult.eligible) {
+    return {
+      winner: aResult, chosenMechanism: 'a', chosenReason: 'both_valid_a_temporary_priority',
+      shadowOtherPlan: {
+        mechanism: 'b', at: now, entryPrice: bResult.liveEval.entryPrice, sl: bResult.liveEval.primarySl,
+        tp: bResult.liveEval.primaryTp, netRiskRewardRatio: bResult.liveEval.netRiskRewardRatio, maxChase: bResult.maxChase,
+      },
+    };
+  }
+  if (aResult.eligible) return { winner: aResult, chosenMechanism: 'a', chosenReason: 'only_a_valid', shadowOtherPlan: null };
+  if (bResult.eligible) return { winner: bResult, chosenMechanism: 'b', chosenReason: 'only_b_valid', shadowOtherPlan: null };
+  return { winner: null, aResult, bResult };
+}
+
+// ЖОКЕР ОДИТ Т.13, ДОПЪЛНЕНИЕ ОТ СОБСТВЕНИКА (25.12.2026) - "изтичането
+// важи за конкретния импулс, не за целия MR епизод... при действително нов
+// импулс след потвърдена корекция и възобновяване, СЪГЛАСНО ВЕЧЕ
+// ОДОБРЕНАТА ЛОГИКА (= detectConfirmedCorrectionResumption, т.4 одобрен
+// идиом, виж findAlternativeQueueEntry по-горе), създаваме нова
+// възможност... без възстановяване на стария изтекъл импулс." Старите
+// shadow.a.signal/shadow.b[direction].signal/earlyEntryCandidateLock[direction]
+// замразяват ПЪРВОТО откриване ЗАВИНАГИ (established, непипнато другаде) -
+// без изрично освобождаване episode-ът оставаше заклещен на СТАРИЯ, вече
+// изтекъл опит дори след реална нова корекция+възобновяване.
+// detectConfirmedCorrectionResumption структурно НЕ МОЖЕ да "възкреси"
+// стария импулс (търси РЕАЛНА корекция + пробив СЛЕД oldAnchorAt) - честна
+// защита "без възстановяване на стария изтекъл импулс" по конструкция.
+// Старото състояние се архивира в episode.earlyEntryOpportunityHistory
+// (т.5 - "запазваме диагностиката и историята на всяка възможност") ПРЕДИ
+// освобождаване.
+// СКОУП: само episode.earlyEntryConflict?.expired пътя (т.13 изрично
+// говори за "конфликт"); тук е НУЛЕВ допълнителен разход за активните pool
+// members (marketResult вече е изтеглен от редовния MR тик, за ВСИЧКИ
+// episode-и). НЕ пипа FastLook backstop-а за ОПАШКАТА
+// (runMrFastLookBackstopForPool) - разширяване и там би имало РЕАЛЕН
+// бюджетен ефект (повече FastLook тикове за вече "expired" членове), затова
+// е ИЗРИЧНО извън тоя обхват - "без промяна на бюджета" - до решение на
+// собственика.
+function maybeResetExpiredEarlyEntryOpportunity(episode, shadow, marketResult, now, direction) {
+  const locked = episode.earlyEntryCandidateLock?.[direction];
+  const oldAnchorAt = locked?.impulse?.impulseStartAt
+    ?? (shadow.a.signal?.direction === direction && shadow.a.signal.minutesSinceImpulseStart != null
+      ? shadow.a.signal.at - shadow.a.signal.minutesSinceImpulseStart * 60000 : null)
+    ?? shadow.b[direction]?.signal?.at
+    ?? null;
+  if (oldAnchorAt == null) return false;
+  const correction = detectConfirmedCorrectionResumption(marketResult?.c5Closed, direction, oldAnchorAt, marketResult?.atr1h);
+  if (!correction.found) return false;
+  if (!episode.earlyEntryOpportunityHistory) episode.earlyEntryOpportunityHistory = [];
+  episode.earlyEntryOpportunityHistory.push({
+    direction, expiredImpulseStartAt: oldAnchorAt, resumptionConfirmedAt: correction.resumedAt, archivedAt: now,
+    candidateLock: locked ?? null,
+    aShadowSignal: shadow.a.signal?.direction === direction ? shadow.a.signal : null,
+    bShadowSignal: shadow.b[direction]?.signal ?? null,
+  });
+  if (shadow.a.signal?.direction === direction) shadow.a.signal = null;
+  if (shadow.b[direction]) shadow.b[direction].signal = null;
+  if (episode.earlyEntryCandidateLock) delete episode.earlyEntryCandidateLock[direction];
+  return true;
+}
+
 async function attemptEarlyEntryConflictResolution(env, episode, shadow, marketResult, now, directions) {
   const sortedDirections = [...directions].sort();
-  const stillOpen = directions.filter(d => earlyEntryConflictWindowOpen(shadow, d, marketResult, now));
+  const stillOpen = directions.filter(d => earlyEntryConflictWindowOpen(episode, shadow, d, now));
   if (!stillOpen.length) {
     episode.earlyEntryConflict = { at: episode.earlyEntryConflict?.at ?? now, directions: sortedDirections, expired: true };
     return true;
@@ -19327,9 +19437,16 @@ async function attemptEarlyEntryConflictResolution(env, episode, shadow, marketR
     const fromB = shadow.b[direction]?.signal != null;
     const candidate = evaluateEarlyEntryDirectionCandidate(episode, marketResult, now, direction, fromA, fromB);
     if (!candidate.eligible) continue;
-    const liveResult = await evaluateEarlyEntryLiveEval(episode, marketResult, now, direction, fromA, candidate.impulse, candidate.gate.atr5m);
-    if (!liveResult.eligible) continue;
-    winner = { direction, fromA, candidate, liveResult };
+    let liveResult, chosenMechanism = candidate.mechanism, chosenReason = null, shadowOtherPlan = null;
+    if (fromA && fromB) {
+      const ab = await evaluateEarlyEntryIndependentAB(episode, marketResult, now, direction, candidate);
+      if (!ab.winner) continue;
+      liveResult = ab.winner; chosenMechanism = ab.chosenMechanism; chosenReason = ab.chosenReason; shadowOtherPlan = ab.shadowOtherPlan;
+    } else {
+      liveResult = await evaluateEarlyEntryLiveEval(episode, marketResult, now, direction, fromA, candidate.impulse, candidate.gate.atr5m);
+      if (!liveResult.eligible) continue;
+    }
+    winner = { direction, fromA, candidate, liveResult, chosenMechanism, chosenReason, shadowOtherPlan };
     break; // ЕДНА посока стига - detectLocalImpulseMove вече избра по-силната тоя тик, няма как двете да минат едновременно
   }
 
@@ -19338,7 +19455,7 @@ async function attemptEarlyEntryConflictResolution(env, episode, shadow, marketR
     return true;
   }
 
-  writeEarlyEntry(episode, now, winner.direction, winner.candidate, winner.liveResult, winner.fromA, marketResult);
+  writeEarlyEntry(episode, now, winner.direction, winner.candidate, winner.liveResult, winner.fromA, marketResult, winner.chosenMechanism, winner.chosenReason, winner.shadowOtherPlan);
   episode.earlyEntryConflict = { at: episode.earlyEntryConflict?.at ?? now, directions: sortedDirections, expired: false, resolvedDirection: winner.direction, resolvedAt: now };
   // ПЪРВО перзистираме ENTRY+план+pending delivery, ПРЕДИ изпращане (Жокер
   // одит т.19) - виж коментара над attemptEarlyEntryDelivery.
@@ -19348,9 +19465,20 @@ async function attemptEarlyEntryConflictResolution(env, episode, shadow, marketR
 }
 
 async function attemptEarlyEntryLivePromotion(env, episode, marketResult, now) {
-  if (episode.ss?.entry || episode.earlyEntry || episode.earlyEntryConflict?.expired) return false;
+  if (episode.ss?.entry || episode.earlyEntry) return false;
   const shadow = episode.earlyEntryShadow;
   if (!shadow) return false;
+  if (episode.earlyEntryConflict?.expired) {
+    // Жокер одит т.13, допълнение - опит за "нова реална възможност" само
+    // за посоките от СТАРИЯ (вече изтекъл) конфликт, ПРЕДИ да приемем
+    // блокировката за окончателна - виж maybeResetExpiredEarlyEntryOpportunity.
+    let anyReset = false;
+    for (const direction of episode.earlyEntryConflict.directions ?? []) {
+      if (maybeResetExpiredEarlyEntryOpportunity(episode, shadow, marketResult, now, direction)) anyReset = true;
+    }
+    if (!anyReset) return false;
+    episode.earlyEntryConflict = null; // освободено - directions по-долу ще се преизчисли от вече нулираните/останалите shadow сигнали
+  }
   const directions = new Set();
   if (shadow.a.signal) directions.add(shadow.a.signal.direction);
   if (shadow.b.long.signal) directions.add('long');
@@ -19378,18 +19506,36 @@ async function attemptEarlyEntryLivePromotion(env, episode, marketResult, now) {
     return true;
   }
 
-  const liveResult = await evaluateEarlyEntryLiveEval(episode, marketResult, now, direction, fromA, candidate.impulse, candidate.gate.atr5m);
-  if (!liveResult.eligible) {
-    episode.earlyEntryGateMiss = {
-      at: now, direction, mechanism: candidate.mechanism, reason: liveResult.reason,
-      netRiskRewardRatio: liveResult.liveEval?.netRiskRewardRatio ?? null,
-      minutesSinceImpulseStart: liveResult.minutesSinceImpulseStart ?? null,
-      maxChase: liveResult.maxChase ?? null, executableRefPrice: liveResult.executableRefPrice ?? null,
-    };
-    return true;
+  let liveResult, chosenMechanism = candidate.mechanism, chosenReason = null, shadowOtherPlan = null;
+  if (fromA && fromB) {
+    const ab = await evaluateEarlyEntryIndependentAB(episode, marketResult, now, direction, candidate);
+    if (!ab.winner) {
+      episode.earlyEntryGateMiss = {
+        at: now, direction, mechanism: candidate.mechanism, reason: ab.aResult.reason,
+        netRiskRewardRatio: ab.aResult.liveEval?.netRiskRewardRatio ?? null,
+        minutesSinceImpulseStart: ab.aResult.minutesSinceImpulseStart ?? null,
+        maxChase: ab.aResult.maxChase ?? null, executableRefPrice: ab.aResult.executableRefPrice ?? null,
+        // т.24 - честно пазим и собствената причина на Б (двата
+        // независимо провалени), не само тая на А.
+        bMechanismReason: ab.bResult.reason,
+      };
+      return true;
+    }
+    liveResult = ab.winner; chosenMechanism = ab.chosenMechanism; chosenReason = ab.chosenReason; shadowOtherPlan = ab.shadowOtherPlan;
+  } else {
+    liveResult = await evaluateEarlyEntryLiveEval(episode, marketResult, now, direction, fromA, candidate.impulse, candidate.gate.atr5m);
+    if (!liveResult.eligible) {
+      episode.earlyEntryGateMiss = {
+        at: now, direction, mechanism: candidate.mechanism, reason: liveResult.reason,
+        netRiskRewardRatio: liveResult.liveEval?.netRiskRewardRatio ?? null,
+        minutesSinceImpulseStart: liveResult.minutesSinceImpulseStart ?? null,
+        maxChase: liveResult.maxChase ?? null, executableRefPrice: liveResult.executableRefPrice ?? null,
+      };
+      return true;
+    }
   }
 
-  writeEarlyEntry(episode, now, direction, candidate, liveResult, fromA, marketResult);
+  writeEarlyEntry(episode, now, direction, candidate, liveResult, fromA, marketResult, chosenMechanism, chosenReason, shadowOtherPlan);
   // ПЪРВО перзистираме ENTRY+план+pending delivery, ПРЕДИ изпращане (Жокер
   // одит т.19) - виж коментара над attemptEarlyEntryDelivery.
   await saveMrEpisode(env, episode);
