@@ -107,15 +107,15 @@ describe('(A3) calcLiqVetoExperimentalV2 - GRAVITY вече НЕ е самост
   const bullish = { bullish: true, bearish: false };
 
   it('CASCADE против (hasData=true) -> veto:true, независимо от GRAVITY (огледално на старата логика)', () => {
-    expect(calcLiqVetoExperimentalV2({ direction: 'long', cascade: bearish, hasData: true })).toEqual({ veto: true, cascadeAgainst: true });
-    expect(calcLiqVetoExperimentalV2({ direction: 'short', cascade: bullish, hasData: true })).toEqual({ veto: true, cascadeAgainst: true });
+    expect(calcLiqVetoExperimentalV2({ direction: 'long', cascade: bearish, hasData: true })).toEqual({ veto: true, cascadeAgainst: true, dataAvailable: true });
+    expect(calcLiqVetoExperimentalV2({ direction: 'short', cascade: bullish, hasData: true })).toEqual({ veto: true, cascadeAgainst: true, dataAvailable: true });
   });
   it('CASCADE против, НО hasData=false -> veto:false (никога veto от липсващи данни, огледално на старата логика)', () => {
-    expect(calcLiqVetoExperimentalV2({ direction: 'long', cascade: bearish, hasData: false })).toEqual({ veto: false, cascadeAgainst: false });
+    expect(calcLiqVetoExperimentalV2({ direction: 'long', cascade: bearish, hasData: false })).toEqual({ veto: false, cascadeAgainst: false, dataAvailable: false });
   });
   it('GRAVITY confirmed-tier против, БЕЗ cascade -> veto:false (ТОЧНО случаят, който старата calcLiqVeto би veto-нала твърдо)', () => {
     const r = calcLiqVetoExperimentalV2({ direction: 'long', cascade: neutral, hasData: true });
-    expect(r).toEqual({ veto: false, cascadeAgainst: false });
+    expect(r).toEqual({ veto: false, cascadeAgainst: false, dataAvailable: true });
     // Контраст: същите условия + gravityDirection/gravityTier биха veto-нали в старата calcLiqVeto.
     expect(calcLiqVeto({ direction: 'long', cascade: neutral, hasData: true, gravityDirection: 'short', gravityTier: 'confirmed' })).toBe(true);
   });
@@ -124,7 +124,26 @@ describe('(A3) calcLiqVetoExperimentalV2 - GRAVITY вече НЕ е самост
     expect(r.veto).toBe(false);
   });
   it('нито CASCADE, нито GRAVITY против -> veto:false, cascadeAgainst:false', () => {
-    expect(calcLiqVetoExperimentalV2({ direction: 'long', cascade: bullish, hasData: true })).toEqual({ veto: false, cascadeAgainst: false });
+    expect(calcLiqVetoExperimentalV2({ direction: 'long', cascade: bullish, hasData: true })).toEqual({ veto: false, cascadeAgainst: false, dataAvailable: true });
+  });
+  // ЖОКЕР ОДИТ Т.29 (25.12.2026, допълнение на собственика) - "Липсата на
+  // данни не е равнозначна на липса на противоположен риск... Отчитай
+  // UNKNOWN отделно от потвърдена липса на риск." dataAvailable отличава
+  // hasData!==true (UNKNOWN) от истински проверено hasData===true,cascade
+  // не-против (потвърдена липса на риск) - И ДВАТА дават veto:false,
+  // cascadeAgainst:false идентично (НУЛЕВА нова блокираща логика), само
+  // diagnostic-полето ги различава.
+  it('т.29 - hasData=false (UNKNOWN) срещу hasData=true,cascade не-против (потвърдено чисто) -> еднакъв veto:false, РАЗЛИЧНО dataAvailable', () => {
+    const unknown = calcLiqVetoExperimentalV2({ direction: 'long', cascade: bearish, hasData: false });
+    const confirmedClear = calcLiqVetoExperimentalV2({ direction: 'long', cascade: bullish, hasData: true });
+    expect(unknown.veto).toBe(false);
+    expect(confirmedClear.veto).toBe(false);
+    expect(unknown.dataAvailable).toBe(false);
+    expect(confirmedClear.dataAvailable).toBe(true);
+  });
+  it('т.29 - hasData=null -> dataAvailable:false (не самото булево null), veto непроменено false', () => {
+    const r = calcLiqVetoExperimentalV2({ direction: 'long', cascade: bearish, hasData: null });
+    expect(r).toEqual({ veto: false, cascadeAgainst: false, dataAvailable: false });
   });
 });
 

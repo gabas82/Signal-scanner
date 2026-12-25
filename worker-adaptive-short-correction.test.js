@@ -16,6 +16,7 @@ import worker, {
   buildPendingOutcomeHorizons, ADAPTIVE_SHORT_SL_ATR_MULT, ADAPTIVE_SHORT_TP_ATR_MULT, ADAPTIVE_SHORT_COOLDOWN_MIN,
   resolveOrphanSymbolPendingOutcomes, planMrQueueShadowOrphanSweep, sweepOrphanedMrPoolPendingOutcomes,
   fetchDeepKlinesForOrphanSweep, ADAPTIVE_SHORT_ORPHAN_SWEEP_5M_LIMIT, summarizeAdaptiveShortOutcomeClasses,
+  planEarlyEntryOutcomeOrphanSweep, resolveOrphanEarlyEntryOutcome, sweepOrphanedEarlyEntryOutcomes,
 } from './worker/worker.js';
 
 const origFetch = global.fetch;
@@ -665,6 +666,120 @@ describe('(F) sweepOrphanedMrPoolPendingOutcomes - СЪЩИЯТ механизъ
 
   it('липсва env.ALERT_STATE -> безопасно skipped, никога не хвърля', async () => {
     const result = await sweepOrphanedMrPoolPendingOutcomes({}, now);
+    expect(result).toEqual({ skipped: 'no_kv' });
+  });
+});
+
+// ЖОКЕР ОДИТ Т.16 (25.12.2026, допълнение на собственика) - "EARLY ENTRY
+// резултатите се проследяват само докато монетата е в активния MR пул...
+// Поправка: проследяване до изход или край на одобрения хоризонт,
+// независимо от активния слот." resolveEarlyEntryOutcome има ЕДИНСТВЕН
+// call site - processMrPoolMember, САМО за active:true членове - sweepOrphanedEarlyEntryOutcomes
+// е НЕЗАВИСИМ periodic sweep, огледален на (F) по-горе, за episode.earlyEntryOutcome.
+describe('(G) sweepOrphanedEarlyEntryOutcomes (Жокер одит т.16) - EARLY ENTRY резолюция продължава и след демотиране от active:true/изход от пула', () => {
+  const now = Date.now();
+  const MR_EPISODE_DAY_INDEX_PREFIX = 'mrepdayidx:';
+
+  it('planEarlyEntryOutcomeOrphanSweep - чиста функция, връща само епизоди С нерезолвиран earlyEntry, вече извън active:true пула', () => {
+    const episodes = [
+      { id: 'ep1', symbol: 'EEUSDT', earlyEntry: { at: now }, earlyEntryOutcome: null }, // orphan - има earlyEntry, нерезолвиран, вече не active
+      { id: 'ep2', symbol: 'ACTUSDT', earlyEntry: { at: now }, earlyEntryOutcome: null }, // все още active:true - processMrPoolMember вече го тиктака
+      { id: 'ep3', symbol: 'NOENTRYUSDT' }, // никога earlyEntry - извън обхват
+      { id: 'ep4', symbol: 'RESOLVEDUSDT', earlyEntry: { at: now }, earlyEntryOutcome: { resolved: true, status: 'tp_reached' } }, // вече резолвиран
+    ];
+    const activePoolIds = new Set(['ep2']);
+    const orphans = planEarlyEntryOutcomeOrphanSweep(episodes, activePoolIds);
+    expect(orphans).toEqual([{ id: 'ep1', symbol: 'EEUSDT' }]);
+  });
+
+  it('resolveOrphanEarlyEntryOutcome - довършва нерезолвиран earlyEntry с пресни свещи, записва episode.earlyEntryOutcome', async () => {
+    const entryAt = now - 2 * 3600000; // 2ч назад - в рамките на 360м хоризонта
+    const kv = makeKv({
+      'mrepisode:ep_ee1': JSON.stringify({
+        id: 'ep_ee1', symbol: 'EEUSDT',
+        earlyEntry: { at: entryAt, direction: 'long', sl: 90, tp: 110 },
+        earlyEntryOutcome: null,
+      }),
+    });
+    const env = { ALERT_STATE: kv, RELAY_URL: 'https://relay.test', RELAY_TOKEN: 'tok' };
+    const origFetchLocal = global.fetch;
+    global.fetch = async (url) => {
+      const u = String(url);
+      // TP (110) докоснат на свещ 29; свещ 30 (последна, НЕЗАТВОРЕНА) се
+      // отрязва от c5.slice(0,-1) вътре в resolveOrphanEarlyEntryOutcome -
+      // нужна е, за да остане докосващата свещ 29 В затворения диапазон.
+      const k5 = u.includes('interval=5m')
+        ? Array.from({ length: 31 }, (_, i) => {
+            const openTime = entryAt + i * 300000;
+            return i === 29 ? [openTime, '100', '111', '99', '110', '10'] : [openTime, '100', '101', '99', '100', '10'];
+          })
+        : [];
+      return { ok: true, status: 200, text: async () => JSON.stringify(k5) };
+    };
+    const changed = await resolveOrphanEarlyEntryOutcome(env, 'ep_ee1', now);
+    global.fetch = origFetchLocal;
+    expect(changed).toBe(true);
+    const updated = JSON.parse(await kv.get('mrepisode:ep_ee1'));
+    expect(updated.earlyEntryOutcome.resolved).toBe(true);
+    expect(updated.earlyEntryOutcome.status).toBe('tp_reached');
+  });
+
+  it('resolveOrphanEarlyEntryOutcome - episode без earlyEntry или вече резолвиран -> false, нулев fetch', async () => {
+    const kv = makeKv({ 'mrepisode:ep_none': JSON.stringify({ id: 'ep_none', symbol: 'NOUSDT' }) });
+    let fetchCalled = false;
+    const origFetchLocal = global.fetch;
+    global.fetch = async () => { fetchCalled = true; return { ok: true, status: 200, text: async () => '[]' }; };
+    const result = await resolveOrphanEarlyEntryOutcome({ ALERT_STATE: kv }, 'ep_none', now);
+    global.fetch = origFetchLocal;
+    expect(result).toBe(false);
+    expect(fetchCalled).toBe(false);
+  });
+
+  it('пълна интеграция - mrpool празен (символът демотиран/излязъл от active:true), ден-индекс сочи към епизода -> sweep-ът го намира и резолвва самостоятелно', async () => {
+    const entryAt = now - 2 * 3600000;
+    const todayKey = `${MR_EPISODE_DAY_INDEX_PREFIX}${new Date(now).toISOString().slice(0, 10)}`;
+    const kv = makeKv({
+      'mrpool': JSON.stringify([]), // символът вече не е active:true в живия пул
+      [todayKey]: JSON.stringify(['ep_orphan_ee']),
+      'mrepisode:ep_orphan_ee': JSON.stringify({
+        id: 'ep_orphan_ee', symbol: 'ORPHANEEUSDT',
+        earlyEntry: { at: entryAt, direction: 'short', sl: 110, tp: 90 },
+        earlyEntryOutcome: null,
+      }),
+    });
+    const env = { ALERT_STATE: kv, RELAY_URL: 'https://relay.test', RELAY_TOKEN: 'tok' };
+    const origFetchLocal = global.fetch;
+    global.fetch = async (url) => {
+      const u = String(url);
+      // SHORT, tp=90 - свещ 29 докосва tp (low=89), преди SL=110; свещ 30
+      // (последна, НЕЗАТВОРЕНА) се отрязва от c5.slice(0,-1) - нужна е, за
+      // да остане докосващата свещ 29 В затворения диапазон.
+      const k5 = u.includes('interval=5m')
+        ? Array.from({ length: 31 }, (_, i) => {
+            const openTime = entryAt + i * 300000;
+            return i === 29 ? [openTime, '100', '101', '89', '90', '10'] : [openTime, '100', '101', '99', '100', '10'];
+          })
+        : [];
+      return { ok: true, status: 200, text: async () => JSON.stringify(k5) };
+    };
+    const result = await sweepOrphanedEarlyEntryOutcomes(env, now);
+    global.fetch = origFetchLocal;
+    expect(result.checked).toBe(1);
+    const updated = JSON.parse(await kv.get('mrepisode:ep_orphan_ee'));
+    expect(updated.earlyEntryOutcome).not.toBeNull();
+  });
+
+  it('throttle - повторен sweep веднага след предходния е skipped (not_due)', async () => {
+    const kv = makeKv({ 'mrpool': JSON.stringify([]) });
+    const env = { ALERT_STATE: kv };
+    const first = await sweepOrphanedEarlyEntryOutcomes(env, now);
+    expect(first.skipped).toBeUndefined();
+    const second = await sweepOrphanedEarlyEntryOutcomes(env, now + 1000);
+    expect(second).toEqual({ skipped: 'not_due' });
+  });
+
+  it('липсва env.ALERT_STATE -> безопасно skipped, никога не хвърля', async () => {
+    const result = await sweepOrphanedEarlyEntryOutcomes({}, now);
     expect(result).toEqual({ skipped: 'no_kv' });
   });
 });

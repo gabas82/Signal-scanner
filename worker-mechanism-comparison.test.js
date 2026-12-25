@@ -5,7 +5,8 @@
 import { describe, it, expect } from 'vitest';
 import {
   resolveEarlyEntryOutcome, EARLY_ENTRY_OUTCOME_HORIZON_MS, classifyAdaptiveShortOutcomeNetR, buildMechanismStatRow,
-  pickFirstValidPlanPerEpisode, buildMechanismComparisonSummary, MECHANISM_COMPARISON_LABELS,
+  pickFirstValidPlanPerEpisode, buildMechanismComparisonSummary, MECHANISM_COMPARISON_LABELS, calcSymmetricLossNetR,
+  earlyEntryShadowRelevantAt,
 } from './worker/worker.js';
 
 function candle(openTime, high, low) {
@@ -32,6 +33,48 @@ describe('classifyAdaptiveShortOutcomeNetR (задача №5 - нетен R з�
   it('връща null, когато записът още не е резолвнат (липсва outcome360m/mfe360m)', () => {
     const record = { atr5m: 1, triggerClose: 100, outcome360m: null, mfe360m: null };
     expect(classifyAdaptiveShortOutcomeNetR(record)).toBeNull();
+  });
+});
+
+// ЖОКЕР ОДИТ Т.21 (25.12.2026, допълнение на собственика) - "SL загубата се
+// записва като -1R без разходите, а печалбата е нетна... разходите трябва
+// да участват симетрично при печалба и загуба." Касае конкретно
+// /mechanism-comparison (MR/EARLY ENTRY), НЕ classifyAdaptiveShortOutcomeNetR
+// по-горе (вече си е симетричен).
+describe('calcSymmetricLossNetR (Жокер одит т.21 - симетрични разходи за SL загуба в /mechanism-comparison)', () => {
+  it('SL загуба става ПО-ОТРИЦАТЕЛНА от -1 след разходите (огледално на класиращата нетна печалба)', () => {
+    // entry=100, sl=99 (риск 1%), totalCostPct=0.15 -> costR=0.15/1=0.15 -> netR=-1.15
+    expect(calcSymmetricLossNetR(100, 99, 0.15)).toBeCloseTo(-1.15, 3);
+  });
+  it('по-малка risk% дистанция -> по-голям относителен разходен удар (costR=totalCostPct/riskPct)', () => {
+    // entry=100, sl=99.5 (риск 0.5%), totalCostPct=0.15 -> costR=0.3 -> netR=-1.3
+    expect(calcSymmetricLossNetR(100, 99.5, 0.15)).toBeCloseTo(-1.3, 3);
+  });
+  it('честен null при липсващи данни (НЕ отгатнат -1 fallback тук - вика се прави на caller-а)', () => {
+    expect(calcSymmetricLossNetR(null, 99, 0.15)).toBeNull();
+    expect(calcSymmetricLossNetR(100, null, 0.15)).toBeNull();
+    expect(calcSymmetricLossNetR(100, 99, null)).toBeNull();
+    expect(calcSymmetricLossNetR(100, 100, 0.15)).toBeNull(); // риск%=0, неизчислимо
+  });
+});
+
+// ЖОКЕР ОДИТ Т.17 (25.12.2026, допълнение на собственика) - "Отчетът избира
+// епизодите по приемане, а не по момента на ENTRY. Стари кандидати с нови
+// входове могат да бъдат пропуснати." earlyEntryShadowRelevantAt е
+// общата функция, ползвана от /early-entry-shadow и /mechanism-comparison
+// за да филтрират по РЕАЛНИЯ ENTRY момент, не по ss.received.
+describe('earlyEntryShadowRelevantAt (Жокер одит т.17 - филтър по реалния ENTRY момент, не по приемането)', () => {
+  it('episode С earlyEntry -> earlyEntry.at (РЕАЛНИЯТ LIVE ENTRY момент), НЕ ss.received', () => {
+    const rec = { ss: { received: 1000 }, earlyEntry: { at: 5000 } };
+    expect(earlyEntryShadowRelevantAt(rec)).toBe(5000);
+  });
+  it('episode БЕЗ earlyEntry (само SHADOW eligible/missed) -> честен fallback към ss.received', () => {
+    const rec = { ss: { received: 1000 }, earlyEntryShadow: { a: { signal: null } } };
+    expect(earlyEntryShadowRelevantAt(rec)).toBe(1000);
+  });
+  it('нито earlyEntry, нито ss -> честен null, никога отгатнат', () => {
+    expect(earlyEntryShadowRelevantAt({})).toBeNull();
+    expect(earlyEntryShadowRelevantAt(null)).toBeNull();
   });
 });
 
@@ -181,6 +224,39 @@ describe('buildMechanismStatRow (задача №5 - генерична агре
     expect(row.totalNetR).toBeNull();
     expect(row.profitFactor).toBeNull();
     expect(row.maxDrawdownR).toBeNull();
+  });
+
+  // ЖОКЕР ОДИТ Т.22 (25.12.2026, допълнение на собственика) - "MaxDrawdown
+  // се изчислява без гарантирана хронология... еднакви сделки дават 1R или
+  // 2R спад само при различна подредба на записите." Поправка: сортираме по
+  // it.resolvedAt (реалния изходен момент), НЕ по входния array ред.
+  it('т.22 - maxDrawdownR е ЕДНАКЪВ независимо от входния array ред, щом resolvedAt е еднакъв хронологичен ред (loss->loss->win даваше 2R спад при погрешен ред, сега винаги 0R - печалбата идва ПЪРВА хронологично)', () => {
+    const itemsShuffled = [
+      { netR: -1, resolvedState: 'loss', entryPriceTier: 'confirmed_quote', resolvedAt: 300 },
+      { netR: -1, resolvedState: 'loss', entryPriceTier: 'confirmed_quote', resolvedAt: 200 },
+      { netR: 2, resolvedState: 'win', entryPriceTier: 'confirmed_quote', resolvedAt: 100 },
+    ];
+    const itemsAlreadySorted = [
+      { netR: 2, resolvedState: 'win', entryPriceTier: 'confirmed_quote', resolvedAt: 100 },
+      { netR: -1, resolvedState: 'loss', entryPriceTier: 'confirmed_quote', resolvedAt: 200 },
+      { netR: -1, resolvedState: 'loss', entryPriceTier: 'confirmed_quote', resolvedAt: 300 },
+    ];
+    const rowShuffled = buildMechanismStatRow(itemsShuffled);
+    const rowSorted = buildMechanismStatRow(itemsAlreadySorted);
+    // Печалбата (resolvedAt:100) РЕАЛНО се е случила ПРЕДИ двете загуби
+    // (resolvedAt:200/300) - хронологично cum: 2 -> 1 -> 0, peak=2, maxDd=2
+    // (НЕ 0, какъвто грешен "входен ред" резултат би дал при array-ред loss,loss,win).
+    expect(rowShuffled.maxDrawdownR).toBeCloseTo(2, 5);
+    expect(rowShuffled.maxDrawdownR).toBe(rowSorted.maxDrawdownR);
+    expect(rowShuffled.totalNetR).toBeCloseTo(0, 5);
+  });
+  it('т.22 - стабилен ред при равни/липсващи resolvedAt (запазва относителния входен ред, не разбърква произволно)', () => {
+    const items = [
+      { netR: 1, resolvedState: 'win', entryPriceTier: 'confirmed_quote' },
+      { netR: -1, resolvedState: 'loss', entryPriceTier: 'confirmed_quote' },
+    ];
+    const row = buildMechanismStatRow(items);
+    expect(row.maxDrawdownR).toBeCloseTo(1, 5); // win(1) после loss(-1) -> cum:1->0, peak=1, maxDd=1
   });
 });
 

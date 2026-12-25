@@ -238,6 +238,15 @@ describe('(C) attemptEarlyEntryLivePromotion - мех. А еднолично -> 
     // лесно и по стария строг (SHADOW), затова true.
     expect(episode.earlyEntry.gateVariant).toBe('experimental_live');
     expect(episode.earlyEntry.shadowStrictGateWouldPass).toBe(true);
+    // ЖОКЕР ОДИТ Т.23 (25.12.2026) - реалните стойности, доказващи петте
+    // условия, сега се персистират end-to-end (не само бяха налични вътре
+    // в candidate.gate/liveEval, без да се записват).
+    expect(episode.earlyEntry.atr5m).toBeGreaterThan(0);
+    expect(episode.earlyEntry.impulseMove).toBeGreaterThan(0);
+    expect(episode.earlyEntry.medianVol).toBeGreaterThan(0);
+    expect(episode.earlyEntry.lastVolume).toBeGreaterThan(0);
+    expect(episode.earlyEntry.totalCostPct).toBeGreaterThan(0);
+    expect(episode.earlyEntry.mexcExecutablePrice).toBeCloseTo(100.3, 5); // ask при LONG = price+0.1, mexcFetchRouter(100.2,...)
   }, 20000);
   it('втори опит СЛЕД вече записан earlyEntry -> changed:false, НЕ презаписва/преизпраща известие', async () => {
     const { now, marketResult } = buildLiveEligibleFixture();
@@ -497,6 +506,33 @@ describe('(F) buildEarlyEntryNotificationText / attemptEarlyEntryDelivery - ед
     expect(text).toContain('Механизъм');
     expect(text).toContain('EXPERIMENTAL');
   });
+  // ЖОКЕР ОДИТ Т.23 (25.12.2026, допълнение на собственика) - "Липсват
+  // фактическите стойности за импулс, обем и MEXC котировка, които да
+  // доказват решението." writeEarlyEntry вече персистира тия стойности
+  // (atr5m/impulseMove/medianVol/lastVolume/mexcExecutablePrice) -
+  // notificationText трябва да ги ПОКАЗВА, не само хардкоднат "✓" текст.
+  it('т.23 - известието показва РЕАЛНИТЕ числа (импулс xATR, обем спрямо медианата, MEXC котировка), не само фиксиран "✓" текст', () => {
+    const episode = {
+      symbol: 'REALVALSUSDT',
+      earlyEntry: {
+        at: 1800000000000, direction: 'long', mechanism: 'a', entryPrice: 107, sl: 103.6, tp: 113, maxChase: 115,
+        netRiskRewardRatio: 1.47, minutesSinceImpulseStart: 18,
+        atr5m: 2, impulseMove: 3, medianVol: 1000, lastVolume: 2500, mexcExecutablePrice: 107.05,
+      },
+    };
+    const text = buildEarlyEntryNotificationText(episode);
+    expect(text).toContain('x1.50 ATR5м'); // impulseMove/atr5m = 3/2
+    expect(text).toContain('x2.50 спрямо медианата'); // lastVolume/medianVol = 2500/1000
+    expect(text).toContain('107.05'); // mexcExecutablePrice
+  });
+  it('т.23 - липсващи стойности (legacy запис отпреди поправката) -> честно пропуска редовете, никога не отгатва/чупи текста', () => {
+    const episode = { symbol: 'LEGACYUSDT', earlyEntry: { at: 1800000000000, direction: 'long', mechanism: 'a', entryPrice: 100, sl: 95, tp: 110, maxChase: null, netRiskRewardRatio: 1.5, minutesSinceImpulseStart: 5 } };
+    const text = buildEarlyEntryNotificationText(episode);
+    expect(text).not.toContain('ATR5м');
+    expect(text).not.toContain('спрямо медианата');
+    expect(text).not.toContain('MEXC изпълнима котировка:');
+    expect(text).toContain('LONG'); // останалата част на текста непипната
+  });
   // 25.12.2026, Жокер одит т.18 - замества старото "notified веднъж
   // зададено -> завинаги no-op" (точно бъгът от находката). Новото
   // attemptEarlyEntryDelivery е ИДЕМПОТЕНТНО ПЕР КАНАЛ - 'sent' е
@@ -707,7 +743,22 @@ describe('(G) buildEarlyEntryShadowSummary - "live" блок - отделна с
     ];
     const s = buildEarlyEntryShadowSummary(records);
     expect(s.live.total).toBe(3);
-    expect(s.live.gateComparison).toEqual({ strictWouldPass: 1, flexOnlyNewEntries: 2 });
+    expect(s.live.gateComparison).toEqual({ strictWouldPass: 1, flexOnlyNewEntries: 2, unknown: 0 });
+  });
+  // ЖОКЕР ОДИТ Т.11б (25.12.2026, допълнение на собственика) - "старите
+  // записи без сравнение се броят като flex-only успехи" - legacy запис
+  // (ПРЕДИ shadowStrictGateWouldPass полето да съществува, == null, НЕ
+  // false) НЕ е доказано "само облекченият гейт го допусна" - отделен
+  // unknown брояч, НЕ приплъзнат в flexOnlyNewEntries.
+  it('gateComparison - legacy запис БЕЗ shadowStrictGateWouldPass (== null, не false) -> отива в unknown, НЕ във flexOnlyNewEntries', () => {
+    const records = [
+      { id: 'e1', earlyEntry: { mechanism: 'a', netRiskRewardRatio: 1.5, shadowStrictGateWouldPass: true } },
+      { id: 'e2', earlyEntry: { mechanism: 'b', netRiskRewardRatio: 2.0, shadowStrictGateWouldPass: false } }, // ПОТВЪРДЕНО flex-only
+      { id: 'e3', earlyEntry: { mechanism: 'a', netRiskRewardRatio: 1.8 } }, // legacy - полето изобщо липсва
+    ];
+    const s = buildEarlyEntryShadowSummary(records);
+    expect(s.live.total).toBe(3);
+    expect(s.live.gateComparison).toEqual({ strictWouldPass: 1, flexOnlyNewEntries: 1, unknown: 1 });
   });
 });
 

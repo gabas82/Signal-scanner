@@ -6399,9 +6399,17 @@ function calcLiqSoftenedShadowExperiment({ direction, cascade, hasData, gravityD
 // ADAPTIVE SHORT НЕ се пипа тук - "т.5 от одобрението" го определя като
 // критична защита (виж evaluateAdaptiveShortCandidate по-долу), извън
 // обхвата на тая директива.
+// ЖОКЕР ОДИТ Т.29 (25.12.2026, допълнение на собственика) - "При
+// недостъпни liquidation данни новият LIQ V2 не блокира. Липсата на данни
+// не е равнозначна на липса на противоположен риск... Отчитай UNKNOWN
+// отделно от потвърдена липса на риск. Не въвеждай ново VETO правило без
+// решение на собственика." - ЧИСТО диагностично поле (dataAvailable),
+// НУЛЕВА промяна в veto/cascadeAgainst (hasData!==true продължава да дава
+// veto:false, точно както преди) - собственикът изрично забрани ново
+// блокиращо правило тук.
 function calcLiqVetoExperimentalV2({ direction, cascade, hasData }) {
   const cascadeAgainst = hasData === true && liqConfirmStatus(cascade, hasData, direction) === 'against';
-  return { veto: cascadeAgainst, cascadeAgainst };
+  return { veto: cascadeAgainst, cascadeAgainst, dataAvailable: hasData === true };
 }
 
 function liqDiagUsdBin(usd) {
@@ -8087,7 +8095,7 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
       : false;
     const liqVetoV2 = liqLiveEnabled
       ? calcLiqVetoExperimentalV2({ direction: entryDirection, cascade: liquidationCascade, hasData: liquidationHasData })
-      : { veto: false, cascadeAgainst: false };
+      : { veto: false, cascadeAgainst: false, dataAvailable: null };
     const liqVeto = liqVetoV2.veto;
     // "Освободените вследствие на промяната входове се обозначават като LIQ
     // EXPERIMENTAL" (25.12.2026) - ТОЧНО случаите, в които старата логика би
@@ -8397,7 +8405,7 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
       : { veto: false, softened: false };
     const liqVetoV2 = liqLiveEnabled
       ? calcLiqVetoExperimentalV2({ direction: entryDirection, cascade: liquidationCascade, hasData: liquidationHasData })
-      : { veto: false, cascadeAgainst: false };
+      : { veto: false, cascadeAgainst: false, dataAvailable: null };
     const liqVeto = liqVetoV2.veto;
     const liqFreedByExperimentalV2 = liqLiveEnabled && liqVetoDetail.veto === true && liqVetoV2.veto === false;
     // SHADOW ЕКСПЕРИМЕНТ (19.12.2026, виж calcLiqSoftenedShadowExperiment по-горе)
@@ -11363,7 +11371,8 @@ export {
   // ЕДИННА МЕТОДОЛОГИЯ ЗА СРАВНЕНИЕ (задача №5, 26.12.2026) - изложени само
   // за unit тестове (виж worker-mechanism-comparison.test.js).
   resolveEarlyEntryOutcome, EARLY_ENTRY_OUTCOME_HORIZON_MS, classifyAdaptiveShortOutcomeNetR, buildMechanismStatRow,
-  pickFirstValidPlanPerEpisode, buildMechanismComparisonSummary, MECHANISM_COMPARISON_LABELS,
+  pickFirstValidPlanPerEpisode, buildMechanismComparisonSummary, MECHANISM_COMPARISON_LABELS, calcSymmetricLossNetR,
+  planEarlyEntryOutcomeOrphanSweep, resolveOrphanEarlyEntryOutcome, sweepOrphanedEarlyEntryOutcomes, earlyEntryShadowRelevantAt,
   // DISCOVERY TOP5 ЗАКЛЮЧЕНИ СЛОТОВЕ - МИНИМАЛНО ДИАГНОСТИЧНО ДОПЪЛНЕНИЕ
   // (задача №5, 24.12.2026) - изложени само за unit тестове (виж
   // worker-discovery-full-slots-diagnostic.test.js).
@@ -19230,6 +19239,16 @@ function evaluateEarlyEntryDirectionCandidate(episode, marketResult, now, direct
 // fetchMexcLivePrice другаде - нулево ново НЕПРЕКЪСНАТО мрежово
 // натоварване, само при реален опит за LIVE ENTRY, не на всеки тик).
 async function evaluateEarlyEntryLiveEval(episode, marketResult, now, direction, fromA, impulse, atr5m, mexcLivePriceOverride) {
+  // ЖОКЕР ОДИТ Т.14 (25.12.2026, допълнение на собственика) - "MEXC
+  // заявката се прави преди проверката за свежест... изтекъл кандидат може
+  // да генерира повторни API заявки." Условие (5) по-долу зависи САМО от
+  // impulse.impulseStartAt/now (вече налични параметри) - преместено ТУК,
+  // ПРЕДИ mexcLivePriceOverride ?? fetchMexcLivePrice, за да спира
+  // просрочените кандидати преди какъвто и да е мрежови разход. Нулева
+  // промяна в самата проверка/прага - само преди/след мрежовата заявка.
+  const minutesSinceImpulseStart = impulse.impulseStartAt != null ? (now - impulse.impulseStartAt) / 60000 : null;
+  const timely = minutesSinceImpulseStart != null && minutesSinceImpulseStart >= 0 && minutesSinceImpulseStart <= QUEUE_TIMELY_ENTRY_WINDOW_MIN;
+  if (!timely) return { eligible: false, reason: 'too_late', minutesSinceImpulseStart, liveEval: null };
   // mexcLivePriceOverride (25.12.2026, Жокер одит т.24) - evaluateEarlyEntryIndependentAB
   // по-долу оценява А и Б НЕЗАВИСИМО за СЪЩАТА посока в СЪЩИЯ тик - ЕДИН
   // споделен MEXC fetch за двете оценки, "Без допълнителни API заявки".
@@ -19264,23 +19283,12 @@ async function evaluateEarlyEntryLiveEval(episode, marketResult, now, direction,
   if (liveEval.isActionableNow === false) {
     return { eligible: false, reason: 'pullback_not_yet_actionable', liveEval };
   }
-  // Условие (5) - "максимум 20 минути от действително новия импулс" (25.12.2026,
-  // собственик, "ОКОНЧАТЕЛНА АКТУАЛИЗАЦИЯ" - "При механизъм Б не измерваме
-  // свежестта от старото swing дъно или връх"). И за двата механизма
-  // свежестта СЕГА се мери СПРЯМО СЪЩИЯ споделен detectFreshImpulseAtr
-  // impulse.impulseStartAt (вече замразен от candidateLock-а, виж
-  // evaluateEarlyEntryDirectionCandidate по-горе) - НЕ спрямо
-  // liveEval.swingAt (мех. Б-ската СОБСТВЕНА, много по-стара swing точка -
-  // candlesSinceSwing често >>20мин по конструкция, виж
-  // detectMrRegimeQuietReversal - структурно несъвместимо с 20-мин
-  // прозореца, реалната причина, установена при XMRUSDT/PHAROSUSDT/
-  // RVNUSDT/GRIFFAINUSDT - 0 LIVE ENTRY след DEPLOY въпреки реални eligible
-  // сигнали). Старото мех. А-специфично liveEval.minutesSinceImpulseStart
-  // (established вътре в evaluateQueueTimelyEntry) вече не се ползва тук -
-  // еднакво поведение за А и Б, "без изключения за механизъм Б".
-  const minutesSinceImpulseStart = impulse.impulseStartAt != null ? (now - impulse.impulseStartAt) / 60000 : null;
-  const timely = minutesSinceImpulseStart != null && minutesSinceImpulseStart >= 0 && minutesSinceImpulseStart <= QUEUE_TIMELY_ENTRY_WINDOW_MIN;
-  if (!timely) return { eligible: false, reason: 'too_late', minutesSinceImpulseStart, liveEval };
+  // Условие (5) - "максимум 20 минути от действително новия импулс" - вече
+  // проверено НАЙ-ОТГОРЕ в тая функция (Жокер одит т.14, 25.12.2026, "преди
+  // заявка за изпълнимост"), преди mexcLivePrice fetch-а. Останалото от
+  // оригиналния коментар ("При механизъм Б не измерваме свежестта от
+  // старото swing дъно или връх"... "еднакво поведение за А и Б") остава в
+  // сила непроменено - само преместено по-рано в реда на изпълнение.
 
   // MAX CHASE - EARLY ENTRY-СПЕЦИФИЧНА РЕВИЗИЯ (24.12.2026, собственик -
   // три НЕЗАВИСИМИ референции: "impulseOrigin" (началото на импулса +
@@ -19321,7 +19329,12 @@ async function evaluateEarlyEntryLiveEval(episode, marketResult, now, direction,
   if (chasedTooFar) {
     return { eligible: false, reason: 'max_chase_exceeded', liveEval, minutesSinceImpulseStart, maxChase, executableRefPrice };
   }
-  return { eligible: true, liveEval, minutesSinceImpulseStart, maxChase };
+  // executableRefPrice (Жокер одит т.23, 25.12.2026, допълнение на
+  // собственика - "запис и показване на реалните стойности... MEXC
+  // котировка") - СЪЩАТА вече изчислена по-горе стойност (MAX CHASE
+  // проверката), само изложена тук за writeEarlyEntry да я персистира -
+  // нулево ново изчисление/заявка.
+  return { eligible: true, liveEval, minutesSinceImpulseStart, maxChase, executableRefPrice };
 }
 
 function writeEarlyEntry(episode, now, direction, candidate, liveResult, fromA, marketResult, chosenMechanism, chosenReason, shadowOtherPlan) {
@@ -19344,6 +19357,13 @@ function writeEarlyEntry(episode, now, direction, candidate, liveResult, fromA, 
     entryPrice: liveEval.entryPrice, sl: liveEval.primarySl, tp: liveEval.primaryTp, maxChase: liveResult.maxChase,
     netRiskRewardRatio: liveEval.netRiskRewardRatio,
     criteriaMet: { ...candidate.gate.criteriaMet, executableRR: true, timely: true },
+    // ЖОКЕР ОДИТ Т.23 (25.12.2026, допълнение на собственика) - "Липсват
+    // фактическите стойности за импулс, обем и MEXC котировка, които да
+    // доказват решението" - вече изчислени от candidate.gate/liveEval
+    // по-горе, само персистирани тук (нулево ново изчисление/заявка).
+    atr5m: candidate.gate?.atr5m ?? null, impulseMove: candidate.gate?.impulseMove ?? null,
+    medianVol: candidate.gate?.medianVol ?? null, lastVolume: candidate.gate?.lastVolume ?? null,
+    totalCostPct: liveEval.totalCostPct ?? null, mexcExecutablePrice: liveResult.executableRefPrice ?? null,
     minutesSinceImpulseStart: liveResult.minutesSinceImpulseStart,
     // delivery (т.18/19) - ЗАДЪЛЖИТЕЛНО 'pending' за двата канала ВЕДНАГА,
     // ПРЕДИ какъвто и да е опит за изпращане - виж attemptEarlyEntryDelivery
@@ -19684,6 +19704,70 @@ function resolveEarlyEntryOutcome(episode, result, now) {
   return true;
 }
 
+// ЖОКЕР ОДИТ Т.16 (25.12.2026, допълнение на собственика) - "EARLY ENTRY
+// резултатите се проследяват само докато монетата е в активния MR пул.
+// Излязла монета може да остане без установен TP/SL резултат... Поправка:
+// проследяване до изход или край на одобрения хоризонт, независимо от
+// активния слот." resolveEarlyEntryOutcome по-горе има ЕДИНСТВЕН call site -
+// processMrPoolMember, викан САМО за active:true членове (dueActive/
+// newlyActive/toAnalyzeNow в scheduled() по-долу). Член, демотиран обратно
+// в опашката (active:false - "без твърд таван" capacity политика, виж
+// MR_POOL_CAPACITY коментара по-горе) или напуснал пула изцяло, спира да се
+// тиктака - episode.earlyEntryOutcome може да остане завинаги unresolved.
+// Поправка: НЕЗАВИСИМ periodic sweep, огледален 1:1 на established
+// runMrPoolOrphanRecoverySweep/sweepOrphanedMrPoolPendingOutcomes по-горе
+// (СЪЩИЯТ бюджетен профил - ограничен interval+MAX_PER_TICK, nулев нов ВИД
+// разход, само разширява вече одобрена sweep инфраструктура до тоя
+// необхванат пропуск).
+function planEarlyEntryOutcomeOrphanSweep(episodes, activePoolIds) {
+  const result = [];
+  for (const ep of (episodes || [])) {
+    if (!ep || !ep.earlyEntry || ep.earlyEntryOutcome?.resolved) continue;
+    if (activePoolIds.has(ep.id)) continue; // още active:true в пула - processMrPoolMember вече го тиктака.
+    result.push({ id: ep.id, symbol: ep.symbol });
+  }
+  return result;
+}
+async function resolveOrphanEarlyEntryOutcome(env, episodeId, now) {
+  const episode = await loadMrEpisode(env, episodeId);
+  if (!episode?.earlyEntry || episode.earlyEntryOutcome?.resolved) return false;
+  const k5 = await fetchDeepKlinesForOrphanSweep(env, episode.symbol);
+  const c5 = klinesToCandles(k5);
+  if (!c5.length) return false;
+  const changed = resolveEarlyEntryOutcome(episode, { c5Closed: c5.slice(0, -1) }, now);
+  if (changed) await saveMrEpisode(env, episode);
+  return changed;
+}
+const EARLY_ENTRY_OUTCOME_ORPHAN_SWEEP_STATE_KEY = 'earlyentryoutcomeorphansweep';
+const EARLY_ENTRY_OUTCOME_ORPHAN_SWEEP_INTERVAL_MIN = 20; // СЪЩИЯТ интервал като останалите orphan sweep-ове
+const EARLY_ENTRY_OUTCOME_ORPHAN_SWEEP_MAX_PER_TICK = 5;
+async function sweepOrphanedEarlyEntryOutcomes(env, now = Date.now()) {
+  if (!env.ALERT_STATE) return { skipped: 'no_kv' };
+  try {
+    const rawState = await env.ALERT_STATE.get(EARLY_ENTRY_OUTCOME_ORPHAN_SWEEP_STATE_KEY);
+    const state = rawState ? JSON.parse(rawState) : { at: 0 };
+    if (now - state.at < EARLY_ENTRY_OUTCOME_ORPHAN_SWEEP_INTERVAL_MIN * 60000) return { skipped: 'not_due' };
+    await env.ALERT_STATE.put(EARLY_ENTRY_OUTCOME_ORPHAN_SWEEP_STATE_KEY, JSON.stringify({ at: now }));
+
+    // хоризонт+буфер - по-стари episode-и вече не могат да имат "все още
+    // неизтекъл" earlyEntryOutcome, honest bounded прозорец, СЪЩИЯТ идиом
+    // като останалите orphan sweep-ове по-горе.
+    const since = now - (EARLY_ENTRY_OUTCOME_HORIZON_MS + 4 * 3600000);
+    const byRange = await loadMrEpisodesByDayRange(env, since, now);
+    const pool = await loadMrPool(env);
+    const activePoolIds = new Set(pool.filter(m => m.active).map(m => m.id));
+    const orphans = planEarlyEntryOutcomeOrphanSweep(byRange.records, activePoolIds);
+    let checked = 0, resolvedNow = 0;
+    for (const o of orphans.slice(0, EARLY_ENTRY_OUTCOME_ORPHAN_SWEEP_MAX_PER_TICK)) {
+      checked++;
+      try {
+        if (await resolveOrphanEarlyEntryOutcome(env, o.id, now)) resolvedNow++;
+      } catch (e) { console.error(`EARLY ENTRY outcome orphan sweep error (${o.symbol}): ${e.message}`); }
+    }
+    return { checked, resolvedNow, totalOrphans: orphans.length, truncated: byRange.truncated };
+  } catch (e) { console.error(`EARLY ENTRY outcome orphan sweep error: ${e.message}`); return { error: e.message }; }
+}
+
 // Нетен R-multiple за ADAPTIVE SHORT В ЕДИННАТА методология за сравнение
 // (задача №5) - reuse на СЪЩИЯ candle-walk резолвер (classifyAdaptiveShortOutcomeR,
 // НЕПИПНАТ) + СЪЩИЯ разходен модел като buildAdaptiveShortSignal по-горе
@@ -19700,6 +19784,22 @@ function classifyAdaptiveShortOutcomeNetR(record) {
   const totalCostPct = MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE * 2 + 0.05;
   const costR = totalCostPct / slPct;
   return Math.round((grossR - costR) * 1000) / 1000;
+}
+
+// ЖОКЕР ОДИТ Т.21 (25.12.2026, допълнение на собственика - конкретно за
+// /mechanism-comparison, MR/EARLY ENTRY, НЕ за classifyAdaptiveShortOutcomeNetR
+// по-горе, който вече е симетричен) - "SL загубата се записва като -1R без
+// разходите, а печалбата е нетна... Разходите трябва да участват симетрично
+// при печалба и загуба." Огледално на classifyAdaptiveShortOutcomeNetR -
+// грубо grossR=-1 (по дефиниция на R-мултипъл при SL), costR изчислен от
+// РЕАЛНАТА risk% дистанция (entry->sl) + вече съхранения totalCostPct -
+// честен null fallback (НЕ изфабрикуван -1) само при липсващи данни.
+function calcSymmetricLossNetR(entryPrice, slPrice, totalCostPct) {
+  if (!(entryPrice > 0) || slPrice == null || totalCostPct == null) return null;
+  const riskPct = Math.abs(entryPrice - slPrice) / entryPrice * 100;
+  if (!(riskPct > 0)) return null;
+  const costR = totalCostPct / riskPct;
+  return Math.round((-1 - costR) * 1000) / 1000;
 }
 
 // ═══ ЕДИННА МЕТОДОЛОГИЯ ЗА СРАВНЕНИЕ НА ВСИЧКИ СТАРИ/НОВИ ВАРИАНТИ (задача
@@ -19743,7 +19843,19 @@ const MECHANISM_COMPARISON_LABELS = {
 // 'unresolved' (хоризонтът още не е изтекъл/все още активна) НИКОГА не
 // влизат в netR-базираните win/loss бройки (директива т.1).
 function buildMechanismStatRow(items) {
-  const list = Array.isArray(items) ? items : [];
+  // ЖОКЕР ОДИТ Т.22 (25.12.2026, допълнение на собственика) - "MaxDrawdown
+  // се изчислява без гарантирана хронология... еднакви сделки дават 1R или
+  // 2R спад само при различна подредба." Поправка: хронологичен ред по
+  // it.resolvedAt (моментът на РЕАЛИЗИРАНЕ на изхода - firstHitAt/
+  // revaluation.at, виж item-билдърите по-долу), НЕ входния ред на масива.
+  // Array.prototype.sort е стабилен от ES2019+ - равни/липсващи resolvedAt
+  // (sort(nulls last) запазва относителния ред помежду си.
+  const list = (Array.isArray(items) ? [...items] : []).sort((a, b) => {
+    if (a.resolvedAt == null && b.resolvedAt == null) return 0;
+    if (a.resolvedAt == null) return 1;
+    if (b.resolvedAt == null) return -1;
+    return a.resolvedAt - b.resolvedAt;
+  });
   const rs = [];
   let wins = 0, losses = 0, unconfirmed = 0, unresolved = 0;
   for (const it of list) {
@@ -19838,6 +19950,12 @@ function buildEarlyEntryNotificationText(episode) {
     e.tp != null ? `🎯 TP: ${formatPrice(e.tp)}` : null,
     e.maxChase != null ? `⚠️ MAX CHASE: ${formatPrice(e.maxChase)}` : null,
     e.netRiskRewardRatio != null ? `R:R (нето): ${e.netRiskRewardRatio.toFixed(2)}` : null,
+    // ЖОКЕР ОДИТ Т.23 (25.12.2026, допълнение на собственика) - реалните
+    // стойности, доказващи петте условия, вместо фиксиран текст "✓" без
+    // числа.
+    (e.impulseMove != null && e.atr5m > 0) ? `Импулс: ${formatPrice(e.impulseMove)} (x${(e.impulseMove / e.atr5m).toFixed(2)} ATR5м)` : null,
+    (e.lastVolume != null && e.medianVol > 0) ? `Обем: x${(e.lastVolume / e.medianVol).toFixed(2)} спрямо медианата` : null,
+    e.mexcExecutablePrice != null ? `MEXC изпълнима котировка: ${formatPrice(e.mexcExecutablePrice)}` : null,
     'Изпълнени критерии: импулс/ATR ✓ · обем ✓ · структура ✓ · MEXC изпълнима котировка+R:R ✓ · навременност ✓',
     e.minutesSinceImpulseStart != null ? `Време от началото на импулса: ${e.minutesSinceImpulseStart.toFixed(1)} мин` : null,
     '',
@@ -20787,6 +20905,19 @@ function buildMrEpisodeSummary(records) {
   };
 }
 
+// ЖОКЕР ОДИТ Т.17 (25.12.2026, допълнение на собственика) - "Отчетът избира
+// епизодите по приемане, а не по момента на ENTRY... използваме timestamp
+// на съответното събитие според метриката." earlyEntry.at (РЕАЛНИЯТ LIVE
+// ENTRY момент, точно сценарият "стари кандидати с нови входове" от
+// находката) има приоритет пред приемането; записи БЕЗ earlyEntry (само
+// SHADOW eligible/missed, никога LIVE) нямат по-добра референция от
+// приемането си - честно падат обратно към нея. Използва се от /early-entry-
+// shadow и /mechanism-comparison за филтриране по действителен ENTRY
+// момент, НЕ по ep.ss.received (виж коментарите на двата endpoint-а).
+function earlyEntryShadowRelevantAt(rec) {
+  return rec?.earlyEntry?.at ?? (rec?.ss ? rec.ss.received : null);
+}
+
 // EARLY ENTRY ENGINE - А/Б/В сравнение за /early-entry-shadow (24.12.2026,
 // собственик - "сравнение A/B/C и проследяване на всички кандидати"). Мех.
 // А = evaluateQueueTimelyEntry+findAlternativeQueueEntry (episode.
@@ -20816,7 +20947,14 @@ function buildEarlyEntryShadowSummary(records) {
   // РЕАЛНИТЕ LIVE ENTRY (вече допуснати от гъвкавия гейт) БИХА минали и
   // стария строг гейт; разликата (liveTotal-liveStrictWouldPass) са
   // кандидатите, допуснати ЕДИНСТВЕНО заради облекчаването.
-  let liveStrictWouldPass = 0;
+  // ЖОКЕР ОДИТ Т.11б (25.12.2026, допълнение на собственика) - "старите
+  // записи без сравнение се броят като flex-only успехи" - запис от ПРЕДИ
+  // shadowStrictGateWouldPass полето да съществува (legacy earlyEntry, == null,
+  // НЕ false) НЕ е доказано "само облекченият гейт го допусна" - просто
+  // никога не е оценяван срещу стария гейт. liveGateComparisonUnknown брои
+  // тия отделно; flexOnlyNewEntries вече смята само ПОТВЪРДЕНО false, не
+  // "всичко останало".
+  let liveStrictWouldPass = 0, liveGateComparisonUnknown = 0;
   const liveNetRR = [];
   for (const r of records) {
     const shadow = r.earlyEntryShadow;
@@ -20846,6 +20984,7 @@ function buildEarlyEntryShadowSummary(records) {
       else if (r.earlyEntry.mechanism === 'b') liveB++;
       else if (r.earlyEntry.mechanism === 'both') liveBoth++;
       if (r.earlyEntry.shadowStrictGateWouldPass === true) liveStrictWouldPass++;
+      else if (r.earlyEntry.shadowStrictGateWouldPass == null) liveGateComparisonUnknown++;
     }
     if (r.earlyEntryConflict) {
       // 25.12.2026, собственик: конфликтът вече НЕ е моментално завинаги -
@@ -20870,7 +21009,7 @@ function buildEarlyEntryShadowSummary(records) {
     noMechanismEligible,
     live: {
       total: liveTotal, byMechanism: { a: liveA, b: liveB, both: liveBoth }, netRiskRewardRatioAvg: avg(liveNetRR), conflicts, conflictsPending, conflictsResolved,
-      gateComparison: { strictWouldPass: liveStrictWouldPass, flexOnlyNewEntries: liveTotal - liveStrictWouldPass },
+      gateComparison: { strictWouldPass: liveStrictWouldPass, flexOnlyNewEntries: liveTotal - liveStrictWouldPass - liveGateComparisonUnknown, unknown: liveGateComparisonUnknown },
     },
   };
 }
@@ -21398,7 +21537,15 @@ export default {
         // иначе падаше в same buggy клон дори при ЕДНА подадена граница).
         until = until ?? Date.now();
         since = since ?? (until - 30 * 86400000);
-        const byRange = await loadMrEpisodesByDayRange(env, since, until);
+        // ЖОКЕР ОДИТ Т.17 (25.12.2026, допълнение на собственика) - "Отчетът
+        // избира епизодите по приемане, а не по момента на ENTRY. Стари
+        // кандидати с нови входове могат да бъдат пропуснати." Разширяваме
+        // QUERY прозореца назад с MR_POOL_MAX_AGE_MS (48ч, ВЕЧЕ установеният
+        // абсолютен таван - виж коментара над константата - никой епизод не
+        // получава LIVE ENTRY по-късно от 48ч след приемането си) - ПЪЛЕН,
+        // не "best effort" обхват за "стари кандидати с нови входове"; filter-ът
+        // по-долу после отсява по РЕАЛНИЯ ENTRY момент, не по приемането.
+        const byRange = await loadMrEpisodesByDayRange(env, since - MR_POOL_MAX_AGE_MS, until);
         rawRecords = byRange.records;
         truncated = byRange.truncated;
       }
@@ -21409,12 +21556,12 @@ export default {
       // показваме и пропуснатите.
       const records = rawRecords.filter((rec) => {
         if (!(rec.earlyEntryShadow || rec.queueShadowSignal || rec.queueImpulseNoEntry)) return false;
-        const receivedAt = rec.ss ? rec.ss.received : null;
-        if (since != null && (receivedAt == null || receivedAt < since)) return false;
-        if (until != null && (receivedAt == null || receivedAt > until)) return false;
+        const relevantAt = earlyEntryShadowRelevantAt(rec);
+        if (since != null && (relevantAt == null || relevantAt < since)) return false;
+        if (until != null && (relevantAt == null || relevantAt > until)) return false;
         return true;
       });
-      records.sort((a, b) => (b.ss ? b.ss.received : 0) - (a.ss ? a.ss.received : 0));
+      records.sort((a, b) => (earlyEntryShadowRelevantAt(b) ?? 0) - (earlyEntryShadowRelevantAt(a) ?? 0));
 
       return new Response(JSON.stringify({
         count: records.length, truncated,
@@ -21465,6 +21612,10 @@ export default {
         const resolvedState = netR != null ? (netR > 0 ? 'win' : 'loss') : (isAdaptiveShortRecordResolved(r) ? 'unconfirmed' : 'unresolved');
         return {
           episodeId: null, symbol: r.symbol, at: r.at, netR, resolvedState,
+          // Жокер одит т.22 - хронологичен ред по РЕАЛНИЯ touch момент
+          // (firstTouchAt), не по детекционния `at`; honest null при
+          // нерезолвирано/липсващо докосване.
+          resolvedAt: r.firstTouchAt ?? null,
           // ADAPTIVE SHORT никога не проверява жива MEXC изпълнимост на самия
           // запис, ползван за резолюция (виж фиксираната констатация в
           // задача №5 проучването) - винаги "виртуален изпълним вход", никога
@@ -21479,8 +21630,25 @@ export default {
 
       // MR EPISODES (mr_standard + early_entry_*) - СЪЩИЯТ reader като
       // /early-entry-shadow.
-      const { records: cmpEpisodes, truncated: cmpEpisodesTruncated } = await loadMrEpisodesByDayRange(env, since, until);
-      const mrStandardEpisodes = cmpEpisodes.filter(ep => ep.ss?.entry && ep.experimental);
+      // ЖОКЕР ОДИТ Т.17 (25.12.2026) - СЪЩОТО разширение на QUERY прозореца
+      // с MR_POOL_MAX_AGE_MS като /early-entry-shadow по-горе (виж коментара
+      // там) - "стари кандидати с нови входове" иначе биха липсвали и тук.
+      // Item-билдърите по-долу вече филтрират по entry?.at/e.at (т.17 втора
+      // част - "по момента на ENTRY", не по приемането).
+      const { records: cmpEpisodes, truncated: cmpEpisodesTruncated } = await loadMrEpisodesByDayRange(env, since - MR_POOL_MAX_AGE_MS, until);
+      // Жокер одит т.26 (25.12.2026, допълнение на собственика) - "MR
+      // STANDARD сравнението включва и аналитични ENTRY, чиито известия са
+      // потиснати. Не всички са реално изпратени изпълними възможности." -
+      // notificationSuppressed вече се изчислява в buildMrExperimentalSignal
+      // (zoneUnusable/rrUnusable/priceOutsideZone/confirmationActivelyAgainst)
+      // - изключваме тук, за да сравняваме само реално ИЗПРАТЕНИ възможности,
+      // не всеки аналитичен запис.
+      // Жокер одит т.17 - филтрираме по РЕАЛНИЯ entry.at (вече в разширения
+      // query прозорец по-горе), не по приемането - "стари кандидати с нови
+      // входове" вече се виждат, но резултатът остава ограничен точно до
+      // поискания [since,until] прозорец по ENTRY момента.
+      const mrStandardEpisodes = cmpEpisodes.filter(ep => ep.ss?.entry && ep.experimental && !ep.experimental.notificationSuppressed
+        && ep.ss.entry.at >= since && ep.ss.entry.at <= until);
       const revaluationRaws = await fetchKeysBatched(env, mrStandardEpisodes.map(ep => mrRevaluationKey(ep.id)));
       const mrStandardItems = mrStandardEpisodes.map((ep, i) => {
         const raw = revaluationRaws[i];
@@ -21494,20 +21662,37 @@ export default {
             netR = exp.costs?.netRiskRewardRatio ?? null;
             resolvedState = netR != null ? 'win' : 'unconfirmed';
           } else if (resolution.status === 'invalidation_breached' || resolution.status === 'sl_breached_needs_reassessment') {
-            netR = -1; resolvedState = 'loss';
+            // Жокер одит т.21 - симетрични разходи и при загуба, огледално на win клона по-горе.
+            netR = calcSymmetricLossNetR(exp?.entryPriceBinance, exp?.primarySl, exp?.costs?.totalCostPct) ?? -1;
+            resolvedState = 'loss';
           } else if (resolution.status === 'unconfirmed_sequence') {
             resolvedState = 'unconfirmed';
           }
         }
-        const entryPriceTier = (exp?.mexc?.referenceVenue === 'mexc_futures' || exp?.mexc?.referenceVenue === 'mexc_spot') ? 'confirmed_quote' : 'virtual_executable';
+        // Жокер одит т.27 (25.12.2026, допълнение на собственика) - "MEXC
+        // SPOT се категоризира като потвърдена котировка в сравнението на
+        // futures входове... различни инструменти." Само потвърдена Futures
+        // котировка от СЪЩИЯ контракт е 'confirmed_quote' тук; mexc_spot пада
+        // във 'virtual_executable' (честно по-слаб tier, не приравнен).
+        // Забележка: касае ЕДИНСТВЕНО тоя диагностичен /mechanism-comparison
+        // tier, НЕ основния LIVE ENTRY гейт (calcMexcExecutionConfirmed
+        // другаде остава напълно непипнат).
+        const entryPriceTier = (exp?.mexc?.referenceVenue === 'mexc_futures') ? 'confirmed_quote' : 'virtual_executable';
         const timelinessMin = (entry?.at != null && ep.ss?.received != null) ? (entry.at - ep.ss.received) / 60000 : null;
-        return { episodeId: ep.id, symbol: ep.symbol, at: entry?.at ?? null, netR, resolvedState, entryPriceTier, timelinessMin };
+        // Жокер одит т.22 - resolution.at е ЕДИНСТВЕНИЯТ наличен "изход
+        // реализиран" момент тук (MR revaluation записите нямат отделен
+        // candle-level firstHitAt като EARLY ENTRY outcome по-долу) - по-
+        // точен от входния array ред, честно по-груб от candle-level.
+        return { episodeId: ep.id, symbol: ep.symbol, at: entry?.at ?? null, netR, resolvedState, entryPriceTier, timelinessMin, resolvedAt: resolution?.at ?? null };
       });
 
       const earlyEntryAItems = [], earlyEntryBItems = [], earlyEntryBothItems = [];
       for (const ep of cmpEpisodes) {
         const e = ep.earlyEntry;
         if (!e) continue;
+        // Жокер одит т.17 - по РЕАЛНИЯ e.at (ENTRY момента), огледално на
+        // mrStandardEpisodes филтъра по-горе.
+        if (e.at < since || e.at > until) continue;
         const outcome = ep.earlyEntryOutcome;
         let netR = null, resolvedState = 'unresolved';
         if (outcome?.resolved) {
@@ -21515,7 +21700,9 @@ export default {
             netR = e.netRiskRewardRatio ?? null;
             resolvedState = netR != null ? 'win' : 'unconfirmed';
           } else if (outcome.status === 'invalidation_breached' || outcome.status === 'sl_breached_needs_reassessment') {
-            netR = -1; resolvedState = 'loss';
+            // Жокер одит т.21 - симетрично тук и за EARLY ENTRY, огледално на win клона (netR = e.netRiskRewardRatio, вече нетен).
+            netR = calcSymmetricLossNetR(e.entryPrice, e.sl, e.totalCostPct) ?? -1;
+            resolvedState = 'loss';
           } else if (outcome.status === 'unconfirmed_sequence') {
             resolvedState = 'unconfirmed';
           }
@@ -21524,7 +21711,10 @@ export default {
         // episode.earlyEntry (виж attemptEarlyEntryLivePromotion/
         // attemptEarlyEntryConflictResolution по-горе) - затова ВСЕКИ earlyEntry
         // запис тук е по конструкция 'confirmed_quote', никога по-слаб tier.
-        const item = { episodeId: ep.id, symbol: ep.symbol, at: e.at, netR, resolvedState, entryPriceTier: 'confirmed_quote', timelinessMin: e.minutesSinceImpulseStart ?? null };
+        // Жокер одит т.22 - firstHitAt е РЕАЛНИЯТ candle-level touch момент
+        // (пада null при TP чрез horizon_expired_no_touch, где firstHitAt е
+        // null по конструкция - resolvedAt fallback е тогава честен, не отгатнат).
+        const item = { episodeId: ep.id, symbol: ep.symbol, at: e.at, netR, resolvedState, entryPriceTier: 'confirmed_quote', timelinessMin: e.minutesSinceImpulseStart ?? null, resolvedAt: outcome?.firstHitAt ?? outcome?.resolvedAt ?? null };
         if (e.mechanism === 'a') earlyEntryAItems.push(item);
         else if (e.mechanism === 'b') earlyEntryBItems.push(item);
         else earlyEntryBothItems.push(item);
@@ -24142,6 +24332,6 @@ export default {
     whatsAppChain = Promise.resolve();
     // Огледално на whatsAppChain по-горе - виж appendRecentTelemetryIndex.
     telemetryRecentIndexChain = Promise.resolve();
-    ctx.waitUntil(Promise.all([checkDcaLevels(env), checkMarketSignals(env), checkMacroSqueeze(env), checkPriceLevels(env), updateDiscoverySnapshotState(env), runDiscoveryFullAnalysis(env), trackCoinRotation(env).then(() => maybeSendDailyRotationDigest(env)), runMrPoolAnalysis(env), runMrShadowTracking(env), checkLiqRelayHealth(env), runMrRewatchAnalysis(env), runMrPoolOrphanRecoverySweep(env), sweepOrphanedAdaptiveShortOutcomes(env), sweepOrphanedMrPoolPendingOutcomes(env)]));
+    ctx.waitUntil(Promise.all([checkDcaLevels(env), checkMarketSignals(env), checkMacroSqueeze(env), checkPriceLevels(env), updateDiscoverySnapshotState(env), runDiscoveryFullAnalysis(env), trackCoinRotation(env).then(() => maybeSendDailyRotationDigest(env)), runMrPoolAnalysis(env), runMrShadowTracking(env), checkLiqRelayHealth(env), runMrRewatchAnalysis(env), runMrPoolOrphanRecoverySweep(env), sweepOrphanedAdaptiveShortOutcomes(env), sweepOrphanedMrPoolPendingOutcomes(env), sweepOrphanedEarlyEntryOutcomes(env)]));
   }
 };
