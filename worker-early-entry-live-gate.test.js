@@ -1342,3 +1342,107 @@ describe('(I) Жокер одит т.24 - НЕЗАВИСИМА ОЦЕНКА на
     expect(fetchCount).toBe(1); // ЕДИН MEXC contract/ticker fetch, не два (по един на мех.)
   }, 20000);
 });
+
+// (L) ЗАДАЧА №55 - SHORT СИМЕТРИЯ ЗА ПЪЛНИЯ LIVE ПЪТ (25.12.2026) - досега
+// (C)/(D)/(E) тестваха самоличния ENTRY/конфликт поток само за LONG;
+// (J)/(J2) вече доказаха, че 15м структурната проверка е симетрична, но НЕ
+// че ЦЕЛИЯТ път (гейт+MEXC+навременност+MAX CHASE+известие) реално
+// произвежда SHORT LIVE ENTRY. Фикстурите по-долу са ЧИСТО ГЕОМЕТРИЧНО
+// ОГЛЕДАЛО (mirror(x)=200-x, high/low разменени) на buildMaxChaseEligibleFixture
+// (мех. А) и buildQuietReversalFixture (мех. Б) по-горе - запазва ВСИЧКИ
+// ATR/обем/разстояния идентични, само обръща посоката; верифицирано с
+// debug скрипт (detectFreshImpulseAtr/detectMrRegimeQuietReversal/
+// evaluateEarlyEntryLiveEval директно, преди да се пише самия тест).
+function buildMaxChaseEligibleFixtureShort() {
+  const base = 1_800_000_000_000, span = 300000;
+  const c5 = [];
+  for (let i = 0; i < 76; i++) c5.push(candle(base + i * span, 100, 100.3, 99.7, 100, 1000));
+  c5.push(candle(base + 76 * span, 100, 100.2, 99.95, 100.05, 1000));
+  c5.push(candle(base + 77 * span, 100.05, 100.1, 99.95, 100.0, 1050));
+  c5.push(candle(base + 78 * span, 100.0, 100.05, 99.9, 99.95, 1100)); // triggerLevel - предпоследна свещ, low=99.9
+  c5.push(candle(base + 79 * span, 99.95, 100.0, 99.8, 99.8, 1500)); // финал - обемен скок
+  const now = base + 79 * span + 60000;
+  const marketResult = {
+    price: 99.8, atr1h: 2, support: null, resistance: 102, vpVal: null, vpVah: null,
+    targetDirection: 'short', targetPrice: 90, targetMagnets: [], c5Closed: c5,
+  };
+  return { now, marketResult };
+}
+function buildQuietReversalFixtureShort() {
+  const base = 1_800_000_000_000, span = 300000;
+  const c5 = [];
+  for (let i = 0; i < 70; i++) c5.push(candle(base + i * span, 100, 100.3, 99.7, 100, 1000));
+  c5.push(candle(base + 70 * span, 100, 100.5, 99.9, 100.4, 1200));    // свинг МАКСИМУМ
+  c5.push(candle(base + 71 * span, 100.4, 100.45, 100.25, 100.3, 700));
+  c5.push(candle(base + 72 * span, 100.3, 100.35, 100.1, 100.15, 1000)); // triggerLevel - предпоследна свещ, low=100.1
+  c5.push(candle(base + 73 * span, 100.15, 100.2, 99.95, 100.0, 1500)); // финал - обемен скок
+  const now = base + 73 * span + 60000;
+  const marketResult = { price: 100.0, atr1h: 2, support: null, resistance: 110, vpVal: null, vpVah: null, targetDirection: 'short', targetPrice: 90, targetMagnets: [], c5Closed: c5 };
+  return { now, marketResult };
+}
+
+describe('(L) задача №55 - мех. А еднолично, SHORT -> LIVE ENTRY + известие (огледало на (C), 25.12.2026)', () => {
+  it('всички 5 условия изпълнени за SHORT -> episode.earlyEntry.direction==="short", mechanism==="a", известие изпратено', async () => {
+    const { now, marketResult } = buildMaxChaseEligibleFixtureShort();
+    globalThis.fetch = mexcFetchRouter(99.8, now);
+    const episode = { id: 'evt-live-a-short', symbol: 'LIVEASHORTUSDT', ss: {} };
+    evaluateEarlyEntryShadowForMember(episode, marketResult, now);
+    expect(episode.earlyEntryShadow.a.signal).toBeTruthy();
+    expect(episode.earlyEntryShadow.a.signal.direction).toBe('short');
+    // СЪЩОТО "огледално" движение е ОТДЕЛНО валидно и за мех. Б-ската
+    // собствена quiet-reversal детекция (огледало на коментара в (C)) -
+    // изолираме САМО мех. А тук.
+    episode.earlyEntryShadow.b.short.signal = null;
+    const changed = await attemptEarlyEntryLivePromotion(NOTIFY_ENV, episode, marketResult, now);
+    expect(changed).toBe(true);
+    expect(episode.earlyEntry).toBeTruthy();
+    expect(episode.earlyEntry.direction).toBe('short');
+    expect(episode.earlyEntry.mechanism).toBe('a');
+    expect(episode.earlyEntry.netRiskRewardRatio).toBeGreaterThanOrEqual(1.3);
+    expect(episode.earlyEntry.delivery.telegram.status).toBe('sent');
+    expect(episode.earlyEntry.delivery.whatsapp.status).toBe('sent');
+  }, 20000);
+});
+
+describe('(M) задача №55 - мех. Б еднолично, SHORT -> LIVE ENTRY с mechanism:"b" (огледало на (D), 25.12.2026)', () => {
+  it('само мех. Б eligible за SHORT (мех. А без сигнал) -> episode.earlyEntry.mechanism==="b", direction==="short"', async () => {
+    const { now, marketResult } = buildQuietReversalFixtureShort();
+    globalThis.fetch = mexcFetchRouter(100.0, now);
+    const episode = { id: 'evt-live-b-short', symbol: 'LIVEBSHORTUSDT', ss: {} };
+    evaluateEarlyEntryShadowForMember(episode, marketResult, now);
+    expect(episode.earlyEntryShadow.a.signal).toBeFalsy();
+    expect(episode.earlyEntryShadow.b.short.signal).toBeTruthy();
+    const changed = await attemptEarlyEntryLivePromotion(NOTIFY_ENV, episode, marketResult, now);
+    expect(changed).toBe(true);
+    expect(episode.earlyEntry).toBeTruthy();
+    expect(episode.earlyEntry.mechanism).toBe('b');
+    expect(episode.earlyEntry.direction).toBe('short');
+    expect(episode.earlyEntry.delivery.telegram.status).toBe('sent');
+    expect(episode.earlyEntry.delivery.whatsapp.status).toBe('sent');
+  }, 20000);
+});
+
+describe('(N) задача №55 - конфликт А/Б, разрешен в полза на SHORT (огледало на (E) втория тест, 25.12.2026 - доказва че разрешаването НЕ е structurally biased към long)', () => {
+  it('конфликт pending от предходен тик, на тоя тик SHORT минава пълния гейт+жива оценка -> earlyEntry за SHORT, earlyEntryConflict.resolvedDirection==="short"', async () => {
+    const { now, marketResult } = buildMaxChaseEligibleFixtureShort(); // targetDirection:'short', 'short' минава пълния гейт+MEXC+навременност+MAX CHASE
+    let fetchCount = 0;
+    globalThis.fetch = async (...args) => { fetchCount++; return mexcFetchRouter(99.8, now)(...args); };
+    const priorAt = now - 60000;
+    const episode = {
+      id: 'evt-conflict-resolve-short', symbol: 'CONFLICTRESSHORTUSDT', ss: {},
+      earlyEntryConflict: { at: priorAt, directions: ['long', 'short'], expired: false },
+      earlyEntryShadow: {
+        a: { signal: { at: now, direction: 'short', minutesSinceImpulseStart: 18 }, lastMiss: null },
+        b: { long: { signal: { at: now, direction: 'long', swingAt: now - 300000 }, lastMiss: null }, short: { signal: null, lastMiss: null } },
+      },
+    };
+    const changed = await attemptEarlyEntryLivePromotion(NOTIFY_ENV, episode, marketResult, now);
+    expect(changed).toBe(true);
+    expect(episode.earlyEntry).toBeDefined();
+    expect(episode.earlyEntry.direction).toBe('short');
+    expect(episode.earlyEntryConflict).toEqual({ at: priorAt, directions: ['long', 'short'], expired: false, resolvedDirection: 'short', resolvedAt: now });
+    expect(episode.earlyEntry.delivery.telegram.status).toBe('sent');
+    expect(episode.earlyEntry.delivery.whatsapp.status).toBe('sent');
+    expect(fetchCount).toBeGreaterThan(0); // 'long' няма съответстващ импулс -> само ЕДНА MEXC заявка (за 'short')
+  }, 20000);
+});

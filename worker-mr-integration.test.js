@@ -2842,6 +2842,80 @@ describe('ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически пр
     });
   });
 
+  // ЗАДАЧА №55 (25.12.2026) - мех. Б (quiet-reversal) НИКОГА не беше
+  // упражняван ПРЕЗ РЕАЛНИЯ queued вход (evaluateQueueImpulseForQueuedMember
+  // -> buildQueueFastLookMarketResult), само директно върху ръчно подаден
+  // marketResult в worker-early-entry-live-gate.test.js. Фикстурата по-долу
+  // е верифицирана с debug скрипт (buildQueueFastLookMarketResult извикан
+  // директно, преди теста) - синтетичният ATR1h/resistance идва от
+  // РЕАЛНА 15м флет база (build15mFlatCandles), не хардкод.
+  describe('задача №55 - мех. Б през РЕАЛНИЯ queued вход (evaluateQueueImpulseForQueuedMember), SHORT посока', () => {
+    const NOTIFY_ENV_Q = { TELEGRAM_BOT_TOKEN: 'tg-token', TELEGRAM_CHAT_ID: 'tg-chat', CALLMEBOT_PHONE: '+123', TEXTMEBOT_APIKEY: 'wa-key' };
+    function mexcAndNotifyRouter(price, now) {
+      return async (url) => {
+        const s = String(url);
+        if (s.includes('/contract/ticker')) {
+          return new Response(JSON.stringify({ success: true, data: { lastPrice: String(price), bid1: String(price - 0.1), ask1: String(price + 0.1), fundingRate: '0.0001', amount24: '500000', timestamp: now } }), { status: 200 });
+        }
+        if (s.includes('api.telegram.org')) return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        if (s.includes('api.textmebot.com')) return new Response('OK', { status: 200 });
+        return new Response(JSON.stringify({ code: -1 }), { status: 503 });
+      };
+    }
+    // ЗАБЕЛЕЖКА: глобалният afterEach (началото на файла) вече възстановява
+    // globalThis.fetch/Date.now след всеки тест - нулев допълнителен нужен тук.
+
+    it('опашков член (active:false) - "тих обрат" SHORT в реалните FastLook 5м/15м свещи -> earlyEntry.mechanism==="b", direction==="short", доставено до двата канала', async () => {
+      Date.now = () => FIXED_NOW;
+      const kv = makeKv();
+      const env = { ALERT_STATE: kv, ...NOTIFY_ENV_Q };
+      const episode = buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-qb-short' }), 'QBSHORTUSDT', FIXED_NOW);
+      await kv.put('mrepisode:evt-qb-short', JSON.stringify(episode));
+      const queuedMember = { id: 'evt-qb-short', symbol: 'QBSHORTUSDT', active: false, lastPrice: 100 };
+      const base = FIXED_NOW - 70 * IV['5m'];
+      const c5 = [];
+      for (let i = 0; i < 70; i++) c5.push({ openTime: base + i * IV['5m'], open: 100, high: 100.3, low: 99.7, close: 100, volume: 1000 });
+      c5.push({ openTime: base + 70 * IV['5m'], open: 100, high: 100.5, low: 99.9, close: 100.4, volume: 1200 });    // свинг МАКСИМУМ
+      c5.push({ openTime: base + 71 * IV['5m'], open: 100.4, high: 100.45, low: 100.25, close: 100.3, volume: 700 });
+      c5.push({ openTime: base + 72 * IV['5m'], open: 100.3, high: 100.35, low: 100.1, close: 100.15, volume: 1000 }); // triggerLevel - low=100.1
+      c5.push({ openTime: base + 73 * IV['5m'], open: 100.15, high: 100.2, low: 99.95, close: 100.0, volume: 1500 }); // финал - обемен скок
+      c5.push({ openTime: base + 74 * IV['5m'], open: 100.0, high: 100.05, low: 99.95, close: 100.0, volume: 10 }); // "отворена" - маха се от buildQueueFastLookMarketResult
+      const now = base + 74 * IV['5m'] + 60000;
+      const c15 = build15mFlatCandles(88, 100.5, 0.3, now); // 15м флет база близо до свинг МАКСИМУМА -> реален synthetic resistance над входа
+      globalThis.fetch = mexcAndNotifyRouter(100.0, now);
+      await evaluateQueueImpulseForQueuedMember(env, queuedMember, c5, c15, now);
+      const saved = JSON.parse(kv.m.get('mrepisode:evt-qb-short'));
+      expect(saved.earlyEntry).toBeTruthy();
+      expect(saved.earlyEntry.mechanism).toBe('b');
+      expect(saved.earlyEntry.direction).toBe('short');
+      expect(saved.earlyEntry.netRiskRewardRatio).toBeGreaterThanOrEqual(1.3);
+      expect(saved.earlyEntry.delivery.telegram.status).toBe('sent');
+      expect(saved.earlyEntry.delivery.whatsapp.status).toBe('sent');
+      expect(queuedMember.active).toBe(false); // никога получил активен слот - чисто queued ENTRY
+    }, 20000);
+
+    it('без дублаж - втори FastLook тик СЛЕД вече записан earlyEntry -> НЕ презаписва/преизпраща, нулев допълнителен MEXC/Telegram/WhatsApp fetch', async () => {
+      Date.now = () => FIXED_NOW;
+      const kv = makeKv();
+      const env = { ALERT_STATE: kv, ...NOTIFY_ENV_Q };
+      const episode = buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-qb-dedup' }), 'QBDEDUPUSDT', FIXED_NOW);
+      episode.earlyEntry = {
+        at: FIXED_NOW, direction: 'short', mechanism: 'b', entryPrice: 100, sl: 100.6, tp: 98.2, netRiskRewardRatio: 1.66,
+        delivery: { telegram: { status: 'sent', attempts: 1, lastAttemptAt: FIXED_NOW, lastError: null, sentAt: FIXED_NOW }, whatsapp: { status: 'sent', attempts: 1, lastAttemptAt: FIXED_NOW, lastError: null, sentAt: FIXED_NOW } },
+      };
+      await kv.put('mrepisode:evt-qb-dedup', JSON.stringify(episode));
+      const queuedMember = { id: 'evt-qb-dedup', symbol: 'QBDEDUPUSDT', active: false, lastPrice: 100 };
+      const c5 = build5mImpulseCandles(FIXED_NOW, 100, 104); // съдържанието е без значение - дедуп guard-ът спира преди всякаква преоценка
+      const c15 = build15mFlatCandles(88, 103, 0.3, FIXED_NOW);
+      let fetchCallCount = 0;
+      globalThis.fetch = async (...args) => { fetchCallCount++; return mexcAndNotifyRouter(100, FIXED_NOW)(...args); };
+      await evaluateQueueImpulseForQueuedMember(env, queuedMember, c5, c15, FIXED_NOW + 60000);
+      const saved = JSON.parse(kv.m.get('mrepisode:evt-qb-dedup'));
+      expect(saved.earlyEntry.delivery.telegram.sentAt).toBe(FIXED_NOW); // непроменено
+      expect(fetchCallCount).toBe(0); // нулев допълнителен мрежови разход при вече записан вход, дори през РЕАЛНИЯ queued вход
+    });
+  });
+
   describe('т.2 - Telegram действително отделен канал (chat_id), не стария чат', () => {
     afterEach(() => { globalThis.fetch = undefined; });
 
