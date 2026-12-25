@@ -2596,12 +2596,24 @@ describe('ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически пр
       const pool = [{ id: 'evt-jqw', symbol: 'JQWUSDT', active: false, lastPrice: 100, firstAnalysisPrice: null, priority: 2 }];
       await runMrFastLookBackstopForPool(env, pool, FIXED_NOW);
       const saved = JSON.parse(kv.m.get('mrepisode:evt-jqw'));
-      // Флет серия (fastlookRouter(100)) -> няма 2%+ импулс -> И двете полета
-      // честно отсъстват (симетрично на "флет серия" теста другаде) - ТУК
-      // проверяваме само че FastLook самият запис се е случил (wiring-ът
-      // достига функцията), не конкретен резултат.
+      // Флет серия (fastlookRouter(100)) - ТУК проверяваме само че FastLook
+      // самият запис се е случил (wiring-ът достига функцията), не конкретен
+      // резултат.
       expect(kv.m.get('mrfastlook:evt-jqw')).toBeTruthy();
-      expect(fetchCallCount).toBe(2); // 5м + 15м fetch-ове (съществуващият FastLook разход) - нулев ДОПЪЛНИТЕЛЕН fetch заради новия callback
+      // fetchCallCount (25.12.2026, Жокер одит т.4/т.8 follow-up, "единна
+      // дефиниция" - ЗАМЕСТВА старата POC/VP-разстояние targetDirection
+      // проверка) - тая конкретна флет фикстура произвежда ТОЧНО 0.50xATR
+      // импулс (математически артефакт на ±0.2% диапазона в klinesFlat,
+      // независим от price) - старата POC-базирана структурна проверка
+      // случайно го блокираше (targetDirection излизаше 'short', противно
+      // на импулса), новата 15м-диапазон проверка коректно го смята
+      // НЕУТРАЛЕН (lastClose вътре в диапазона на предходните 6 15м свещи) -
+      // гейтът минава -> 1 ЖИВА MEXC проверка (futures->spot fallback
+      // верига, established разход, виж evaluateEarlyEntryLiveEval), МЕХ.
+      // А+Б споделят СЪЩАТА котировка (нулев дублиран fetch заради втория
+      // механизъм). 2 (FastLook 5м+15м) + 2 (MEXC futures+spot fallback) = 4.
+      expect(fetchCallCount).toBe(4);
+      expect(saved.earlyEntryGateMiss.reason).toBe('mexc_execution_not_confirmed'); // мок-ът връща 503 за MEXC - честно НЕ LIVE ENTRY
     });
   });
 

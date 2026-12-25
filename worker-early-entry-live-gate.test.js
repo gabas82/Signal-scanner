@@ -12,7 +12,7 @@ import worker, {
   evaluateEarlyEntryShadowForMember, buildEarlyEntryShadowSummary,
   loadMrEpisode, saveMrEpisode,
   detectFreshImpulseAtr, evaluateEarlyEntryLiveEval, EARLY_ENTRY_MAX_CHASE_ATR_MULT,
-  evaluateQueueTimelyEntry,
+  evaluateQueueTimelyEntry, evaluateEarlyEntry15mStructureConfirmed,
 } from './worker/worker.js';
 
 const realFetch = globalThis.fetch;
@@ -379,11 +379,17 @@ describe('(E) Конфликт - А и Б eligible за ПРОТИВОПОЛОЖ
     const { now, marketResult } = buildLiveEligibleFixture();
     let fetchCalled = false;
     globalThis.fetch = async (...args) => { fetchCalled = true; return mexcFetchRouter(undefined, now)(...args); };
-    // targetDirection:'short' тоя тик проваля 'long' кандидата по структурния
-    // критерий (условие 3); 'short' кандидатът няма съответстващ импулс
-    // (detectLocalImpulseMove пак намира само реалното 'long' движение в
-    // свещите) -> НИТО една посока стига до MEXC заявка на тоя тик.
-    const altMarketResult = { ...marketResult, targetDirection: 'short' };
+    // c15Closed с потвърден пробив ПОД долната граница (Жокер одит т.4/т.8
+    // follow-up, "единна дефиниция" - ЗАМЕСТВА старата POC/VP-разстояние
+    // targetDirection проверка) тоя тик проваля 'long' кандидата по
+    // структурния критерий (условие 3); 'short' кандидатът няма съответстващ
+    // импулс (detectFreshImpulseAtr пак намира само реалното 'long' движение
+    // в свещите) -> НИТО една посока стига до MEXC заявка на тоя тик.
+    const span15 = 900000;
+    const c15Closed = [];
+    for (let i = 0; i < 6; i++) c15Closed.push(candle(i * span15, 100, 105, 95, 100, 1000)); // диапазон [95,105]
+    c15Closed.push(candle(6 * span15, 95, 95.5, 89, 90, 1000)); // потвърден пробив ПОД 95 (close=90) - блокира 'long'
+    const altMarketResult = { ...marketResult, c15Closed };
     const episode = {
       id: 'evt-conflict', symbol: 'CONFLICTUSDT', ss: {},
       earlyEntryShadow: {
@@ -734,19 +740,35 @@ describe('(J) evaluateEarlyEntryGateLive - 25.12.2026, собственик, "О
     expect(gate.eligible).toBe(true);
     expect(gate.criteriaMet).toEqual({ impulseAtr: true, volumeRatio: true, structureConfirmed: true });
   });
-  it('15м структура НЕУТРАЛНА (targetDirection:null) -> eligible:true (допустимо, само ПРОТИВОПОЛОЖНА блокира)', () => {
+  it('15м структура НЕУТРАЛНА (без c15Closed - Жокер одит т.4/т.8 follow-up, "единна дефиниция") -> eligible:true (допустимо, само ПОТВЪРДЕН ПРОБИВ блокира)', () => {
     const { marketResult } = buildLiveEligibleFixture();
-    const neutralMarketResult = { ...marketResult, targetDirection: null };
+    const neutralMarketResult = { ...marketResult, c15Closed: undefined };
     const impulse = { direction: 'long', lastPrice: 107, startPrice: 98.5 };
     const gate = evaluateEarlyEntryGateLive({ direction: 'long', impulse, marketResult: neutralMarketResult });
     expect(gate.eligible).toBe(true);
     expect(gate.criteriaMet.structureConfirmed).toBe(true);
   });
-  it('15м структура ПРОТИВОПОЛОЖНА -> eligible:false, причина structure_opposite_15m', () => {
+  it('15м структура - потвърден пробив под долната граница на предходните 6 затворени 15м свещи -> eligible:false, причина structure_opposite_15m (LONG)', () => {
     const { marketResult } = buildLiveEligibleFixture();
-    const oppositeMarketResult = { ...marketResult, targetDirection: 'short' };
+    const span15 = 900000;
+    const c15Closed = [];
+    for (let i = 0; i < 6; i++) c15Closed.push(candle(i * span15, 100, 105, 95, 100, 1000)); // диапазон [95,105]
+    c15Closed.push(candle(6 * span15, 95, 95.5, 89, 90, 1000)); // потвърден пробив ПОД 95 (close=90)
+    const oppositeMarketResult = { ...marketResult, c15Closed };
     const impulse = { direction: 'long', lastPrice: 107, startPrice: 98.5 };
     const gate = evaluateEarlyEntryGateLive({ direction: 'long', impulse, marketResult: oppositeMarketResult });
+    expect(gate.eligible).toBe(false);
+    expect(gate.reason).toBe('structure_opposite_15m');
+  });
+  it('15м структура - потвърден пробив над горната граница на предходните 6 затворени 15м свещи -> eligible:false, причина structure_opposite_15m (SHORT, симетрично)', () => {
+    const { marketResult } = buildLiveEligibleFixture();
+    const span15 = 900000;
+    const c15Closed = [];
+    for (let i = 0; i < 6; i++) c15Closed.push(candle(i * span15, 100, 105, 95, 100, 1000)); // диапазон [95,105]
+    c15Closed.push(candle(6 * span15, 105, 111, 104.5, 110, 1000)); // потвърден пробив НАД 105 (close=110)
+    const oppositeMarketResult = { ...marketResult, c15Closed };
+    const impulse = { direction: 'short', lastPrice: 92, startPrice: 100 };
+    const gate = evaluateEarlyEntryGateLive({ direction: 'short', impulse, marketResult: oppositeMarketResult });
     expect(gate.eligible).toBe(false);
     expect(gate.reason).toBe('structure_opposite_15m');
   });
@@ -756,6 +778,43 @@ describe('(J) evaluateEarlyEntryGateLive - 25.12.2026, собственик, "О
     const gate = evaluateEarlyEntryGateLive({ direction: 'long', impulse, marketResult });
     expect(gate.eligible).toBe(false);
     expect(gate.reason).toBe('impulse_below_live_threshold');
+  });
+});
+
+describe('(J2) evaluateEarlyEntry15mStructureConfirmed - Жокер одит т.4/т.8 (25.12.2026, собственик, "единна дефиниция") - последната затворена 15м свещ срещу диапазона на предходните 6 затворени', () => {
+  const span15 = 900000;
+  function rangeCandles() {
+    const c = [];
+    for (let i = 0; i < 6; i++) c.push(candle(i * span15, 100, 105, 95, 100, 1000)); // диапазон [95,105]
+    return c;
+  }
+  it('<7 затворени 15м свещи -> неутрално (structureConfirmed:true), "Без предположения" - липсата на данни НЕ Е доказателство за пробив', () => {
+    expect(evaluateEarlyEntry15mStructureConfirmed({ direction: 'long', c15Closed: undefined }).structureConfirmed).toBe(true);
+    expect(evaluateEarlyEntry15mStructureConfirmed({ direction: 'short', c15Closed: [] }).structureConfirmed).toBe(true);
+    expect(evaluateEarlyEntry15mStructureConfirmed({ direction: 'long', c15Closed: rangeCandles() }).structureConfirmed).toBe(true); // точно 6, нужни 7
+  });
+  it('последната затворена свещ в диапазона (неутрална структура) -> true за ДВЕТЕ посоки', () => {
+    const c15Closed = [...rangeCandles(), candle(6 * span15, 101, 103, 99, 102, 1000)];
+    expect(evaluateEarlyEntry15mStructureConfirmed({ direction: 'long', c15Closed }).structureConfirmed).toBe(true);
+    expect(evaluateEarlyEntry15mStructureConfirmed({ direction: 'short', c15Closed }).structureConfirmed).toBe(true);
+  });
+  it('потвърден пробив ПОД долната граница (close<95) -> блокира LONG, НЕ блокира SHORT', () => {
+    const c15Closed = [...rangeCandles(), candle(6 * span15, 95, 95.5, 89, 90, 1000)];
+    const long = evaluateEarlyEntry15mStructureConfirmed({ direction: 'long', c15Closed });
+    expect(long.structureConfirmed).toBe(false);
+    expect(long.lowerBound).toBe(95);
+    expect(long.upperBound).toBe(105);
+    expect(evaluateEarlyEntry15mStructureConfirmed({ direction: 'short', c15Closed }).structureConfirmed).toBe(true);
+  });
+  it('потвърден пробив НАД горната граница (close>105) -> блокира SHORT, НЕ блокира LONG (симетрично)', () => {
+    const c15Closed = [...rangeCandles(), candle(6 * span15, 105, 111, 104.5, 110, 1000)];
+    const short = evaluateEarlyEntry15mStructureConfirmed({ direction: 'short', c15Closed });
+    expect(short.structureConfirmed).toBe(false);
+    expect(evaluateEarlyEntry15mStructureConfirmed({ direction: 'long', c15Closed }).structureConfirmed).toBe(true);
+  });
+  it('само фитил отвъд границата, но close обратно ВЪТРЕ в диапазона -> НЕ "потвърден" пробив, structureConfirmed:true', () => {
+    const c15Closed = [...rangeCandles(), candle(6 * span15, 94, 95.5, 88, 97, 1000)]; // low=88<95, но close=97 обратно вътре
+    expect(evaluateEarlyEntry15mStructureConfirmed({ direction: 'long', c15Closed }).structureConfirmed).toBe(true);
   });
 });
 

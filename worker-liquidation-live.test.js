@@ -233,7 +233,11 @@ describe('(E) END-TO-END scanSymbolSignals - LIQ_LIVE_ENABLED', () => {
       // плюс priceSource - 19.12.2026, MR MAP условие Г - вече изчислена
       // стойност, само изложена навън (виж export-а в scanSymbolSignals),
       // чисто адитивно.
-      const { liquidationCascade, liquidationHasData, liqLiveEnabled, flushFired, baseFired, atr1h, oiCross, capitulationExhaustionComposite, momentumAgreement, c5Closed, fundingPct, c1hClosed, newFiredTypes, priceSource, ...newResultOldShape } = newResult;
+      // плюс c15Closed - 25.12.2026, Жокер одит т.4/т.8 follow-up, "единна
+      // дефиниция" на EARLY ENTRY 15м структурата - вече изтеглените 15м
+      // затворени свещи (виж c15Closed декларацията в scanSymbolSignals),
+      // само изложени навън, чисто адитивно (огледално на c5Closed/c1hClosed).
+      const { liquidationCascade, liquidationHasData, liqLiveEnabled, flushFired, baseFired, atr1h, oiCross, capitulationExhaustionComposite, momentumAgreement, c5Closed, fundingPct, c1hClosed, newFiredTypes, priceSource, c15Closed, ...newResultOldShape } = newResult;
       expect(JSON.stringify(newResultOldShape)).toBe(JSON.stringify(oldResult));
       expect(liqLiveEnabled).toBe(false);
       // legacy пътят (CoinGlass, без CG_API_KEY) си остава мъртъв - потвърждение,

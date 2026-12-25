@@ -8720,6 +8720,12 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
     // видимост навън за MR СИГНАЛНА ПРЕОЦЕНКА-та (виж classifyMrPathStatus
     // по-долу), която иначе няма достъп до нищо отвъд последната close цена.
     c5Closed,
+    // c15Closed (25.12.2026, Жокер одит т.4/т.8 follow-up, собственик -
+    // "единна дефиниция" за EARLY ENTRY структурата) - вече изтеглените 15м
+    // затворени свещи (виж c15Closed декларацията по-горе), нулево ново
+    // мрежово извикване, само видимост навън - огледално на c5Closed точно
+    // над това. Нужни на evaluateEarlyEntry15mStructureConfirmed по-долу.
+    c15Closed,
     // priceSource (19.12.2026, МАП условие Г - "свежа MEXC котировка") -
     // вече изтеглена по-горе (fetchAllKlinesForSymbol) стойност
     // ('binance'|'mexc_futures'|'mexc_spot'), досега използвана само за
@@ -11267,6 +11273,9 @@ export {
   // АКТУАЛИЗАЦИЯ" (25.12.2026, собственик) - изложени само за unit тестове.
   EARLY_ENTRY_GATE_LIVE_IMPULSE_ATR_MULT, EARLY_ENTRY_GATE_LIVE_VOLUME_MEDIAN_MULT,
   evaluateEarlyEntryGateLive,
+  // EARLY ENTRY - 15м СТРУКТУРЕН ПРОБИВ (25.12.2026, Жокер одит т.4/т.8,
+  // "единна дефиниция") - изложени само за unit тестове.
+  EARLY_ENTRY_15M_STRUCTURE_LOOKBACK, evaluateEarlyEntry15mStructureConfirmed,
   // EARLY ENTRY - ЕДИНЕН ATR-БАЗИРАН ДЕТЕКТОР НА ПРЕСЕН ИМПУЛС + MAX CHASE
   // РЕВИЗИЯ (24.12.2026, собственик) - изложени само за unit тестове.
   FRESH_IMPULSE_ATR_PERIOD, FRESH_IMPULSE_LOOKBACK_MIN, detectFreshImpulseAtr,
@@ -18498,6 +18507,12 @@ function buildQueueFastLookMarketResult(c5Candles, c15Candles) {
     vpVal: vpValueArea ? vpValueArea.val : null, vpVah: vpValueArea ? vpValueArea.vah : null,
     targetDirection: targetScore.direction, targetPrice: targetScore.targetPrice, targetMagnets,
     liqGravityDirection: null, liqGravityClusterPrice: null, liqGravityClusterUsd: null,
+    // c15Closed (25.12.2026, Жокер одит т.4/т.8 follow-up, собственик -
+    // "FastLook вече тегли 5м и 15м свещи (по 200)... няма причина чакащите
+    // да използват 1ч структура, а активните - 15м") - вече изтеглени
+    // по-горе, само видимост навън, нулево ново мрежово извикване. Огледално
+    // на активния ENTRY път (scanSymbolSignals c15Closed).
+    c15Closed,
   };
 }
 // ═══ EARLY ENTRY ENGINE - ЖИВО SHADOW ЗАПИСВАНЕ (24.12.2026, собственик -
@@ -18701,14 +18716,47 @@ function evaluateEarlyEntryGateFlexible({ direction, impulse, marketResult }) {
 //   (2) Обем >= 1.00 x медианата на предходните 20 затворени 5м свещи
 //       (строг/Tier1=1.3, Tier2=1.15).
 //   (3) "Неутрална 15m структура е допустима. Противоположна структура
-//       блокира входа." - targetDirection:null вече МИНАВА, само explicit
-//       ПРОТИВОПОЛОЖНА посока блокира (строгия/гъвкавия гейт запазват
-//       старото точно-съвпадение изискване, непроменени, за честно
-//       сравнение при еднакви стари условия).
+//       блокира входа." - виж evaluateEarlyEntry15mStructureConfirmed по-долу
+//       (25.12.2026, Жокер одит т.4/т.8, собственик - "единна дефиниция" -
+//       ЗАМЕСТВА старата POC/VP-разстояние (targetDirection) проверка тук
+//       с реален 15м структурен пробив; строгия/гъвкавия гейт по-горе
+//       запазват старото targetDirection точно-съвпадение изискване,
+//       непроменени, за честно сравнение при еднакви стари условия).
 // Условия (4)+(5) (MEXC изпълнима котировка, нетно R:R>=1.3, структурен SL,
 // TP, MAX CHASE, 20-мин прозорец) остават НАПЪЛНО непипнати.
 const EARLY_ENTRY_GATE_LIVE_IMPULSE_ATR_MULT = 0.50;
 const EARLY_ENTRY_GATE_LIVE_VOLUME_MEDIAN_MULT = 1.00;
+
+// ═══ EARLY ENTRY - 15м СТРУКТУРЕН ПРОБИВ (25.12.2026, Жокер одит т.4/т.8,
+// собственик - "единна дефиниция", дословно) ═══════════════════════════
+// "Последната затворена 15м свещ се сравнява с диапазона на предходните 6
+// затворени 15м свещи. LONG: блокира само потвърден пробив под долната
+// граница. SHORT: блокира само потвърден пробив над горната граница.
+// Неутрална 15м структура минава. Не чакаме допълнителен 15м пробив в
+// посоката на входа. Еднакво за А и Б, за чакащи и активни кандидати."
+// ЗАМЕСТВА calcTargetScore-базираната POC/VP-разстояние (targetDirection)
+// проверка - РЕАЛЕН структурен диапазон, не разстояние до POC. c15Closed
+// идва вече изтеглен (нулев нов fetch) както за FastLook чакащи members
+// (buildQueueFastLookMarketResult), така и за активни members
+// (scanSymbolSignals) - виж двете c15Closed декларации там, "еднакво за
+// чакащи и активни кандидати".
+// Недостатъчна 15м история (<7 затворени свещи) -> неутрално (минава) -
+// "Без предположения": липсата на данни не е доказателство за пробив.
+const EARLY_ENTRY_15M_STRUCTURE_LOOKBACK = 6;
+
+function evaluateEarlyEntry15mStructureConfirmed({ direction, c15Closed }) {
+  if (!Array.isArray(c15Closed) || c15Closed.length < EARLY_ENTRY_15M_STRUCTURE_LOOKBACK + 1) {
+    return { structureConfirmed: true, reason: 'insufficient_15m_data' };
+  }
+  const lastClosed15 = c15Closed[c15Closed.length - 1];
+  const rangeCandles = c15Closed.slice(-(EARLY_ENTRY_15M_STRUCTURE_LOOKBACK + 1), -1);
+  const lowerBound = Math.min(...rangeCandles.map(c => c.low));
+  const upperBound = Math.max(...rangeCandles.map(c => c.high));
+  const brokeDown = lastClosed15.close < lowerBound;
+  const brokeUp = lastClosed15.close > upperBound;
+  const structureConfirmed = direction === 'long' ? !brokeDown : !brokeUp;
+  return { structureConfirmed, lowerBound, upperBound, lastClose: lastClosed15.close };
+}
 
 function evaluateEarlyEntryGateLive({ direction, impulse, marketResult }) {
   const criteriaMet = { impulseAtr: false, volumeRatio: false, structureConfirmed: false };
@@ -18728,8 +18776,9 @@ function evaluateEarlyEntryGateLive({ direction, impulse, marketResult }) {
   criteriaMet.volumeRatio = medianVol != null && medianVol > 0 && Number.isFinite(lastVolume) && lastVolume >= EARLY_ENTRY_GATE_LIVE_VOLUME_MEDIAN_MULT * medianVol;
   if (!criteriaMet.volumeRatio) return { eligible: false, reason: 'volume_below_live_threshold', criteriaMet, atr5m, impulseMove, medianVol, lastVolume };
 
-  criteriaMet.structureConfirmed = marketResult.targetDirection == null || marketResult.targetDirection === direction;
-  if (!criteriaMet.structureConfirmed) return { eligible: false, reason: 'structure_opposite_15m', criteriaMet, targetDirection: marketResult.targetDirection, atr5m, impulseMove, medianVol, lastVolume };
+  const structure15m = evaluateEarlyEntry15mStructureConfirmed({ direction, c15Closed: marketResult?.c15Closed });
+  criteriaMet.structureConfirmed = structure15m.structureConfirmed;
+  if (!criteriaMet.structureConfirmed) return { eligible: false, reason: 'structure_opposite_15m', criteriaMet, structure15m, atr5m, impulseMove, medianVol, lastVolume };
 
   return { eligible: true, criteriaMet, atr5m, impulseMove, medianVol, lastVolume };
 }
