@@ -95,8 +95,8 @@ describe('SHADOW експериментът НИКОГА не променя ж�
     );
     expect(liqVetoDetailSrc).not.toMatch(/calcLiqSoftenedShadowExperiment|LIQ_SOFTENED_SHADOW_MIN_DISTANCE_PCT/);
   });
-  it('calcEntryTrigger wiring-ът на TREND CONTINUATION взема liqVeto от liqVetoDetail.veto, НЕ от liqSoftenedShadow012', () => {
-    const idx = workerSrc.indexOf("setupMode: 'trend_continuation' })\n      : { veto: false, softened: false };\n    const liqVeto = liqVetoDetail.veto;");
+  it('calcEntryTrigger wiring-ът на TREND CONTINUATION взема liqVeto от calcLiqVetoExperimentalV2 (liqVetoV2.veto), НЕ от liqSoftenedShadow012 или liqVetoDetail (25.12.2026, "ОКОНЧАТЕЛНО ОДОБРЕН ВАРИАНТ 2")', () => {
+    const idx = workerSrc.indexOf("const liqVetoV2 = liqLiveEnabled\n      ? calcLiqVetoExperimentalV2({ direction: entryDirection, cascade: liquidationCascade, hasData: liquidationHasData })\n      : { veto: false, cascadeAgainst: false };\n    const liqVeto = liqVetoV2.veto;");
     expect(idx).toBeGreaterThan(-1);
   });
 });

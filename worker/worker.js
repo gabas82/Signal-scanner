@@ -2962,6 +2962,14 @@ function buildTelemetryRecord({
   // изобщо е възможен) - null другаде, нулева промяна за MEAN
   // REVERSION/ADAPTIVE SHORT записите.
   liqSoftenedShadow012,
+  // LIQ — ОКОНЧАТЕЛНО ОДОБРЕН ВАРИАНТ 2 (25.12.2026) - виж
+  // calcLiqVetoExperimentalV2 по-горе. liqVetoV2 е НОВОТО живо решение
+  // (GRAVITY вече НЕ самостоятелен veto); liqFreedByExperimentalV2=true
+  // само когато старата логика (liqVetoOldWouldVeto, пазена в
+  // liqSoftVetoed/liqSoftenedShadow012 сравненията) би блокирала, а новата
+  // НЕ блокира. Подава се от ВСИЧКИ 3 setupMode - null никога (за
+  // adaptive_short винаги false, тъй като там живата логика непроменена).
+  liqVetoV2, liqFreedByExperimentalV2,
   htfTrend4h, priceSource, momentumAgreement,
   // КАНАЛ НА ДОСТАВКА (14.12.2026, т.7 от директивата за наблюдение на
   // ADAPTIVE SHORT - "отделни резултати за WhatsApp и Telegram") - 'whatsapp'
@@ -3037,6 +3045,11 @@ function buildTelemetryRecord({
     // подадено (MEAN REVERSION/ADAPTIVE SHORT) - изрично различимо от "не е
     // смекчило" (false), за да не се бърка липса на данни с отрицателен резултат.
     liqSoftenedShadow012: liqSoftenedShadow012 ?? null,
+    // LIQ — ОКОНЧАТЕЛНО ОДОБРЕН ВАРИАНТ 2 (25.12.2026) - виж коментара при
+    // параметъра по-горе. liqVetoV2 ?? null различимо от false (adaptive_short
+    // не подава стойност - там живата логика е непроменена).
+    liqVetoV2: liqVetoV2 ?? null,
+    liqFreedByExperimentalV2: liqFreedByExperimentalV2 === true,
     // ПАЗАРЕН РЕЖИМ CONTEXT (VETO RETROSPECTIVE, точка 4 от директивата от
     // 2026-11-26) - снимка на вече изчислените (в СЪЩИЯ тик, без нови заявки)
     // gravity/cascade стойности, ВИДИМИ до сега единствено в ефимерните
@@ -6366,6 +6379,25 @@ function calcLiqSoftenedShadowExperiment({ direction, cascade, hasData, gravityD
   return { wouldVeto, wouldSoften };
 }
 
+// LIQ — ОКОНЧАТЕЛНО ОДОБРЕН ВАРИАНТ 2 (25.12.2026, собственик) - "GRAVITY
+// престава да бъде самостоятелна причина за VETO в новия активен
+// експериментален LIQ механизъм." GRAVITY остава ИНФОРМАЦИОНЕН контекст
+// (вече записван в телеметрията чрез liqGravityTier/liqGravityDirection/
+// liqGravityDistancePct, НЕЗАВИСИМО от тая функция) - просто вече не
+// участва във veto булевата. CASCADE VETO остава напълно непроменен.
+// Старата логика (calcLiqVeto/calcLiqVetoDetail, вкл. watch-tier
+// смекчаването) и 0.12% дистанционния SHADOW вариант
+// (calcLiqSoftenedShadowExperiment) остават байт-идентични, непроменени -
+// вече чисто SHADOW сравнение (виж wiring-а в MEAN REVERSION/TREND
+// CONTINUATION блоковете по-долу - "кой веднага ще liqFreedByExperimentalV2").
+// ADAPTIVE SHORT НЕ се пипа тук - "т.5 от одобрението" го определя като
+// критична защита (виж evaluateAdaptiveShortCandidate по-долу), извън
+// обхвата на тая директива.
+function calcLiqVetoExperimentalV2({ direction, cascade, hasData }) {
+  const cascadeAgainst = hasData === true && liqConfirmStatus(cascade, hasData, direction) === 'against';
+  return { veto: cascadeAgainst, cascadeAgainst };
+}
+
 function liqDiagUsdBin(usd) {
   let idx = 0;
   for (let i = 0; i < LIQ_DIAG_USD_BINS.length; i++) if (usd >= LIQ_DIAG_USD_BINS[i]) idx = i;
@@ -8039,9 +8071,23 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
     const htfAligned = entryDirection === 'long' ? (trend4h.bull || emaFilter.bull) : (trend4h.bear || emaFilter.bear);
     // BINANCE LIQUIDATION LIVE - ЕТАП 3 (виж calcLiqVeto по-горе) - изрично
     // false при изключен LIQ_LIVE_ENABLED, нулева промяна в тоя случай.
-    const liqVeto = liqLiveEnabled
+    // 25.12.2026, собственик, "ОКОНЧАТЕЛНО ОДОБРЕН ВАРИАНТ 2" -
+    // calcLiqVetoExperimentalV2 (GRAVITY вече НЕ самостоятелен veto, само
+    // CASCADE) е НОВОТО ЖИВО решение тук; старият calcLiqVeto (пазен като
+    // liqVetoOldWouldVeto) остава БАЙТ-ИДЕНТИЧЕН, вече чисто SHADOW
+    // сравнение - "измерваме резултатите при еднакви условия".
+    const liqVetoOldWouldVeto = liqLiveEnabled
       ? calcLiqVeto({ direction: entryDirection, cascade: liquidationCascade, hasData: liquidationHasData, gravityDirection: liqGravityDirection, gravityTier: liqGravityTier })
       : false;
+    const liqVetoV2 = liqLiveEnabled
+      ? calcLiqVetoExperimentalV2({ direction: entryDirection, cascade: liquidationCascade, hasData: liquidationHasData })
+      : { veto: false, cascadeAgainst: false };
+    const liqVeto = liqVetoV2.veto;
+    // "Освободените вследствие на промяната входове се обозначават като LIQ
+    // EXPERIMENTAL" (25.12.2026) - ТОЧНО случаите, в които старата логика би
+    // блокирала (GRAVITY против), а новата НЕ блокира - честно изчислено,
+    // никога предположено.
+    const liqFreedByExperimentalV2 = liqLiveEnabled && liqVetoOldWouldVeto === true && liqVetoV2.veto === false;
     const lastClosed5mCandle = c5Closed.length ? c5Closed[c5Closed.length - 1] : null;
     entryResult = calcEntryTrigger({
       direction: entryDirection,
@@ -8076,6 +8122,7 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
         structRefUnchanged: state.armed.structRefUnchanged,
         liqConfirm: liqLiveEnabled ? liqConfirmStatus(liquidationCascade, liquidationHasData, entryDirection) : null,
         vetoSource: entryResult.vetoSource,
+        liqVetoV2, liqFreedByExperimentalV2,
         // ПАЗАРЕН РЕЖИМ CONTEXT (виж коментара при buildTelemetryRecord по-горе) -
         // вече изчислени по-рано в тика стойности, нулева нова математика.
         liqGravityTier, liqGravityDirection, liqGravityDistancePct: liqGravityScore.distancePct,
@@ -8110,8 +8157,16 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
       if (decision === 'confirmed' && record.liqConfirm != null && record.liqConfirm !== 'no_data' && record.liqConfirm !== 'confirm') {
         console.log(`LIQ_PASS mean_reversion ${symbol} ${entryDirection} liqConfirm=${record.liqConfirm} gravityTier=${liqGravityTier ?? 'none'} gravityDir=${liqGravityDirection ?? null} gravityDistancePct=${liqGravityScore.distancePct ?? null} cascadeBuyUsd=${Math.round(liquidationCascade.buySumUsd ?? 0)} cascadeSellUsd=${Math.round(liquidationCascade.sellSumUsd ?? 0)} price=${price}`);
       }
+      // LIQ_FREED_V2 (25.12.2026, "ОКОНЧАТЕЛНО ОДОБРЕН ВАРИАНТ 2") - отделен
+      // needle от LIQ_SOFTENED нарочно - маркира ИМЕННО входовете, допуснати
+      // само защото GRAVITY вече не е самостоятелен veto (старата логика би
+      // блокирала тук) - за сравнение дали промяната реално помага.
+      if (decision === 'confirmed' && liqFreedByExperimentalV2) {
+        console.log(`LIQ_FREED_V2 mean_reversion ${symbol} ${entryDirection} gravityTier=${liqGravityTier ?? 'none'} gravityDir=${liqGravityDirection ?? null} gravityDistancePct=${liqGravityScore.distancePct ?? null} cascadeBuyUsd=${Math.round(liquidationCascade.buySumUsd ?? 0)} cascadeSellUsd=${Math.round(liquidationCascade.sellSumUsd ?? 0)} price=${price}`);
+      }
       entryResult.entryQualityScore = record.entryQualityScore;
       entryResult.entryQualityTier = record.entryQualityTier;
+      entryResult.liqFreedByExperimentalV2 = liqFreedByExperimentalV2;
       mrTelemetryRecordAt = record.at; // PR #104 - виж коментара при декларацията по-горе
       if (env.ALERT_STATE) {
         // setupMode-суфикс в KV ключа - предпазва от презаписване, ако
@@ -8292,12 +8347,18 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
     const flowVeto = calcFlowVeto({ direction: entryDirection, flowWarmingDirection, flowWarmingTier, trapDirection, trapTier });
     const flowBoost = calcFlowBoost({ direction: entryDirection, flowWarmingDirection, flowWarmingTier, trapDirection, trapTier });
     const htfAligned = entryDirection === 'long' ? (trend4h.bull || emaFilter.bull) : (trend4h.bear || emaFilter.bear);
-    // calcLiqVetoDetail (не голият calcLiqVeto) - само тук (TC), за да вземем
-    // softened флага за смекчаването (виж коментара при calcLiqVetoDetail).
+    // calcLiqVetoDetail (не голият calcLiqVeto) - вече чисто SHADOW тук (TC) -
+    // пазим softened флага за смекчаването само за сравнение (виж коментара
+    // при calcLiqVetoDetail) - 25.12.2026, "ОКОНЧАТЕЛНО ОДОБРЕН ВАРИАНТ 2",
+    // живото решение по-долу е calcLiqVetoExperimentalV2.
     const liqVetoDetail = liqLiveEnabled
       ? calcLiqVetoDetail({ direction: entryDirection, cascade: liquidationCascade, hasData: liquidationHasData, gravityDirection: liqGravityDirection, gravityTier: liqGravityTier, setupMode: 'trend_continuation' })
       : { veto: false, softened: false };
-    const liqVeto = liqVetoDetail.veto;
+    const liqVetoV2 = liqLiveEnabled
+      ? calcLiqVetoExperimentalV2({ direction: entryDirection, cascade: liquidationCascade, hasData: liquidationHasData })
+      : { veto: false, cascadeAgainst: false };
+    const liqVeto = liqVetoV2.veto;
+    const liqFreedByExperimentalV2 = liqLiveEnabled && liqVetoDetail.veto === true && liqVetoV2.veto === false;
     // SHADOW ЕКСПЕРИМЕНТ (19.12.2026, виж calcLiqSoftenedShadowExperiment по-горе)
     // - ЧИСТО observability, резултатът НЕ се чете от liqVeto/calcEntryTrigger
     // по-долу, само от telemetry записа (wiring-а по-долу).
@@ -8356,6 +8417,7 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
         vetoSource: trendEntryResult.vetoSource,
         liqSoftVetoed: liqVetoDetail.softened,
         liqSoftenedShadow012: { veto: liqSoftenedShadow012.wouldVeto, softened: liqSoftenedShadow012.wouldSoften },
+        liqVetoV2, liqFreedByExperimentalV2,
         // ПАЗАРЕН РЕЖИМ CONTEXT (виж коментара при buildTelemetryRecord по-горе) -
         // вече изчислени по-рано в тика стойности, нулева нова математика.
         liqGravityTier, liqGravityDirection, liqGravityDistancePct: liqGravityScore.distancePct,
@@ -8398,8 +8460,13 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
         // по-строгият праг не е изпълнен) - НЕ влияе на живото решение.
         console.log(`LIQ_SOFTENED_SHADOW_012 trend_continuation ${symbol} ${entryDirection} agree=${liqSoftenedShadow012.wouldSoften} gravityDistancePct=${liqGravityScore.distancePct ?? null}`);
       }
+      // LIQ_FREED_V2 - виж огледалния коментар в MEAN REVERSION блока по-горе.
+      if (decision === 'confirmed' && liqFreedByExperimentalV2) {
+        console.log(`LIQ_FREED_V2 trend_continuation ${symbol} ${entryDirection} gravityTier=${liqGravityTier ?? 'none'} gravityDir=${liqGravityDirection ?? null} gravityDistancePct=${liqGravityScore.distancePct ?? null} cascadeBuyUsd=${Math.round(liquidationCascade.buySumUsd ?? 0)} cascadeSellUsd=${Math.round(liquidationCascade.sellSumUsd ?? 0)} price=${price}`);
+      }
       trendEntryResult.entryQualityScore = record.entryQualityScore;
       trendEntryResult.entryQualityTier = record.entryQualityTier;
+      trendEntryResult.liqFreedByExperimentalV2 = liqFreedByExperimentalV2;
       if (env.ALERT_STATE) {
         const telemetryKey = `telemetry:${symbol}:${record.at}:${record.setupMode}`;
         await env.ALERT_STATE.put(telemetryKey, JSON.stringify(record));
@@ -9161,6 +9228,12 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
             ``,
             `⚠️ MAX CHASE: ${formatPrice(entryResult.structRef)} USD`,
             ``,
+            // LIQ EXPERIMENTAL (25.12.2026, "ОКОНЧАТЕЛНО ОДОБРЕН ВАРИАНТ 2") -
+            // ТОЧНО входовете, освободени от новата логика (GRAVITY вече не
+            // самостоятелен veto) - "Един експериментален сигнал на
+            // възможност, без двойни известия" - една допълнителна линия в
+            // СЪЩОТО известие, не отделно съобщение.
+            ...(entryResult.liqFreedByExperimentalV2 ? [`🧪 LIQ EXPERIMENTAL — GRAVITY не блокира самостоятелно (старата логика би блокирала)`] : []),
             buildSignalTagLine({ strategy: 'STANDARD', status: 'ACTIVE', version: STANDARD_LOGIC_VERSION, now: Date.now() }),
           ];
           // PR #119 - D-tier confirmed входове исторически се представят
@@ -9287,6 +9360,8 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
             ``,
             `⚠️ MAX CHASE: ${formatPrice(trendEntryResult.structRef)} USD`,
             ``,
+            // LIQ EXPERIMENTAL - виж огледалния коментар в MEAN REVERSION блока по-горе.
+            ...(trendEntryResult.liqFreedByExperimentalV2 ? [`🧪 LIQ EXPERIMENTAL — GRAVITY не блокира самостоятелно (старата логика би блокирала)`] : []),
             buildSignalTagLine({ strategy: 'STANDARD', status: 'ACTIVE', version: STANDARD_LOGIC_VERSION, now: Date.now() }),
           ];
           // PR #119 - D-tier confirmed входове исторически се представят
@@ -11080,6 +11155,7 @@ export {
   // BINANCE LIQUIDATION LIVE - изложени само за unit тестове.
   isLiqLiveEnabled, fetchLiquidationOrdersLive, liqConfirmStatus, LIQ_CONFIRM_LABELS,
   buildLiqConfirmLine, calcLiqVeto, calcLiqVetoDetail, calcLiqSoftenedShadowExperiment,
+  calcLiqVetoExperimentalV2,
   // ENTRY ENGINE core - изложени само за unit тестове (виж calcLiqVeto wiring-а).
   calcFlowVeto, calcFlowBoost, calcEntryTrigger,
   // CAPITULATION ALERT (FLUSH/BASE hysteresis + претоварна защита) - изложени

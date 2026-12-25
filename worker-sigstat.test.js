@@ -157,7 +157,7 @@ describe('ПЕРМАНЕНТНА СТАТИСТИКА ПО СИГНАЛ (sigstat
     });
 
     it('ENTRY mean_reversion (WhatsApp) - recordSigStat носи entryPrice/sl/individualTargets/referenceLadder, СЛЕД batch.push(entryLines...), зад СЪЩИЯ D-tier/suppressed гейт', () => {
-      const block = workerSrc.slice(idxWatchlist, idxWatchlist + 33800);
+      const block = workerSrc.slice(idxWatchlist, idxWatchlist + 34000);
       const gateIdx = block.indexOf("if (entryResult.entryQualityTier !== 'D' && !slTpForWhatsapp?.notificationSuppressed) {");
       const pushIdx = block.indexOf("batch.push(entryLines.join('\\n'));", gateIdx);
       const recIdx = block.indexOf('SIGSTAT_STAGE.ENTRY', pushIdx);
@@ -172,7 +172,7 @@ describe('ПЕРМАНЕНТНА СТАТИСТИКА ПО СИГНАЛ (sigstat
     });
 
     it('SETUP/ARMED/ENTRY trend_continuation (WhatsApp) - и трите имат собствен recordSigStat с mode trend_continuation', () => {
-      const block = workerSrc.slice(idxWatchlist, idxWatchlist + 41600);
+      const block = workerSrc.slice(idxWatchlist, idxWatchlist + 42300);
       expect(block).toContain("SIGSTAT_STAGE.SETUP, at: Date.now(), mode: 'trend_continuation'");
       expect(block).toContain("SIGSTAT_STAGE.ARMED, at: Date.now(), mode: 'trend_continuation'");
       expect(block).toContain("SIGSTAT_STAGE.ENTRY, at: Date.now(), mode: 'trend_continuation'");
@@ -183,7 +183,7 @@ describe('ПЕРМАНЕНТНА СТАТИСТИКА ПО СИГНАЛ (sigstat
     // STANDARD/ACTIVE ПРЕДИ batch.push, така че и двата винаги носят версия
     // + генериращ час, отделни от самия Cloudflare deploy номер.
     it('ENTRY mean_reversion и trend_continuation (WhatsApp) - entryLines съдържа buildSignalTagLine STANDARD/ACTIVE ПРЕДИ batch.push', () => {
-      const block = workerSrc.slice(idxWatchlist, idxWatchlist + 41000);
+      const block = workerSrc.slice(idxWatchlist, idxWatchlist + 42000);
       const tagLine = "buildSignalTagLine({ strategy: 'STANDARD', status: 'ACTIVE', version: STANDARD_LOGIC_VERSION, now: Date.now() }),";
       const firstTagIdx = block.indexOf(tagLine);
       const firstPushIdx = block.indexOf("batch.push(entryLines.join('\\n'));", firstTagIdx);

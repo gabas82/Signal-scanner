@@ -15,7 +15,7 @@
 import { describe, it, expect } from 'vitest';
 import fs from 'fs';
 import {
-  calcLiqVeto, calcLiqVetoDetail, calcFlowVeto, calcFlowBoost, calcEntryTrigger, buildTelemetryRecord,
+  calcLiqVeto, calcLiqVetoDetail, calcLiqVetoExperimentalV2, calcFlowVeto, calcFlowBoost, calcEntryTrigger, buildTelemetryRecord,
 } from './worker/worker.js';
 
 const workerSrc = fs.readFileSync('./worker/worker.js', 'utf8');
@@ -92,6 +92,39 @@ describe('(A2) calcLiqVetoDetail - СМЕКЧАВАНЕ за TREND_CONTINUATION 
   });
   it('calcLiqVeto (голият boolean wrapper) връща точно .veto от calcLiqVetoDetail - включително в softened случая', () => {
     expect(calcLiqVeto({ direction: 'long', cascade: neutral, hasData: true, gravityDirection: 'short', gravityTier: 'watch', setupMode: 'trend_continuation' })).toBe(false);
+  });
+});
+
+// (A3) calcLiqVetoExperimentalV2 (25.12.2026, собственик, "ОКОНЧАТЕЛНО
+// ОДОБРЕН ВАРИАНТ 2") - GRAVITY спира да бъде самостоятелна причина за veto.
+// Единствено CASCADE-against (hasData===true) произвежда veto:true - във
+// ВСИЧКИ случаи, в които старата calcLiqVeto/calcLiqVetoDetail би veto-нала
+// само заради GRAVITY (всеки tier - watch, confirmed), новата функция НЕ
+// блокира. CASCADE-against поведението остава идентично на старата логика.
+describe('(A3) calcLiqVetoExperimentalV2 - GRAVITY вече НЕ е самостоятелен veto', () => {
+  const neutral = { bullish: false, bearish: false };
+  const bearish = { bullish: false, bearish: true };
+  const bullish = { bullish: true, bearish: false };
+
+  it('CASCADE против (hasData=true) -> veto:true, независимо от GRAVITY (огледално на старата логика)', () => {
+    expect(calcLiqVetoExperimentalV2({ direction: 'long', cascade: bearish, hasData: true })).toEqual({ veto: true, cascadeAgainst: true });
+    expect(calcLiqVetoExperimentalV2({ direction: 'short', cascade: bullish, hasData: true })).toEqual({ veto: true, cascadeAgainst: true });
+  });
+  it('CASCADE против, НО hasData=false -> veto:false (никога veto от липсващи данни, огледално на старата логика)', () => {
+    expect(calcLiqVetoExperimentalV2({ direction: 'long', cascade: bearish, hasData: false })).toEqual({ veto: false, cascadeAgainst: false });
+  });
+  it('GRAVITY confirmed-tier против, БЕЗ cascade -> veto:false (ТОЧНО случаят, който старата calcLiqVeto би veto-нала твърдо)', () => {
+    const r = calcLiqVetoExperimentalV2({ direction: 'long', cascade: neutral, hasData: true });
+    expect(r).toEqual({ veto: false, cascadeAgainst: false });
+    // Контраст: същите условия + gravityDirection/gravityTier биха veto-нали в старата calcLiqVeto.
+    expect(calcLiqVeto({ direction: 'long', cascade: neutral, hasData: true, gravityDirection: 'short', gravityTier: 'confirmed' })).toBe(true);
+  });
+  it('GRAVITY watch-tier против, БЕЗ cascade -> veto:false (mean_reversion/adaptive_short никога не го смекчаваха преди)', () => {
+    const r = calcLiqVetoExperimentalV2({ direction: 'long', cascade: neutral, hasData: true });
+    expect(r.veto).toBe(false);
+  });
+  it('нито CASCADE, нито GRAVITY против -> veto:false, cascadeAgainst:false', () => {
+    expect(calcLiqVetoExperimentalV2({ direction: 'long', cascade: bullish, hasData: true })).toEqual({ veto: false, cascadeAgainst: false });
   });
 });
 
@@ -183,9 +216,13 @@ describe('(C) buildTelemetryRecord - vetoSource поле', () => {
 });
 
 describe('(D) Структурна проверка на wiring-а в РЕАЛНИЯ source (MR + TC ENTRY TRIGGER)', () => {
-  it('MR call-сайтът изчислява liqVeto през голия calcLiqVeto (непроменено - доклад предложение #2)', () => {
-    const matches = workerSrc.match(/const liqVeto = liqLiveEnabled\s*\n\s*\? calcLiqVeto\(\{[^}]+\}\)\s*\n\s*: false;/g) || [];
-    expect(matches).toHaveLength(1); // само MR вече - TC мина на calcLiqVetoDetail
+  it('MR и TC call-сайтовете пазят голия calcLiqVeto/calcLiqVetoDetail БАЙТ-ИДЕНТИЧНИ, вече чисто SHADOW (25.12.2026, "ОКОНЧАТЕЛНО ОДОБРЕН ВАРИАНТ 2")', () => {
+    const matches = workerSrc.match(/const liqVetoOldWouldVeto = liqLiveEnabled\s*\n\s*\? calcLiqVeto\(\{[^}]+\}\)\s*\n\s*: false;/g) || [];
+    expect(matches).toHaveLength(1); // MR - старата логика пазена за SHADOW сравнение
+  });
+  it('MR и TC call-сайтовете изчисляват живото liqVeto през calcLiqVetoExperimentalV2 (GRAVITY вече не самостоятелен veto)', () => {
+    const matches = [...workerSrc.matchAll(/calcLiqVetoExperimentalV2\(\{ direction: entryDirection, cascade: liquidationCascade, hasData: liquidationHasData \}\)/g)];
+    expect(matches).toHaveLength(2); // по едно за MR и TC
   });
   it('TC call-сайтът изчислява liqVetoDetail през calcLiqVetoDetail със setupMode: trend_continuation (доклад предложение #1 - смекчаване)', () => {
     const matches = workerSrc.match(/const liqVetoDetail = liqLiveEnabled\s*\n\s*\? calcLiqVetoDetail\(\{[^}]*setupMode: 'trend_continuation'[^}]*\}\)\s*\n\s*: \{ veto: false, softened: false \};/g) || [];
@@ -207,19 +244,20 @@ describe('(D) Структурна проверка на wiring-а в РЕАЛН
     expect(workerSrc).not.toContain('LIQ_VETO_SOFTENED');
     expect(workerSrc).not.toContain('LIQ_CONFIRM_SOFTENED');
   });
-  it('LIQ_VETO/LIQ_CONFIRM/LIQ_PASS/LIQ_SOFTENED логовете включват gravityDistancePct/cascadeBuyUsd/cascadeSellUsd - 7 реда общо', () => {
+  it('LIQ_VETO/LIQ_CONFIRM/LIQ_PASS/LIQ_SOFTENED/LIQ_FREED_V2 логовете включват gravityDistancePct/cascadeBuyUsd/cascadeSellUsd - 9 реда общо', () => {
     // MR veto, MR confirm, MR pass, TC veto, TC confirm, TC pass (доклад
     // предложение #3/#4, 2026-11-22 - виж "LIQ_PASS" discussion-а) + TC
-    // softened (доклад предложение #6, 2026-11-21).
+    // softened (доклад предложение #6, 2026-11-21) + MR/TC LIQ_FREED_V2
+    // (25.12.2026, "ОКОНЧАТЕЛНО ОДОБРЕН ВАРИАНТ 2").
     const matches = [...workerSrc.matchAll(/gravityDistancePct=\$\{liqGravityScore\.distancePct[^}]*\}.*cascadeBuyUsd=.*cascadeSellUsd=/g)];
-    expect(matches).toHaveLength(7);
+    expect(matches).toHaveLength(9);
   });
   it('LIQ_SOFTENED логът конкретно включва cascadeBuyUsd/cascadeSellUsd (доклад предложение #6)', () => {
     expect(workerSrc).toMatch(/LIQ_SOFTENED trend_continuation.*cascadeBuyUsd=.*cascadeSellUsd=/);
   });
-  it('всичките 7 LIQ_* needle-а включват price=${price} (доклад предложение #3, 2026-11-22 - futures-only символи без spot история)', () => {
+  it('всичките 9 LIQ_* needle-а включват price=${price} (доклад предложение #3, 2026-11-22 - futures-only символи без spot история)', () => {
     const matches = [...workerSrc.matchAll(/cascadeSellUsd=\$\{Math\.round\(liquidationCascade\.sellSumUsd \?\? 0\)\} price=\$\{price\}/g)];
-    expect(matches).toHaveLength(7);
+    expect(matches).toHaveLength(9);
   });
   it('LIQ_CONFIRM логва САМО при реално потвърждение (liqConfirm === "confirm"), не просто "не е no_data" (доклад предложение #4, 2026-11-22)', () => {
     const matches = [...workerSrc.matchAll(/if \(decision === 'confirmed' && record\.liqConfirm === 'confirm'\) \{/g)];
@@ -248,5 +286,36 @@ describe('(D) Структурна проверка на wiring-а в РЕАЛН
   it('и двата buildTelemetryRecord извиквания подават liqGravityClusterUsd/liqGravityRawDistancePct/liqGravityRawClusterUsd', () => {
     const matches = [...workerSrc.matchAll(/liqGravityClusterUsd: liqGravityScore\.clusterUsd,\s*\n\s*liqGravityRawDistancePct: liqGravityRawScore\.distancePct, liqGravityRawClusterUsd: liqGravityRawScore\.clusterUsd,/g)];
     expect(matches).toHaveLength(2); // MR + TC
+  });
+
+  // (D2) LIQ — ОКОНЧАТЕЛНО ОДОБРЕН ВАРИАНТ 2 (25.12.2026) - GRAVITY вече не
+  // самостоятелен veto в MR/TC; ADAPTIVE_SHORT изрично ИЗКЛЮЧЕН от тая
+  // промяна ("т.5 от одобрението" - критична защита, виж коментара при
+  // evaluateAdaptiveShortCandidate) - пази живия calcLiqVetoDetail с
+  // setupMode: 'adaptive_short' непроменен, НЕ минава на calcLiqVetoExperimentalV2.
+  it('ADAPTIVE_SHORT НЕ е пипнат от ВАРИАНТ 2 - calcLiqVetoDetail остава живото решение там (критична защита, "т.5")', () => {
+    const idx = workerSrc.indexOf("setupMode: 'adaptive_short' })");
+    expect(idx).toBeGreaterThan(-1);
+    const adaptiveShortBlock = workerSrc.slice(idx - 300, idx + 300);
+    expect(adaptiveShortBlock).not.toContain('calcLiqVetoExperimentalV2');
+    expect(adaptiveShortBlock).toContain('calcLiqVetoDetail');
+  });
+  it('calcLiqVetoExperimentalV2 се ИЗВИКВА ТОЧНО 2 пъти в живия код (MR + TC), никога за adaptive_short (3-тото съвпадение е самата дефиниция)', () => {
+    const matches = [...workerSrc.matchAll(/\? calcLiqVetoExperimentalV2\(\{/g)];
+    expect(matches).toHaveLength(2);
+  });
+  it('liqFreedByExperimentalV2 - MR и TC и двата го изчисляват (oldWouldVeto && !newVeto) и го подават към buildTelemetryRecord', () => {
+    const matches = [...workerSrc.matchAll(/const liqFreedByExperimentalV2 = liqLiveEnabled && liqVeto(?:OldWouldVeto|Detail\.veto) === true && liqVetoV2\.veto === false;/g)];
+    expect(matches).toHaveLength(2);
+    const telemetryMatches = [...workerSrc.matchAll(/\n {8}liqVetoV2, liqFreedByExperimentalV2,\n/g)];
+    expect(telemetryMatches).toHaveLength(2);
+  });
+  it('"LIQ EXPERIMENTAL" тагът присъства и в MR, и в TC entryLines, условно само при liqFreedByExperimentalV2 - без отделно известие', () => {
+    const matches = [...workerSrc.matchAll(/\.\.\.\(entryResult\.liqFreedByExperimentalV2 \? \[`🧪 LIQ EXPERIMENTAL[^\]]+\] : \[\]\),|\.\.\.\(trendEntryResult\.liqFreedByExperimentalV2 \? \[`🧪 LIQ EXPERIMENTAL[^\]]+\] : \[\]\),/g)];
+    expect(matches).toHaveLength(2); // MR + TC, по една линия всяка, в СЪЩОТО известие (не ново batch.push)
+  });
+  it('старата calcLiqVeto/calcLiqVetoDetail логика остава напълно изчислена (SHADOW), НЕ изтрита - за сравнение по т.3 от одобрението', () => {
+    expect(workerSrc).toContain('const liqVetoOldWouldVeto = liqLiveEnabled');
+    expect(workerSrc).toContain('const liqVetoDetail = liqLiveEnabled');
   });
 });
