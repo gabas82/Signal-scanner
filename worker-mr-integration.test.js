@@ -48,6 +48,8 @@ import {
   planMrPoolOrphanRecovery, runMrPoolOrphanRecoverySweep,
   isDormantMrPoolMember, findSupersedableMrPoolMember,
   runMrFastLook, runMrFastLookBackstopForPool, MR_FASTLOOK_LATE_THRESHOLD_MS,
+  MR_FASTLOOK_MAX_BATCH, MR_FASTLOOK_AGING_THRESHOLD_MS, sortMrFastLookCandidatesWithFairness,
+  mrFastLookSinceLastAttempt, mrFastLookIsOverdue,
   MR_REACCEL_ATR_MULT, shouldForceMrPoolRecheck, applyMrPoolReaccel,
   calcMrDirectionConfirmation, classifyMrMovePhase, deriveMrMatureEntry,
   buildMrLifecycleTrace, buildDiscoveryLifecycleTrace,
@@ -5656,6 +5658,128 @@ describe('MR FASTLOOK POOL-SCAN BACKSTOP - runMrFastLookBackstopForPool', () => 
     await runMrFastLookBackstopForPool(env, [poolMember('fresh-1', 'FRESHUSDT', { enteredAt })], now);
     const record = await loadMrFastLook(env, 'fresh-1');
     expect(record.late).toBe(false);
+  });
+});
+
+// СПРАВЕДЛИВА РОТАЦИЯ НА FastLook КАНДИДАТИТЕ (Жокер одит т.15, 25.12.2026,
+// точен текст на находката и поправката - виж коментара над
+// MR_FASTLOOK_AGING_THRESHOLD_MS/sortMrFastLookCandidatesWithFairness в
+// worker.js). Запазва 25-кандидатния таван за цикъл (т.1) НЕПРОМЕНЕН -
+// тества САМО новия ред на класацията (aging/fairness, т.2/3) и честното
+// отчитане на неуспешен опит (т.4). Това е ротация за АНАЛИЗ, не промяна
+// на ENTRY условия - тества се директно runMrFastLook/
+// sortMrFastLookCandidatesWithFairness, не решение за влизане.
+describe('СПРАВЕДЛИВА РОТАЦИЯ (Жокер одит т.15, 25.12.2026) - FastLook aging/fairness', () => {
+  function candidate(id, overrides = {}) {
+    return { id, symbol: `${id.toUpperCase()}USDT`, priority: 3, lastPrice: 1, ...overrides };
+  }
+
+  it('т.6 (25 кандидата) - всички 25 влизат в тоя цикъл, нула пропуснати заради капацитет', async () => {
+    globalThis.fetch = async () => new Response(JSON.stringify({ code: -1, msg: 'mock unavailable' }), { status: 503 });
+    const kv = makeKv();
+    const env = { ALERT_STATE: kv };
+    const now = 1800000000000;
+    const candidates = Array.from({ length: 25 }, (_, i) => candidate(`c${i}`, { priority: i }));
+    const summary = await runMrFastLook(env, candidates, now);
+    expect(summary.kept).toBe(25);
+    expect(summary.skippedCapacity).toBe(0);
+    const records = await loadMrFastLookByIds(env, candidates.map(c => c.id));
+    expect(records.size).toBe(25);
+  });
+
+  it('т.3 (50 кандидата) - кандидат, невиждан >10 мин, получава приоритет пред обичайната пазарна класация, дори при по-лош priority', () => {
+    const t0 = 1800000000000;
+    // Група А - "обичайни любимци": по-добър пазарен приоритет (1), НО
+    // реално гледани наскоро (последен опит t0+5м - предходен цикъл).
+    const groupA = Array.from({ length: 25 }, (_, i) => candidate(`fav${i}`, {
+      priority: 1, enteredAt: t0, priorFastLookRecord: { lastAttemptAt: t0 + 5 * 60000, lastSuccessAt: t0 + 5 * 60000 },
+    }));
+    // Група Б - по-лош пазарен приоритет (5), НИКОГА реално гледани откакто
+    // влязоха в опашката (t0) - "гладуващи" под старата чист priority-sort логика.
+    const groupB = Array.from({ length: 25 }, (_, i) => candidate(`starved${i}`, {
+      priority: 5, enteredAt: t0, priorFastLookRecord: null,
+    }));
+    const now = t0 + 11 * 60000; // 11 мин след t0 - над MR_FASTLOOK_AGING_THRESHOLD_MS (10 мин)
+    expect(mrFastLookIsOverdue(groupA[0], now)).toBe(false); // само 6 мин от последния РЕАЛЕН опит
+    expect(mrFastLookIsOverdue(groupB[0], now)).toBe(true); // 11 мин без НИКАКЪВ опит
+    const sorted = sortMrFastLookCandidatesWithFairness([...groupA, ...groupB], now);
+    const top25Ids = sorted.slice(0, MR_FASTLOOK_MAX_BATCH).map(c => c.id);
+    expect(top25Ids).toEqual(groupB.map(c => c.id)); // гладуващите минават ПЪРВИ, въпреки по-лошия priority
+  });
+
+  it('т.6 (100 кандидата) - СЪЩАТА ротационна логика в по-голям мащаб, вкл. tie-break по "най-дълго чакащ" МЕЖДУ самите гладуващи', () => {
+    const t0 = 1800000000000;
+    // 75 кандидата, никога гледани - НО влезли в опашката на РАЗЛИЧНИ часове,
+    // за да провери реда "най-дълго чакащия минава първи" и СРЕД самите overdue.
+    const starved = Array.from({ length: 75 }, (_, i) => candidate(`s${i}`, {
+      priority: 2, enteredAt: t0 - i * 60000, priorFastLookRecord: null, // s0 влязъл последен, s74 - първи (най-отдавна)
+    }));
+    // 25 чисто нови пристигания - отличен пазарен приоритет, НО твърде скоро за aging.
+    const fresh = Array.from({ length: 25 }, (_, i) => candidate(`new${i}`, {
+      priority: 1, enteredAt: t0 + 10 * 60000 + i, priorFastLookRecord: null,
+    }));
+    const now = t0 + 10 * 60000 + 1000; // >10 мин откакто s* влязоха, но fresh* едва влезли
+    const sorted = sortMrFastLookCandidatesWithFairness([...fresh, ...starved], now);
+    const top25 = sorted.slice(0, MR_FASTLOOK_MAX_BATCH);
+    // Печелят 25-те НАЙ-ОТДАВНА чакащи измежду overdue (s74..s50 - най-голям since), не fresh*, не s0..s49.
+    const expectedIds = starved.slice(50, 75).map(c => c.id).reverse(); // s74,s73,...,s50 (най-голям since пръв)
+    expect(top25.map(c => c.id)).toEqual(expectedIds);
+  });
+
+  it('"непрекъснато нови кандидати" - дългочакащ кандидат НЕ гладува безкрайно дори при постоянен поток от по-приоритетни новодошли', () => {
+    const t0 = 1800000000000;
+    const longWaiter = candidate('old-1', { priority: 9, enteredAt: t0, priorFastLookRecord: null }); // влязъл първи, най-нисък пазарен приоритет
+    // 30 нови (по-добър приоритет), "пристигащи" на всеки цикъл СЛЕД t0 - achieve "постоянен поток".
+    const freshArrivals = Array.from({ length: 30 }, (_, i) => candidate(`fresh${i}`, {
+      priority: 1, enteredAt: t0 + (i + 1) * 60000, priorFastLookRecord: null,
+    }));
+    const now = t0 + 11 * 60000; // >10 мин откакто old-1 чака
+    const sorted = sortMrFastLookCandidatesWithFairness([longWaiter, ...freshArrivals], now);
+    const top25Ids = sorted.slice(0, MR_FASTLOOK_MAX_BATCH).map(c => c.id);
+    expect(top25Ids).toContain('old-1'); // печели slot въпреки 30 по-приоритетни конкуренти
+  });
+
+  it('т.4 (неуспешен анализ) - timeout/error ВСЕ ПАК обновява lastAttemptAt (осигурява ред за повторение), но НЕ lastSuccessAt (не се брои за успешен)', async () => {
+    globalThis.fetch = async () => new Response(JSON.stringify({ code: -1, msg: 'mock unavailable' }), { status: 503 });
+    const kv = makeKv();
+    const env = { ALERT_STATE: kv };
+    const now = 1800000000000;
+    await runMrFastLook(env, [candidate('fail-1')], now);
+    const record = await loadMrFastLook(env, 'fail-1');
+    expect(['error', 'timeout', 'no_data']).toContain(record.status);
+    expect(record.status).not.toBe('ok');
+    expect(record.lastAttemptAt).toBe(now); // реален опит се е случил - "ред за повторение", не вечен блок
+    expect(record.lastSuccessAt ?? null).toBeNull(); // неуспешен опит не се брои за успешен
+  });
+
+  it('т.4 (пропуск заради капацитет) - НЕ Е опит: НЕ обновява lastAttemptAt/lastSuccessAt, за разлика от реален (дори неуспешен) опит', async () => {
+    const kv = makeKv();
+    const env = { ALERT_STATE: kv };
+    const priorAt = 1700000000000;
+    await saveMrFastLook(env, 'skip-1', { status: 'error', at: priorAt, lastAttemptAt: priorAt, lastSuccessAt: null });
+    const existing = await loadMrFastLookByIds(env, ['skip-1']);
+    const kept25 = Array.from({ length: MR_FASTLOOK_MAX_BATCH }, (_, i) => candidate(`fill${i}`, { priority: 1 }));
+    const skipCandidate = candidate('skip-1', { priority: 9, priorFastLookRecord: existing.get('skip-1') });
+    globalThis.fetch = async () => new Response(JSON.stringify({ code: -1, msg: 'mock unavailable' }), { status: 503 });
+    const now = priorAt + 60000; // 1 мин по-късно - достатъчно малко да НЕ е overdue
+    await runMrFastLook(env, [...kept25, skipCandidate], now);
+    const record = await loadMrFastLook(env, 'skip-1');
+    expect(record.status).toBe('skipped_batch_capacity');
+    expect(record.lastAttemptAt).toBe(priorAt); // непипнато - пропускът НЕ Е опит
+    expect(record.lastSuccessAt ?? null).toBeNull();
+  });
+
+  it('т.6 (при равенство) - равен priority и равен aging статус (никой overdue) -> стабилен ред, запазва insertion order', () => {
+    const now = 1800000000000;
+    const candidates = Array.from({ length: 30 }, (_, i) => candidate(`eq${i}`, { priority: 3, enteredAt: now })); // since=0, никой overdue
+    const sorted = sortMrFastLookCandidatesWithFairness(candidates, now);
+    expect(sorted.map(c => c.id)).toEqual(candidates.map(c => c.id)); // непроменен ред
+  });
+
+  it('mrFastLookSinceLastAttempt/mrFastLookIsOverdue - честност при напълно липсващи данни (без priorFastLookRecord, без enteredAt) -> null/не-overdue, без предположения', () => {
+    const c = candidate('no-data-1');
+    expect(mrFastLookSinceLastAttempt(c, 1800000000000)).toBeNull();
+    expect(mrFastLookIsOverdue(c, 1800000000000)).toBe(false);
   });
 });
 

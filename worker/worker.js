@@ -11423,6 +11423,9 @@ export {
   MR_FASTLOOK_MAX_BATCH, mrFastLookKey, saveMrFastLook, loadMrFastLook,
   fetchFastLookKlines, computeMrFastLookSharedMetrics, computeMrFastLookForCandidate,
   runMrFastLook, loadMrFastLookByIds,
+  // СПРАВЕДЛИВА РОТАЦИЯ (Жокер одит т.15, 25.12.2026) - изложени само за unit тестове.
+  MR_FASTLOOK_AGING_THRESHOLD_MS, sortMrFastLookCandidatesWithFairness,
+  mrFastLookSinceLastAttempt, mrFastLookIsOverdue,
   // MR FASTLOOK POOL-SCAN BACKSTOP (19.12.2026, виж коментара над
   // runMrFastLookBackstopForPool по-долу) - изложени само за unit тестове.
   MR_FASTLOOK_LATE_THRESHOLD_MS, runMrFastLookBackstopForPool,
@@ -18413,6 +18416,12 @@ async function admitMrCandidatesAndAnalyze(env, candidates, now = Date.now()) {
 // calcDumpSqueezeSignal/calcRSI/calcATR/calcPriceChangePct - всички вече
 // съществуващи, преизползвани), БЕЗ sigstate/mrsigstate изобщо.
 const MR_FASTLOOK_MAX_BATCH = 25;
+// СПРАВЕДЛИВА РОТАЦИЯ (Жокер одит т.15, 25.12.2026) - "при 10 минути без
+// опит за анализ кандидатът получава приоритет пред обичайната класация" -
+// запазва 25-кандидатния таван за цикъл НЕПРОМЕНЕН (т.1 от поправката),
+// само добавя aging/fairness към реда на класацията, виж
+// sortMrFastLookCandidatesWithFairness по-долу.
+const MR_FASTLOOK_AGING_THRESHOLD_MS = 10 * 60000;
 
 function mrFastLookKey(id) {
   return `mrfastlook:${id}`;
@@ -18535,6 +18544,44 @@ function mrFastLookLatencyFields(c, now) {
   const delayMs = detectedAt != null ? (now - detectedAt) : null;
   return { detectedAt, delayMs, late: delayMs != null ? delayMs > MR_FASTLOOK_LATE_THRESHOLD_MS : null };
 }
+// СПРАВЕДЛИВА РОТАЦИЯ - ПОМОЩНИЦИ (Жокер одит т.15, 25.12.2026, точен текст
+// на поправката т.2/3) - "за всеки кандидат отчитаме: час на влизане в
+// опашката (c.enteredAt, вече съществуващ), последен опит за анализ,
+// последен успешен анализ, време без анализ". lastAttemptAt/lastSuccessAt
+// се четат от c.priorFastLookRecord (предходния mrfastlook:{id} запис,
+// подаден от caller-а - runMrFastLookBackstopForPool вече го има от
+// собствения си loadMrFastLookByIds bulk read, НУЛЕВ допълнителен lookup
+// тук). "Пропуск заради капацитет НЕ Е опит" (т.4) - затова
+// skipped_batch_capacity НИКОГА не обновява lastAttemptAt/lastSuccessAt
+// (виж записите по-долу в самата runMrFastLook) - иначе многократно
+// пропускан кандидат би изглеждал погрешно "наскоро анализиран".
+function mrFastLookSinceLastAttempt(c, now) {
+  const lastAttemptAt = c?.priorFastLookRecord?.lastAttemptAt ?? c?.enteredAt ?? null;
+  return lastAttemptAt != null ? (now - lastAttemptAt) : null;
+}
+function mrFastLookIsOverdue(c, now) {
+  const since = mrFastLookSinceLastAttempt(c, now);
+  return since != null && since >= MR_FASTLOOK_AGING_THRESHOLD_MS;
+}
+// "При 10 минути без опит за анализ кандидатът получава приоритет пред
+// обичайната класация. Най-дълго чакащият минава първи. След това
+// запълваме оставащите места по досегашния пазарен приоритет" (точен
+// текст). Запазваме пазарния приоритет КАТО tie-break ВЪТРЕ във всяка от
+// двете групи (overdue/не-overdue) - "при равенство - стабилен ред" (т.6) -
+// Array.prototype.sort е stable (ES2019+), затова при РАВЕН priority
+// редът си остава insertion order, без допълнителен код.
+function sortMrFastLookCandidatesWithFairness(candidates, now) {
+  return candidates.slice().sort((a, b) => {
+    const aOverdue = mrFastLookIsOverdue(a, now);
+    const bOverdue = mrFastLookIsOverdue(b, now);
+    if (aOverdue !== bOverdue) return aOverdue ? -1 : 1;
+    if (aOverdue) {
+      const diff = (mrFastLookSinceLastAttempt(b, now) ?? 0) - (mrFastLookSinceLastAttempt(a, now) ?? 0);
+      if (diff !== 0) return diff; // по-дълго чакащият първи
+    }
+    return (a.priority ?? 99) - (b.priority ?? 99);
+  });
+}
 // onCandidateData (20.12.2026, Жокер корекция т.1 - виж evaluateQueueImpulseForMember
 // по-горе) - опционален callback(candidate, c5Candles, c15Candles), извикан
 // САМО когато имаме използваеми данни (hasData), ПРЕДИ saveMrFastLook -
@@ -18554,11 +18601,14 @@ async function runMrFastLook(env, candidates, now = Date.now(), onCandidateData 
   if (!env.ALERT_STATE || !candidates || !candidates.length) return summary;
   const startedAt = Date.now();
   try {
-    const sorted = candidates.slice().sort((a, b) => (a.priority ?? 99) - (b.priority ?? 99));
+    // т.3 от поправката - aging/fairness ПРЕДИ пазарния приоритет, виж
+    // sortMrFastLookCandidatesWithFairness по-горе; т.1 - 25-кандидатният
+    // таван остава НЕПРОМЕНЕН, само редът за кой изчерпва първите 25 места.
+    const sorted = sortMrFastLookCandidatesWithFairness(candidates, now);
     const kept = sorted.slice(0, MR_FASTLOOK_MAX_BATCH);
     const skipped = sorted.slice(MR_FASTLOOK_MAX_BATCH);
     summary.kept = kept.length;
-    summary.skippedCapacity = skipped.length;
+    summary.skippedCapacity = skipped.length; // т.5 - конкретно пропуснатите заради недостиг на капацитет
 
     await Promise.all(skipped.map(c => {
       summary.kvWrites++;
@@ -18566,6 +18616,12 @@ async function runMrFastLook(env, candidates, now = Date.now(), onCandidateData 
         status: 'skipped_batch_capacity', at: now, symbol: c.symbol,
         batchSize: candidates.length, maxBatch: MR_FASTLOOK_MAX_BATCH,
         ...mrFastLookLatencyFields(c, now),
+        // т.4 - пропуск заради капацитет НЕ Е опит за анализ - запазваме
+        // ПРЕДХОДНИТЕ lastAttemptAt/lastSuccessAt непроменени (НЕ `now`),
+        // иначе многократно пропускан кандидат би "остарявал" погрешно
+        // по-бавно от реалността и aging-ът по-горе би спрял да го вижда.
+        lastAttemptAt: c.priorFastLookRecord?.lastAttemptAt ?? null,
+        lastSuccessAt: c.priorFastLookRecord?.lastSuccessAt ?? null,
       });
     }));
 
@@ -18605,6 +18661,11 @@ async function runMrFastLook(env, candidates, now = Date.now(), onCandidateData 
             dedup: groupIds.length > 1 ? { sharedFetchWithIds: groupIds.filter(id => id !== c.id) } : null,
             ...record,
             ...mrFastLookLatencyFields(c, now),
+            // т.2/т.4 - реален опит (независимо от успеха) обновява
+            // lastAttemptAt; lastSuccessAt само при реално получени данни -
+            // 'no_data' НЕ се брои за успешен анализ.
+            lastAttemptAt: now,
+            lastSuccessAt: hasData ? now : (c.priorFastLookRecord?.lastSuccessAt ?? null),
           });
         }));
       } catch (e) {
@@ -18623,6 +18684,12 @@ async function runMrFastLook(env, candidates, now = Date.now(), onCandidateData 
             status: isTimeout ? 'timeout' : 'error', at: now, symbol,
             attempts, error: String(e && e.message || e).slice(0, 300),
             ...mrFastLookLatencyFields(c, now),
+            // т.2/т.4 - неуспешен (timeout/error) опит ВСЕ ПАК е РЕАЛЕН опит
+            // (обновява lastAttemptAt, "не се брои за успешен" само спира
+            // lastSuccessAt от да напредне) - осигурява ред за повторение
+            // (т.4), без да замразява aging часовника неправилно.
+            lastAttemptAt: now,
+            lastSuccessAt: c.priorFastLookRecord?.lastSuccessAt ?? null,
           });
         }));
       }
@@ -19932,7 +19999,13 @@ async function runMrFastLookBackstopForPool(env, pool, now = Date.now()) {
     // предварителен филтър на всеки обикновен тик) - СЪЩАТА логика, само
     // през бюджетно ограничения FastLook механизъм тук, не отделен lookup.
     const conflictExpiredRetry = episode.earlyEntryConflict?.expired === true;
-    if (cUnresolved || aUnresolved || bUnresolved || conflictExpiredRetry) stillUnresolved.push(m);
+    // priorFastLookRecord (Жокер одит т.15, 25.12.2026) - СЪЩИЯТ вече
+    // изтеглен `existing` bulk read по-горе (нулев допълнителен lookup) -
+    // подава се на sortMrFastLookCandidatesWithFairness вътре в
+    // runMrFastLook за aging/fairness класацията.
+    if (cUnresolved || aUnresolved || bUnresolved || conflictExpiredRetry) {
+      stillUnresolved.push({ ...m, priorFastLookRecord: existing.get(m.id) });
+    }
   }
   const needsFastLook = [...neverLookedAt, ...stillUnresolved];
   if (needsFastLook.length) {
