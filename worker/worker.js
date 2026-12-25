@@ -11187,6 +11187,10 @@ export {
   EARLY_ENTRY_GATE_FLEX_TIER1_IMPULSE_ATR_MULT, EARLY_ENTRY_GATE_FLEX_TIER1_VOLUME_MULT,
   EARLY_ENTRY_GATE_FLEX_TIER2_IMPULSE_ATR_MULT, EARLY_ENTRY_GATE_FLEX_TIER2_VOLUME_MULT,
   evaluateEarlyEntryGateFlexible,
+  // EARLY ENTRY GATE - ЕКСПЕРИМЕНТАЛЕН LIVE ВАРИАНТ, "ОКОНЧАТЕЛНА
+  // АКТУАЛИЗАЦИЯ" (25.12.2026, собственик) - изложени само за unit тестове.
+  EARLY_ENTRY_GATE_LIVE_IMPULSE_ATR_MULT, EARLY_ENTRY_GATE_LIVE_VOLUME_MEDIAN_MULT,
+  evaluateEarlyEntryGateLive,
   // EARLY ENTRY - ЕДИНЕН ATR-БАЗИРАН ДЕТЕКТОР НА ПРЕСЕН ИМПУЛС + MAX CHASE
   // РЕВИЗИЯ (24.12.2026, собственик) - изложени само за unit тестове.
   FRESH_IMPULSE_ATR_PERIOD, FRESH_IMPULSE_LOOKBACK_MIN, detectFreshImpulseAtr,
@@ -18468,7 +18472,7 @@ const EARLY_ENTRY_GATE_ATR_PERIOD = 14;
 const EARLY_ENTRY_GATE_IMPULSE_ATR_MULT = 0.8; // "Импулс >= 0.8 x ATR(14) на 5м" - еднакво за мех. А и Б
 const EARLY_ENTRY_GATE_VOLUME_LOOKBACK = 20; // "медианата на предходните 20 затворени 5м свещи"
 const EARLY_ENTRY_GATE_VOLUME_MEDIAN_MULT = 1.3; // "Обем >= 1.3 x медианата"
-const EARLY_ENTRY_LOGIC_VERSION = 'EARLY-ENTRY-v2-flex';
+const EARLY_ENTRY_LOGIC_VERSION = 'EARLY-ENTRY-v3-live';
 // MAX CHASE - EARLY ENTRY-специфичен, по-тесен от общото MR_NO_CHASE_ATR_MULT(2)
 // (24.12.2026, собственик) - виж evaluateEarlyEntryLiveEval по-долу.
 const EARLY_ENTRY_MAX_CHASE_ATR_MULT = 0.50;
@@ -18556,6 +18560,56 @@ function evaluateEarlyEntryGateFlexible({ direction, impulse, marketResult }) {
   if (!criteriaMet.structureConfirmed) return { eligible: false, reason: 'structure_not_confirmed_15m', criteriaMet, targetDirection: marketResult.targetDirection, atr5m, impulseMove, medianVol, lastVolume };
 
   return { eligible: true, criteriaMet, atr5m, impulseMove, medianVol, lastVolume, tierUsed: criteriaMet.tier1 ? 1 : 2 };
+}
+
+// ═══ EARLY ENTRY GATE - ЕКСПЕРИМЕНТАЛЕН LIVE ВАРИАНТ (25.12.2026,
+// собственик, "ОКОНЧАТЕЛНА АКТУАЛИЗАЦИЯ" - след диагностика, установила, че
+// от 28 кандидата след DEPLOY, 0 реални LIVE ENTRY, въпреки реални eligible
+// сигнали по мех. А/Б) ═══════════════════════════════════════════════════
+// ЗАМЕСТВА evaluateEarlyEntryGateFlexible като РЕАЛНИЯ LIVE гейт.
+// evaluateEarlyEntryGate (строг) И evaluateEarlyEntryGateFlexible (Tier1/2)
+// остават БАЙТ-ИДЕНТИЧНИ/непроменени, продължават да се смятат ПАРАЛЕЛНО,
+// само за SHADOW сравнение (candidate.shadowStrictGate/shadowFlexGate, виж
+// evaluateEarlyEntryDirectionCandidate по-долу - "измерваме резултатите при
+// еднакви условия").
+// Собственик, дословно: "Съзнателно облекчаваме импулса и обема
+// едновременно, като запазваме защитните условия на търговския план. Новите
+// стойности са експериментални, а не доказано оптимални."
+//   (1) Импулс >= 0.50 x ATR(14) на 5м (строг=0.8, Tier1=0.6, Tier2=0.8).
+//   (2) Обем >= 1.00 x медианата на предходните 20 затворени 5м свещи
+//       (строг/Tier1=1.3, Tier2=1.15).
+//   (3) "Неутрална 15m структура е допустима. Противоположна структура
+//       блокира входа." - targetDirection:null вече МИНАВА, само explicit
+//       ПРОТИВОПОЛОЖНА посока блокира (строгия/гъвкавия гейт запазват
+//       старото точно-съвпадение изискване, непроменени, за честно
+//       сравнение при еднакви стари условия).
+// Условия (4)+(5) (MEXC изпълнима котировка, нетно R:R>=1.3, структурен SL,
+// TP, MAX CHASE, 20-мин прозорец) остават НАПЪЛНО непипнати.
+const EARLY_ENTRY_GATE_LIVE_IMPULSE_ATR_MULT = 0.50;
+const EARLY_ENTRY_GATE_LIVE_VOLUME_MEDIAN_MULT = 1.00;
+
+function evaluateEarlyEntryGateLive({ direction, impulse, marketResult }) {
+  const criteriaMet = { impulseAtr: false, volumeRatio: false, structureConfirmed: false };
+  const c5 = marketResult?.c5Closed;
+  if (!impulse || !Array.isArray(c5) || c5.length < EARLY_ENTRY_GATE_ATR_PERIOD + EARLY_ENTRY_GATE_VOLUME_LOOKBACK + 1) {
+    return { eligible: false, reason: 'insufficient_data', criteriaMet };
+  }
+  const atr5m = calcATR(c5, EARLY_ENTRY_GATE_ATR_PERIOD);
+  if (!(atr5m > 0)) return { eligible: false, reason: 'insufficient_data', criteriaMet };
+  const impulseMove = Math.abs(impulse.lastPrice - impulse.startPrice);
+  criteriaMet.impulseAtr = impulseMove >= EARLY_ENTRY_GATE_LIVE_IMPULSE_ATR_MULT * atr5m;
+  if (!criteriaMet.impulseAtr) return { eligible: false, reason: 'impulse_below_live_threshold', criteriaMet, atr5m, impulseMove };
+
+  const lookback = c5.slice(-(EARLY_ENTRY_GATE_VOLUME_LOOKBACK + 1), -1);
+  const medianVol = calcMedian(lookback.map(c => c.volume));
+  const lastVolume = c5[c5.length - 1]?.volume;
+  criteriaMet.volumeRatio = medianVol != null && medianVol > 0 && Number.isFinite(lastVolume) && lastVolume >= EARLY_ENTRY_GATE_LIVE_VOLUME_MEDIAN_MULT * medianVol;
+  if (!criteriaMet.volumeRatio) return { eligible: false, reason: 'volume_below_live_threshold', criteriaMet, atr5m, impulseMove, medianVol, lastVolume };
+
+  criteriaMet.structureConfirmed = marketResult.targetDirection == null || marketResult.targetDirection === direction;
+  if (!criteriaMet.structureConfirmed) return { eligible: false, reason: 'structure_opposite_15m', criteriaMet, targetDirection: marketResult.targetDirection, atr5m, impulseMove, medianVol, lastVolume };
+
+  return { eligible: true, criteriaMet, atr5m, impulseMove, medianVol, lastVolume };
 }
 
 // ═══ EARLY ENTRY - ЕДИНЕН ATR-БАЗИРАН ДЕТЕКТОР НА ПРЕСЕН ИМПУЛС ЗА МЕХ. А
@@ -18691,10 +18745,14 @@ function evaluateEarlyEntryDirectionCandidate(episode, marketResult, now, direct
   if (!impulse || impulse.direction !== direction) {
     return { eligible: false, mechanism, reason: 'no_matching_impulse_this_tick', criteriaMet: {} };
   }
-  const gate = evaluateEarlyEntryGateFlexible({ direction, impulse, marketResult });
+  // 25.12.2026, собственик, "ОКОНЧАТЕЛНА АКТУАЛИЗАЦИЯ" - evaluateEarlyEntryGateLive
+  // (0.50xATR/1.00x обем) е РЕАЛНИЯТ LIVE гейт; строгия И гъвкавия (Tier1/2)
+  // остават ПАРАЛЕЛНО смятани, само за SHADOW сравнение.
+  const gate = evaluateEarlyEntryGateLive({ direction, impulse, marketResult });
   const shadowStrictGate = evaluateEarlyEntryGate({ direction, impulse, marketResult });
-  if (!gate.eligible) return { eligible: false, mechanism, impulse, gate, shadowStrictGate, reason: gate.reason, criteriaMet: gate.criteriaMet };
-  const result = { eligible: true, impulse, gate, shadowStrictGate };
+  const shadowFlexGate = evaluateEarlyEntryGateFlexible({ direction, impulse, marketResult });
+  if (!gate.eligible) return { eligible: false, mechanism, impulse, gate, shadowStrictGate, shadowFlexGate, reason: gate.reason, criteriaMet: gate.criteriaMet };
+  const result = { eligible: true, impulse, gate, shadowStrictGate, shadowFlexGate };
   episode.earlyEntryCandidateLock[direction] = result; // замразено от тук нататък
   return { ...result, mechanism };
 }
@@ -18725,14 +18783,21 @@ async function evaluateEarlyEntryLiveEval(episode, marketResult, now, direction,
   if (!liveEval.eligible || liveEval.executionConfirmed !== true) {
     return { eligible: false, reason: !liveEval.eligible ? liveEval.reason : 'mexc_execution_not_confirmed', liveEval };
   }
-  // Условие (5) - "максимум 20 минути от началото на СЪОТВЕТНИЯ потвърден
-  // импулс" - за мех. А вече established вътре в evaluateQueueTimelyEntry
-  // (withinTimelyWindow, виж liveEval.minutesSinceImpulseStart); за мех. Б
-  // (БЕЗ вграден времеви прозорец досега) - добавена тук, СЪЩИЯТ установен
-  // праг (QUEUE_TIMELY_ENTRY_WINDOW_MIN), спрямо swingAt ("началото" на
-  // тихия обрат, виж detectMrRegimeQuietReversal).
-  const minutesSinceImpulseStart = fromA ? liveEval.minutesSinceImpulseStart
-    : (liveEval.swingAt != null ? (now - liveEval.swingAt) / 60000 : null);
+  // Условие (5) - "максимум 20 минути от действително новия импулс" (25.12.2026,
+  // собственик, "ОКОНЧАТЕЛНА АКТУАЛИЗАЦИЯ" - "При механизъм Б не измерваме
+  // свежестта от старото swing дъно или връх"). И за двата механизма
+  // свежестта СЕГА се мери СПРЯМО СЪЩИЯ споделен detectFreshImpulseAtr
+  // impulse.impulseStartAt (вече замразен от candidateLock-а, виж
+  // evaluateEarlyEntryDirectionCandidate по-горе) - НЕ спрямо
+  // liveEval.swingAt (мех. Б-ската СОБСТВЕНА, много по-стара swing точка -
+  // candlesSinceSwing често >>20мин по конструкция, виж
+  // detectMrRegimeQuietReversal - структурно несъвместимо с 20-мин
+  // прозореца, реалната причина, установена при XMRUSDT/PHAROSUSDT/
+  // RVNUSDT/GRIFFAINUSDT - 0 LIVE ENTRY след DEPLOY въпреки реални eligible
+  // сигнали). Старото мех. А-специфично liveEval.minutesSinceImpulseStart
+  // (established вътре в evaluateQueueTimelyEntry) вече не се ползва тук -
+  // еднакво поведение за А и Б, "без изключения за механизъм Б".
+  const minutesSinceImpulseStart = impulse.impulseStartAt != null ? (now - impulse.impulseStartAt) / 60000 : null;
   const timely = minutesSinceImpulseStart != null && minutesSinceImpulseStart >= 0 && minutesSinceImpulseStart <= QUEUE_TIMELY_ENTRY_WINDOW_MIN;
   if (!timely) return { eligible: false, reason: 'too_late', minutesSinceImpulseStart, liveEval };
 
@@ -18786,46 +18851,56 @@ function writeEarlyEntry(episode, now, direction, candidate, liveResult, fromA, 
     netRiskRewardRatio: liveEval.netRiskRewardRatio,
     criteriaMet: { ...candidate.gate.criteriaMet, executableRR: true, timely: true },
     minutesSinceImpulseStart: liveResult.minutesSinceImpulseStart, notified: null,
-    gateVariant: 'flexible',
-    // SHADOW СРАВНЕНИЕ (собственик, 24.12.2026 - "измерваме резултатите при
-    // еднакви условия") - би ли допуснал стария строг гейт СЪЩИЯ кандидат?
-    // ЧИСТО observability - никога не участва в самото решение по-горе.
+    gateVariant: 'experimental_live',
+    // SHADOW СРАВНЕНИЕ (собственик, 24.12/25.12.2026 - "измерваме резултатите
+    // при еднакви условия") - биха ли допуснали старите гейтове СЪЩИЯ
+    // кандидат? ЧИСТО observability - никога не участват в самото решение.
     shadowStrictGateWouldPass: candidate.shadowStrictGate?.eligible === true,
+    shadowFlexGateWouldPass: candidate.shadowFlexGate?.eligible === true,
   };
 }
 
 // "При противоречиви посоки ENTRY се блокира до потвърждение, БЕЗ
 // удължаване или нулиране на първоначалния времеви прозорец" (25.12.2026,
 // собственик, последно уточнение - отменя предходното "завинаги
-// блокирано от първия тик"). Прозорецът на ВСЯКА кандидат-посока е
+// блокирано от първия тик"). Прозорецът на мех. А кандидат-посока е
 // анкориран към НЕЙНОТО СОБСТВЕНО замразено SHADOW откриване (shadow.a.
-// signal.at-minutesSinceImpulseStart, или shadow.b.*.signal.swingAt) -
-// НИКОГА не се премества напред. Докато поне един от двата прозореца е
-// отворен, проверяваме на всеки тик дали точно ЕДНА от посоките вече
-// минава ПЪЛНИЯ гейт+жива оценка (detectLocalImpulseMove връща само
-// по-силната посока на дадения тик - "насрещната" естествено отпада на
-// този тик, без изкуствена логика). Щом едната бъде потвърдена - тя влиза,
-// другата мълчаливо отпада ("един епизод = един план"). Щом прозорците на
-// ВСИЧКИ кандидат-посоки изтекат без нито една потвърдена -
-// earlyEntryConflict.expired=true, ЗАВИНАГИ (никога ENTRY).
-function earlyEntryConflictWindowAnchor(shadow, direction) {
+// signal.at-minutesSinceImpulseStart) - НИКОГА не се премества напред.
+// 25.12.2026, собственик, "ОКОНЧАТЕЛНА АКТУАЛИЗАЦИЯ" - "При механизъм Б не
+// измерваме свежестта от старото swing дъно или връх" - мех. Б приносът
+// ВЕЧЕ НЕ идва от bSig.swingAt (много по-стара собствена swing точка,
+// candlesSinceSwing често >>20мин по конструкция, виж
+// detectMrRegimeQuietReversal) - идва от СЪЩИЯ споделен detectFreshImpulseAtr
+// (impulse.impulseStartAt), "действително новия импулс", еднакво с мех. А.
+// Докато поне един от прозорците е отворен, проверяваме на всеки тик дали
+// точно ЕДНА от посоките вече минава ПЪЛНИЯ гейт+жива оценка
+// (detectFreshImpulseAtr връща само по-силната посока на дадения тик -
+// "насрещната" естествено отпада на този тик, без изкуствена логика). Щом
+// едната бъде потвърдена - тя влиза, другата мълчаливо отпада ("един
+// епизод = един план"). Щом прозорците на ВСИЧКИ кандидат-посоки изтекат
+// без нито една потвърдена - earlyEntryConflict.expired=true, ЗАВИНАГИ
+// (никога ENTRY).
+function earlyEntryConflictWindowAnchor(shadow, direction, marketResult, now) {
   const aSig = shadow.a.signal?.direction === direction ? shadow.a.signal : null;
   const bSig = shadow.b[direction]?.signal ?? null;
   const anchors = [];
   if (aSig && aSig.minutesSinceImpulseStart != null) anchors.push(aSig.at - aSig.minutesSinceImpulseStart * 60000);
-  if (bSig && bSig.swingAt != null) anchors.push(bSig.swingAt);
+  if (bSig) {
+    const impulse = detectFreshImpulseAtr(marketResult?.c5Closed, now);
+    if (impulse && impulse.direction === direction) anchors.push(impulse.impulseStartAt);
+  }
   if (!anchors.length) return null;
   return Math.max(...anchors); // по-скорошният анкор печели, ако И двата мех. сочат СЪЩАТА посока
 }
-function earlyEntryConflictWindowOpen(shadow, direction, now) {
-  const anchorAt = earlyEntryConflictWindowAnchor(shadow, direction);
+function earlyEntryConflictWindowOpen(shadow, direction, marketResult, now) {
+  const anchorAt = earlyEntryConflictWindowAnchor(shadow, direction, marketResult, now);
   if (anchorAt == null) return false;
   const minutesSince = (now - anchorAt) / 60000;
   return minutesSince >= 0 && minutesSince <= QUEUE_TIMELY_ENTRY_WINDOW_MIN;
 }
 async function attemptEarlyEntryConflictResolution(env, episode, shadow, marketResult, now, directions) {
   const sortedDirections = [...directions].sort();
-  const stillOpen = directions.filter(d => earlyEntryConflictWindowOpen(shadow, d, now));
+  const stillOpen = directions.filter(d => earlyEntryConflictWindowOpen(shadow, d, marketResult, now));
   if (!stillOpen.length) {
     episode.earlyEntryConflict = { at: episode.earlyEntryConflict?.at ?? now, directions: sortedDirections, expired: true };
     return true;
@@ -18876,10 +18951,11 @@ async function attemptEarlyEntryLivePromotion(env, episode, marketResult, now) {
     episode.earlyEntryGateMiss = {
       at: now, direction, mechanism: candidate.mechanism, reason: candidate.reason, criteriaMet: candidate.criteriaMet,
       // SHADOW СРАВНЕНИЕ - виж коментара в writeEarlyEntry по-горе. Тук
-      // (гъвкавият гейт САМ пропусна) строгият почти сигурно СЪЩО би пропуснал
-      // (гъвкавият е по дефиниция по-пропускащ), но пазим го explicit - 0 вместо
-      // предположение.
+      // (живият гейт сам пропусна) по-строгите стари варианти почти сигурно
+      // СЪЩО биха пропуснали (живият е по дефиниция по-пропускащ), но пазим
+      // ги explicit - 0 вместо предположение.
       shadowStrictGateWouldPass: candidate.shadowStrictGate?.eligible === true,
+      shadowFlexGateWouldPass: candidate.shadowFlexGate?.eligible === true,
     };
     return true;
   }
