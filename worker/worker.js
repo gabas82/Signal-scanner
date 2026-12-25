@@ -21105,28 +21105,38 @@ export default {
         });
       }
       const symbolFilter = url.searchParams.get("symbol");
-      const since = url.searchParams.get("since") ? Number(url.searchParams.get("since")) : null;
-      const until = url.searchParams.get("until") ? Number(url.searchParams.get("until")) : null;
+      let since = url.searchParams.get("since") ? Number(url.searchParams.get("since")) : null;
+      let until = url.searchParams.get("until") ? Number(url.searchParams.get("until")) : null;
       const limit = Math.min(parseInt(url.searchParams.get("limit") || "100", 10) || 100, 500);
 
       let rawRecords, truncated;
       if (symbolFilter) {
         rawRecords = await loadMrEpisodesBySymbol(env, symbolFilter);
         truncated = false;
-      } else if (since != null && until != null) {
+      } else {
+        // АЗБУЧНО ПРЕСИЧАНЕ НА KV (25.12.2026, Жокер одит т.20) - старият
+        // "без since/until" клон правеше env.ALERT_STATE.list(prefix=
+        // 'mrepisode:') scan, truncated до 500 ключа В РЕДА, върнат от KV
+        // .list() - лексикографски (азбучен) ред по самия КЛЮЧ. episode.id
+        // = Radar-овия event.id, НЕ хронологичен идентификатор (виж
+        // buildMrEpisodeFromEvent) - затова "първите 500 по азбучен ред"
+        // systematично изключваше ПОСЛЕДНИТЕ (най-новите) епизоди, щом
+        // техните id-та се падат по-назад в азбучния ред, вместо честно да
+        // показва "последните N по време". Поправка: реюзваме СЪЩИЯ вече
+        // хронологично (по ден) индексиран loadMrEpisodesByDayRange (Жокер
+        // одит т.6, task №47 по-горе) - нулева нова индексираща логика.
+        // Подразбиращ се 30-дневен прозорец, когато since/until липсват -
+        // СЪЩАТА established конвенция като /mechanism-comparison и
+        // другите since/until endpoint-и в тоя файл (until-30*86400000),
+        // не нов изфабрикуван брой дни. since/until поотделно (не само
+        // заедно) - липсващата страна се допълва, вместо да изисква И
+        // двете едновременно (старото "else if (since!=null && until!=null)"
+        // иначе падаше в same buggy клон дори при ЕДНА подадена граница).
+        until = until ?? Date.now();
+        since = since ?? (until - 30 * 86400000);
         const byRange = await loadMrEpisodesByDayRange(env, since, until);
         rawRecords = byRange.records;
         truncated = byRange.truncated;
-      } else {
-        const MAX_KEYS_SCANNED = 500;
-        const { keys: allKeys, truncated: scanTruncated } = await listKvKeysWithTruncation(env.ALERT_STATE, "mrepisode:", MAX_KEYS_SCANNED);
-        truncated = scanTruncated;
-        const raws = await fetchKeysBatched(env, allKeys.map(k => k.name));
-        rawRecords = [];
-        for (const raw of raws) {
-          if (!raw) continue;
-          try { rawRecords.push(JSON.parse(raw)); } catch (e) { continue; }
-        }
       }
 
       // "проследяване на всички кандидати" - само episode-и, КОИТО изобщо

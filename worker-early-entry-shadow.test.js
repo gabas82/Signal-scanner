@@ -158,9 +158,20 @@ describe('(C) GET /early-entry-shadow - read-only диагностичен endpo
     expect(res.status).toBe(401);
   });
   it('главен TELEMETRY_TOKEN -> 200, връща summary + records, филтрирани само до episode-и с А/Б/В данни', async () => {
+    // 25.12.2026, Жокер одит т.20 - без явни since/until, endpoint-ът вече
+    // чете през хронологично индексирания loadMrEpisodesByDayRange (виж
+    // коментара в worker.js над GET /early-entry-shadow), с подразбиращ се
+    // 30-дневен прозорец ОТ РЕАЛНОТО "сега" - затова фикстурата тук носи
+    // РЕАЛНО скорошен received час (Date.now()), не произволна малка epoch
+    // стойност както преди (тогава ендпойнтът правеше суров keyspace scan,
+    // без day-bucket изискване), плюс собствения си ден-индекс запис.
+    const received = Date.now() - 60000;
+    const dayKey = `mrepdayidx:${new Date(received).toISOString().slice(0, 10)}`;
     const kv = makeKv({
-      'mrepisode:evt-shadow': JSON.stringify({ id: 'evt-shadow', symbol: 'ABCUSDT', ss: { received: 5000 }, earlyEntryShadow: { a: { signal: { at: 1000, netRiskRewardRatio: 1.5 }, lastMiss: null }, b: { long: { signal: null, lastMiss: null }, short: { signal: null, lastMiss: null } } } }),
-      'mrepisode:evt-plain': JSON.stringify({ id: 'evt-plain', symbol: 'XYZUSDT', ss: { received: 4000 } }), // без никакви shadow данни - изключен
+      'mrepisode:evt-shadow': JSON.stringify({ id: 'evt-shadow', symbol: 'ABCUSDT', ss: { received }, earlyEntryShadow: { a: { signal: { at: 1000, netRiskRewardRatio: 1.5 }, lastMiss: null }, b: { long: { signal: null, lastMiss: null }, short: { signal: null, lastMiss: null } } } }),
+      'mrepisode:evt-plain': JSON.stringify({ id: 'evt-plain', symbol: 'XYZUSDT', ss: { received: received - 1000 } }), // без никакви shadow данни - изключен
+      [`${dayKey}:evt-shadow`]: '1',
+      [`${dayKey}:evt-plain`]: '1',
     });
     const res = await worker.fetch(new Request('https://w.mock/early-entry-shadow?token=main-secret'), { ALERT_STATE: kv, TELEMETRY_TOKEN: 'main-secret' }, { waitUntil() {} });
     expect(res.status).toBe(200);
