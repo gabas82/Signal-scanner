@@ -20471,6 +20471,28 @@ async function attemptEarlyEntryDelivery(env, episode, now) {
         continue; // никога не изпращаме остарял сигнал
       }
     }
+    // ПОПРАВКА 25.12.2026 (собственик, финално условие за одобрение на
+    // f941c2a - "провери 20-минутния срок по реалния час непосредствено
+    // преди send, включително след MEXC fetch и между двата канала.") -
+    // горните проверки ползват `now` (детерминиран, подаден в началото на
+    // тика - еднакъв за всички episode-и, обработени в СЪЩИЯ тик, нужен за
+    // консистентен cooldown/bookkeeping). Но МЕЖДУ тоя `now` и реалния
+    // send може да мине истинско време - (а) revalidateEarlyEntryBeforeRetry
+    // по-горе прави РЕАЛЕН MEXC мрежов fetch, (б) след изпращане към
+    // telegram (включва реален HTTP round-trip) цикълът продължава към
+    // whatsapp. Затова точно тук, НЕПОСРЕДСТВЕНО преди самия sendFn() - за
+    // ВСЕКИ канал поотделно - четем РЕАЛНИЯ часовник (Date.now(), НЕ
+    // инжектирания `now`) за последна, honest проверка на 20-мин прозореца.
+    // Само тая конкретна GATE проверка ползва Date.now() - lastAttemptAt/
+    // sentAt по-долу остават на детерминирания `now` (консистентен
+    // cooldown/одит запис за целия тик, непроменено поведение).
+    const realNowBeforeSend = Date.now();
+    if (isEarlyEntryImpulseWindowExpired(e, realNowBeforeSend)) {
+      d.status = 'expired';
+      d.lastError = `stale_at_send:${e.minutesSinceImpulseStart == null ? 'missing_impulse_start' : 'stale_impulse_window'}`;
+      changed = true;
+      continue; // никога не изпращаме остарял сигнал
+    }
     // ПОПРАВКА 25.12.2026 (собственик - "ако се прави ограничен retry,
     // маркирай го като повторение на същия сигнал/ID") - d.attempts>0 тук
     // значи имаме поне един предходен опит (failed/unknown) за тоя канал,

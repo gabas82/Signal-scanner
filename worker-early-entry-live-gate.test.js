@@ -803,6 +803,55 @@ describe('(F2) attemptEarlyEntryDelivery - retry/timeout/expire (Жокер од
     expect(episode.earlyEntry.delivery.telegram.status).toBe('expired');
     expect(episode.earlyEntry.delivery.telegram.lastError).toBe('stale_at_send:stale_impulse_window');
   });
+
+  // ПОПРАВКА 25.12.2026, трети кръг (собственик, финално условие за
+  // одобрение на f941c2a - "провери 20-минутния срок по реалния час
+  // непосредствено преди send, включително след MEXC fetch и между
+  // двата канала.") - инжектираният `now` е ФИКСИРАН за целия тик, но
+  // РЕАЛНОТО време може да напредне между проверката и самия send (напр.
+  // бавен MEXC fetch при retry). Тук Date.now() е нарочно мокнат да върне
+  // стойност ОТВЪД 20-мин прозореца, ДОКАТО инжектираният `now` (подаден
+  // на attemptEarlyEntryDelivery) си остава В прозореца - доказва, че
+  // финалната проверка ползва РЕАЛНИЯ часовник, не остарелия `now`.
+  it('инжектираният `now` е В прозореца, НО реалният Date.now() точно преди send вече е ИЗВЪН него -> блокиран, "expired", stale_at_send (не разчита на остарелия `now`)', async () => {
+    let calls = 0;
+    globalThis.fetch = async () => { calls++; return new Response(JSON.stringify({ ok: true }), { status: 200 }); };
+    const at = 1800000000000; // minutesSinceImpulseStart:5 -> impulseStartAt = at-5мин
+    const now = at + 2 * 60000; // 7 мин от началото на импулса - В прозореца по `now`
+    const realLateClock = at + 25 * 60000; // 30 мин от началото на импулса - ИЗВЪН прозореца по реалния часовник
+    Date.now = () => realLateClock;
+    const episode = makeEpisode({ status: 'pending', attempts: 0, lastAttemptAt: null, lastError: null, sentAt: null }, at);
+    const changed = await attemptEarlyEntryDelivery(NOTIFY_ENV, episode, now);
+    expect(changed).toBe(true);
+    expect(calls).toBe(0); // никога не изпратено - реалният часовник каза "изтекъл"
+    expect(episode.earlyEntry.delivery.telegram.status).toBe('expired');
+    expect(episode.earlyEntry.delivery.telegram.lastError).toBe('stale_at_send:stale_impulse_window');
+  });
+
+  // "между двата канала" - telegram (първи канал) минава (реалният
+  // часовник, прочетен точно преди НЕГОВИЯ send, е още В прозореца), но
+  // докато се обработва whatsapp (втори канал, СЛЕДВАЩАТА итерация на
+  // цикъла), реалното време вече е напреднало извън прозореца - доказва,
+  // че проверката е ПООТДЕЛНА за всеки канал, не еднократна за целия
+  // извикване.
+  it('telegram изпратен успешно (реалният часовник В прозореца при НЕГОВИЯ send), после реалният часовник напредва извън прозореца ПРЕДИ whatsapp -> whatsapp блокиран, telegram остава "sent"', async () => {
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: true }), { status: 200 });
+    const at = 1800000000000;
+    const now = at + 2 * 60000; // 7 мин от началото - В прозореца по `now`
+    const withinWindowClock = at + 6 * 60000; // 11 мин - все още В прозореца (за telegram)
+    const pastWindowClock = at + 25 * 60000; // 30 мин - ИЗВЪН прозореца (за whatsapp)
+    const clockReadings = [withinWindowClock, pastWindowClock];
+    let clockCallIndex = 0;
+    Date.now = () => clockReadings[Math.min(clockCallIndex++, clockReadings.length - 1)];
+    const episode = makeEpisode({ status: 'pending', attempts: 0, lastAttemptAt: null, lastError: null, sentAt: null }, at);
+    episode.earlyEntry.delivery.whatsapp = { status: 'pending', attempts: 0, lastAttemptAt: null, lastError: null, sentAt: null };
+    const changed = await attemptEarlyEntryDelivery(NOTIFY_ENV, episode, now);
+    expect(changed).toBe(true);
+    expect(clockCallIndex).toBe(2); // по едно реално четене на часовника ЗА ВСЕКИ канал поотделно
+    expect(episode.earlyEntry.delivery.telegram.status).toBe('sent');
+    expect(episode.earlyEntry.delivery.whatsapp.status).toBe('expired');
+    expect(episode.earlyEntry.delivery.whatsapp.lastError).toBe('stale_at_send:stale_impulse_window');
+  });
 });
 
 describe('(G) buildEarlyEntryShadowSummary - "live" блок - отделна статистика А/Б + обща БЕЗ двойно броене (25.12.2026 - pending/expired/resolved конфликти отделно)', () => {
