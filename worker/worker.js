@@ -18895,6 +18895,19 @@ async function evaluateEarlyEntryLiveEval(episode, marketResult, now, direction,
   if (!liveEval.eligible || liveEval.executionConfirmed !== true) {
     return { eligible: false, reason: !liveEval.eligible ? liveEval.reason : 'mexc_execution_not_confirmed', liveEval };
   }
+  // Жокер одит т.5 (25.12.2026) - 'pullback' планове (мех. А,
+  // isActionableNow:false, виж evaluateQueueTimelyEntry по-горе) бяха
+  // "eligible" тук БЕЗ тоя guard - entryPrice остава ИСТОРИЧЕСКОТО
+  // структурно ниво (НЕ текущата изпълнима MEXC котировка), а живото ENTRY
+  // известие би показало тая историческа цена като "текущ вход". 'pullback'
+  // е УСЛОВЕН бъдещ план (симетрично на offline-симулацията в
+  // resolveSimulatedEntryFill по-горе - там СЪЩОТО isActionableNow!==false
+  // разграничение вече важи) - не истински изпълним LIVE вход, докато
+  // цената реално не докосне нивото. Мех. Б (fromA=false) няма тая полева
+  // (isActionableNow е undefined, не false) - непипнато.
+  if (liveEval.isActionableNow === false) {
+    return { eligible: false, reason: 'pullback_not_yet_actionable', liveEval };
+  }
   // Условие (5) - "максимум 20 минути от действително новия импулс" (25.12.2026,
   // собственик, "ОКОНЧАТЕЛНА АКТУАЛИЗАЦИЯ" - "При механизъм Б не измерваме
   // свежестта от старото swing дъно или връх"). И за двата механизма

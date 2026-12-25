@@ -12,6 +12,7 @@ import worker, {
   evaluateEarlyEntryShadowForMember, buildEarlyEntryShadowSummary,
   loadMrEpisode, saveMrEpisode,
   detectFreshImpulseAtr, evaluateEarlyEntryLiveEval, EARLY_ENTRY_MAX_CHASE_ATR_MULT,
+  evaluateQueueTimelyEntry,
 } from './worker/worker.js';
 
 const realFetch = globalThis.fetch;
@@ -674,6 +675,49 @@ describe('(I) MAX CHASE = 0.50 × ATR(14, 5м) от impulse.triggerLevel (24.12.
     // скрипт) - доказва, че референцията НЕ се измества напред.
     expect(episode.earlyEntryGateMiss.maxChase).toBeCloseTo(100.19834183673468, 4);
     expect(episode.earlyEntryCandidateLock.long.impulse.triggerLevel).toBeCloseTo(100.05, 6); // все още замразено, непроменено
+  });
+});
+
+describe('(I2) Жокер одит т.5 (25.12.2026) - "pullback" план (мех. А, isActionableNow:false) НЕ Е директно LIVE-изпълним, дори с executionConfirmed+нетно R:R>=1.3', () => {
+  // Верифицирана с debug скрипт фикстура: цената (108.5) е БЛИЗО до support
+  // (107.6, distanceAtr=0.45<=0.5) -> planType:'pullback', entryPrice=
+  // pullbackRef(107.6), НЕ текущата цена - именно случаят, който преди
+  // поправката би произвел LIVE ENTRY с историческо structural ниво вместо
+  // реалната изпълнима MEXC котировка.
+  function buildPullbackFixture() {
+    const base = 1_800_000_000_000, span = 300000;
+    const c5 = [];
+    for (let i = 0; i < 80; i++) c5.push(candle(base + i * span, 100, 100.3, 99.7, 100, 1000));
+    c5.push(candle(base + 80 * span, 100, 100.2, 98.5, 98.8, 1500));
+    c5.push(candle(base + 81 * span, 98.8, 99.0, 98.6, 98.9, 1000));
+    c5.push(candle(base + 82 * span, 98.9, 101, 98.8, 100.5, 1200));
+    c5.push(candle(base + 83 * span, 100.5, 108, 100.4, 107, 3000));
+    const impulse = detectFreshImpulseAtr(c5, base + 83 * span + 180000);
+    const now = impulse.impulseStartAt + 5 * 60000; // 5мин - навреме
+    const marketResult = {
+      price: 108.5, atr1h: 2, support: 107.6, resistance: null, vpVal: null, vpVah: null,
+      targetDirection: 'long', targetPrice: 120, targetMagnets: [], c5Closed: c5,
+    };
+    return { now, marketResult, impulse };
+  }
+  it('pullback - evaluateQueueTimelyEntry самò е eligible:true/isActionableNow:false (контролна проверка на фикстурата)', () => {
+    const { now, marketResult, impulse } = buildPullbackFixture();
+    const r = evaluateQueueTimelyEntry({ direction: 'long', impulse, marketResult, mexcLivePrice: { price: 108.5, venue: 'mexc_futures', bid: 108.4, ask: 108.6, amount24: 500000 }, now });
+    expect(r.eligible).toBe(true);
+    expect(r.planType).toBe('pullback');
+    expect(r.isActionableNow).toBe(false);
+    expect(r.executionConfirmed).toBe(true);
+    expect(r.netRiskRewardRatio).toBeGreaterThanOrEqual(1.3);
+  });
+  it('evaluateEarlyEntryLiveEval (мех. А, fromA=true) - отхвърля pullback плана, eligible:false, reason:"pullback_not_yet_actionable", НЕ произвежда LIVE ENTRY с историческо pullbackRef ниво', async () => {
+    const { now, marketResult, impulse } = buildPullbackFixture();
+    globalThis.fetch = mexcFetchRouter(108.5);
+    const episode = { id: 'evt-pullback-notlive', symbol: 'PULLBACKNOTLIVEUSDT' };
+    const liveResult = await evaluateEarlyEntryLiveEval(episode, marketResult, now, 'long', true, impulse, 1);
+    expect(liveResult.eligible).toBe(false);
+    expect(liveResult.reason).toBe('pullback_not_yet_actionable');
+    expect(liveResult.liveEval.planType).toBe('pullback');
+    expect(liveResult.liveEval.executionConfirmed).toBe(true); // достигнал е дотук именно ЗАЩОТО изпълнимостта/R:R минават - pullback guard-ът е ОТДЕЛНА, по-специфична причина
   });
 });
 
