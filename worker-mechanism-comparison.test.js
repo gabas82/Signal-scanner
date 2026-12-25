@@ -4,7 +4,7 @@
 // ENTRY/VETO или друга жива логика.
 import { describe, it, expect } from 'vitest';
 import {
-  resolveEarlyEntryOutcome, classifyAdaptiveShortOutcomeNetR, buildMechanismStatRow,
+  resolveEarlyEntryOutcome, EARLY_ENTRY_OUTCOME_HORIZON_MS, classifyAdaptiveShortOutcomeNetR, buildMechanismStatRow,
   pickFirstValidPlanPerEpisode, buildMechanismComparisonSummary, MECHANISM_COMPARISON_LABELS,
 } from './worker/worker.js';
 
@@ -85,6 +85,63 @@ describe('resolveEarlyEntryOutcome (задача №5 - нова резолюц�
     const result = { c5Closed: [candle(base + span, 50, 40)] }; // хипотетично SL ниво - НЕ бива да променя вече записания резултат
     expect(resolveEarlyEntryOutcome(episode, result, base + 2 * span)).toBe(false);
     expect(episode.earlyEntryOutcome.status).toBe('tp_reached');
+  });
+
+  // 360-МИНУТЕН ХОРИЗОНТ (25.12.2026, Жокер одит т.28) - преди поправката
+  // тук нямаше горна граница: ако цената просто остане между SL/TP
+  // завинаги, resolveEarlyEntryOutcome никога не резолвираше episode-а.
+  describe('360-минутен хоризонт (Жокер одит т.28)', () => {
+    const horizonSpans = EARLY_ENTRY_OUTCOME_HORIZON_MS / span; // 72
+
+    it('цена между SL/TP ЦЯЛАТА 360-минутна история, непрекъснато покритие -> честно "horizon_expired_no_touch", reliable:true', () => {
+      const episode = { earlyEntry: { at: base, direction: 'long', sl: 95, tp: 110 } };
+      const candles = [];
+      for (let i = 0; i < horizonSpans; i++) candles.push(candle(base + i * span, 102, 101)); // никога не докосва 95/110
+      const result = { c5Closed: candles };
+      expect(resolveEarlyEntryOutcome(episode, result, base + horizonSpans * span)).toBe(true);
+      expect(episode.earlyEntryOutcome).toMatchObject({ resolved: true, status: 'horizon_expired_no_touch', reliable: true, firstHitAt: null });
+    });
+
+    it('покритието стига само ДО 71-вата свещ (хоризонтът още не е напълно покрит) -> остава false, пробва пак', () => {
+      const episode = { earlyEntry: { at: base, direction: 'long', sl: 95, tp: 110 } };
+      const candles = [];
+      for (let i = 0; i < horizonSpans - 1; i++) candles.push(candle(base + i * span, 102, 101)); // една свещ по-малко от пълния хоризонт
+      const result = { c5Closed: candles };
+      expect(resolveEarlyEntryOutcome(episode, result, base + (horizonSpans - 1) * span)).toBe(false);
+      expect(episode.earlyEntryOutcome).toBeUndefined();
+    });
+
+    it('дупка в покритието ВЪТРЕ в хоризонта (преди докосване) -> честно "unconfirmed_sequence", НЕ лъжливо "horizon_expired_no_touch"', () => {
+      const episode = { earlyEntry: { at: base, direction: 'long', sl: 95, tp: 110 } };
+      const candles = [candle(base, 102, 101)];
+      // дупка от 3 span-а в средата, после продължава до края на хоризонта - никъде не докосва SL/TP.
+      for (let i = 4; i < horizonSpans; i++) candles.push(candle(base + i * span, 102, 101));
+      const result = { c5Closed: candles };
+      expect(resolveEarlyEntryOutcome(episode, result, base + horizonSpans * span)).toBe(true);
+      expect(episode.earlyEntryOutcome).toMatchObject({ status: 'unconfirmed_sequence', reliable: false, reason: 'insufficient_candle_history', firstHitAt: null });
+    });
+
+    it('TP докоснат ТОЧНО на границата на хоризонта (последната свещ, затваряща точно на horizonDueAt) -> честно "tp_reached", не хоризонтен timeout', () => {
+      const episode = { earlyEntry: { at: base, direction: 'long', sl: 95, tp: 110 } };
+      const candles = [];
+      for (let i = 0; i < horizonSpans - 1; i++) candles.push(candle(base + i * span, 102, 101));
+      candles.push(candle(base + (horizonSpans - 1) * span, 111, 101)); // последната свещ (затваря точно на horizonDueAt) докосва TP
+      const result = { c5Closed: candles };
+      expect(resolveEarlyEntryOutcome(episode, result, base + horizonSpans * span)).toBe(true);
+      expect(episode.earlyEntryOutcome).toMatchObject({ status: 'tp_reached', reliable: true, firstHitAt: base + (horizonSpans - 1) * span });
+    });
+
+    it('свещ, чието ЗАТВАРЯНЕ е СЛЕД horizonDueAt (макар да ОТВАРЯ преди него) - изключена изцяло, дори ако докосва TP', () => {
+      const episode = { earlyEntry: { at: base, direction: 'long', sl: 95, tp: 110 } };
+      const candles = [];
+      for (let i = 0; i < horizonSpans - 1; i++) candles.push(candle(base + i * span, 102, 101));
+      // отваря ПРЕДИ horizonDueAt, но затваря СЛЕД него (openTime+span > horizonDueAt) - изключена от детекцията.
+      candles.push(candle(base + (horizonSpans - 1) * span + 1, 111, 101));
+      const result = { c5Closed: candles };
+      // без последната свещ, покритието спира ТОЧНО 1мс преди horizonDueAt - "хоризонтът още не е напълно покрит".
+      expect(resolveEarlyEntryOutcome(episode, result, base + horizonSpans * span + 1)).toBe(false);
+      expect(episode.earlyEntryOutcome).toBeUndefined();
+    });
   });
 });
 

@@ -11356,7 +11356,7 @@ export {
   EARLY_ENTRY_DELIVERY_MAX_ATTEMPTS, EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS, EARLY_ENTRY_DELIVERY_EXPIRE_MS,
   // ЕДИННА МЕТОДОЛОГИЯ ЗА СРАВНЕНИЕ (задача №5, 26.12.2026) - изложени само
   // за unit тестове (виж worker-mechanism-comparison.test.js).
-  resolveEarlyEntryOutcome, classifyAdaptiveShortOutcomeNetR, buildMechanismStatRow,
+  resolveEarlyEntryOutcome, EARLY_ENTRY_OUTCOME_HORIZON_MS, classifyAdaptiveShortOutcomeNetR, buildMechanismStatRow,
   pickFirstValidPlanPerEpisode, buildMechanismComparisonSummary, MECHANISM_COMPARISON_LABELS,
   // DISCOVERY TOP5 ЗАКЛЮЧЕНИ СЛОТОВЕ - МИНИМАЛНО ДИАГНОСТИЧНО ДОПЪЛНЕНИЕ
   // (задача №5, 24.12.2026) - изложени само за unit тестове (виж
@@ -19401,13 +19401,26 @@ async function attemptEarlyEntryLivePromotion(env, episode, marketResult, now) {
 // Еднократна резолюция ('resolved:true' веднъж записано никога не се
 // презаписва - "без презаписване на историята"); 'active' статус (нищо
 // докоснато досега) оставя resolved:false - пробва се пак на следващия тик,
-// докато реално не се потвърди TP/SL/невъзможност за резолюция.
+// докато реално не се потвърди TP/SL/невъзможност за резолюция, или не
+// изтече 360-минутния хоризонт по-долу.
+//
+// 360-МИНУТЕН ХОРИЗОНТ (25.12.2026, Жокер одит т.28) - СЪЩИЯТ хоризонт,
+// установен от собственика на 23.12.2026 за ADAPTIVE SHORT firstTouch (виж
+// resolveAdaptiveShortFirstTouch по-горе) - не нов изфабрикуван брой. Без
+// граница, тази резолюция чакаше ЗАВИНАГИ TP/SL докосване - ако цената
+// просто остане между двете нива, episode остава "resolved:false"
+// безсрочно, вместо честно да приключи с хоризонтен timeout изход.
+// Същото "затваряне ДО хоризонта, не само отваряне преди него" правило -
+// свещ, чието затваряне (openTime+span) е СЛЕД horizonDueAt, частично
+// застъпва хоризонта и се изключва изцяло от детекцията.
+const EARLY_ENTRY_OUTCOME_HORIZON_MS = 360 * 60000;
 function resolveEarlyEntryOutcome(episode, result, now) {
   const e = episode?.earlyEntry;
   if (!e || episode.earlyEntryOutcome?.resolved) return false;
   const c5 = Array.isArray(result?.c5Closed) ? result.c5Closed : [];
+  const horizonDueAt = e.at + EARLY_ENTRY_OUTCOME_HORIZON_MS;
   const relevant = c5
-    .filter((c) => c && c.openTime != null && c.high != null && c.low != null && c.openTime >= e.at)
+    .filter((c) => c && c.openTime != null && c.high != null && c.low != null && c.openTime >= e.at && (c.openTime + V2_CANDLE_SPAN_MS) <= horizonDueAt)
     .sort((a, b) => a.openTime - b.openTime);
   if (!relevant.length) return false; // още няма свещи след входа - пробваме пак
   // ПРОЗОРЕЦЪТ Е ПРЕМИНАЛ ВХОДА БЕЗ ДА УЛОВИМ НЕГОВОТО НАЧАЛО (огледално на
@@ -19420,14 +19433,27 @@ function resolveEarlyEntryOutcome(episode, result, now) {
     return true;
   }
   const pathResult = classifyMrPathStatus({ direction: e.direction, candles: relevant, entryAt: e.at, primarySl: e.sl, invalidation: null, primaryTp: e.tp });
-  if (pathResult.status === 'active') return false; // нищо докоснато досега - пробваме пак
-  // НЕПРЕКЪСНАТОСТ ДО FIRSTHITAT (СЪЩИЯТ принцип като resolveAdaptiveShortFirstTouch) -
-  // дупка в покритието ПРЕДИ докосването прави самото докосване ненадеждно.
-  for (let i = 1; i < relevant.length && relevant[i].openTime <= pathResult.firstHitAt; i++) {
+  // НЕПРЕКЪСНАТОСТ ДО COVEREDUNTIL (СЪЩИЯТ принцип като resolveAdaptiveShortFirstTouch) -
+  // при намерено докосване проверяваме само участъка ДО firstHitAt (дупка
+  // СЛЕД него е без значение - изходът вече е определен); при 'active'
+  // проверяваме ЦЕЛИЯ хоризонт - липсата на докосване е достоверна само
+  // ако сме наблюдавали непрекъснато целия due прозорец, не само началото.
+  const coveredUntil = pathResult.status !== 'active' ? pathResult.firstHitAt : horizonDueAt;
+  for (let i = 1; i < relevant.length && relevant[i].openTime < coveredUntil + V2_CANDLE_SPAN_MS; i++) {
     if (relevant[i].openTime - relevant[i - 1].openTime > V2_CANDLE_SPAN_MS) {
       episode.earlyEntryOutcome = { resolved: true, status: 'unconfirmed_sequence', reliable: false, reason: 'insufficient_candle_history', firstHitAt: null, resolvedAt: now };
       return true;
     }
+  }
+  if (pathResult.status === 'active') {
+    // "active" тук значи "нищо докоснато В ПОКРИТИТЕ свещи" - ако
+    // покритието още не стига до хоризонта, липсата на докосване НЕ е
+    // достоверна (само началото е наблюдавано) - пробваме пак на следващия
+    // тик, вместо преждевременно да приключим.
+    const lastCandleCloseAt = relevant[relevant.length - 1].openTime + V2_CANDLE_SPAN_MS;
+    if (lastCandleCloseAt < horizonDueAt) return false;
+    episode.earlyEntryOutcome = { resolved: true, status: 'horizon_expired_no_touch', reliable: true, reason: null, firstHitAt: null, resolvedAt: now };
+    return true;
   }
   episode.earlyEntryOutcome = {
     resolved: true, status: pathResult.status, reliable: pathResult.status !== 'unconfirmed_sequence',
