@@ -2279,13 +2279,29 @@ function renderMrEpisodeRow(r) {
 // (direction, ENTRY/SL/TP/MAX CHASE, нетно R:R, изпълнени критерии, време
 // от импулса, механизъм), плюс статус на доставка по канал и чакащи/
 // изтекли противоречия (виж attemptEarlyEntryConflictResolution).
+// ПОПРАВКА 25.12.2026 (собственик - "HTML още чете notified, а Worker
+// записва delivery") - e.notified никога не се пише от текущата
+// delivery/attemptEarlyEntryDelivery схема (т.18/19, виж worker.js) -
+// картата ВИНАГИ показваше статично "изпраща се..." независимо от
+// реалния изход. Чете СЕГА реалния per-канал статус от e.delivery
+// (sent/failed/unknown/expired/pending) - "unknown" честно НЕ се
+// показва като доказан неуспех (❔, не ❌), симетрично на
+// classifyEarlyEntryDeliveryOutcome в worker.js.
+function mrDeliveryBadge(d) {
+  if (!d || !d.status || d.status === 'pending') return '⏳';
+  if (d.status === 'sent') return '✅';
+  if (d.status === 'failed') return '❌';
+  if (d.status === 'unknown') return '❔';
+  if (d.status === 'expired') return '🕐';
+  return '⏳';
+}
 function renderEarlyEntryCard(r) {
   const e = r.earlyEntry;
   const dirColor = e.direction === 'long' ? 'var(--green)' : 'var(--red)';
   const mechLabel = e.mechanism === 'a' ? 'А (QUEUE TIMELY ENTRY)' : e.mechanism === 'b' ? 'Б (ТИХ ОБРАТ)' : 'А+Б (и двата независимо)';
-  const notifiedBadge = e.notified
-    ? `Telegram ${e.notified.telegram?.ok ? '✅' : '❌'} · WhatsApp ${e.notified.whatsapp?.ok ? '✅' : '❌'}`
-    : '⏳ изпраща се...';
+  const notifiedBadge = e.delivery
+    ? `Telegram ${mrDeliveryBadge(e.delivery.telegram)} · WhatsApp ${mrDeliveryBadge(e.delivery.whatsapp)}`
+    : '⏳ изпраща се...'; // legacy запис отпреди delivery схемата
   return `<div style="background:var(--bg3);border:1px solid var(--border);border-left:3px solid ${dirColor};border-radius:6px;padding:8px 10px;margin-bottom:6px;font-family:'Share Tech Mono',monospace;font-size:10px;">
     <div style="display:flex;justify-content:space-between;">
       <span style="color:var(--text);font-weight:bold;">${r.symbol}</span>

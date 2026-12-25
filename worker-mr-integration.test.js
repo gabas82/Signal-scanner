@@ -48,6 +48,8 @@ import {
   planMrPoolOrphanRecovery, runMrPoolOrphanRecoverySweep,
   isDormantMrPoolMember, findSupersedableMrPoolMember,
   runMrFastLook, runMrFastLookBackstopForPool, MR_FASTLOOK_LATE_THRESHOLD_MS,
+  attemptEarlyEntryDelivery, revalidateEarlyEntryBeforeRetry, EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS,
+  QUEUE_TIMELY_ENTRY_WINDOW_MIN, QUEUE_TIMELY_ENTRY_MIN_NET_RR,
   MR_FASTLOOK_MAX_BATCH, MR_FASTLOOK_AGING_THRESHOLD_MS, sortMrFastLookCandidatesWithFairness,
   mrFastLookSinceLastAttempt, mrFastLookIsOverdue,
   MR_REACCEL_ATR_MULT, shouldForceMrPoolRecheck, applyMrPoolReaccel,
@@ -2684,6 +2686,160 @@ describe('ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически пр
       // механизъм). 2 (FastLook 5м+15м) + 2 (MEXC futures+spot fallback) = 4.
       expect(fetchCallCount).toBe(4);
       expect(saved.earlyEntryGateMiss.reason).toBe('mexc_execution_not_confirmed'); // мок-ът връща 503 за MEXC - честно НЕ LIVE ENTRY
+    });
+
+    // ПОПРАВКА 25.12.2026 (собственик - "FastLook backstop изключва вече
+    // записаните earlyEntry... обслужвай БЕЗ нов анализ на кандидата", реален
+    // случай XLM/HIVE/TUT - queued членове с вече излязъл earlyEntry и
+    // неуспешна Telegram доставка, НИКОГА повторно посетени от backstop-а).
+    describe('ПОПРАВКА - FastLook backstop обслужва delivery retry за queued член с ВЕЧЕ записан earlyEntry, БЕЗ нов FastLook/candidate анализ', () => {
+      function deliveryRouter({ mexcPrice = 100.1, mexcOk = true, now = FIXED_NOW } = {}) {
+        const calls = { klines: 0, mexc: 0, telegram: 0, whatsapp: 0 };
+        const fn = async (url) => {
+          const s = String(url);
+          if (s.includes('/klines')) { calls.klines++; return new Response(JSON.stringify({ code: -1 }), { status: 503 }); }
+          if (s.includes('/contract/ticker')) {
+            calls.mexc++;
+            if (!mexcOk) return new Response(JSON.stringify({ code: -1 }), { status: 503 });
+            return new Response(JSON.stringify({ success: true, data: { lastPrice: String(mexcPrice), bid1: String(mexcPrice - 0.1), ask1: String(mexcPrice + 0.1), fundingRate: '0.0001', amount24: '500000', timestamp: now } }), { status: 200 });
+          }
+          if (s.includes('api.telegram.org')) { calls.telegram++; return new Response(JSON.stringify({ ok: true }), { status: 200 }); }
+          if (s.includes('api.textmebot.com')) { calls.whatsapp++; return new Response('OK', { status: 200 }); }
+          return new Response(JSON.stringify({ code: -1 }), { status: 503 });
+        };
+        return { fn, calls };
+      }
+      // at = 6 мин преди `now` - отвъд EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS
+      // (5 мин, retry вече позволен), minutesSinceImpulseStart=10 ->
+      // impulseStartAt = now-16мин, ВСЕ ОЩЕ в 20-мин прозореца (условие 5).
+      function earlyEntryEpisode(id, symbol, telegramDelivery, now, overrides = {}) {
+        const at = now - 6 * 60000;
+        const episode = buildMrEpisodeFromEvent(sampleEvent({ id }), symbol, at);
+        episode.earlyEntry = {
+          id: `${id}:long:${at}`, at, direction: 'long',
+          mechanism: 'b', entryPrice: 100, sl: 95, tp: 110, maxChase: 101, netRiskRewardRatio: 1.88,
+          minutesSinceImpulseStart: 10, totalCostPct: 0.1,
+          delivery: { telegram: telegramDelivery, whatsapp: { status: 'sent', attempts: 1, lastAttemptAt: at, lastError: null, sentAt: at } },
+          ...overrides,
+        };
+        return episode;
+      }
+
+      it('queued член, episode.earlyEntry.delivery.telegram="unknown" СЛЕД cooldown, условията ОЩЕ валидни -> retry изпраща, "sent", НУЛЕВ FastLook klines fetch', async () => {
+        const now = FIXED_NOW;
+        const { fn, calls } = deliveryRouter({ now });
+        globalThis.fetch = fn;
+        const kv = makeKv();
+        const env = { ALERT_STATE: kv, TELEGRAM_BOT_TOKEN: 'tg-token', TELEGRAM_CHAT_ID: 'tg-chat', CALLMEBOT_PHONE: '+123', TEXTMEBOT_APIKEY: 'wa-key' };
+        const episode = earlyEntryEpisode('evt-retry1', 'RETRY1USDT', {
+          status: 'unknown', attempts: 1, lastAttemptAt: now - EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS - 1000, lastError: 'The operation was aborted', sentAt: null,
+        }, now);
+        await kv.put('mrepisode:evt-retry1', JSON.stringify(episode));
+        await kv.put('mrfastlook:evt-retry1', JSON.stringify({ at: now - 60000 }));
+        const pool = [{ id: 'evt-retry1', symbol: 'RETRY1USDT', active: false, lastPrice: 100, firstAnalysisPrice: null, priority: 2 }];
+        await runMrFastLookBackstopForPool(env, pool, now);
+        const saved = JSON.parse(kv.m.get('mrepisode:evt-retry1'));
+        expect(saved.earlyEntry.delivery.telegram.status).toBe('sent');
+        expect(saved.earlyEntry.delivery.telegram.attempts).toBe(2);
+        expect(calls.klines).toBe(0); // нулев нов FastLook/candidate анализ
+        expect(calls.mexc).toBeGreaterThanOrEqual(1); // revalidateEarlyEntryBeforeRetry
+        expect(calls.telegram).toBe(1);
+      });
+
+      it('queued член, "unknown" delivery, но пазарът вече е отминал MAX CHASE -> retry НЕ изпраща, статус "expired", lastError honestly маркира причината', async () => {
+        const now = FIXED_NOW;
+        const { fn, calls } = deliveryRouter({ mexcPrice: 102, now }); // ask~102.1 >> maxChase 101
+        globalThis.fetch = fn;
+        const kv = makeKv();
+        const env = { ALERT_STATE: kv, TELEGRAM_BOT_TOKEN: 'tg-token', TELEGRAM_CHAT_ID: 'tg-chat', CALLMEBOT_PHONE: '+123', TEXTMEBOT_APIKEY: 'wa-key' };
+        const episode = earlyEntryEpisode('evt-retry2', 'RETRY2USDT', {
+          status: 'unknown', attempts: 1, lastAttemptAt: now - EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS - 1000, lastError: 'The operation was aborted', sentAt: null,
+        }, now);
+        await kv.put('mrepisode:evt-retry2', JSON.stringify(episode));
+        await kv.put('mrfastlook:evt-retry2', JSON.stringify({ at: now - 60000 }));
+        const pool = [{ id: 'evt-retry2', symbol: 'RETRY2USDT', active: false, lastPrice: 100, firstAnalysisPrice: null, priority: 2 }];
+        await runMrFastLookBackstopForPool(env, pool, now);
+        const saved = JSON.parse(kv.m.get('mrepisode:evt-retry2'));
+        expect(saved.earlyEntry.delivery.telegram.status).toBe('expired');
+        expect(saved.earlyEntry.delivery.telegram.lastError).toBe('stale_at_retry:max_chase_exceeded');
+        expect(calls.telegram).toBe(0); // никога не изпратен остарял сигнал
+        expect(calls.klines).toBe(0);
+      });
+
+      it('queued член, episode.ss.entry (стандартен механизъм, НЕ earlyEntry) -> backstop-ът продължава да го пропуска изцяло, непроменено', async () => {
+        const now = FIXED_NOW;
+        const { fn, calls } = deliveryRouter();
+        globalThis.fetch = fn;
+        const kv = makeKv();
+        const env = { ALERT_STATE: kv };
+        const episode = buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-std1' }), 'STD1USDT', now - 20 * 60000);
+        episode.ss.entry = now - 60000;
+        await kv.put('mrepisode:evt-std1', JSON.stringify(episode));
+        await kv.put('mrfastlook:evt-std1', JSON.stringify({ at: now - 60000 }));
+        const pool = [{ id: 'evt-std1', symbol: 'STD1USDT', active: false, lastPrice: 100, firstAnalysisPrice: null, priority: 2 }];
+        const result = await runMrFastLookBackstopForPool(env, pool, now);
+        expect(result.attempted).toBe(0);
+        expect(calls.klines).toBe(0);
+        expect(calls.telegram).toBe(0);
+      });
+
+      describe('revalidateEarlyEntryBeforeRetry - директни unit тестове за всяко условие', () => {
+        function fixtureEpisode(now, overrides = {}) {
+          const at = now - 6 * 60000;
+          return { symbol: 'REVALUSDT', earlyEntry: { at, direction: 'long', sl: 95, tp: 110, maxChase: 101, totalCostPct: 0.1, minutesSinceImpulseStart: 10, ...overrides } };
+        }
+        it('20-мин прозорец от началото на импулса изтекъл -> ok:false, reason stale_impulse_window, НУЛЕВ MEXC fetch', async () => {
+          const now = FIXED_NOW;
+          let mexcCalls = 0;
+          globalThis.fetch = async (url) => { if (String(url).includes('/contract/ticker')) mexcCalls++; return new Response(JSON.stringify({ code: -1 }), { status: 503 }); };
+          const episode = fixtureEpisode(now, { minutesSinceImpulseStart: QUEUE_TIMELY_ENTRY_WINDOW_MIN + 1 });
+          const result = await revalidateEarlyEntryBeforeRetry(episode, now);
+          expect(result).toEqual({ ok: false, reason: 'stale_impulse_window' });
+          expect(mexcCalls).toBe(0);
+        });
+        it('MEXC котировка недостъпна/неизпълнима -> ok:false, reason mexc_execution_not_confirmed', async () => {
+          const now = FIXED_NOW;
+          globalThis.fetch = async () => new Response(JSON.stringify({ code: -1 }), { status: 503 });
+          const episode = fixtureEpisode(now);
+          const result = await revalidateEarlyEntryBeforeRetry(episode, now);
+          expect(result).toEqual({ ok: false, reason: 'mexc_execution_not_confirmed' });
+        });
+        it('MAX CHASE вече отминат -> ok:false, reason max_chase_exceeded', async () => {
+          const now = FIXED_NOW;
+          const { fn } = deliveryRouter({ mexcPrice: 102, now }); // ask~102.1 >> maxChase 101
+          globalThis.fetch = fn;
+          const episode = fixtureEpisode(now);
+          const result = await revalidateEarlyEntryBeforeRetry(episode, now);
+          expect(result).toEqual({ ok: false, reason: 'max_chase_exceeded' });
+        });
+        it('нетно R:R от текущата изпълнима цена паднало под прага -> ok:false, reason net_rr_below_threshold', async () => {
+          const now = FIXED_NOW;
+          const { fn } = deliveryRouter({ mexcPrice: 100.1, now });
+          globalThis.fetch = fn;
+          // sl/tp нарочно близки до текущата цена - RR пада под QUEUE_TIMELY_ENTRY_MIN_NET_RR
+          const episode = fixtureEpisode(now, { sl: 99, tp: 101, maxChase: 105 });
+          const result = await revalidateEarlyEntryBeforeRetry(episode, now);
+          expect(result.ok).toBe(false);
+          expect(result.reason).toBe('net_rr_below_threshold');
+        });
+        it('всички условия минават (прозорец/MEXC/MAX CHASE/RR) -> ok:true', async () => {
+          const now = FIXED_NOW;
+          const { fn } = deliveryRouter({ mexcPrice: 100.1, now });
+          globalThis.fetch = fn;
+          const episode = fixtureEpisode(now);
+          const result = await revalidateEarlyEntryBeforeRetry(episode, now);
+          expect(result).toEqual({ ok: true });
+        });
+        it('стар запис БЕЗ maxChase/sl/tp (legacy, отпреди тая поправка) -> честно ok:true, нулев MEXC fetch (нямаме база за проверка, НЕ блокираме заради липсваща диагностика)', async () => {
+          const now = FIXED_NOW;
+          let mexcCalls = 0;
+          globalThis.fetch = async (url) => { if (String(url).includes('/contract/ticker')) mexcCalls++; return new Response(JSON.stringify({ code: -1 }), { status: 503 }); };
+          const episode = fixtureEpisode(now, { maxChase: null, sl: null, tp: null });
+          const result = await revalidateEarlyEntryBeforeRetry(episode, now);
+          expect(result).toEqual({ ok: true });
+          expect(mexcCalls).toBe(0);
+        });
+      });
     });
   });
 

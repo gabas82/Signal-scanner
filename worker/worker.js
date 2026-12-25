@@ -11366,7 +11366,7 @@ export {
   attemptEarlyEntryConflictResolution,
   // ДОСТАВКА С RETRY (Жокер одит т.18/19, 25.12.2026) - заменя старото
   // dispatchEarlyEntryNotifications (еднократен дедуп, никога retry).
-  attemptEarlyEntryDelivery, buildInitialEarlyEntryDelivery, classifyEarlyEntryDeliveryOutcome,
+  attemptEarlyEntryDelivery, buildInitialEarlyEntryDelivery, classifyEarlyEntryDeliveryOutcome, revalidateEarlyEntryBeforeRetry,
   EARLY_ENTRY_DELIVERY_MAX_ATTEMPTS, EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS, EARLY_ENTRY_DELIVERY_EXPIRE_MS,
   // ЕДИННА МЕТОДОЛОГИЯ ЗА СРАВНЕНИЕ (задача №5, 26.12.2026) - изложени само
   // за unit тестове (виж worker-mechanism-comparison.test.js).
@@ -20360,6 +20360,46 @@ function classifyEarlyEntryDeliveryOutcome(result) {
 // по-дълго от cron интервала) - това би изисквало атомарен KV CAS/Durable
 // Object lock, извън обхвата на тая поправка (инфраструктурна промяна,
 // нужна е изрична преценка на собственика, не добавена тук мълчаливо).
+// RETRY-TIME ПРЕОЦЕНКА (25.12.2026, собственик - "при retry проверявай
+// отново валидност, MEXC, MAX CHASE и RR... не изпращай стар ENTRY сигнал
+// след изтичане на 20-минутната валидност от началото на импулса") - ЧИСТО
+// delivery guard, извиква се САМО на реален RETRY (failed/unknown, НЕ на
+// самия пръв опит - той е В СЪЩИЯ тик като създаването на episode.earlyEntry,
+// условията по конструкция още важат, нулев допълнителен fetch за
+// нормалния/успешния път). НЕ променя episode.earlyEntry полетата
+// (entryPrice/sl/tp/maxChase остават ОРИГИНАЛНИТЕ - решението вече Е
+// взето/персистирано, тая функция НЕ е entry/veto логика) - само честно
+// решава дали ОЩЕ Е коректно да известим за него, или пазарът вече е
+// отминал условията, при които е бил валиден.
+async function revalidateEarlyEntryBeforeRetry(episode, now) {
+  const e = episode.earlyEntry;
+  if (e.minutesSinceImpulseStart != null) {
+    const impulseStartAt = e.at - e.minutesSinceImpulseStart * 60000;
+    if ((now - impulseStartAt) > QUEUE_TIMELY_ENTRY_WINDOW_MIN * 60000) {
+      return { ok: false, reason: 'stale_impulse_window' };
+    }
+  }
+  if (e.maxChase == null || e.sl == null || e.tp == null) {
+    // стар запис отпреди тия полета - честно нямаме база за проверка на
+    // MEXC/MAX CHASE/RR, НЕ блокираме заради липсваща диагностика
+    // (различно от провалена проверка).
+    return { ok: true };
+  }
+  const mexcLivePrice = await fetchMexcLivePrice(episode.symbol);
+  const executionConfirmed = calcMexcExecutionConfirmed(mexcLivePrice, now);
+  if (!executionConfirmed) return { ok: false, reason: 'mexc_execution_not_confirmed' };
+  const sign = e.direction === 'long' ? 1 : -1;
+  const executableRefPrice = e.direction === 'long' ? mexcLivePrice.ask : mexcLivePrice.bid;
+  if (sign * (executableRefPrice - e.maxChase) > 0) return { ok: false, reason: 'max_chase_exceeded' };
+  const riskReward = calcMrRevaluationRiskReward({
+    direction: e.direction, currentPrice: mexcLivePrice.price, primarySl: e.sl, primaryTp: e.tp,
+    totalCostPct: e.totalCostPct, executableRefPrice, executionConfirmed,
+  });
+  if (riskReward.netRiskRewardRatio == null || riskReward.netRiskRewardRatio < QUEUE_TIMELY_ENTRY_MIN_NET_RR) {
+    return { ok: false, reason: 'net_rr_below_threshold' };
+  }
+  return { ok: true };
+}
 async function attemptEarlyEntryDelivery(env, episode, now) {
   const e = episode.earlyEntry;
   if (!e) return false;
@@ -20367,6 +20407,7 @@ async function attemptEarlyEntryDelivery(env, episode, now) {
   const text = buildEarlyEntryNotificationText(episode);
   const expired = (now - e.at) > EARLY_ENTRY_DELIVERY_EXPIRE_MS;
   let changed = false;
+  let retryRevalidation = null; // кеш за двата канала в СЪЩИЯ тик - нулев дублиран MEXC fetch
   const channels = [['telegram', () => sendTelegram(env, text)], ['whatsapp', () => sendWhatsApp(env, text)]];
   for (const [channel, sendFn] of channels) {
     const d = e.delivery[channel];
@@ -20390,6 +20431,16 @@ async function attemptEarlyEntryDelivery(env, episode, now) {
       // взето решение.
       if (d.attempts >= EARLY_ENTRY_DELIVERY_MAX_ATTEMPTS) continue; // таван на опитите изчерпан - остава видимо в диагностиката
       if (d.lastAttemptAt != null && (now - d.lastAttemptAt) < EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS) continue; // контролиран retry (т.3), не веднага
+      // ПОПРАВКА 25.12.2026 (собственик - "не изпращай стар ENTRY сигнал") -
+      // преди реалния retry опит, честно преоценяваме дали сигналът ОЩЕ е
+      // валиден (виж revalidateEarlyEntryBeforeRetry по-горе).
+      if (retryRevalidation == null) retryRevalidation = await revalidateEarlyEntryBeforeRetry(episode, now);
+      if (!retryRevalidation.ok) {
+        d.status = 'expired';
+        d.lastError = `stale_at_retry:${retryRevalidation.reason}`;
+        changed = true;
+        continue; // никога не изпращаме остарял сигнал
+      }
     }
     const result = await sendFn();
     d.attempts += 1;
@@ -20478,10 +20529,28 @@ async function runMrFastLookBackstopForPool(env, pool, now = Date.now()) {
   const stillUnresolved = [];
   for (const m of alreadyLookedAt) {
     const episode = await loadMrEpisode(env, m.id);
-    // EARLY ENTRY LIVE (25.12.2026) - episode.earlyEntry (LIVE ENTRY вече
-    // излязъл) е ТЕРМИНАЛНО СЪСТОЯНИЕ, СЪЩИЯТ принцип като episode.ss?.entry -
-    // разходът спира естествено.
-    if (!episode || episode.ss?.entry || episode.earlyEntry) continue;
+    if (!episode) continue;
+    if (episode.ss?.entry) continue; // стандартен механизъм - отделен, вече обслужен известителен път, не пипан тук
+    if (episode.earlyEntry) {
+      // ПОПРАВКА 25.12.2026 (собственик - "FastLook backstop изключва вече
+      // записаните earlyEntry... обслужвай БЕЗ нов анализ на кандидата") -
+      // episode.earlyEntry (LIVE ENTRY вече излязъл) си остава ТЕРМИНАЛНО
+      // СЪСТОЯНИЕ за самия FastLook/candidate анализ по-долу (разходът спира
+      // естествено, непроменено) - НО delivery retry-то (т.18/19,
+      // attemptEarlyEntryDelivery) не трябва да спира заедно с него. Активният
+      // пул има СОБСТВЕН безусловен retry извикан от processMrPoolMember на
+      // всеки тик (виж коментара над attemptEarlyEntryDelivery) - still-queued
+      // членове тук иначе НИКОГА повече не се посещават след първия
+      // failed/unknown Telegram опит (evaluateQueueImpulseForQueuedMember,
+      // единственото друго място с тая delivery retry, е недостижимо оттук
+      // нататък - caller-ът, точно тоя `continue`, го изключваше преди).
+      // ЧИСТО delivery - episode вече зареден по-горе, нулев нов FastLook
+      // fetch/candidate re-анализ (candidateCount/needsFastLook по-долу
+      // остават непроменени - членът НЕ влиза в stillUnresolved).
+      const changedDelivery = await attemptEarlyEntryDelivery(env, episode, now);
+      if (changedDelivery) await saveMrEpisode(env, episode);
+      continue;
+    }
     const cUnresolved = !episode.queueShadowSignal;
     // EARLY ENTRY ENGINE SHADOW (24.12.2026) - мех. А/Б се замразяват
     // НЕЗАВИСИМО от мех. С (виж evaluateEarlyEntryShadowForMember по-долу) -
