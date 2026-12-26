@@ -7,7 +7,7 @@
 // queueShadowSignal/queueImpulseNoEntry (непипнат, само четен).
 import { describe, it, expect } from 'vitest';
 import worker, {
-  evaluateEarlyEntryShadowForMember, buildEarlyEntryShadowSummary,
+  evaluateEarlyEntryShadowForMember, buildEarlyEntryShadowSummary, TOP5_LOGIC_VERSION,
 } from './worker/worker.js';
 
 function candle(openTime, open, high, low, close, volume = 1000) {
@@ -128,30 +128,69 @@ describe('(B) buildEarlyEntryShadowSummary - А/Б/В агрегиран изг�
     expect(s.a.leadTimeMsAvgVsRealEntry).toBeNull();
   });
 
-  // TOP 5 ПРЕДВАРИТЕЛНО ПРЕДУПРЕЖДЕНИЕ (задача №68, 27.12.2026, т.7 от
-  // директивата - "измерване на ефективността"). Честно ограничение
-  // (established в worker.js коментара над top5 блока) - само "получи ли
-  // реалната възможност предварително известие", без отделна "отпаднали
-  // преди ENTRY" бройка (нужен е отделен дневник за това).
-  it('top5.notifiedBeforeEntry/leadTimeMin - само за episode-и с реален ENTRY И по-ранно queueImpulseTop5Notified.at', () => {
+  // TOP 5 ПРЕДВАРИТЕЛНО ПРЕДУПРЕЖДЕНИЕ - т.7 от оригиналната директива +
+  // поправки по т.5/6 от втората независима проверка (28.12.2026,
+  // established в worker.js коментара над top5 блока) - пълна фуния от
+  // episode.top5History, ОТДЕЛНО за EARLY ENTRY и реален MR ENTRY (ss.entry),
+  // version-филтрирано (стари, непреверсионирани записи изключени), вкл.
+  // отпаднали кандидати по причина.
+  it('top5.earlyEntry/ssEntry - разделени измервания, firstNotifiedAt (ПЪРВОТО известие) спрямо ТОЧНО СЪОТВЕТНИЯ вид ENTRY', () => {
     const records = [
-      { id: 'e1', ss: { entry: { at: 100000 } }, queueImpulseTop5Notified: { rank: 1, at: 40000 } }, // 60000мс = 1мин по-рано
-      { id: 'e2', earlyEntry: { at: 200000 }, queueImpulseTop5Notified: { rank: 2, at: 200000 - 10 * 60000 } }, // 10 мин по-рано
-      { id: 'e3', ss: { entry: { at: 300000 } } }, // реален вход, НО никога не е бил в TOP5
-      { id: 'e4', queueImpulseTop5Notified: { rank: 1, at: 1000 } }, // TOP5, но все още без реален вход
+      // e1 - завършил с РЕАЛЕН MR ENTRY (ss.entry), известен 1 мин по-рано.
+      { id: 'e1', top5History: [{ direction: 'long', firstSeenAt: 39000, firstNotifiedAt: 40000, endedAt: 100000, endedReason: 'graduated_ss_entry', earlyEntryAt: null, ssEntryAt: 100000, version: TOP5_LOGIC_VERSION }] },
+      // e2 - завършил с EARLY ENTRY, известен 10 мин по-рано.
+      { id: 'e2', top5History: [{ direction: 'short', firstSeenAt: 200000 - 11 * 60000, firstNotifiedAt: 200000 - 10 * 60000, endedAt: 200000, endedReason: 'graduated_early_entry', earlyEntryAt: 200000, ssEntryAt: null, version: TOP5_LOGIC_VERSION }] },
+      // e3 - завършил с реален ENTRY, НО никога известен (firstNotifiedAt null).
+      { id: 'e3', top5History: [{ direction: 'long', firstSeenAt: 290000, firstNotifiedAt: null, endedAt: 300000, endedReason: 'graduated_ss_entry', earlyEntryAt: null, ssEntryAt: 300000, version: TOP5_LOGIC_VERSION }] },
+      // e4 - известен, но ОЩЕ building (не е приключил).
+      { id: 'e4', top5History: [{ direction: 'long', firstSeenAt: 1000, firstNotifiedAt: 1000, endedAt: null, endedReason: null, earlyEntryAt: null, ssEntryAt: null, version: TOP5_LOGIC_VERSION }] },
+      // e5 - отпаднал (stale), никога реален ENTRY.
+      { id: 'e5', top5History: [{ direction: 'long', firstSeenAt: 1000, firstNotifiedAt: 1000, endedAt: 2000, endedReason: 'stale', earlyEntryAt: null, ssEntryAt: null, version: TOP5_LOGIC_VERSION }] },
+      // e6 - СТАРА версия (отпреди тая корекция) - изключена от статистиката (т.5 "да не се смесва").
+      { id: 'e6', top5History: [{ direction: 'long', firstSeenAt: 1000, firstNotifiedAt: 1000, endedAt: 2000, endedReason: 'graduated_ss_entry', earlyEntryAt: null, ssEntryAt: 2000, version: 1 }] },
     ];
     const s = buildEarlyEntryShadowSummary(records);
-    expect(s.top5.realEntriesTotal).toBe(3); // e1, e2, e3 (реален вход); e4 изключен
-    expect(s.top5.notifiedBeforeEntry).toBe(2); // e1, e2
-    expect(s.top5.leadTimeMinAvg).toBeCloseTo((1 + 10) / 2, 5);
-    expect(s.top5.leadTimeMinMedian).toBeCloseTo((1 + 10) / 2, 5);
-    expect(s.top5.leadTimeSampleCount).toBe(2);
+    expect(s.top5.ssEntry.total).toBe(2); // e1, e3 (e6 изключен - стара версия)
+    expect(s.top5.ssEntry.notifiedBefore).toBe(1); // само e1 (e3 - firstNotifiedAt null)
+    expect(s.top5.ssEntry.leadTimeMinAvg).toBeCloseTo(1, 5); // e1: (100000-40000)/60000=1мин
+    expect(s.top5.earlyEntry.total).toBe(1); // e2
+    expect(s.top5.earlyEntry.notifiedBefore).toBe(1);
+    expect(s.top5.earlyEntry.leadTimeMinAvg).toBeCloseTo(10, 5);
+    expect(s.top5.stillBuilding).toBe(1); // e4
+    expect(s.top5.dropped.total).toBe(1); // e5
+    expect(s.top5.dropped.byReason.stale).toBe(1);
+    expect(s.top5.historyEntriesTotal).toBe(5); // всички с version===TOP5_LOGIC_VERSION, e6 изключен
   });
-  it('без нито един реален вход изобщо -> честни нули/null, никога хвърля', () => {
-    const s = buildEarlyEntryShadowSummary([{ id: 'e1', queueImpulseTop5Notified: { rank: 1, at: 1000 } }]);
-    expect(s.top5.realEntriesTotal).toBe(0);
-    expect(s.top5.notifiedBeforeEntry).toBe(0);
-    expect(s.top5.leadTimeMinAvg).toBeNull();
+  it('без нито един top5History запис изобщо -> честни нули/null, никога хвърля', () => {
+    const s = buildEarlyEntryShadowSummary([{ id: 'e1' }]);
+    expect(s.top5.historyEntriesTotal).toBe(0);
+    expect(s.top5.ssEntry.total).toBe(0);
+    expect(s.top5.earlyEntry.total).toBe(0);
+    expect(s.top5.dropped.total).toBe(0);
+    expect(s.top5.ssEntry.leadTimeMinAvg).toBeNull();
+    expect(s.top5.earlyEntry.leadTimeMinAvg).toBeNull();
+  });
+  // Т.5 от втората проверка - "Ред 22566 предпочита ss.entry.at пред
+  // earlyEntry.at... отчетът неправилно записва изпреварване, въпреки че
+  // TOP5 закъснява спрямо EARLY ENTRY" - собственикът възпроизведе: EARLY
+  // ENTRY в t+5, TOP5 известие в t+10 (ЗАКЪСНЯЛО спрямо EARLY ENTRY), реален
+  // ENTRY в t+20. Поправеното измерване отчита EARLY ENTRY и ss.entry
+  // ОТДЕЛНО (от top5History.endedReason) - при EARLY ENTRY края,
+  // notifiedBefore е false (10 > 5), НЕ фабрикувано "10 мин изпреварване".
+  it('TOP5 известие ПОСЛЕ EARLY ENTRY (закъсняло) -> notifiedBefore=false, НЕ фабрикувано лъжливо изпреварване', () => {
+    const t0 = 1_800_000_000_000;
+    const records = [{
+      id: 'e-late', top5History: [{
+        direction: 'long', firstSeenAt: t0, firstNotifiedAt: t0 + 10 * 60000, // TOP5 известие в t+10
+        endedAt: t0 + 20 * 60000, endedReason: 'graduated_early_entry',
+        earlyEntryAt: t0 + 5 * 60000, // EARLY ENTRY в t+5 - ПРЕДИ известието
+        ssEntryAt: null, version: TOP5_LOGIC_VERSION,
+      }],
+    }];
+    const s = buildEarlyEntryShadowSummary(records);
+    expect(s.top5.earlyEntry.total).toBe(1);
+    expect(s.top5.earlyEntry.notifiedBefore).toBe(0); // известието закъсня спрямо EARLY ENTRY
+    expect(s.top5.earlyEntry.leadTimeSampleCount).toBe(0);
   });
 });
 
