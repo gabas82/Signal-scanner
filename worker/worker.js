@@ -11375,6 +11375,7 @@ export {
   pickFirstValidPlanPerEpisode, buildMechanismComparisonSummary, MECHANISM_COMPARISON_LABELS, calcSymmetricLossNetR,
   planEarlyEntryOutcomeQueueDiscovery, planEarlyEntryOutcomeQueueProcessing, resolveOrphanEarlyEntryOutcome,
   sweepOrphanedEarlyEntryOutcomes, loadEarlyEntryOutcomeQueue, earlyEntryShadowRelevantAt,
+  classifyEarlyEntryCrossSymbolRelationship, planEarlyEntryCrossSymbolShadow, sweepEarlyEntryCrossSymbolShadow,
   findEntryCandleAmbiguousBreach,
   // DISCOVERY TOP5 ЗАКЛЮЧЕНИ СЛОТОВЕ - МИНИМАЛНО ДИАГНОСТИЧНО ДОПЪЛНЕНИЕ
   // (задача №5, 24.12.2026) - изложени само за unit тестове (виж
@@ -20198,6 +20199,105 @@ async function sweepOrphanedEarlyEntryOutcomes(env, now = Date.now()) {
   } catch (e) { console.error(`EARLY ENTRY outcome queue sweep error: ${e.message}`); return { error: e.message }; }
 }
 
+// ═══ CROSS-EPISODE SHADOW ПО СИМВОЛ (26.12.2026, собственикът одобри след
+// реалния DIAUSDT случай) ═══════════════════════════════════════════════
+// DIAUSDT: LONG (a432f9b3..._rewatch, 23:13:02 UTC) и SHORT (7108a70a...,
+// 23:15:15 UTC) - ДВА ОТДЕЛНИ episode обекта, SL на LONG-а достигнат 52
+// мин по-късно. attemptEarlyEntryLivePromotion/earlyEntryConflict (виж
+// коментарите по-горе) пазят САМО вътре в ЕДИН episode обект
+// (episode.earlyEntryShadow) - нямат никаква видимост към ДРУГ episode за
+// СЪЩИЯ символ. "Засега не активираме промяна на LIVE ENTRY логиката...
+// Допустимо е диагностично наблюдение в SHADOW режим" - затова тая
+// диагностика е НАПЪЛНО НЕЗАВИСИМА от attemptEarlyEntryLivePromotion
+// (нулево пипане на тая/други ENTRY функции) - отделен periodic sweep,
+// пише само в ново observability поле (episode.earlyEntryCrossSymbolShadow),
+// НИКОГА не участва в решение. НУЛЕВ нов мрежови разход - чете САМО вече
+// заредени episode записи (loadMrEpisodesByDayRange), без нито един нов
+// klines/MEXC fetch.
+// Разграничава (по изричния текст на собственика): дублирана възможност
+// (same direction), противоположен АКТИВЕН сигнал (different direction,
+// другият ВСЕ ОЩЕ нерезолвиран - точно DIAUSDT случая), или действително
+// нов импулс (другият вече приключил И достатъчно отдалечен във времето).
+function classifyEarlyEntryCrossSymbolRelationship(current, other) {
+  if (!current || !other || current.id === other.id) return null;
+  const otherResolved = !!(other.outcome && other.outcome.resolved);
+  const sameDirection = current.direction === other.direction;
+  if (!otherResolved) {
+    return sameDirection
+      ? { otherId: other.id, relationship: 'duplicated_opportunity', reason: 'same_direction_other_still_unresolved' }
+      : { otherId: other.id, relationship: 'opposing_active_signal', reason: 'opposite_direction_other_still_unresolved' };
+  }
+  // Другият вече е приключил (TP/SL/изтекъл/непотвърден) - проверяваме дали
+  // импулсите реално се застъпват (вероятно СЪЩАТА възможност, видяна
+  // двукратно) или е достатъчно отдалечен, независим нов импулс. Same
+  // established QUEUE_TIMELY_ENTRY_WINDOW_MIN праг като навсякъде другаде
+  // в тоя файл за "импулсен прозорец" - не нов изфабрикуван брой минути.
+  const anchorGapMin = Math.abs((current.at ?? 0) - (other.at ?? 0)) / 60000;
+  if (sameDirection && anchorGapMin <= QUEUE_TIMELY_ENTRY_WINDOW_MIN) {
+    return { otherId: other.id, relationship: 'duplicated_opportunity', reason: 'same_direction_overlapping_window_after_other_resolved' };
+  }
+  return { otherId: other.id, relationship: 'genuinely_new_impulse', reason: 'other_already_resolved_sufficiently_separated' };
+}
+// Чиста функция - за всеки earlyEntry запис на символа, проверява САМО
+// СРЕЩУ ПО-РАННИ записи ("последващ противоположен вход, докато
+// предходният е все още активен" - посоката на времето е съществена,
+// по-късен запис не може да е "конфликт" за по-ранен).
+function planEarlyEntryCrossSymbolShadow(episodesForSymbol) {
+  const withEntry = (episodesForSymbol || [])
+    .filter((ep) => ep && ep.earlyEntry)
+    .map((ep) => ({ id: ep.id, direction: ep.earlyEntry.direction, at: ep.earlyEntry.at, outcome: ep.earlyEntryOutcome }));
+  const result = [];
+  for (const cur of withEntry) {
+    const relationships = [];
+    for (const other of withEntry) {
+      if (other.id === cur.id || other.at > cur.at) continue;
+      const rel = classifyEarlyEntryCrossSymbolRelationship(cur, other);
+      if (rel) relationships.push(rel);
+    }
+    if (relationships.length) result.push({ id: cur.id, relationships });
+  }
+  return result;
+}
+const EARLY_ENTRY_CROSS_SYMBOL_SHADOW_STATE_KEY = 'earlyentrycrosssymbolshadow';
+const EARLY_ENTRY_CROSS_SYMBOL_SHADOW_INTERVAL_MIN = 20; // СЪЩИЯТ интервал като останалите sweep-ове
+// Established MR_POOL_MAX_AGE_MS 48ч прецедент другаде в тоя файл - не нов
+// изфабрикуван брой.
+const EARLY_ENTRY_CROSS_SYMBOL_SHADOW_LOOKBACK_MS = 48 * 3600000;
+async function sweepEarlyEntryCrossSymbolShadow(env, now = Date.now()) {
+  if (!env.ALERT_STATE) return { skipped: 'no_kv' };
+  try {
+    const rawState = await env.ALERT_STATE.get(EARLY_ENTRY_CROSS_SYMBOL_SHADOW_STATE_KEY);
+    const state = rawState ? JSON.parse(rawState) : { at: 0 };
+    if (now - state.at < EARLY_ENTRY_CROSS_SYMBOL_SHADOW_INTERVAL_MIN * 60000) return { skipped: 'not_due' };
+    await env.ALERT_STATE.put(EARLY_ENTRY_CROSS_SYMBOL_SHADOW_STATE_KEY, JSON.stringify({ at: now }));
+
+    const byRange = await loadMrEpisodesByDayRange(env, now - EARLY_ENTRY_CROSS_SYMBOL_SHADOW_LOOKBACK_MS, now);
+    const bySymbol = new Map();
+    for (const ep of byRange.records) {
+      if (!ep?.earlyEntry) continue;
+      if (!bySymbol.has(ep.symbol)) bySymbol.set(ep.symbol, []);
+      bySymbol.get(ep.symbol).push(ep);
+    }
+    let annotated = 0, flagged = 0;
+    for (const [, episodes] of bySymbol) {
+      if (episodes.length < 2) continue; // само ЕДИН earlyEntry за символа - нулев cross-episode риск по дефиниция
+      const plan = planEarlyEntryCrossSymbolShadow(episodes);
+      for (const item of plan) {
+        const ep = episodes.find((e) => e.id === item.id);
+        if (!ep) continue;
+        const prevJson = JSON.stringify(ep.earlyEntryCrossSymbolShadow ?? null);
+        const nextValue = { checkedAt: now, relationships: item.relationships };
+        if (JSON.stringify(nextValue) === prevJson) continue; // нулева промяна - без излишен save
+        ep.earlyEntryCrossSymbolShadow = nextValue;
+        await saveMrEpisode(env, ep);
+        annotated++;
+        if (item.relationships.some((r) => r.relationship === 'opposing_active_signal')) flagged++;
+      }
+    }
+    return { symbolsChecked: bySymbol.size, annotated, flagged, truncated: byRange.truncated };
+  } catch (e) { console.error(`EARLY ENTRY cross-symbol shadow sweep error: ${e.message}`); return { error: e.message }; }
+}
+
 // Нетен R-multiple за ADAPTIVE SHORT В ЕДИННАТА методология за сравнение
 // (задача №5) - reuse на СЪЩИЯ candle-walk резолвер (classifyAdaptiveShortOutcomeR,
 // НЕПИПНАТ) + СЪЩИЯ разходен модел като buildAdaptiveShortSignal по-горе
@@ -25070,6 +25170,6 @@ export default {
     whatsAppChain = Promise.resolve();
     // Огледално на whatsAppChain по-горе - виж appendRecentTelemetryIndex.
     telemetryRecentIndexChain = Promise.resolve();
-    ctx.waitUntil(Promise.all([checkDcaLevels(env), checkMarketSignals(env), checkMacroSqueeze(env), checkPriceLevels(env), updateDiscoverySnapshotState(env), runDiscoveryFullAnalysis(env), trackCoinRotation(env).then(() => maybeSendDailyRotationDigest(env)), runMrPoolAnalysis(env), runMrShadowTracking(env), checkLiqRelayHealth(env), runMrRewatchAnalysis(env), runMrPoolOrphanRecoverySweep(env), sweepOrphanedAdaptiveShortOutcomes(env), sweepOrphanedMrPoolPendingOutcomes(env), sweepOrphanedEarlyEntryOutcomes(env)]));
+    ctx.waitUntil(Promise.all([checkDcaLevels(env), checkMarketSignals(env), checkMacroSqueeze(env), checkPriceLevels(env), updateDiscoverySnapshotState(env), runDiscoveryFullAnalysis(env), trackCoinRotation(env).then(() => maybeSendDailyRotationDigest(env)), runMrPoolAnalysis(env), runMrShadowTracking(env), checkLiqRelayHealth(env), runMrRewatchAnalysis(env), runMrPoolOrphanRecoverySweep(env), sweepOrphanedAdaptiveShortOutcomes(env), sweepOrphanedMrPoolPendingOutcomes(env), sweepOrphanedEarlyEntryOutcomes(env), sweepEarlyEntryCrossSymbolShadow(env)]));
   }
 };

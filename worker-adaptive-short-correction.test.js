@@ -18,6 +18,7 @@ import worker, {
   fetchDeepKlinesForOrphanSweep, ADAPTIVE_SHORT_ORPHAN_SWEEP_5M_LIMIT, summarizeAdaptiveShortOutcomeClasses,
   planEarlyEntryOutcomeQueueDiscovery, planEarlyEntryOutcomeQueueProcessing, resolveOrphanEarlyEntryOutcome,
   sweepOrphanedEarlyEntryOutcomes, loadEarlyEntryOutcomeQueue, findEntryCandleAmbiguousBreach,
+  classifyEarlyEntryCrossSymbolRelationship, planEarlyEntryCrossSymbolShadow, sweepEarlyEntryCrossSymbolShadow,
 } from './worker/worker.js';
 
 const origFetch = global.fetch;
@@ -961,5 +962,123 @@ describe('(G) sweepOrphanedEarlyEntryOutcomes (Жокер одит т.16) - EARL
     expect(stuckAfter.earlyEntryOutcome).toBeNull(); // заседналото остава в опашката, НЕ терминално още (attempts=1 < 15)
     const healthyAfter = JSON.parse(await kv.get('mrepisode:ep_healthy'));
     expect(healthyAfter.earlyEntryOutcome.status).toBe('tp_reached');
+  });
+});
+
+// CROSS-EPISODE SHADOW ПО СИМВОЛ (26.12.2026, собственикът одобри след
+// реалния DIAUSDT случай - LONG a432f9b3..._rewatch 23:13:02 UTC и SHORT
+// 7108a70a... 23:15:15 UTC, ДВА отделни episode обекта за същия символ,
+// никаква връзка между тях в старата earlyEntryConflict логика, която
+// пази само вътре в ЕДИН episode). Напълно независим SHADOW sweep - НЕ
+// пипа attemptEarlyEntryLivePromotion/writeEarlyEntry.
+describe('(H) EARLY ENTRY cross-symbol SHADOW диагностика (26.12.2026, DIAUSDT одобрен workstream 4) - разграничава дублирана/противоположна/нова възможност между РАЗЛИЧНИ episode обекти за един символ', () => {
+  const now = Date.now();
+  const MR_EPISODE_DAY_INDEX_PREFIX = 'mrepdayidx:';
+
+  it('classifyEarlyEntryCrossSymbolRelationship - противоположна посока, другият ВСЕ ОЩЕ нерезолвиран -> opposing_active_signal (точно реалния DIAUSDT случай)', () => {
+    const long = { id: 'dia_long', direction: 'long', at: 1798233182000, outcome: null }; // 23:13:02 UTC
+    const short = { id: 'dia_short', direction: 'short', at: 1798233315000, outcome: null }; // 23:15:15 UTC
+    const rel = classifyEarlyEntryCrossSymbolRelationship(short, long);
+    expect(rel).toEqual({ otherId: 'dia_long', relationship: 'opposing_active_signal', reason: 'opposite_direction_other_still_unresolved' });
+  });
+
+  it('classifyEarlyEntryCrossSymbolRelationship - СЪЩАТА посока, другият ВСЕ ОЩЕ нерезолвиран -> duplicated_opportunity (реалния SCRUSDT случай - две LONG записи)', () => {
+    const first = { id: 'scr1', direction: 'long', at: now - 30 * 60000, outcome: null };
+    const second = { id: 'scr2', direction: 'long', at: now, outcome: null };
+    const rel = classifyEarlyEntryCrossSymbolRelationship(second, first);
+    expect(rel).toEqual({ otherId: 'scr1', relationship: 'duplicated_opportunity', reason: 'same_direction_other_still_unresolved' });
+  });
+
+  it('classifyEarlyEntryCrossSymbolRelationship - другият вече резолвиран И достатъчно отдалечен (>QUEUE_TIMELY_ENTRY_WINDOW_MIN) -> genuinely_new_impulse', () => {
+    const first = { id: 'old', direction: 'long', at: now - 6 * 3600000, outcome: { resolved: true, status: 'tp_reached' } };
+    const second = { id: 'new', direction: 'long', at: now, outcome: null };
+    const rel = classifyEarlyEntryCrossSymbolRelationship(second, first);
+    expect(rel).toEqual({ otherId: 'old', relationship: 'genuinely_new_impulse', reason: 'other_already_resolved_sufficiently_separated' });
+  });
+
+  it('classifyEarlyEntryCrossSymbolRelationship - другият вече резолвиран, но все още В прозореца (<=20мин), СЪЩАТА посока -> duplicated_opportunity (вероятно СЪЩАТА видяна двукратно)', () => {
+    const first = { id: 'old2', direction: 'short', at: now - 10 * 60000, outcome: { resolved: true, status: 'sl_breached_needs_reassessment' } };
+    const second = { id: 'new2', direction: 'short', at: now, outcome: null };
+    const rel = classifyEarlyEntryCrossSymbolRelationship(second, first);
+    expect(rel).toEqual({ otherId: 'old2', relationship: 'duplicated_opportunity', reason: 'same_direction_overlapping_window_after_other_resolved' });
+  });
+
+  it('planEarlyEntryCrossSymbolShadow - проверява всеки запис САМО срещу ПО-РАННИ (посоката на времето е съществена - по-късен не може да е "конфликт" за по-ранен)', () => {
+    const episodes = [
+      { id: 'dia_long', symbol: 'DIAUSDT', earlyEntry: { direction: 'long', at: 1798233182000 }, earlyEntryOutcome: null },
+      { id: 'dia_short', symbol: 'DIAUSDT', earlyEntry: { direction: 'short', at: 1798233315000 }, earlyEntryOutcome: null },
+    ];
+    const plan = planEarlyEntryCrossSymbolShadow(episodes);
+    // dia_long е ПЪРВИЯТ хронологично - няма по-ранен запис срещу него.
+    expect(plan.find(p => p.id === 'dia_long')).toBeUndefined();
+    expect(plan.find(p => p.id === 'dia_short')).toEqual({
+      id: 'dia_short',
+      relationships: [{ otherId: 'dia_long', relationship: 'opposing_active_signal', reason: 'opposite_direction_other_still_unresolved' }],
+    });
+  });
+
+  it('planEarlyEntryCrossSymbolShadow - CHILLGUYUSDT/AINUSDT тип случай (две СЕПАРАТНИ, но ДОСТАТЪЧНО отдалечени, вече резолвирани episode-и) -> genuinely_new_impulse, НЕ флагва като конфликт', () => {
+    const episodes = [
+      { id: 'cg1', symbol: 'CHILLGUYUSDT', earlyEntry: { direction: 'long', at: now - 6 * 3600000 }, earlyEntryOutcome: { resolved: true, status: 'tp_reached' } },
+      { id: 'cg2', symbol: 'CHILLGUYUSDT', earlyEntry: { direction: 'short', at: now }, earlyEntryOutcome: null },
+    ];
+    const plan = planEarlyEntryCrossSymbolShadow(episodes);
+    expect(plan.find(p => p.id === 'cg2').relationships[0].relationship).toBe('genuinely_new_impulse');
+  });
+
+  it('sweepEarlyEntryCrossSymbolShadow - пълна интеграция, DIAUSDT случай - пише earlyEntryCrossSymbolShadow САМО на по-късния (SHORT) episode, флагва opposing_active_signal, НУЛЕВ fetch (чете само вече заредени episode-и)', async () => {
+    const todayKey = `${MR_EPISODE_DAY_INDEX_PREFIX}${new Date(now).toISOString().slice(0, 10)}`;
+    const kv = makeKv({
+      'mrpool': JSON.stringify([]),
+      [todayKey]: JSON.stringify(['dia_long', 'dia_short']),
+      'mrepisode:dia_long': JSON.stringify({
+        id: 'dia_long', symbol: 'DIAUSDT',
+        earlyEntry: { direction: 'long', at: now - 2 * 60000 }, earlyEntryOutcome: null,
+      }),
+      'mrepisode:dia_short': JSON.stringify({
+        id: 'dia_short', symbol: 'DIAUSDT',
+        earlyEntry: { direction: 'short', at: now }, earlyEntryOutcome: null,
+      }),
+    });
+    const env = { ALERT_STATE: kv };
+    let fetchCalled = false;
+    const origFetchLocal = global.fetch;
+    global.fetch = async () => { fetchCalled = true; return { ok: true, status: 200, text: async () => '[]' }; };
+    const result = await sweepEarlyEntryCrossSymbolShadow(env, now);
+    global.fetch = origFetchLocal;
+    expect(fetchCalled).toBe(false); // чисто диагностично, нулев нов мрежови разход
+    expect(result.flagged).toBe(1);
+    const longAfter = JSON.parse(await kv.get('mrepisode:dia_long'));
+    expect(longAfter.earlyEntryCrossSymbolShadow).toBeUndefined(); // по-ранният НЕ се анотира - няма по-ранен конфликт срещу него
+    const shortAfter = JSON.parse(await kv.get('mrepisode:dia_short'));
+    expect(shortAfter.earlyEntryCrossSymbolShadow.relationships).toEqual([
+      { otherId: 'dia_long', relationship: 'opposing_active_signal', reason: 'opposite_direction_other_still_unresolved' },
+    ]);
+  });
+
+  it('sweepEarlyEntryCrossSymbolShadow - символ с ЕДИНСТВЕН earlyEntry запис -> нулев cross-episode риск по дефиниция, нищо не се анотира', async () => {
+    const todayKey = `${MR_EPISODE_DAY_INDEX_PREFIX}${new Date(now).toISOString().slice(0, 10)}`;
+    const kv = makeKv({
+      'mrpool': JSON.stringify([]),
+      [todayKey]: JSON.stringify(['solo1']),
+      'mrepisode:solo1': JSON.stringify({ id: 'solo1', symbol: 'SOLOUSDT', earlyEntry: { direction: 'long', at: now }, earlyEntryOutcome: null }),
+    });
+    const result = await sweepEarlyEntryCrossSymbolShadow({ ALERT_STATE: kv }, now);
+    expect(result.annotated).toBe(0);
+    expect(result.flagged).toBe(0);
+  });
+
+  it('throttle - повторен sweep веднага след предходния е skipped (not_due)', async () => {
+    const kv = makeKv({ 'mrpool': JSON.stringify([]) });
+    const env = { ALERT_STATE: kv };
+    const first = await sweepEarlyEntryCrossSymbolShadow(env, now);
+    expect(first.skipped).toBeUndefined();
+    const second = await sweepEarlyEntryCrossSymbolShadow(env, now + 1000);
+    expect(second).toEqual({ skipped: 'not_due' });
+  });
+
+  it('липсва env.ALERT_STATE -> безопасно skipped, никога не хвърля', async () => {
+    const result = await sweepEarlyEntryCrossSymbolShadow({}, now);
+    expect(result).toEqual({ skipped: 'no_kv' });
   });
 });
