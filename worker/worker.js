@@ -19533,6 +19533,12 @@ function evaluateTop5CandidateForEpisode(episode, marketResult, now) {
         netRiskRewardRatio: aMiss.netRiskRewardRatio ?? null, entryPrice: aMiss.entryPrice ?? null,
         primarySl: aMiss.primarySl ?? null, primaryTp: aMiss.primaryTp ?? null,
         minutesSinceImpulseStart: aMiss.minutesSinceImpulseStart ?? null,
+        // ЧЕТВЪРТА НЕЗАВИСИМА ПРОВЕРКА (28.12.2026), т.1 - анкерът на всеки
+        // slot се пресмята ТУК, от СОБСТВЕНИЯ му източник (.at), не по-долу
+        // от `now` - aMiss.at===now (изискано по-горе), затова тук е
+        // еквивалентно, но ЧЕСТНО изрично (виж gate-pending slot-а по-долу,
+        // където разликата е реална).
+        impulseStartAt: aMiss.minutesSinceImpulseStart != null ? aMiss.at - aMiss.minutesSinceImpulseStart * 60000 : null,
       });
     }
     for (const dir of ['long', 'short']) {
@@ -19543,6 +19549,7 @@ function evaluateTop5CandidateForEpisode(episode, marketResult, now) {
           netRiskRewardRatio: bMiss.netRiskRewardRatio ?? null, entryPrice: bMiss.entryPrice ?? null,
           primarySl: bMiss.primarySl ?? null, primaryTp: bMiss.primaryTp ?? null,
           minutesSinceImpulseStart: bMiss.minutesSinceImpulseStart ?? null,
+          impulseStartAt: bMiss.minutesSinceImpulseStart != null ? bMiss.at - bMiss.minutesSinceImpulseStart * 60000 : null,
         });
       }
     }
@@ -19572,6 +19579,15 @@ function evaluateTop5CandidateForEpisode(episode, marketResult, now) {
           netRiskRewardRatio: sig.netRiskRewardRatio ?? null, entryPrice: sig.entryPrice ?? null,
           primarySl: sig.primarySl ?? null, primaryTp: sig.primaryTp ?? null,
           minutesSinceImpulseStart: sig.minutesSinceImpulseStart ?? null,
+          // ЧЕТВЪРТА НЕЗАВИСИМА ПРОВЕРКА (28.12.2026), т.1 - "замразен
+          // shadow.a.signal с at=T и minutesSinceImpulseStart=10... на T+25
+          // отново отваря TOP5 кандидат, защото изчисляваш impulseStartAt=
+          // now-10мин, вместо signal.at-10мин. Истинският анкер е T-10, а
+          // новият погрешно става T+15." За разлика от lastMiss slot-овете
+          // по-горе (.at===now, еквивалентно), sig ТУК е ЗАМРАЗЕН отпреди
+          // gm.at - анкерът ТРЯБВА да е спрямо sig.at (действителния
+          // timestamp на източника на импулса), НЕ спрямо now.
+          impulseStartAt: sig.minutesSinceImpulseStart != null ? sig.at - sig.minutesSinceImpulseStart * 60000 : null,
         });
       }
     }
@@ -19642,7 +19658,13 @@ function evaluateTop5CandidateForEpisode(episode, marketResult, now) {
   // СЪЩАТА посока е продължение, не нова самостоятелна поява.
   const sameOpportunity = prior && prior.direction === best.direction;
   const mrDetectedAt = episode.mr?.detected != null ? episode.mr.detected * 1000 : null; // секунди -> мс, established конвенция
-  const impulseStartAt = best.minutesSinceImpulseStart != null ? now - best.minutesSinceImpulseStart * 60000 : null;
+  // ЧЕТВЪРТА НЕЗАВИСИМА ПРОВЕРКА (28.12.2026), т.1 - best.impulseStartAt е
+  // ВЕЧЕ пресметнат по-горе, на мястото на slot-а, спрямо СОБСТВЕНИЯ му
+  // източник (aMiss.at/bMiss.at/sig.at), НЕ тук спрямо `now` - за
+  // gate-pending slot-а (замразен sig) тия две стойности НЕ са еквивалентни
+  // (виж коментара там) - пресмятане тук НАНОВО спрямо now би възпроизвело
+  // точно бъга.
+  const impulseStartAt = best.impulseStartAt ?? null;
   // Т.1 (продължение) - "Не допускай повторно отваряне без доказан нов
   // импулс" - СЪЩИЯТ анкер (±1мин толеранс за закръгляне) като ПРЕДИ малко
   // затворения кандидат за ТАЯ посока -> НЕ е доказано нов импулс, отказва

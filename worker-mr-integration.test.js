@@ -2957,6 +2957,55 @@ describe('evaluateTop5CandidateForEpisode (задача №68, 27.12.2026) - п�
     expect(episode.top5Candidate).toBeFalsy();
   });
 
+  // ЧЕТВЪРТА НЕЗАВИСИМА ПРОВЕРКА (28.12.2026), т.1 - "замразен shadow.a.
+  // signal с at=T и minutesSinceImpulseStart=10 се комбинира всеки тик с
+  // актуален earlyEntryGateMiss (volume_below_live_threshold). На T+25 мин
+  // същият сигнал отново отваря TOP5 кандидат, защото изчисляваш
+  // impulseStartAt=now-10мин, вместо signal.at-10мин. Истинският анкер е
+  // T-10, а новият погрешно става T+15." Директна проверка на самото
+  // изчисление (без anchor-freeze блокировка) - изолира точно бъга.
+  it('т.1 (четвърта проверка) - gate-pending slot от ЗАМРАЗЕН signal.at=T, now=T+25 -> top5Candidate.impulseStartAt = signal.at-10мин (T-10), НЕ now-10мин (T+15)', () => {
+    const episode = baseEpisode('evt-t5-anchor-fix1', 'T5ANCHORFIXONEUSDT');
+    const T = FIXED_NOW;
+    episode.earlyEntryShadow = {
+      a: { signal: { direction: 'long', at: T, netRiskRewardRatio: 1.4, entryPrice: 100, primarySl: 95, primaryTp: 112, minutesSinceImpulseStart: 10 }, lastMiss: null },
+      b: { long: { lastMiss: null }, short: { lastMiss: null } },
+    };
+    const evalNow = T + 25 * 60000; // 25 мин по-късно - СЪЩИЯТ замразен signal, актуален gate-miss тоя тик
+    episode.earlyEntryGateMiss = { at: evalNow, direction: 'long', mechanism: 'a', reason: 'volume_below_live_threshold' };
+    const changed = evaluateTop5CandidateForEpisode(episode, { price: 100 }, evalNow);
+    expect(changed).toBe(true);
+    expect(episode.top5Candidate).toBeTruthy();
+    expect(episode.top5Candidate.impulseStartAt).toBe(T - 10 * 60000); // НЕ evalNow-10*60000 (= T+15)
+  });
+
+  // Пълна репродукция на owner-ския mock тест - СЪЩИЯТ замразен signal,
+  // ПРЕДИШЕН top5Candidate (анкериран на истинския T-10) вече изтекъл като
+  // stale на T+25 -> anchor-freeze (established, трета проверка) трябва
+  // ДА разпознае СЪЩИЯ импулс (T-10===T-10) и да блокира повторното
+  // отваряне - ПРЕДИ тая поправка грешният T+15 анкер НЕ съвпадаше с
+  // замразения T-10, anchor-freeze-ът пропускаше реконструкцията.
+  it('т.1 (четвърта проверка) - ПЪЛНА репродукция: изтекъл top5Candidate (анкер T-10) + gate-pending slot от СЪЩИЯ замразен signal на T+25 -> anchor-freeze разпознава СЪЩИЯ импулс, НЕ отваря отново', () => {
+    const episode = baseEpisode('evt-t5-anchor-fix2', 'T5ANCHORFIXTWOUSDT');
+    const T = FIXED_NOW;
+    const trueAnchor = T - 10 * 60000;
+    episode.top5Candidate = {
+      mechanism: 'a', direction: 'long', firstSeenAt: T, lastEvaluatedAt: T, lastEvaluatedPrice: 100,
+      reason: 'net_rr_below_threshold', netRiskRewardRatio: 1.4, entryPrice: 100, primarySl: 95, primaryTp: 112,
+      mrDetectedAt: episode.mr.detected * 1000, impulseStartAt: trueAnchor,
+    };
+    episode.earlyEntryShadow = {
+      a: { signal: { direction: 'long', at: T, netRiskRewardRatio: 1.4, entryPrice: 100, primarySl: 95, primaryTp: 112, minutesSinceImpulseStart: 10 }, lastMiss: null },
+      b: { long: { lastMiss: null }, short: { lastMiss: null } },
+    };
+    const evalNow = T + 25 * 60000; // кандидатът (firstSeenAt=T) вече е 25 мин стар -> stale
+    episode.earlyEntryGateMiss = { at: evalNow, direction: 'long', mechanism: 'a', reason: 'volume_below_live_threshold' };
+    const changed = evaluateTop5CandidateForEpisode(episode, { price: 100 }, evalNow);
+    expect(changed).toBe(true); // премахнат (stale)
+    expect(episode.top5Candidate).toBeNull(); // БЛОКИРАНО повторно отваряне - СЪЩИЯТ импулс, без доказан нов
+    expect(episode.top5ExpiredAnchors.long).toBe(trueAnchor);
+  });
+
   // Т.6 - "пълна фуния" - episode.top5History трябва да записва пълния
   // жизнен цикъл (откриване, известяване, отпадане/причина, последващ
   // ENTRY), ВЪПРЕКИ изчистването на episode.top5Candidate.
