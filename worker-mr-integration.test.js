@@ -59,6 +59,7 @@ import {
   compareQueueImpulseCandidates, rankQueueImpulseCandidates, formatQueueImpulseMexcStatus,
   buildQueueImpulseTop5Message, maybeSendQueueImpulseTop5Notification, runQueueImpulseTop5Ranking,
   evaluateQueueImpulseForMember, evaluateQueueImpulseForQueuedMember,
+  evaluateTop5CandidateForEpisode, evaluateEarlyEntryShadowForMember, TOP5_SHOWABLE_MISS_REASONS, formatTop5BuildingReason,
 } from './worker/worker.js';
 import worker from './worker/worker.js';
 import fs from 'fs';
@@ -2283,6 +2284,24 @@ describe('QUEUE IMPULSE + TOP 5 POTENTIAL (20.12.2026, финално одобр
     return episode;
   }
 
+  // ПРЕРАБОТЕНО (задача №68, 27.12.2026, "TOP 5 като система за
+  // предварително предупреждение") - TOP5 ранкинг/известие вече четат
+  // episode.top5Candidate (established по-горе, evaluateTop5CandidateForEpisode),
+  // НЕ стария queueShadowSignal (оставен непипнат - отделен backtest
+  // механизъм). Тоя helper симулира "вече записано от предходен тик" -
+  // самата derivация (shadow.lastMiss -> top5Candidate) има СВОЙ отделен
+  // тест suite по-долу (evaluateTop5CandidateForEpisode).
+  function makeTop5Episode(id, symbol, { netRR = 2.0, firstSeenAt = FIXED_NOW - 5 * 60000, direction = 'long', mechanism = 'a', reason = 'net_rr_below_threshold' } = {}) {
+    const episode = buildMrEpisodeFromEvent(sampleEvent({ id }), symbol, FIXED_NOW);
+    episode.top5Candidate = {
+      mechanism, direction, firstSeenAt, lastEvaluatedAt: FIXED_NOW, reason,
+      netRiskRewardRatio: netRR, entryPrice: 100,
+      primarySl: direction === 'long' ? 95 : 105, primaryTp: direction === 'long' ? 115 : 85,
+      minutesSinceImpulseStart: 10,
+    };
+    return episode;
+  }
+
   function router(telegramCalls) {
     return async (url, options) => {
       const s = String(url);
@@ -2295,44 +2314,49 @@ describe('QUEUE IMPULSE + TOP 5 POTENTIAL (20.12.2026, финално одобр
     };
   }
 
+  // ПРЕРАБОТЕНО (задача №68, 27.12.2026) - candidate.impulseStartAt/
+  // movePctAtDetection/volumeSupport/status вече НЕ съществуват (стария
+  // queueShadowSignal-базиран модел); новия candidate.firstSeenAt/mapCountMet
+  // (episode.top5Candidate-базиран, виж evaluateTop5CandidateForEpisode) -
+  // виж коментара над compareQueueImpulseCandidates по-горе.
   describe('compareQueueImpulseCandidates / rankQueueImpulseCandidates - чисти функции, без KV', () => {
     it('СЪЩИЯТ freshness бъкет -> по-високо нетно R:R печели', () => {
       const now = FIXED_NOW;
-      const a = { symbol: 'AAAUSDT', impulseStartAt: now - 5 * 60000, netRiskRewardRatio: 1.5, movePctAtDetection: 3, volumeSupport: false };
-      const b = { symbol: 'BBBUSDT', impulseStartAt: now - 5 * 60000, netRiskRewardRatio: 2.5, movePctAtDetection: 3, volumeSupport: false };
+      const a = { symbol: 'AAAUSDT', firstSeenAt: now - 5 * 60000, netRiskRewardRatio: 1.5, mapCountMet: 2 };
+      const b = { symbol: 'BBBUSDT', firstSeenAt: now - 5 * 60000, netRiskRewardRatio: 2.5, mapCountMet: 2 };
       expect(compareQueueImpulseCandidates(a, b, now)).toBeGreaterThan(0); // b (по-добро R:R) трябва да е ПРЕДИ a
     });
-    it('по-свеж impulseStartAt (по-млад freshness бъкет) печели ПРЕДИ R:R сравнение, дори при по-слабо R:R', () => {
+    it('по-свеж firstSeenAt (по-млад freshness бъкет) печели ПРЕДИ R:R сравнение, дори при по-слабо R:R', () => {
       const now = FIXED_NOW;
-      const fresh = { symbol: 'AAAUSDT', impulseStartAt: now - 5 * 60000, netRiskRewardRatio: 1.0, movePctAtDetection: 3, volumeSupport: false };
-      const stale = { symbol: 'CCCUSDT', impulseStartAt: now - 70 * 60000, netRiskRewardRatio: 10, movePctAtDetection: 3, volumeSupport: false }; // >60мин (MR_IMPULSE_LOOKBACK_MIN) -> друг бъкет
+      const fresh = { symbol: 'AAAUSDT', firstSeenAt: now - 5 * 60000, netRiskRewardRatio: 1.0, mapCountMet: 1 };
+      const stale = { symbol: 'CCCUSDT', firstSeenAt: now - 25 * 60000, netRiskRewardRatio: 10, mapCountMet: 1 }; // >20мин (QUEUE_TIMELY_ENTRY_WINDOW_MIN) -> друг бъкет
       expect(compareQueueImpulseCandidates(fresh, stale, now)).toBeLessThan(0);
     });
     it('netRiskRewardRatio=null винаги губи от присъстваща стойност (честно непълни данни, не фаворизирани)', () => {
       const now = FIXED_NOW;
-      const withRR = { symbol: 'AAAUSDT', impulseStartAt: now - 5 * 60000, netRiskRewardRatio: 0.1, movePctAtDetection: 3, volumeSupport: false };
-      const noRR = { symbol: 'BBBUSDT', impulseStartAt: now - 5 * 60000, netRiskRewardRatio: null, movePctAtDetection: 3, volumeSupport: false };
+      const withRR = { symbol: 'AAAUSDT', firstSeenAt: now - 5 * 60000, netRiskRewardRatio: 0.1, mapCountMet: 1 };
+      const noRR = { symbol: 'BBBUSDT', firstSeenAt: now - 5 * 60000, netRiskRewardRatio: null, mapCountMet: 1 };
       expect(compareQueueImpulseCandidates(withRR, noRR, now)).toBeLessThan(0);
     });
-    it('равно R:R (и двете null) -> движение% тайбрейк, после volumeSupport, после symbol (детерминизъм)', () => {
+    it('равно R:R (и двете null) -> карта А/Б/В/Г завършеност тайбрейк, после symbol (детерминизъм)', () => {
       const now = FIXED_NOW;
-      const a = { symbol: 'ZZZUSDT', impulseStartAt: now, netRiskRewardRatio: null, movePctAtDetection: 3, volumeSupport: true };
-      const b = { symbol: 'AAAUSDT', impulseStartAt: now, netRiskRewardRatio: null, movePctAtDetection: 3, volumeSupport: false };
-      expect(compareQueueImpulseCandidates(a, b, now)).toBeLessThan(0); // СЪЩО движение, a има volumeSupport=true -> печели
-      const c = { symbol: 'ZZZUSDT', impulseStartAt: now, netRiskRewardRatio: null, movePctAtDetection: 3, volumeSupport: false };
-      const d = { symbol: 'AAAUSDT', impulseStartAt: now, netRiskRewardRatio: null, movePctAtDetection: 3, volumeSupport: false };
+      const a = { symbol: 'ZZZUSDT', firstSeenAt: now, netRiskRewardRatio: null, mapCountMet: 3 };
+      const b = { symbol: 'AAAUSDT', firstSeenAt: now, netRiskRewardRatio: null, mapCountMet: 1 };
+      expect(compareQueueImpulseCandidates(a, b, now)).toBeLessThan(0); // по-завършена карта печели
+      const c = { symbol: 'ZZZUSDT', firstSeenAt: now, netRiskRewardRatio: null, mapCountMet: 1 };
+      const d = { symbol: 'AAAUSDT', firstSeenAt: now, netRiskRewardRatio: null, mapCountMet: 1 };
       expect(compareQueueImpulseCandidates(c, d, now)).toBeGreaterThan(0); // всичко равно -> symbol.localeCompare ('AAA' < 'ZZZ')
     });
-    it('rankQueueImpulseCandidates - филтрира ТОЧНО status==="active", НЕ запълва принудително 5 места', () => {
+    it('rankQueueImpulseCandidates - сортира входния списък (всеки вече показваем by construction, без отделен status тук), НЕ запълва принудително 5 места', () => {
       const now = FIXED_NOW;
       const candidates = [
-        { id: '1', symbol: 'A1USDT', status: 'active', impulseStartAt: now, netRiskRewardRatio: 1 },
-        { id: '2', symbol: 'A2USDT', status: 'expired', impulseStartAt: now, netRiskRewardRatio: 5 }, // по-добро R:R, но НЕ active -> изключен
-        { id: '3', symbol: 'A3USDT', status: 'active', impulseStartAt: now, netRiskRewardRatio: 2 },
+        { id: '1', symbol: 'A1USDT', firstSeenAt: now, netRiskRewardRatio: 1 },
+        { id: '2', symbol: 'A2USDT', firstSeenAt: now, netRiskRewardRatio: 5 },
+        { id: '3', symbol: 'A3USDT', firstSeenAt: now, netRiskRewardRatio: 2 },
       ];
       const { ranked, top5 } = rankQueueImpulseCandidates(candidates, now);
-      expect(ranked.map(c => c.id)).toEqual(['3', '1']); // само активните, по R:R низходящо
-      expect(top5.length).toBe(2); // без принудително запълване до 5
+      expect(ranked.map(c => c.id)).toEqual(['2', '3', '1']); // низходящо по R:R
+      expect(top5.length).toBe(3); // без принудително запълване до 5
     });
   });
 
@@ -2348,8 +2372,10 @@ describe('QUEUE IMPULSE + TOP 5 POTENTIAL (20.12.2026, финално одобр
     });
   });
 
-  describe('runQueueImpulseTop5Ranking - пул-широк цикъл, собствените 4 критерия на собственика', () => {
-    it('6 валидни активни кандидата -> 5 получават Telegram (TOP 5), 6-ят СЪЩО се проследява (queueImpulseRank), БЕЗ Telegram', async () => {
+  // ПРЕРАБОТЕНО (задача №68, 27.12.2026) - чете episode.top5Candidate
+  // (makeTop5Episode по-горе), НЕ стария queueShadowSignal.
+  describe('runQueueImpulseTop5Ranking - пул-широк цикъл, собствените критерии на собственика', () => {
+    it('6 валидни кандидата -> 5 получават Telegram (TOP 5), 6-ят СЪЩО се проследява (queueImpulseRank), БЕЗ Telegram', async () => {
       Date.now = () => FIXED_NOW;
       const telegramCalls = [];
       globalThis.fetch = router(telegramCalls);
@@ -2358,7 +2384,7 @@ describe('QUEUE IMPULSE + TOP 5 POTENTIAL (20.12.2026, финално одобр
       const pool = [];
       for (let i = 1; i <= 6; i++) {
         const id = `evt-top5-${i}`, symbol = `TOP5${i}USDT`;
-        const episode = makeQueueEpisode(id, symbol, { netRR: 3.0 - i * 0.1 }); // низходящо R:R: #1 най-добро
+        const episode = makeTop5Episode(id, symbol, { netRR: 3.0 - i * 0.1 }); // низходящо R:R: #1 най-добро
         await kv.put(`mrepisode:${id}`, JSON.stringify(episode));
         pool.push({ id, symbol, active: true, lastPrice: 100 });
       }
@@ -2368,19 +2394,18 @@ describe('QUEUE IMPULSE + TOP 5 POTENTIAL (20.12.2026, финално одобр
         const episode = JSON.parse(kv.m.get(`mrepisode:evt-top5-${i}`));
         expect(episode.queueImpulseRank).toBeTruthy();
         expect(episode.queueImpulseRank.rank).toBe(i); // низходящо по R:R -> ранг = реден номер
-        expect(episode.queueImpulseRank.status).toBe('active');
         if (i <= 5) expect(episode.queueImpulseTop5Notified).toBeTruthy();
         else expect(episode.queueImpulseTop5Notified).toBeUndefined(); // 6-ят - проследен, НЕ известен
       }
     });
 
-    it('повторен цикъл СЪС СЪЩИЯ ранг/статус -> НЕ изпраща дублирано Telegram известие', async () => {
+    it('повторен цикъл СЪС СЪЩАТА причина -> НЕ изпраща дублирано Telegram известие', async () => {
       Date.now = () => FIXED_NOW;
       const telegramCalls = [];
       globalThis.fetch = router(telegramCalls);
       const kv = makeKv();
       const env = { ALERT_STATE: kv, TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1', MR_TOP5_TELEGRAM_CHAT_ID: 'top5-chat' };
-      const episode = makeQueueEpisode('evt-dedup', 'DEDUPUSDT', { netRR: 2.0 });
+      const episode = makeTop5Episode('evt-dedup', 'DEDUPUSDT', { netRR: 2.0 });
       await kv.put('mrepisode:evt-dedup', JSON.stringify(episode));
       const pool = [{ id: 'evt-dedup', symbol: 'DEDUPUSDT', active: true, lastPrice: 100 }];
       await runQueueImpulseTop5Ranking(env, pool, FIXED_NOW);
@@ -2389,28 +2414,28 @@ describe('QUEUE IMPULSE + TOP 5 POTENTIAL (20.12.2026, финално одобр
       expect(telegramCalls.length).toBe(1); // без ново известие
     });
 
-    it('оригиналният queueShadowSignal.experimental (ENTRY/SL/TP) остава НЕПИПНАТ от ранкинг цикъла - само rank/status wrapper полета се пишат', async () => {
+    it('episode.top5Candidate (ENTRY/SL/TP) остава НЕПИПНАТ от ранкинг цикъла - само rank/notified wrapper полета се пишат', async () => {
       Date.now = () => FIXED_NOW;
       globalThis.fetch = router([]);
       const kv = makeKv();
       const env = { ALERT_STATE: kv, TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
-      const episode = makeQueueEpisode('evt-frozen', 'FROZENUSDT', { netRR: 1.8 });
-      const frozenExperimentalBefore = JSON.stringify(episode.queueShadowSignal.experimental);
+      const episode = makeTop5Episode('evt-frozen', 'FROZENUSDT', { netRR: 1.8 });
+      const frozenCandidateBefore = JSON.stringify(episode.top5Candidate);
       await kv.put('mrepisode:evt-frozen', JSON.stringify(episode));
       const pool = [{ id: 'evt-frozen', symbol: 'FROZENUSDT', active: true, lastPrice: 100 }];
       await runQueueImpulseTop5Ranking(env, pool, FIXED_NOW);
       await runQueueImpulseTop5Ranking(env, pool, FIXED_NOW + 3600000); // втори цикъл, различен час
       const saved = JSON.parse(kv.m.get('mrepisode:evt-frozen'));
-      expect(JSON.stringify(saved.queueShadowSignal.experimental)).toBe(frozenExperimentalBefore); // байт-идентичен ENTRY/SL/TP
+      expect(JSON.stringify(saved.top5Candidate)).toBe(frozenCandidateBefore); // байт-идентичен ENTRY/SL/TP
       expect(saved.ss.entry).toBeNull(); // НЕ пипа живия ENTRY статус на episode-а
     });
 
-    it('вече ЗРЯЛ episode (episode.ss.entry зададен) -> изключен от ранкинга (вече не е "в опашката"), без грешка', async () => {
+    it('вече ЗРЯЛ episode (episode.ss.entry зададен) -> изключен от ранкинга (defense-in-depth, вече не е "в опашката"), без грешка', async () => {
       Date.now = () => FIXED_NOW;
       globalThis.fetch = router([]);
       const kv = makeKv();
       const env = { ALERT_STATE: kv, TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
-      const episode = makeQueueEpisode('evt-mature5', 'MATURE5USDT', { netRR: 5.0 }); // иначе щеше да спечели TOP 1
+      const episode = makeTop5Episode('evt-mature5', 'MATURE5USDT', { netRR: 5.0 }); // иначе щеше да спечели TOP 1
       episode.ss.entry = { direction: 'long', at: FIXED_NOW - 1000, price: 100, mode: 'mean_reversion' };
       await kv.put('mrepisode:evt-mature5', JSON.stringify(episode));
       const pool = [{ id: 'evt-mature5', symbol: 'MATURE5USDT', active: true, lastPrice: 100 }];
@@ -2419,20 +2444,17 @@ describe('QUEUE IMPULSE + TOP 5 POTENTIAL (20.12.2026, финално одобр
       expect(saved.queueImpulseRank).toBeUndefined(); // не участва в ранкинга - вече зрял реален сигнал
     });
 
-    // ПОПРАВКА (27.12.2026, трета независима проверка, преди deploy, т.6) -
-    // "EARLY ENTRY не изключва автоматично същата възможност от TOP 5."
-    // episode.earlyEntry вече означава "тая КОНКРЕТНА възможност е била
-    // показана на собственика" - огледално на episode.ss.entry по-горе за
-    // реален MR ENTRY. Без тая проверка СЪЩАТА възможност получаваше И
-    // EARLY ENTRY известие, И отделно TOP 5 POTENTIAL известие - дублирана
-    // функционалност за ЕДНА И СЪЩА възможност.
+    // established (т.6, 27.12.2026) - "EARLY ENTRY не изключва автоматично
+    // същата възможност от TOP 5" - episode.earlyEntry вече означава "тая
+    // КОНКРЕТНА възможност е била показана на собственика", огледално на
+    // episode.ss.entry по-горе за реален MR ENTRY.
     it('episode.earlyEntry вече зададен (EARLY ENTRY вече показан на собственика) -> изключен от TOP5 ранкинга, без дублирано известие', async () => {
       Date.now = () => FIXED_NOW;
       const telegramCalls = [];
       globalThis.fetch = router(telegramCalls);
       const kv = makeKv();
       const env = { ALERT_STATE: kv, TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1', MR_TOP5_TELEGRAM_CHAT_ID: 'top5-chat' };
-      const episode = makeQueueEpisode('evt-earlyentry', 'EARLYUSDT', { netRR: 5.0 }); // иначе щеше да спечели TOP 1
+      const episode = makeTop5Episode('evt-earlyentry', 'EARLYUSDT', { netRR: 5.0 }); // иначе щеше да спечели TOP 1
       episode.earlyEntry = { at: FIXED_NOW - 60000, direction: 'long', mechanism: 'a', entryPrice: 100, sl: 95, tp: 115 };
       await kv.put('mrepisode:evt-earlyentry', JSON.stringify(episode));
       const pool = [{ id: 'evt-earlyentry', symbol: 'EARLYUSDT', active: true, lastPrice: 100 }];
@@ -2442,19 +2464,17 @@ describe('QUEUE IMPULSE + TOP 5 POTENTIAL (20.12.2026, финално одобр
       expect(telegramCalls.length).toBe(0); // без дублирано TOP5 известие
     });
 
-    it('невалиден/обезсилен кандидат (SL пробит) -> status != "active", изключен от top5, но rank СЕ записва (null) чрез status промяна - без фабрикуван ранг', async () => {
+    it('episode без top5Candidate изобщо (никога не е имало показваем пропуск) -> не участва в ранкинга, без грешка', async () => {
       Date.now = () => FIXED_NOW;
       globalThis.fetch = router([]);
       const kv = makeKv();
       const env = { ALERT_STATE: kv, TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
-      const episode = makeQueueEpisode('evt-slhit', 'SLHITUSDT', { netRR: 9.0 }); // primarySl=95, long посока
-      await kv.put('mrepisode:evt-slhit', JSON.stringify(episode));
-      const pool = [{ id: 'evt-slhit', symbol: 'SLHITUSDT', active: true, lastPrice: 94.5 }]; // под SL=95, НО над invalidation=94 -> чист sl_breached, без invalidation
+      const episode = buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-nocand' }), 'NOCANDUSDT', FIXED_NOW);
+      await kv.put('mrepisode:evt-nocand', JSON.stringify(episode));
+      const pool = [{ id: 'evt-nocand', symbol: 'NOCANDUSDT', active: true, lastPrice: 100 }];
       await runQueueImpulseTop5Ranking(env, pool, FIXED_NOW);
-      const saved = JSON.parse(kv.m.get('mrepisode:evt-slhit'));
-      expect(saved.queueImpulseRank.status).toBe('sl_breached_needs_reassessment');
-      expect(saved.queueImpulseRank.rank).toBeNull(); // не е active -> извън ranked списъка, честно null, не 1
-      expect(saved.queueImpulseTop5Notified).toBeUndefined();
+      const saved = JSON.parse(kv.m.get('mrepisode:evt-nocand'));
+      expect(saved.queueImpulseRank).toBeUndefined();
     });
 
     it('wiring - runMrPoolAnalysis извиква runQueueImpulseTop5Ranking в собствен try/catch, СЛЕД exited-цикъла, ПРЕДИ финалния catch (структурна проверка)', () => {
@@ -2477,6 +2497,181 @@ describe('QUEUE IMPULSE + TOP 5 POTENTIAL (20.12.2026, финално одобр
 //     само при потвърдена доставка, неуспех не блокира повторен опит;
 //     (4) TP/SL в една свещ -> нееднозначен резултат, не произволен
 //     приоритет. Всяка точка - функционален тест, не само структурен.
+
+// evaluateTop5CandidateForEpisode (задача №68, 27.12.2026, "TOP 5 като
+// система за предварително предупреждение") - директни тестове на самата
+// derivация shadow.{a,b}.lastMiss -> episode.top5Candidate, виж пълния
+// коментар над функцията в worker.js за контекста (ORDERUSDT/ATUSDT/SWARMSUSDT
+// контролни случаи, т.6 от директивата на собственика) и емпиричната
+// проверка (shadow.signal.at === earlyEntry.at, нулево изпреварване).
+describe('evaluateTop5CandidateForEpisode (задача №68, 27.12.2026) - предварително предупреждение от lastMiss, не от замразения signal', () => {
+  const FIXED_NOW = 1800000000000;
+
+  function baseEpisode(id, symbol) {
+    return buildMrEpisodeFromEvent(sampleEvent({ id }), symbol, FIXED_NOW);
+  }
+
+  it('показваема причина (net_rr_below_threshold) от мех. А, .at === now -> създава top5Candidate с firstSeenAt = now (ПЪРВИ път)', () => {
+    const episode = baseEpisode('evt-t5-1', 'T5ONEUSDT');
+    episode.earlyEntryShadow = {
+      a: { lastMiss: { at: FIXED_NOW, direction: 'long', reason: 'net_rr_below_threshold', netRiskRewardRatio: 1.1, entryPrice: 100, primarySl: 95, primaryTp: 108, minutesSinceImpulseStart: 7 } },
+      b: { long: { lastMiss: null }, short: { lastMiss: null } },
+    };
+    const changed = evaluateTop5CandidateForEpisode(episode, { price: 100 }, FIXED_NOW);
+    expect(changed).toBe(true);
+    expect(episode.top5Candidate).toEqual({
+      mechanism: 'a', direction: 'long', firstSeenAt: FIXED_NOW, lastEvaluatedAt: FIXED_NOW,
+      reason: 'net_rr_below_threshold', netRiskRewardRatio: 1.1, entryPrice: 100, primarySl: 95, primaryTp: 108, minutesSinceImpulseStart: 7,
+    });
+  });
+
+  it('СЪЩИЯТ mechanism+direction slot на следващ тик -> firstSeenAt ЗАМРЪЗВА (т.3 "без изкуствено обновяване на началния момент"), lastEvaluatedAt се обновява', () => {
+    const episode = baseEpisode('evt-t5-2', 'T5TWOUSDT');
+    episode.top5Candidate = {
+      mechanism: 'a', direction: 'long', firstSeenAt: FIXED_NOW - 600000, lastEvaluatedAt: FIXED_NOW - 300000,
+      reason: 'net_rr_below_threshold', netRiskRewardRatio: 1.1, entryPrice: 100, primarySl: 95, primaryTp: 108, minutesSinceImpulseStart: 7,
+    };
+    episode.earlyEntryShadow = {
+      a: { lastMiss: { at: FIXED_NOW, direction: 'long', reason: 'net_rr_below_threshold', netRiskRewardRatio: 1.3, entryPrice: 101, primarySl: 95, primaryTp: 109, minutesSinceImpulseStart: 12 } },
+      b: { long: { lastMiss: null }, short: { lastMiss: null } },
+    };
+    evaluateTop5CandidateForEpisode(episode, { price: 101 }, FIXED_NOW);
+    expect(episode.top5Candidate.firstSeenAt).toBe(FIXED_NOW - 600000); // НЕЗАМЕНЕНО
+    expect(episode.top5Candidate.lastEvaluatedAt).toBe(FIXED_NOW); // обновено
+    expect(episode.top5Candidate.netRiskRewardRatio).toBe(1.3); // данните се опресняват
+  });
+
+  it('смяна на mechanism/direction slot (мех. А long -> мех. Б short) -> т.5 "нова независима възможност" - firstSeenAt СЕ НУЛИРА, не продължение', () => {
+    const episode = baseEpisode('evt-t5-3', 'T5THREEUSDT');
+    episode.top5Candidate = {
+      mechanism: 'a', direction: 'long', firstSeenAt: FIXED_NOW - 600000, lastEvaluatedAt: FIXED_NOW - 300000,
+      reason: 'net_rr_below_threshold', netRiskRewardRatio: 1.1, entryPrice: 100, primarySl: 95, primaryTp: 108, minutesSinceImpulseStart: 7,
+    };
+    episode.earlyEntryShadow = {
+      a: { lastMiss: null },
+      b: { long: { lastMiss: null }, short: { lastMiss: { at: FIXED_NOW, reason: 'still_volatile_after_swing', netRiskRewardRatio: null } } },
+    };
+    evaluateTop5CandidateForEpisode(episode, { price: 100 }, FIXED_NOW);
+    expect(episode.top5Candidate.mechanism).toBe('b');
+    expect(episode.top5Candidate.direction).toBe('short');
+    expect(episode.top5Candidate.firstSeenAt).toBe(FIXED_NOW); // НОВА поява, не наследена
+  });
+
+  it('НЕ показваема причина (no_impulse_detected - нито сигнал, нито предстоящ потенциал) -> БЕЗ top5Candidate', () => {
+    const episode = baseEpisode('evt-t5-4', 'T5FOURUSDT');
+    episode.earlyEntryShadow = {
+      a: { lastMiss: { at: FIXED_NOW, direction: 'long', reason: 'no_impulse_detected', netRiskRewardRatio: null } },
+      b: { long: { lastMiss: null }, short: { lastMiss: null } },
+    };
+    const changed = evaluateTop5CandidateForEpisode(episode, { price: 100 }, FIXED_NOW);
+    expect(changed).toBe(false);
+    expect(episode.top5Candidate).toBeUndefined();
+  });
+
+  it('lastMiss.at != now (стар, от предходен тик) -> НЕ се подхваща (не показваем ТОЯ тик)', () => {
+    const episode = baseEpisode('evt-t5-5', 'T5FIVEUSDT');
+    episode.earlyEntryShadow = {
+      a: { lastMiss: { at: FIXED_NOW - 60000, direction: 'long', reason: 'net_rr_below_threshold', netRiskRewardRatio: 1.1 } },
+      b: { long: { lastMiss: null }, short: { lastMiss: null } },
+    };
+    const changed = evaluateTop5CandidateForEpisode(episode, { price: 100 }, FIXED_NOW);
+    expect(changed).toBe(false);
+    expect(episode.top5Candidate).toBeUndefined();
+  });
+
+  it('няколко показваеми slot-а едновременно (мех. А и мех. Б long) -> по-доброто нетно R:R печели (огледално на compareQueueImpulseCandidates)', () => {
+    const episode = baseEpisode('evt-t5-6', 'T5SIXUSDT');
+    episode.earlyEntryShadow = {
+      a: { lastMiss: { at: FIXED_NOW, direction: 'long', reason: 'net_rr_below_threshold', netRiskRewardRatio: 1.0, entryPrice: 100, primarySl: 95, primaryTp: 105 } },
+      b: { long: { lastMiss: { at: FIXED_NOW, reason: 'still_volatile_after_swing', netRiskRewardRatio: 1.8, entryPrice: 100, primarySl: 96, primaryTp: 110 } }, short: { lastMiss: null } },
+    };
+    evaluateTop5CandidateForEpisode(episode, { price: 100 }, FIXED_NOW);
+    expect(episode.top5Candidate.mechanism).toBe('b'); // 1.8 > 1.0
+  });
+
+  it('episode.ss.entry зададен (реален MR ENTRY) -> top5Candidate се премахва (т.5 "премахвай при ENTRY")', () => {
+    const episode = baseEpisode('evt-t5-7', 'T5SEVENUSDT');
+    episode.top5Candidate = { mechanism: 'a', direction: 'long', firstSeenAt: FIXED_NOW - 60000, lastEvaluatedAt: FIXED_NOW - 60000, reason: 'net_rr_below_threshold', netRiskRewardRatio: 1.1, entryPrice: 100, primarySl: 95, primaryTp: 108 };
+    episode.ss.entry = { direction: 'long', at: FIXED_NOW, price: 100, mode: 'mean_reversion' };
+    const changed = evaluateTop5CandidateForEpisode(episode, { price: 100 }, FIXED_NOW);
+    expect(changed).toBe(true);
+    expect(episode.top5Candidate).toBeNull();
+  });
+
+  it('episode.earlyEntry зададен (EARLY ENTRY вече показан на собственика) -> top5Candidate се премахва', () => {
+    const episode = baseEpisode('evt-t5-8', 'T5EIGHTUSDT');
+    episode.top5Candidate = { mechanism: 'a', direction: 'long', firstSeenAt: FIXED_NOW - 60000, lastEvaluatedAt: FIXED_NOW - 60000, reason: 'net_rr_below_threshold', netRiskRewardRatio: 1.1, entryPrice: 100, primarySl: 95, primaryTp: 108 };
+    episode.earlyEntry = { at: FIXED_NOW, direction: 'long', mechanism: 'a', entryPrice: 100, sl: 95, tp: 108 };
+    const changed = evaluateTop5CandidateForEpisode(episode, { price: 100 }, FIXED_NOW);
+    expect(changed).toBe(true);
+    expect(episode.top5Candidate).toBeNull();
+  });
+
+  it('изтекла валидност (QUEUE_TIMELY_ENTRY_WINDOW_MIN=20 от lastEvaluatedAt, "изчерпан потенциал") -> премахва се, И queueImpulseRank/Notified wrapper-ите се нулират (т.5 - бъдеща нова поява не е потисната от стар запис)', () => {
+    const episode = baseEpisode('evt-t5-9', 'T5NINEUSDT');
+    episode.top5Candidate = { mechanism: 'a', direction: 'long', firstSeenAt: FIXED_NOW - 30 * 60000, lastEvaluatedAt: FIXED_NOW - 21 * 60000, reason: 'net_rr_below_threshold', netRiskRewardRatio: 1.1, entryPrice: 100, primarySl: 95, primaryTp: 108 };
+    episode.queueImpulseRank = { rank: 1, reason: 'net_rr_below_threshold', updatedAt: FIXED_NOW - 21 * 60000 };
+    episode.queueImpulseTop5Notified = { rank: 1, reason: 'net_rr_below_threshold', at: FIXED_NOW - 21 * 60000 };
+    const changed = evaluateTop5CandidateForEpisode(episode, { price: 100 }, FIXED_NOW);
+    expect(changed).toBe(true);
+    expect(episode.top5Candidate).toBeNull();
+    expect(episode.queueImpulseRank).toBeNull();
+    expect(episode.queueImpulseTop5Notified).toBeNull();
+  });
+
+  it('SL пробит (sl_breached_needs_reassessment) -> обезсилено, премахва се', () => {
+    const episode = baseEpisode('evt-t5-10', 'T5TENUSDT');
+    episode.top5Candidate = { mechanism: 'a', direction: 'long', firstSeenAt: FIXED_NOW - 60000, lastEvaluatedAt: FIXED_NOW - 60000, reason: 'net_rr_below_threshold', netRiskRewardRatio: 1.1, entryPrice: 100, primarySl: 95, primaryTp: 108 };
+    const changed = evaluateTop5CandidateForEpisode(episode, { price: 94.5, c5Closed: [{ openTime: FIXED_NOW - 300000, open: 96, high: 96.2, low: 94.4, close: 94.5, volume: 1 }] }, FIXED_NOW);
+    expect(changed).toBe(true);
+    expect(episode.top5Candidate).toBeNull();
+  });
+
+  it('TP достигнат (tp_reached - потенциалът вече се е реализирал, не е повече "предстоящ") -> премахва се', () => {
+    const episode = baseEpisode('evt-t5-11', 'T5ELEVENUSDT');
+    episode.top5Candidate = { mechanism: 'a', direction: 'long', firstSeenAt: FIXED_NOW - 60000, lastEvaluatedAt: FIXED_NOW - 60000, reason: 'net_rr_below_threshold', netRiskRewardRatio: 1.1, entryPrice: 100, primarySl: 95, primaryTp: 108 };
+    const changed = evaluateTop5CandidateForEpisode(episode, { price: 109, c5Closed: [{ openTime: FIXED_NOW - 300000, open: 107, high: 109.2, low: 106.9, close: 109, volume: 1 }] }, FIXED_NOW);
+    expect(changed).toBe(true);
+    expect(episode.top5Candidate).toBeNull();
+  });
+
+  it('без earlyEntryShadow изобщо (никога нито един тик на evaluateEarlyEntryShadowForMember) -> без грешка, без top5Candidate', () => {
+    const episode = baseEpisode('evt-t5-12', 'T5TWELVEUSDT');
+    const changed = evaluateTop5CandidateForEpisode(episode, { price: 100 }, FIXED_NOW);
+    expect(changed).toBe(false);
+    expect(episode.top5Candidate).toBeUndefined();
+  });
+
+  // ОБЩ МЕХАНИЗЪМ (емпирично established от трите контролни случая на
+  // собственика - ORDERUSDT/ATUSDT/SWARMSUSDT, 26.12.2026, виж доклада,
+  // изпратен в тая сесия) - shadow.signal.at СЪВПАДА 1:1 с earlyEntry.at
+  // (нулево изпреварване), докато lastMiss се опреснява на ВСЕКИ тик преди
+  // това. Точните исторически lastMiss стойности за трите символа НЕ са
+  // запазени никъде (полето се презаписва на всеки тик, без история) -
+  // "без ретроспективно фабрикуване на възможности" - затова тук
+  // представителен, не byte-идентичен фиксчър, демонстриращ самия механизъм:
+  // показваем lastMiss на тик ПРЕДИ earlyEntry тика -> top5Candidate вече
+  // съществува преди реалния ENTRY (нулево закъснение от самия механизъм,
+  // за разлика от documented 35-мин/грешен-60-мин-прозорец лаг на стария
+  // detectLocalImpulseMove път).
+  it('представителен сценарий - показваем lastMiss 10 мин ПРЕДИ earlyEntry тика -> top5Candidate вече съществува преди реалния ENTRY', () => {
+    const episode = baseEpisode('evt-t5-13', 'T5THIRTEENUSDT');
+    const tBeforeEntry = FIXED_NOW - 10 * 60000;
+    episode.earlyEntryShadow = {
+      a: { lastMiss: { at: tBeforeEntry, direction: 'short', reason: 'net_rr_below_threshold', netRiskRewardRatio: 1.15, entryPrice: 0.020070, primarySl: 0.020300, primaryTp: 0.019500, minutesSinceImpulseStart: 10 } },
+      b: { long: { lastMiss: null }, short: { lastMiss: null } },
+    };
+    evaluateTop5CandidateForEpisode(episode, { price: 0.020070 }, tBeforeEntry);
+    expect(episode.top5Candidate).toBeTruthy(); // показан ПРЕДИ реалния ENTRY
+    expect(episode.top5Candidate.firstSeenAt).toBe(tBeforeEntry);
+    // На следващия тик (реалния earlyEntry момент) - episode.earlyEntry се задава,
+    // top5Candidate трябва да се премахне (вече показана реална възможност).
+    episode.earlyEntry = { at: FIXED_NOW, direction: 'short', mechanism: 'a', entryPrice: 0.020070, sl: 0.020300, tp: 0.019500 };
+    evaluateTop5CandidateForEpisode(episode, { price: 0.020070 }, FIXED_NOW);
+    expect(episode.top5Candidate).toBeNull();
+  });
+});
+
 describe('ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически проблема преди DEPLOY', () => {
   const FIXED_NOW = 1800000000000;
   const IV = { '5m': 300000, '15m': 900000 };
@@ -2591,7 +2786,7 @@ describe('ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически пр
       const saved = JSON.parse(kv.m.get('mrepisode:evt-jqmap2'));
       expect(saved.queueShadowSignal).toBeTruthy();
       const text = buildQueueImpulseTop5Message({
-        candidate: { episode: saved, symbol: 'JQMAP2USDT', direction: 'long', currentPrice: 104, impulseStartAt: FIXED_NOW, netRiskRewardRatio: 1.5, movePctAtDetection: 4, volumeSupport: true },
+        candidate: { episode: saved, symbol: 'JQMAP2USDT', direction: 'long', mechanism: 'a', reason: 'net_rr_below_threshold', currentPrice: 104, firstSeenAt: FIXED_NOW, netRiskRewardRatio: 1.5, entryPrice: 100, primarySl: 95, primaryTp: 115, minutesSinceImpulseStart: 10 },
         rank: 1, mexcLivePrice: null, mexcExecutionConfirmed: false, now: FIXED_NOW,
       });
       // 4% < MR_IMPULSE_MIN_MOVE_PCT(5%) -> Б честно ✗ (не фабрикуван импулс); В ✗ (без mrsigstate); Г ? (без MEXC priceSource) -> само А ✓
@@ -2599,14 +2794,9 @@ describe('ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически пр
     });
 
     it('МР КАРТА - episode.map изцяло отсъстващ (никога нито един тик) -> buildQueueImpulseTop5Message показва "????" (ЕДИНЕН "?" език), НЕ стария отделен "----" символ', () => {
-      const fakeEpisode = {
-        queueShadowSignal: {
-          experimental: { entryPriceBinance: 100, primarySl: 98, primarySlSource: 'atr', primaryTp: 106, primaryTpSource: 'atr', costs: { netRiskRewardRatio: 1.5 } },
-          anomalyContext: { kind: 'spike', detectedAt: 1000, initialPrice: 100 },
-        },
-      };
+      const fakeEpisode = {};
       const text = buildQueueImpulseTop5Message({
-        candidate: { episode: fakeEpisode, symbol: 'NOMAPUSDT', direction: 'long', currentPrice: 100, impulseStartAt: FIXED_NOW, netRiskRewardRatio: 1.5, movePctAtDetection: 4, volumeSupport: true },
+        candidate: { episode: fakeEpisode, symbol: 'NOMAPUSDT', direction: 'long', mechanism: 'a', reason: 'net_rr_below_threshold', currentPrice: 100, firstSeenAt: FIXED_NOW, netRiskRewardRatio: 1.5, entryPrice: 100, primarySl: 98, primaryTp: 106, minutesSinceImpulseStart: null },
         rank: 1, mexcLivePrice: null, mexcExecutionConfirmed: false, now: FIXED_NOW,
       });
       expect(text).toContain('Карта А/Б/В/Г: ???? (0/4)');
@@ -2901,6 +3091,16 @@ describe('ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически пр
 
       // СТЪПКА 2 - TOP 5 ранкинг + Telegram доставка (currentPrice = последната
       // известна цена на queued члена, точно каквото runQueueImpulseTop5Ranking чете).
+      // ПРЕРАБОТЕНО (задача №68) - episode.top5Candidate е отделен slot от
+      // queueShadowSignal (established по-горе) - симулираме "предходен тик
+      // вече е записал показваем building-пропуск" (собствената derivация
+      // shadow.lastMiss -> top5Candidate има свой отделен тест suite).
+      afterQueueImpulse.top5Candidate = {
+        mechanism: 'a', direction: 'long', firstSeenAt: FIXED_NOW, lastEvaluatedAt: FIXED_NOW,
+        reason: 'net_rr_below_threshold', netRiskRewardRatio: 1.5, entryPrice: 104, primarySl: 100, primaryTp: 112,
+        minutesSinceImpulseStart: 10,
+      };
+      await kv.put('mrepisode:evt-e2e1', JSON.stringify(afterQueueImpulse));
       let telegramBody = null;
       globalThis.fetch = async (url, options) => {
         const s = String(url);
@@ -2913,11 +3113,10 @@ describe('ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически пр
 
       const afterRanking = JSON.parse(kv.m.get('mrepisode:evt-e2e1'));
       expect(afterRanking.queueImpulseRank).toBeTruthy();
-      expect(afterRanking.queueImpulseRank.status).toBe('active');
       expect(afterRanking.queueImpulseRank.rank).toBe(1); // единствен кандидат -> TOP 1
-      expect(afterRanking.queueImpulseTop5Notified).toBeTruthy(); // ПОТВЪРДЕНА доставка (т.3, вече одобрена поправка)
+      expect(afterRanking.queueImpulseTop5Notified).toBeTruthy(); // ПОТВЪРДЕНА доставка (established)
       expect(telegramBody).toBeTruthy();
-      expect(telegramBody.chat_id).toBe('EXPERIMENTAL_CHAT'); // отделният канал (т.2, вече одобрена поправка)
+      expect(telegramBody.chat_id).toBe('EXPERIMENTAL_CHAT'); // отделният канал (established)
       expect(queuedMember.active).toBe(false); // НИКОГА не е получил активен слот през целия тест
     });
   });
@@ -3189,12 +3388,9 @@ describe('ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически пр
         return new Response(JSON.stringify({}), { status: 503 });
       };
       const episode = buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-ch1' }), 'CH1USDT', FIXED_NOW);
-      episode.queueShadowSignal = {
-        at: FIXED_NOW, direction: 'long', movePctAtDetection: 3, impulseStartAt: FIXED_NOW, volumeSupport: null,
-        anomalyContext: { episodeId: 'evt-ch1', detectedAt: 2000, initialPrice: 0.0324, kind: 'anomaly', level: 'anomaly', phase: null, repeatSignalCount: 0, lastRepeatSignalAt: null, snapshot: {} },
-        experimental: { direction: 'long', entryPriceBinance: 100, primarySl: 95, primarySlSource: 'support', primaryTp: 115, primaryTpSource: 'atr_fallback', invalidation: 94, maxChase: null, validUntil: FIXED_NOW + 3600000, costs: { netRiskRewardRatio: 2 }, notificationSuppressed: false },
-      };
-      const candidate = { symbol: 'CH1USDT', direction: 'long', status: 'active', currentPrice: 100, movePctAtDetection: 3, volumeSupport: null, episode };
+      // ПРЕРАБОТЕНО (задача №68) - candidate вече четe episode.top5Candidate
+      // (established), не queueShadowSignal.
+      const candidate = { symbol: 'CH1USDT', direction: 'long', mechanism: 'a', reason: 'net_rr_below_threshold', currentPrice: 100, firstSeenAt: FIXED_NOW, netRiskRewardRatio: 2, entryPrice: 100, primarySl: 95, primaryTp: 115, episode };
       const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: 'OLD_CHAT', MR_TOP5_TELEGRAM_CHAT_ID: 'NEW_EXPERIMENTAL_CHAT' };
       await maybeSendQueueImpulseTop5Notification(env, candidate, 1, FIXED_NOW);
       expect(capturedBody.chat_id).toBe('NEW_EXPERIMENTAL_CHAT');
@@ -3207,7 +3403,7 @@ describe('ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически пр
       const kv = makeKv();
       const episode = buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-ch2' }), 'CH2USDT', FIXED_NOW);
       await kv.put('mrepisode:evt-ch2', JSON.stringify(episode));
-      const candidate = { symbol: 'CH2USDT', direction: 'long', status: 'active', currentPrice: 100, movePctAtDetection: 3, volumeSupport: null, episode };
+      const candidate = { symbol: 'CH2USDT', direction: 'long', mechanism: 'a', reason: 'net_rr_below_threshold', currentPrice: 100, firstSeenAt: FIXED_NOW, netRiskRewardRatio: 2, entryPrice: 100, primarySl: 95, primaryTp: 115, episode };
       const env = { ALERT_STATE: kv, TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: 'OLD_CHAT' }; // БЕЗ MR_TOP5_TELEGRAM_CHAT_ID
       await maybeSendQueueImpulseTop5Notification(env, candidate, 1, FIXED_NOW);
       expect(fetchCalled).toBe(false); // изобщо не пробва мрежово извикване
@@ -3221,12 +3417,7 @@ describe('ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически пр
     afterEach(() => { globalThis.fetch = undefined; });
     function makeCandidate(id, symbol) {
       const episode = buildMrEpisodeFromEvent(sampleEvent({ id }), symbol, FIXED_NOW);
-      episode.queueShadowSignal = {
-        at: FIXED_NOW, direction: 'long', movePctAtDetection: 3, impulseStartAt: FIXED_NOW, volumeSupport: null,
-        anomalyContext: { episodeId: id, detectedAt: 2000, initialPrice: 0.0324, kind: 'anomaly', level: 'anomaly', phase: null, repeatSignalCount: 0, lastRepeatSignalAt: null, snapshot: {} },
-        experimental: { direction: 'long', entryPriceBinance: 100, primarySl: 95, primarySlSource: 'support', primaryTp: 115, primaryTpSource: 'atr_fallback', invalidation: 94, maxChase: null, validUntil: FIXED_NOW + 3600000, costs: { netRiskRewardRatio: 2 }, notificationSuppressed: false },
-      };
-      return { symbol, direction: 'long', status: 'active', currentPrice: 100, movePctAtDetection: 3, volumeSupport: null, episode };
+      return { symbol, direction: 'long', mechanism: 'a', reason: 'net_rr_below_threshold', currentPrice: 100, firstSeenAt: FIXED_NOW, netRiskRewardRatio: 2, entryPrice: 100, primarySl: 95, primaryTp: 115, episode };
     }
     it('неуспешна Telegram доставка -> queueImpulseTop5Notified ОСТАВА неустановен, queueImpulseTop5LastFailure носи грешката', async () => {
       Date.now = () => FIXED_NOW;
@@ -3241,7 +3432,7 @@ describe('ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически пр
       expect(candidate.episode.queueImpulseTop5LastFailure).toBeTruthy();
       expect(candidate.episode.queueImpulseTop5LastFailure.delivery.ok).toBe(false);
     });
-    it('неуспех на цикъл N, успех на цикъл N+1 (СЪЩИЯТ ранг/статус) -> ВТОРИЯТ опит НЕ е блокиран от дедъп guard-а, queueImpulseTop5Notified се записва', async () => {
+    it('неуспех на цикъл N, успех на цикъл N+1 (СЪЩИЯТ ранг/причина) -> ВТОРИЯТ опит НЕ е блокиран от дедъп guard-а, queueImpulseTop5Notified се записва', async () => {
       Date.now = () => FIXED_NOW;
       const candidate = makeCandidate('evt-retry1', 'RETRY1USDT');
       const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', MR_TOP5_TELEGRAM_CHAT_ID: 'NEW_CHAT' };
@@ -3255,11 +3446,11 @@ describe('ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически пр
         if (String(url).includes('api.mexc.com')) return new Response(JSON.stringify({ success: false }), { status: 200 });
         return new Response(JSON.stringify({ ok: true }), { status: 200 });
       };
-      await maybeSendQueueImpulseTop5Notification(env, candidate, 1, FIXED_NOW + 60000); // СЪЩИЯТ rank/status
+      await maybeSendQueueImpulseTop5Notification(env, candidate, 1, FIXED_NOW + 60000); // СЪЩИЯ ранг/причина
       expect(candidate.episode.queueImpulseTop5Notified).toBeTruthy();
       expect(candidate.episode.queueImpulseTop5Notified.rank).toBe(1);
     });
-    it('успешна доставка -> queueImpulseTop5Notified.at записан, ПОВТОРЕН цикъл СЪС СЪЩИЯ ранг/статус НЕ праща повторно (дедъп guard непроменен)', async () => {
+    it('успешна доставка -> queueImpulseTop5Notified.at записан, ПОВТОРЕН цикъл СЪС СЪЩИЯ ранг/причина НЕ праща повторно (дедъп guard непроменен)', async () => {
       Date.now = () => FIXED_NOW;
       const candidate = makeCandidate('evt-ok1', 'OK1USDT');
       const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', MR_TOP5_TELEGRAM_CHAT_ID: 'NEW_CHAT' };
@@ -3314,23 +3505,24 @@ describe('ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически пр
       expect(block).toContain('lastCandleHigh: lastClosed5mCandle ? lastClosed5mCandle.high : null');
       expect(block).toContain('lastCandleLow: lastClosed5mCandle ? lastClosed5mCandle.low : null');
     });
-    it('wiring - runQueueImpulseTop5Ranking подава member.lastCandleHigh/Low в classifyMrDynamicRiskStatus (candidate с ambiguous статус се изключва от active/ранкинга)', async () => {
-      Date.now = () => FIXED_NOW;
-      globalThis.fetch = async () => new Response(JSON.stringify({ success: false }), { status: 200 });
-      const kv = makeKv();
-      const env = { ALERT_STATE: kv, TELEGRAM_BOT_TOKEN: 'tok', MR_TOP5_TELEGRAM_CHAT_ID: 'NEW_CHAT' };
+    // ПРЕРАБОТЕНО (задача №68, 27.12.2026) - нееднозначната-свещ проверка
+    // вече живее в evaluateTop5CandidateForEpisode (established по-горе,
+    // четящ marketResult.c5Closed - СЪЩИТЕ вече изтеглени свещи И за active
+    // (processMrPoolMember подава result), И за queued
+    // (buildQueueFastLookMarketResult) - симетрично, нулев нов fetch), НЕ в
+    // runQueueImpulseTop5Ranking (вече не пресмята classifyMrDynamicRiskStatus
+    // изобщо - само чете вече записаното episode.top5Candidate).
+    it('evaluateTop5CandidateForEpisode - И SL, И TP в рангето на последната затворена 5м свещ -> нееднозначно, top5Candidate ОСТАВА (без произволен приоритет)', () => {
       const episode = buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-amb1' }), 'AMB1USDT', FIXED_NOW);
-      episode.queueShadowSignal = {
-        at: FIXED_NOW, direction: 'long', movePctAtDetection: 3, impulseStartAt: FIXED_NOW, volumeSupport: null,
-        anomalyContext: { episodeId: 'evt-amb1', detectedAt: 2000, initialPrice: 0.0324, kind: 'anomaly', level: 'anomaly', phase: null, repeatSignalCount: 0, lastRepeatSignalAt: null, snapshot: {} },
-        experimental: { direction: 'long', entryPriceBinance: 100, primarySl: 95, primarySlSource: 'support', primaryTp: 115, primaryTpSource: 'atr_fallback', invalidation: 90, maxChase: null, validUntil: FIXED_NOW + 3600000, costs: { netRiskRewardRatio: 2 }, notificationSuppressed: false },
+      episode.top5Candidate = {
+        mechanism: 'a', direction: 'long', firstSeenAt: FIXED_NOW - 5 * 60000, lastEvaluatedAt: FIXED_NOW - 5 * 60000,
+        reason: 'net_rr_below_threshold', netRiskRewardRatio: 2, entryPrice: 100, primarySl: 95, primaryTp: 115,
+        minutesSinceImpulseStart: 10,
       };
-      await kv.put('mrepisode:evt-amb1', JSON.stringify(episode));
-      const pool = [{ id: 'evt-amb1', symbol: 'AMB1USDT', active: true, lastPrice: 116, lastCandleHigh: 117, lastCandleLow: 94 }];
-      await runQueueImpulseTop5Ranking(env, pool, FIXED_NOW);
-      const saved = JSON.parse(kv.m.get('mrepisode:evt-amb1'));
-      expect(saved.queueImpulseRank.status).toBe('tp_sl_ambiguous_same_candle');
-      expect(saved.queueImpulseRank.rank).toBeNull(); // не е 'active' -> извън ranked/top5
+      const marketResult = { price: 116, c5Closed: [{ openTime: FIXED_NOW - 300000, open: 100, high: 117, low: 94, close: 116, volume: 1 }] };
+      const changed = evaluateTop5CandidateForEpisode(episode, marketResult, FIXED_NOW);
+      expect(episode.top5Candidate).toBeTruthy(); // нееднозначно -> НЕ третирано като обезсилен
+      expect(changed).toBe(false); // нищо не е променено тоя тик (без shadow данни в тоя тест)
     });
   });
 });

@@ -11394,6 +11394,9 @@ export {
   compareQueueImpulseCandidates, rankQueueImpulseCandidates, formatQueueImpulseMexcStatus,
   buildQueueImpulseTop5Message, maybeSendQueueImpulseTop5Notification, runQueueImpulseTop5Ranking,
   evaluateQueueImpulseForMember, evaluateQueueImpulseForQueuedMember,
+  // TOP 5 ПРЕДВАРИТЕЛНО ПРЕДУПРЕЖДЕНИЕ (задача №68, 27.12.2026) - изложени
+  // само за unit тестове.
+  evaluateTop5CandidateForEpisode, TOP5_SHOWABLE_MISS_REASONS, formatTop5BuildingReason,
   // QUEUE TIMELY ENTRY (23.12.2026, 5-точкова директива на собственика) -
   // изложени само за unit тестове.
   QUEUE_TIMELY_ENTRY_WINDOW_MIN, QUEUE_TIMELY_ENTRY_NET_RR_VARIANTS, QUEUE_TIMELY_ENTRY_PULLBACK_ATR_MULT,
@@ -17688,6 +17691,10 @@ async function processMrPoolMember(env, member, now) {
   if (episode) {
     evaluateEarlyEntryShadowForMember(episode, result, now);
     await attemptEarlyEntryLivePromotion(env, episode, result, now);
+    // TOP 5 ПРЕДВАРИТЕЛНО ПРЕДУПРЕЖДЕНИЕ (задача №68) - СЛЕД shadow/live
+    // promotion в СЪЩИЯ тик (established по-горе), за да види НАЙ-ПРЕСНИЯ
+    // shadow.lastMiss/earlyEntry резултат тоя цикъл - нулев нов fetch.
+    evaluateTop5CandidateForEpisode(episode, result, now);
   }
   // lastCandleHigh/lastCandleLow (20.12.2026, Жокер корекция т.4) - последната
   // ЗАТВОРЕНА 5м свещ (result.c5Closed, нулев нов fetch) - нужни на
@@ -18126,51 +18133,43 @@ async function processMrPoolMember(env, member, now) {
 // runDiscoveryFullAnalysis по-горе за същия "pool-ът решава членство рядко,
 // анализът тече на CORE честота" принцип) - само тук gate-ът е per-member
 // (5/15 мин), не фиксиран за целия pool.
-// TOP 5 POTENTIAL - ранкиране (20.12.2026, собственикът одобри финалната
-// спецификация след съгласуване с Жокера). Чиста функция - подрежда вече
-// записаните (episode.queueShadowSignal) активни виртуални ENTRY-та по
-// точно трите критерия от директивата, в тоя ред:
-// (1) Свежест от НАЧАЛОТО на импулса (impulseStartAt, не детекцията) -
-//     бъкетирана в прозореца MR_IMPULSE_LOOKBACK_MIN (СЪЩИЯТ "прозорец за
-//     свежест", вече използван от detectLocalImpulseMove - не нов, собствен
-//     избран прозорец), за да не решават няколко секунди разлика в рамките
-//     на СЪЩАТА бъкет-група ("кандидатите в една и съща категория да се
-//     сравняват по R:R").
-// (2) Нетно R:R (costs.netRiskRewardRatio) В РАМКИТЕ на еднаквата
-//     свежест-група - по-висок печели. Липсващо R:R НЕ се третира като 0
-//     (губи срещу всяко налично число, но не губи срещу друго липсващо).
-// (3) Сила на движението (movePctAtDetection) + подкрепа от обема
-//     (volumeSupport, sparkVolRatio>=1.3 - СЪЩИЯТ установен праг като
-//     calcMrDirectionConfirmation.signals.volume) - САМО когато R:R е
-//     равно И при двата (вкл. и двете липсващи) - точно "при равенство и
-//     съпоставими данни" от директивата.
-// Финален детерминиран tie-break по symbol (без практическо значение, само
-// за стабилен ред в тестовете). БЕЗ нови блокиращи прагове/VETO - чисто
-// пренареждане на ВЕЧЕ допустими кандидати, никога не добавя/маха допустимост.
+// TOP 5 POTENTIAL - ранкиране (20.12.2026 оригинал; ПРЕРАБОТЕНО 27.12.2026,
+// задача №68, "предварително предупреждение, не разказ за вече получен
+// ENTRY" - виж evaluateTop5CandidateForEpisode по-горе за коренната причина
+// и новия източник на данни episode.top5Candidate). Чиста функция - подрежда
+// building-кандидатите по:
+// (1) Свежест от firstSeenAt (established по-горе, честен замразен анкер -
+//     НЕ re-derived lookback-екстремум) - бъкетирана в QUEUE_TIMELY_ENTRY_
+//     WINDOW_MIN=20 (established "обоснован виртуален ENTRY до 15-20 мин"
+//     прозорец, реюзван - не нов избран прозорец).
+// (2) Нетно R:R (остатъчен потенциал, честно ОТ lastMiss, не вече
+//     реализирано движение) В РАМКИТЕ на еднаквата свежест-група - по-висок
+//     печели. Липсващо R:R НЕ се третира като 0.
+// (3) Карта А/Б/В/Г завършеност (episode.map.countMet) - САМО при равно R:R -
+//     "високото R:R само по себе си не трябва да определя класирането"
+//     (т.2 от директивата) - по-близка до реален вход възможност печели пред
+//     гола по-висока теоретична цифра.
+// Финален детерминиран tie-break по symbol. БЕЗ нови блокиращи прагове/VETO.
 function compareQueueImpulseCandidates(a, b, now) {
-  const bucketMs = MR_IMPULSE_LOOKBACK_MIN * 60000;
-  const bucketA = Math.floor((now - a.impulseStartAt) / bucketMs);
-  const bucketB = Math.floor((now - b.impulseStartAt) / bucketMs);
+  const bucketMs = QUEUE_TIMELY_ENTRY_WINDOW_MIN * 60000;
+  const bucketA = Math.floor((now - a.firstSeenAt) / bucketMs);
+  const bucketB = Math.floor((now - b.firstSeenAt) / bucketMs);
   if (bucketA !== bucketB) return bucketA - bucketB;
   const rrA = a.netRiskRewardRatio, rrB = b.netRiskRewardRatio;
   if (rrA != null && rrB != null && rrA !== rrB) return rrB - rrA;
   if (rrA != null && rrB == null) return -1;
   if (rrA == null && rrB != null) return 1;
-  const moveA = a.movePctAtDetection ?? -Infinity, moveB = b.movePctAtDetection ?? -Infinity;
-  if (moveA !== moveB) return moveB - moveA;
-  const volA = a.volumeSupport === true ? 1 : 0, volB = b.volumeSupport === true ? 1 : 0;
-  if (volA !== volB) return volB - volA;
+  const mapA = a.mapCountMet ?? -1, mapB = b.mapCountMet ?? -1;
+  if (mapA !== mapB) return mapB - mapA;
   return a.symbol.localeCompare(b.symbol);
 }
-// Избира активните (status==='active' - НЕ изтекли/обезсилени/вече
-// резолвнати) кандидати от списъка, сортира ги и връща {ranked, top5} -
-// top5 е първите (до) 5, ranked е ПЪЛНИЯТ подреден списък (вкл. 6-ти+ -
-// "шестият също се проследява", т.4 от техническата проверка). Не запълва
-// принудително 5-те места - top5 може да е по-къс, ако активните кандидати
-// са по-малко от 5 (собственика изрично поиска "без принудително запълване").
+// Сортира ВСИЧКИ building кандидати (всеки по construction вече е
+// "показваем" - established филтър в evaluateTop5CandidateForEpisode по-горе,
+// не отделен status тук) и връща {ranked, top5} - top5 е първите (до) 5,
+// ranked е ПЪЛНИЯТ подреден списък (вкл. 6-ти+). Не запълва принудително
+// петте места - собственика изрично поиска "без принудително запълване".
 function rankQueueImpulseCandidates(candidates, now) {
-  const active = candidates.filter(c => c.status === 'active');
-  const ranked = [...active].sort((a, b) => compareQueueImpulseCandidates(a, b, now));
+  const ranked = [...candidates].sort((a, b) => compareQueueImpulseCandidates(a, b, now));
   return { ranked, top5: ranked.slice(0, 5) };
 }
 
@@ -18184,38 +18183,45 @@ function formatQueueImpulseMexcStatus(mexcLivePrice, mexcExecutionConfirmed) {
   return `непотвърдена (${mexcLivePrice.venue}${mexcLivePrice.amount24 != null ? ', 24ч обем $' + Math.round(mexcLivePrice.amount24) : ''})`;
 }
 
-// Telegram TOP 5 POTENTIAL съобщение (т.3/5 от директивата) - ОТДЕЛЕН канал
-// (етикет, не нов бот/токен - преизползва СЪЩИЯ sendTelegram), запазва
-// връзката с оригиналната MR аномалия + карта А/Б/В/Г + MEXC статус, БЕЗ да
-// пипа замразения виртуален ENTRY/SL/TP (само го показва).
+// Причина за building-статус на ЧОВЕШКИ език (т.2 - "конкретно кои условия
+// остават неизпълнени"), огледално на TOP5_SHOWABLE_MISS_REASONS по-горе.
+function formatTop5BuildingReason(reason) {
+  if (reason === 'net_rr_below_threshold') return 'нетно R:R все още под прага';
+  if (reason === 'still_volatile_after_swing') return 'чака успокояване след завоя';
+  return reason ?? '?';
+}
+
+// Telegram TOP 5 POTENTIAL съобщение (ПРЕРАБОТЕНО 27.12.2026, задача №68) -
+// ОТДЕЛЕН канал (етикет, не нов бот/токен), запазва връзката с оригиналната
+// MR аномалия (episode.mr, established) + карта А/Б/В/Г + MEXC статус.
+// ВАЖНО (т.4 от директивата) - тук НЯМА "замразен виртуален ENTRY план" за
+// показване (established по-горе - именно липсата на такъв план Е
+// предварителното предупреждение) - нивата по-долу са от ПОСЛЕДНИЯ неуспешен
+// опит тоя тик (episode.top5Candidate), честно означени като "все още НЕ
+// изпълними", не като текущ изпълним вход - "не представяй замразения
+// виртуален план или остаряла MEXC котировка като текущо изпълним вход".
 function buildQueueImpulseTop5Message({ candidate, rank, mexcLivePrice, mexcExecutionConfirmed, now }) {
   const episode = candidate.episode;
-  const exp = episode.queueShadowSignal.experimental;
-  const ctx = episode.queueShadowSignal.anomalyContext;
+  const mr = episode.mr;
   const dirIcon = candidate.direction === 'long' ? '🟢 LONG' : '🔴 SHORT';
   const symbolNoUsdt = candidate.symbol.replace(/USDT$/, '');
-  const freshMin = candidate.impulseStartAt != null ? Math.round((now - candidate.impulseStartAt) / 60000) : null;
-  // '?' за ВСЕКИ липсващ флаг (не отделен '-' символ) - т.2 от плана,
-  // "UNKNOWN(?) за липсващи данни" важи и за случая "картата изобщо не е
-  // смятана още" (episode.map отсъства), не само за отделно неизвестно
-  // условие - еднакъв визуален език, честно "нямаме данни", не фабрикация.
+  const freshMin = candidate.firstSeenAt != null ? Math.round((now - candidate.firstSeenAt) / 60000) : null;
+  // '?' за ВСЕКИ липсващ флаг - т.2 от плана, "UNKNOWN(?) за липсващи данни".
   const mapFlags = episode.map
     ? ['a', 'b', 'c', 'd'].map(k => episode.map[k]?.met === true ? '✓' : (episode.map[k]?.met === false ? '✗' : '?')).join('')
     : '????';
   return [
-    '🧪 MR — TOP 5 POTENTIAL | EXPERIMENTAL',
-    `${symbolNoUsdt} - ${dirIcon} · #${rank}/5`,
+    '🧪 MR — TOP 5 ПРЕДВАРИТЕЛНО ПРЕДУПРЕЖДЕНИЕ | EXPERIMENTAL',
+    `${symbolNoUsdt} - ${dirIcon} · #${rank}/5 · мех. ${candidate.mechanism.toUpperCase()}`,
     '',
-    `Оригинална MR аномалия: ${ctx?.kind ?? '?'}${ctx?.phase ? '/' + ctx.phase : ''}, засечена ${ctx?.detectedAt != null ? new Date(ctx.detectedAt * 1000).toISOString() : '?'}`,
-    `Начална цена: ${ctx?.initialPrice != null ? formatPrice(ctx.initialPrice) : '—'} · Актуална: ${formatPrice(candidate.currentPrice)}`,
-    ctx?.repeatSignalCount ? `Повторни аномалии: ${ctx.repeatSignalCount}` : null,
+    `Оригинална MR аномалия: ${episode.kind ?? '?'}${episode.level ? '/' + episode.level : ''}, засечена ${mr?.detected != null ? new Date(mr.detected * 1000).toISOString() : '?'}`,
+    `Начална цена: ${mr?.price != null ? formatPrice(mr.price) : '—'} · Актуална: ${formatPrice(candidate.currentPrice)}`,
     '',
-    `Причина за селекция: свежест ${freshMin != null ? freshMin + ' мин от импулса' : '?'} · нетно R:R ${candidate.netRiskRewardRatio != null ? candidate.netRiskRewardRatio.toFixed(2) : '—'} · движение ${candidate.movePctAtDetection.toFixed(2)}% (обем: ${candidate.volumeSupport === true ? 'подкрепено' : candidate.volumeSupport === false ? 'без подкрепа' : 'няма данни'})`,
+    `Причина за селекция (все още НЕ изпълним вход): ${formatTop5BuildingReason(candidate.reason)} · свежест ${freshMin != null ? freshMin + ' мин' : '?'} · нетно R:R ${candidate.netRiskRewardRatio != null ? candidate.netRiskRewardRatio.toFixed(2) : '—'}${candidate.minutesSinceImpulseStart != null ? ` · импулс от ${candidate.minutesSinceImpulseStart.toFixed(0)} мин` : ''}`,
     '',
-    `Виртуален ENTRY: ${formatPrice(exp.entryPriceBinance)}`,
-    `SL: ${formatPrice(exp.primarySl)} (${exp.primarySlSource})`,
-    `TP: ${formatPrice(exp.primaryTp)} (${exp.primaryTpSource})`,
-    `Нетно R:R: ${exp.costs?.netRiskRewardRatio != null ? exp.costs.netRiskRewardRatio.toFixed(2) : '—'}`,
+    `Текущи нива (последен оценен опит, НЕ ангажиран план): ${formatPrice(candidate.entryPrice)}`,
+    candidate.primarySl != null ? `SL: ${formatPrice(candidate.primarySl)}` : null,
+    candidate.primaryTp != null ? `TP: ${formatPrice(candidate.primaryTp)}` : null,
     '',
     `Карта А/Б/В/Г: ${mapFlags} (${episode.map?.countMet ?? 0}/4)`,
     `MEXC: ${mexcLivePrice ? formatPrice(mexcLivePrice.price) : '—'} · изпълнимост: ${formatQueueImpulseMexcStatus(mexcLivePrice, mexcExecutionConfirmed)}`,
@@ -18229,7 +18235,12 @@ function buildQueueImpulseTop5Message({ candidate, rank, mexcLivePrice, mexcExec
 async function maybeSendQueueImpulseTop5Notification(env, candidate, rank, now) {
   const episode = candidate.episode;
   const prevNotified = episode.queueImpulseTop5Notified;
-  if (prevNotified && prevNotified.rank === rank && prevNotified.status === candidate.status) return;
+  // ПРЕРАБОТЕНО (задача №68) - candidate.status вече не съществува (новия
+  // модел няма отделни active/expired статуси, виж evaluateTop5CandidateForEpisode
+  // по-горе); candidate.reason (building причината) е смислeният "съществена
+  // промяна" сигнал тук вместо него - т.5 "без дублирани известия... не при
+  // всяко разместване на позиции".
+  if (prevNotified && prevNotified.rank === rank && prevNotified.reason === candidate.reason) return;
   // ОТДЕЛЕН канал (т.2 от Жокер корекцията, "действително отделен канал...
   // а не стария чат") - env.MR_TOP5_TELEGRAM_CHAT_ID, НЕ подразбиращия се
   // env.TELEGRAM_CHAT_ID (СЪЩИЯТ бот/токен, различна дестинация). ИЗРИЧЕН
@@ -18240,7 +18251,7 @@ async function maybeSendQueueImpulseTop5Notification(env, candidate, rank, now) 
   if (!env.MR_TOP5_TELEGRAM_CHAT_ID) {
     try {
       episode.queueImpulseTop5LastFailure = {
-        rank, status: candidate.status, at: now,
+        rank, reason: candidate.reason, at: now,
         delivery: { ok: false, error: 'MR_TOP5_TELEGRAM_CHAT_ID not set - отделният канал още не е конфигуриран' },
       };
       await saveMrEpisode(env, episode);
@@ -18259,9 +18270,9 @@ async function maybeSendQueueImpulseTop5Notification(env, candidate, rank, now) 
     // неуспех пишем ОТДЕЛНО поле - guard-ът не го вижда, следващия цикъл пак
     // пробва, докато не успее.
     if (deliveryResult.ok) {
-      episode.queueImpulseTop5Notified = { rank, status: candidate.status, at: now, delivery: deliveryResult };
+      episode.queueImpulseTop5Notified = { rank, reason: candidate.reason, at: now, delivery: deliveryResult };
     } else {
-      episode.queueImpulseTop5LastFailure = { rank, status: candidate.status, at: now, delivery: deliveryResult };
+      episode.queueImpulseTop5LastFailure = { rank, reason: candidate.reason, at: now, delivery: deliveryResult };
     }
     await saveMrEpisode(env, episode);
   } catch (e) { /* best-effort известие - никога не чупи ранкинг цикъла, виж ERE прецедента другаде */ }
@@ -18280,44 +18291,27 @@ async function runQueueImpulseTop5Ranking(env, pool, now) {
   if (!env.ALERT_STATE) return;
   const candidates = [];
   for (const member of pool) {
-    // Жокер корекция т.1 - queued (ОЩЕ без активен слот) членове ВЕЧЕ не се
-    // пропускат тук (преди тая поправка "!member.active continue" изключваше
-    // ги от ранкинга дори ако evaluateQueueImpulseForQueuedMember по-горе
-    // вече им беше записал queueShadowSignal - симетрично на оная поправка,
-    // не отделна). След 20.12.2026 т.1 follow-up (buildQueueFastLookMarketResult)
-    // queued кандидатите вече РЕАЛНО могат да стигнат валиден queueShadowSignal
-    // (ATR/структурни нива от FastLook 5м/15м данни, виж коментара над
-    // evaluateQueueImpulseForMember) - не само изключение.
+    // Жокер корекция т.1 (20.12.2026) - queued (ОЩЕ без активен слот) членове
+    // НЕ се пропускат тук - evaluateTop5CandidateForEpisode (задача №68,
+    // established по-горе) вече се извиква огледално за active И queued
+    // (evaluateQueueImpulseForQueuedMember), не само за active.
     const episode = await loadMrEpisode(env, member.id);
-    // ПОПРАВКА (27.12.2026, трета независима проверка, преди deploy, т.6) -
-    // "EARLY ENTRY не изключва автоматично същата възможност от TOP 5."
-    // episode.earlyEntry вече означава "тая КОНКРЕТНА възможност е била
-    // показана на собственика" (огледално на episode.ss?.entry по-долу за
-    // реален MR ENTRY) - без тая проверка същата възможност можеше да получи
-    // и EARLY ENTRY известие, И отделно TOP 5 POTENTIAL известие - дублирана
-    // функционалност за ЕДНА И СЪЩА възможност (забранено от собственика).
-    if (!episode || !episode.queueShadowSignal || episode.ss?.entry || episode.earlyEntry) continue;
-    const qs = episode.queueShadowSignal;
-    const exp = qs.experimental;
+    // established по-горе (т.6, 27.12.2026) - episode.earlyEntry/episode.ss?.entry
+    // вече ЕКСПЛИЦИТНО изчистват episode.top5Candidate в
+    // evaluateTop5CandidateForEpisode - тая проверка тук е defense-in-depth
+    // (episode може да е зареден ТУК преди собствената си переоценка тоя тик
+    // при races между членове), не дублирана логика.
+    if (!episode || !episode.top5Candidate || episode.ss?.entry || episode.earlyEntry) continue;
+    const tc = episode.top5Candidate;
     const currentPrice = member.lastPrice;
-    if (currentPrice == null || !exp) continue;
-    const expired = exp.validUntil != null && now >= exp.validUntil;
-    // candleHigh/candleLow (т.4 от Жокер корекцията) - от последната
-    // ЗАТВОРЕНА 5м свещ (member.lastCandleHigh/Low, записани в
-    // processMrPoolMember по-горе) - за queued членове тия полета са null
-    // (честно - нямат такава свещ записана там), ambiguity проверката в
-    // classifyMrDynamicRiskStatus просто се прескача (same as today).
-    const statusInfo = classifyMrDynamicRiskStatus({
-      direction: qs.direction, currentPrice, primarySl: exp.primarySl, invalidation: exp.invalidation ?? null,
-      primaryTp: exp.primaryTp, maxChase: exp.maxChase ?? null,
-      candleHigh: member.lastCandleHigh ?? null, candleLow: member.lastCandleLow ?? null,
-    });
-    const status = expired ? 'expired' : statusInfo.status;
+    if (currentPrice == null) continue;
     candidates.push({
-      id: episode.id, symbol: member.symbol, direction: qs.direction,
-      impulseStartAt: qs.impulseStartAt, movePctAtDetection: qs.movePctAtDetection,
-      volumeSupport: qs.volumeSupport, netRiskRewardRatio: exp.costs?.netRiskRewardRatio ?? null,
-      status, currentPrice, episode,
+      id: episode.id, symbol: member.symbol, direction: tc.direction, mechanism: tc.mechanism,
+      firstSeenAt: tc.firstSeenAt, netRiskRewardRatio: tc.netRiskRewardRatio, reason: tc.reason,
+      minutesSinceImpulseStart: tc.minutesSinceImpulseStart,
+      entryPrice: tc.entryPrice, primarySl: tc.primarySl, primaryTp: tc.primaryTp,
+      mapCountMet: episode.map?.countMet ?? null,
+      currentPrice, episode,
     });
   }
   const { ranked, top5 } = rankQueueImpulseCandidates(candidates, now);
@@ -18325,8 +18319,8 @@ async function runQueueImpulseTop5Ranking(env, pool, now) {
   for (const c of candidates) {
     const rank = rankById.get(c.id) ?? null;
     const prev = c.episode.queueImpulseRank;
-    if (!prev || prev.rank !== rank || prev.status !== c.status) {
-      c.episode.queueImpulseRank = { rank, status: c.status, updatedAt: now };
+    if (!prev || prev.rank !== rank || prev.reason !== c.reason) {
+      c.episode.queueImpulseRank = { rank, reason: c.reason, updatedAt: now };
       await saveMrEpisode(env, c.episode);
     }
   }
@@ -19337,6 +19331,136 @@ function evaluateEarlyEntryShadowForMember(episode, marketResult, now) {
   }
 
   return changed;
+}
+
+// TOP 5 ПРЕДВАРИТЕЛНО ПРЕДУПРЕЖДЕНИЕ - ПРЕДИ ENTRY (задача №68, 27.12.2026,
+// директива на собственика - "TOP 5 трябва да ни предупреждава за това,
+// което предстои, а не да ни разказва за възможността, която вече сме
+// получили"). Коренна причина, потвърдена с реални контролни случаи
+// (ORDERUSDT/ATUSDT/SWARMSUSDT, 26.12.2026): старият queueShadowSignal
+// (evaluateQueueImpulseForMember/detectLocalImpulseMove, 60-мин lookback,
+// 2% праг) е ОТДЕЛЕН, по-груб и систематично по-бавен детектор от вече
+// съществуващия, по-чувствителен сигнал на мех. А/Б (shadow.a/
+// shadow.b.{long,short} точно по-горе) - ЗАТОВА старият TOP 5 систематично
+// закъсняваше (ORDER: 35 мин след EARLY ENTRY; AT: "свежест" от грешен
+// 60-мин lookback прозорец) или изобщо липсваше (SWARMS: queued член,
+// never достигна queueShadowSignal).
+//
+// ЕМПИРИЧНА ПРОВЕРКА (и трите контролни случая) - shadow.{a,b}.signal.at
+// СЪВПАДА 1:1 с episode.earlyEntry.at (мгновено повишение в СЪЩИЯ тик,
+// виж attemptEarlyEntryLivePromotion по-долу) - четенето на .signal НЕ
+// дава реално предварително предупреждение (нулево изпреварване). Истинското
+// "потенциал, който предстои" е в shadow.{a,b}.lastMiss - ТОЧНО полето,
+// което вече честно записва "кои условия остават неизпълнени" (reason) на
+// ВСЕКИ тик, докато .signal не замръзне - точно т.2 от директивата.
+//
+// НЕ пипа queueShadowSignal/evaluateQueueImpulseForMember (собствен,
+// legitimate backtest механизъм - "би ли сработила shadow сделката" -
+// различна цел от "предупреди ме предварително", виж коментара там) - нулево
+// дублиране, само ДОПЪЛНИТЕЛЕН, по-прецизен източник за TOP 5 selection.
+//
+// "Показваеми" lastMiss причини (т.2/4 - "не изискваме 4/4... но нещо
+// конкретно трябва да липсва/предстои", не гол "нямаме данни изобщо"):
+// net_rr_below_threshold/still_volatile_after_swing - реално формиращ се
+// setup с конкретна, обяснима причина. "no_impulse_detected"/
+// "insufficient_candles"/"no_valid_sl_or_tp"/"too_late"/
+// "decision_point_beyond_available_candles"/"insufficient_data_at_decision" -
+// НЕ показваеми (или изобщо няма засечен сигнал, или вече е отминал/данните
+// липсват структурно - нито едното не е "предстоящ потенциал").
+const TOP5_SHOWABLE_MISS_REASONS = new Set(['net_rr_below_threshold', 'still_volatile_after_swing']);
+
+// episode.top5Candidate - ЕДИНЕН slot на episode (не три отделни за
+// a/bLong/bShort) - огледално на старото qs.direction (ЕДИН shadow план на
+// episode). firstSeenAt замръзва ПЪРВИЯ път, когато ТОЗИ КОНКРЕТЕН mechanism+
+// direction slot стане показваем - т.3 "без изкуствено обновяване на
+// началния момент" (симетрично на established impulseStartAt принципа
+// другаде) - смяна на slot (друг mechanism/direction) explicit се третира
+// като НОВА независима възможност (т.5), не продължение.
+function evaluateTop5CandidateForEpisode(episode, marketResult, now) {
+  // Graduated (реален ENTRY/EARLY ENTRY вече показан на собственика) -
+  // премахни (т.5 "премахвай при ENTRY") - "вече получената" възможност НЕ
+  // е повече "предстояща".
+  if (episode.ss?.entry || episode.earlyEntry) {
+    const hadCandidate = !!episode.top5Candidate;
+    episode.top5Candidate = null;
+    return hadCandidate;
+  }
+  // Премахни при обезсилване (текущата цена вече е пробила SL/invalidation -
+  // classifyMrDynamicRiskStatus, established по-горе) ИЛИ изтекла валидност
+  // (т.5 - QUEUE_TIMELY_ENTRY_WINDOW_MIN=20, established "обоснован виртуален
+  // ENTRY до 15-20 минути" горна граница, реюзвана ТУК за "изчерпан
+  // потенциал" - никой нов, неодобрен праг).
+  let removed = false;
+  if (episode.top5Candidate) {
+    const c = episode.top5Candidate;
+    const stale = (now - c.lastEvaluatedAt) > QUEUE_TIMELY_ENTRY_WINDOW_MIN * 60000;
+    const currentPrice = marketResult?.price;
+    // т.4 от Жокер корекцията (20.12.2026, established) - И SL, И TP в
+    // рангето на СЪЩАТА последна затворена 5м свещ -> нееднозначен резултат,
+    // "без произволен приоритет" - ТУК честно НЕ се третира като обезсилено
+    // (нито като изпълнено) - остава building, следващия тик пак се
+    // преоценява с нова свещ. c5Closed - вече налична И за active
+    // (processMrPoolMember подава result), И за queued (buildQueueFastLookMarketResult) -
+    // нулев нов fetch.
+    const lastClosed5m = marketResult?.c5Closed && marketResult.c5Closed.length
+      ? marketResult.c5Closed[marketResult.c5Closed.length - 1] : null;
+    let invalidated = false;
+    if (!stale && currentPrice != null && c.primarySl != null) {
+      const status = classifyMrDynamicRiskStatus({
+        direction: c.direction, currentPrice, primarySl: c.primarySl, invalidation: null,
+        primaryTp: c.primaryTp ?? null, maxChase: null,
+        candleHigh: lastClosed5m ? lastClosed5m.high : null, candleLow: lastClosed5m ? lastClosed5m.low : null,
+      });
+      invalidated = status.status === 'sl_breached_needs_reassessment' || status.status === 'tp_reached';
+    }
+    if (stale || invalidated) {
+      // Изчисти и notified/rank wrapper-а (т.5 - "разграничавай нова
+      // независима възможност от повторение на същата") - иначе бъдещ
+      // ГЕНУИННО НОВ top5Candidate (друг mechanism/direction slot, по-долу)
+      // би бил погрешно потиснат от dedup guard-а в
+      // maybeSendQueueImpulseTop5Notification, четящ стар rank от ТАЯ,
+      // вече приключила поява.
+      episode.top5Candidate = null;
+      episode.queueImpulseTop5Notified = null;
+      episode.queueImpulseRank = null;
+      removed = true;
+    }
+  }
+  const shadow = episode.earlyEntryShadow;
+  if (!shadow) return removed;
+  const slots = [
+    { mechanism: 'a', direction: shadow.a?.lastMiss?.direction ?? null, miss: shadow.a?.lastMiss ?? null },
+    { mechanism: 'b', direction: 'long', miss: shadow.b?.long?.lastMiss ?? null },
+    { mechanism: 'b', direction: 'short', miss: shadow.b?.short?.lastMiss ?? null },
+  // Само тоя тик преоценени (miss.at===now) - честно "текущо", не остарял
+  // lastMiss от предходен цикъл (evaluateEarlyEntryShadowForMember пресмята
+  // lastMiss наново ВСЕКИ тик, докато .signal не замръзне - established
+  // по-горе).
+  ].filter((s) => s.miss && s.miss.at === now && TOP5_SHOWABLE_MISS_REASONS.has(s.miss.reason));
+  if (!slots.length) return removed;
+  // Избира НАЙ-ДОБРИЯ измежду наличните тоя тик, по нетно R:R (null-aware,
+  // огледално на established compareQueueImpulseCandidates принципа -
+  // липсващо R:R НЕ е 0, губи срещу всяко налично число).
+  const best = slots.sort((a, b) => {
+    const rrA = a.miss.netRiskRewardRatio, rrB = b.miss.netRiskRewardRatio;
+    if (rrA != null && rrB != null) return rrB - rrA;
+    if (rrA != null) return -1;
+    if (rrB != null) return 1;
+    return 0;
+  })[0];
+  const prior = episode.top5Candidate;
+  const sameSlot = prior && prior.mechanism === best.mechanism && prior.direction === best.direction;
+  episode.top5Candidate = {
+    mechanism: best.mechanism, direction: best.direction,
+    firstSeenAt: sameSlot ? prior.firstSeenAt : now, lastEvaluatedAt: now,
+    reason: best.miss.reason, netRiskRewardRatio: best.miss.netRiskRewardRatio ?? null,
+    entryPrice: best.miss.entryPrice ?? null, primarySl: best.miss.primarySl ?? null, primaryTp: best.miss.primaryTp ?? null,
+    // minutesSinceImpulseStart - само мех. А го носи (established по-горе,
+    // мех. Б still_volatile_after_swing случаят няма такъв анкер) - честно
+    // null (UNKNOWN), не фабрикуван, когато липсва (т.4).
+    minutesSinceImpulseStart: best.miss.minutesSinceImpulseStart ?? null,
+  };
+  return true;
 }
 
 // ═══ EARLY ENTRY GATE - ЕДИНЕН ЗАДЪЛЖИТЕЛЕН ENTRY ГЕЙТ ЗА МЕХ. А И Б
@@ -21417,12 +21541,15 @@ async function evaluateQueueImpulseForQueuedMember(env, member, c5Candles, c15Ca
   // SHADOW оценката, В СЪЩИЯ тик - "незабавен ENTRY при изпълнение на
   // условията", никога отложено за следващ цикъл.
   const changedLive = await attemptEarlyEntryLivePromotion(env, episode, marketResult, now);
+  // TOP 5 ПРЕДВАРИТЕЛНО ПРЕДУПРЕЖДЕНИЕ (задача №68) - СЪЩОТО огледало на
+  // active пътя по-горе, за still-queued членове.
+  const changedTop5 = evaluateTop5CandidateForEpisode(episode, marketResult, now);
   // КОНТРОЛИРАН RETRY ЗА PENDING/FAILED КАНАЛИ (Жокер одит т.18,
   // 25.12.2026) - симетрично на processMrPoolMember по-горе, нужно и тук,
   // защото still-queued членове продължават да се обхождат от тая функция
   // на всеки следващ тик, дори СЛЕД собствения си EARLY ENTRY.
   const changedDelivery = episode.earlyEntry ? await attemptEarlyEntryDelivery(env, episode, now) : false;
-  if (changedMap || changedC || changedEarly || changedLive || changedDelivery) await saveMrEpisode(env, episode);
+  if (changedMap || changedC || changedEarly || changedLive || changedTop5 || changedDelivery) await saveMrEpisode(env, episode);
   // находка №11а - връщаме ТОЧНО вече актуализирания episode (всички
   // по-горни стъпки за тоя тик вече приключиха) на runMrFastLook-овия
   // onCandidateData caller, за да обогати архивния запис с direction/
@@ -22381,6 +22508,19 @@ function buildEarlyEntryShadowSummary(records) {
   // "всичко останало".
   let liveStrictWouldPass = 0, liveGateComparisonUnknown = 0;
   const liveNetRR = [];
+  // TOP 5 ПРЕДВАРИТЕЛНО ПРЕДУПРЕЖДЕНИЕ - т.7 от директивата на собственика
+  // (задача №68, 27.12.2026, "измерване на ефективността"). ЧЕСТНО
+  // ОГРАНИЧЕНИЕ: queueImpulseTop5Notified/queueImpulseRank СЕ изтриват от
+  // evaluateTop5CandidateForEpisode при изтекла валидност/обезсилване
+  // (established по-горе - нужно е, за да не потиска бъдеща ГЕНУИННО нова
+  // поява), затова "отпаднали преди ENTRY" кандидати тук НЕ се броят отделно -
+  // само "получи ли реалната възможност предварително известие" (полето
+  // ОЦЕЛЯВА точно през graduated клона на evaluateTop5CandidateForEpisode,
+  // който НЕ го чисти). Пълно broй на отпаданията изисква отделен,
+  // append-only дневник (все още непостроен) - честно не представяме
+  // фабрикувана пълна фуния тук.
+  let top5NotifiedThenEntered = 0, top5EnteredTotal = 0;
+  const top5LeadTimeMin = [];
   for (const r of records) {
     const shadow = r.earlyEntryShadow;
     const aHas = !!shadow?.a?.signal;
@@ -22420,8 +22560,25 @@ function buildEarlyEntryShadowSummary(records) {
       else if (r.earlyEntryConflict.resolvedDirection) conflictsResolved++;
       else conflictsPending++;
     }
+    // т.7 - "колко EARLY ENTRY възможности са получили предварителен TOP 5
+    // сигнал" + "колко минути по-рано" (realAt = реалния MR ENTRY ИЛИ EARLY
+    // ENTRY момент, което от двете съществува - огледално на aLeadTimeMs по-горе).
+    const realEntryAt = r.ss?.entry?.at ?? r.earlyEntry?.at ?? null;
+    if (realEntryAt != null) {
+      top5EnteredTotal++;
+      if (r.queueImpulseTop5Notified?.at != null && r.queueImpulseTop5Notified.at < realEntryAt) {
+        top5NotifiedThenEntered++;
+        top5LeadTimeMin.push((realEntryAt - r.queueImpulseTop5Notified.at) / 60000);
+      }
+    }
   }
   const avg = (arr) => arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : null;
+  const median = (arr) => {
+    if (!arr.length) return null;
+    const s = [...arr].sort((a, b) => a - b);
+    const mid = Math.floor(s.length / 2);
+    return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
+  };
   return {
     total: records.length,
     a: { eligible: aEligible, missed: aMissed, usedAlternative: aUsedAlternative, netRiskRewardRatioAvg: avg(aNetRR), leadTimeMsAvgVsRealEntry: avg(aLeadTimeMs), leadTimeSampleCount: aLeadTimeMs.length },
@@ -22435,6 +22592,13 @@ function buildEarlyEntryShadowSummary(records) {
     live: {
       total: liveTotal, byMechanism: { a: liveA, b: liveB, both: liveBoth }, netRiskRewardRatioAvg: avg(liveNetRR), conflicts, conflictsPending, conflictsResolved,
       gateComparison: { strictWouldPass: liveStrictWouldPass, flexOnlyNewEntries: liveTotal - liveStrictWouldPass - liveGateComparisonUnknown, unknown: liveGateComparisonUnknown },
+    },
+    // т.7 от директивата (задача №68) - виж честното ограничение в коментара
+    // по-горе (без отделна "отпаднали кандидати" бройка - нужен е отделен
+    // дневник за това).
+    top5: {
+      realEntriesTotal: top5EnteredTotal, notifiedBeforeEntry: top5NotifiedThenEntered,
+      leadTimeMinAvg: avg(top5LeadTimeMin), leadTimeMinMedian: median(top5LeadTimeMin), leadTimeSampleCount: top5LeadTimeMin.length,
     },
   };
 }
@@ -23002,6 +23166,10 @@ export default {
           earlyEntry: r.earlyEntry ?? null,
           earlyEntryConflict: r.earlyEntryConflict ?? null,
           earlyEntryGateMiss: r.earlyEntryGateMiss ?? null,
+          // TOP 5 ПРЕДВАРИТЕЛНО ПРЕДУПРЕЖДЕНИЕ (задача №68, 27.12.2026).
+          top5Candidate: r.top5Candidate ?? null,
+          queueImpulseRank: r.queueImpulseRank ?? null,
+          queueImpulseTop5Notified: r.queueImpulseTop5Notified ?? null,
         })),
         summary: buildEarlyEntryShadowSummary(records),
       }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });

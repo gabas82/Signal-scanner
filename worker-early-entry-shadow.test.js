@@ -127,6 +127,32 @@ describe('(B) buildEarlyEntryShadowSummary - А/Б/В агрегиран изг�
     expect(s.total).toBe(0);
     expect(s.a.leadTimeMsAvgVsRealEntry).toBeNull();
   });
+
+  // TOP 5 ПРЕДВАРИТЕЛНО ПРЕДУПРЕЖДЕНИЕ (задача №68, 27.12.2026, т.7 от
+  // директивата - "измерване на ефективността"). Честно ограничение
+  // (established в worker.js коментара над top5 блока) - само "получи ли
+  // реалната възможност предварително известие", без отделна "отпаднали
+  // преди ENTRY" бройка (нужен е отделен дневник за това).
+  it('top5.notifiedBeforeEntry/leadTimeMin - само за episode-и с реален ENTRY И по-ранно queueImpulseTop5Notified.at', () => {
+    const records = [
+      { id: 'e1', ss: { entry: { at: 100000 } }, queueImpulseTop5Notified: { rank: 1, at: 40000 } }, // 60000мс = 1мин по-рано
+      { id: 'e2', earlyEntry: { at: 200000 }, queueImpulseTop5Notified: { rank: 2, at: 200000 - 10 * 60000 } }, // 10 мин по-рано
+      { id: 'e3', ss: { entry: { at: 300000 } } }, // реален вход, НО никога не е бил в TOP5
+      { id: 'e4', queueImpulseTop5Notified: { rank: 1, at: 1000 } }, // TOP5, но все още без реален вход
+    ];
+    const s = buildEarlyEntryShadowSummary(records);
+    expect(s.top5.realEntriesTotal).toBe(3); // e1, e2, e3 (реален вход); e4 изключен
+    expect(s.top5.notifiedBeforeEntry).toBe(2); // e1, e2
+    expect(s.top5.leadTimeMinAvg).toBeCloseTo((1 + 10) / 2, 5);
+    expect(s.top5.leadTimeMinMedian).toBeCloseTo((1 + 10) / 2, 5);
+    expect(s.top5.leadTimeSampleCount).toBe(2);
+  });
+  it('без нито един реален вход изобщо -> честни нули/null, никога хвърля', () => {
+    const s = buildEarlyEntryShadowSummary([{ id: 'e1', queueImpulseTop5Notified: { rank: 1, at: 1000 } }]);
+    expect(s.top5.realEntriesTotal).toBe(0);
+    expect(s.top5.notifiedBeforeEntry).toBe(0);
+    expect(s.top5.leadTimeMinAvg).toBeNull();
+  });
 });
 
 describe('(C) GET /early-entry-shadow - read-only диагностичен endpoint, главен TELEMETRY_TOKEN само', () => {
