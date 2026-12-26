@@ -2419,6 +2419,29 @@ describe('QUEUE IMPULSE + TOP 5 POTENTIAL (20.12.2026, финално одобр
       expect(saved.queueImpulseRank).toBeUndefined(); // не участва в ранкинга - вече зрял реален сигнал
     });
 
+    // ПОПРАВКА (27.12.2026, трета независима проверка, преди deploy, т.6) -
+    // "EARLY ENTRY не изключва автоматично същата възможност от TOP 5."
+    // episode.earlyEntry вече означава "тая КОНКРЕТНА възможност е била
+    // показана на собственика" - огледално на episode.ss.entry по-горе за
+    // реален MR ENTRY. Без тая проверка СЪЩАТА възможност получаваше И
+    // EARLY ENTRY известие, И отделно TOP 5 POTENTIAL известие - дублирана
+    // функционалност за ЕДНА И СЪЩА възможност.
+    it('episode.earlyEntry вече зададен (EARLY ENTRY вече показан на собственика) -> изключен от TOP5 ранкинга, без дублирано известие', async () => {
+      Date.now = () => FIXED_NOW;
+      const telegramCalls = [];
+      globalThis.fetch = router(telegramCalls);
+      const kv = makeKv();
+      const env = { ALERT_STATE: kv, TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1', MR_TOP5_TELEGRAM_CHAT_ID: 'top5-chat' };
+      const episode = makeQueueEpisode('evt-earlyentry', 'EARLYUSDT', { netRR: 5.0 }); // иначе щеше да спечели TOP 1
+      episode.earlyEntry = { at: FIXED_NOW - 60000, direction: 'long', mechanism: 'a', entryPrice: 100, sl: 95, tp: 115 };
+      await kv.put('mrepisode:evt-earlyentry', JSON.stringify(episode));
+      const pool = [{ id: 'evt-earlyentry', symbol: 'EARLYUSDT', active: true, lastPrice: 100 }];
+      await runQueueImpulseTop5Ranking(env, pool, FIXED_NOW);
+      const saved = JSON.parse(kv.m.get('mrepisode:evt-earlyentry'));
+      expect(saved.queueImpulseRank).toBeUndefined(); // не участва в ранкинга - вече показана EARLY ENTRY възможност
+      expect(telegramCalls.length).toBe(0); // без дублирано TOP5 известие
+    });
+
     it('невалиден/обезсилен кандидат (SL пробит) -> status != "active", изключен от top5, но rank СЕ записва (null) чрез status промяна - без фабрикуван ранг', async () => {
       Date.now = () => FIXED_NOW;
       globalThis.fetch = router([]);

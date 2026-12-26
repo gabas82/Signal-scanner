@@ -214,6 +214,39 @@ describe('resolveEarlyEntryOutcome (задача №5 - нова резолюц�
       expect(resolveEarlyEntryOutcome(episode, result, base + horizonSpans * span + 1)).toBe(false);
       expect(episode.earlyEntryOutcome).toBeUndefined();
     });
+
+    // ПОПРАВКА (27.12.2026, трета независима проверка, преди deploy, т.1) -
+    // "възпроизведох EXPIRED/reliable:true дори 10 секунди ПРЕДИ изтичане на
+    // 360 мин." entryAt НЕ на свещна граница (15 сек навътре, established
+    // owner случай) - свещното покритие вече "стига" по established
+    // толеранс, но wall-clock now е РЕАЛНО преди horizonDueAt.
+    it('ENTRY не на свещна граница, свещното покритие вече стига по толеранса, НО now е 10 сек ПРЕДИ реалния horizonDueAt -> остава false (времето решава, не свещите)', () => {
+      const entryAt = base + 15000;
+      const horizonDueAt = entryAt + EARLY_ENTRY_OUTCOME_HORIZON_MS;
+      const episode = { earlyEntry: { at: entryAt, direction: 'long', sl: 95, tp: 110 } };
+      const candles = [];
+      for (let i = 0; i <= horizonSpans; i++) candles.push(candle(base + i * span, 102, 101)); // 73 свещи, никога не докосва 95/110
+      const result = { c5Closed: candles };
+      expect(resolveEarlyEntryOutcome(episode, result, horizonDueAt - 10000)).toBe(false);
+      expect(episode.earlyEntryOutcome).toBeUndefined();
+    });
+
+    // "При последната частична свещ с TP в диапазона резултатът пак е
+    // EXPIRED, въпреки неизвестната последователност." - "възседналата"
+    // свещ (НАРОЧНО изключена от детекцията, защото затваря СЛЕД
+    // horizonDueAt) докосва TP в собствения си диапазон - дали преди или
+    // след точния horizonDueAt момент не може да се определи само от OHLC.
+    it('ENTRY не на свещна граница, "възседналата" свещ (затваря СЛЕД horizonDueAt) показва TP докосване в своя диапазон -> честно unconfirmed_sequence, НЕ фабрикуван "no touch"', () => {
+      const entryAt = base + 15000;
+      const horizonDueAt = entryAt + EARLY_ENTRY_OUTCOME_HORIZON_MS;
+      const episode = { earlyEntry: { at: entryAt, direction: 'long', sl: 95, tp: 110 } };
+      const candles = [];
+      for (let i = 0; i < horizonSpans; i++) candles.push(candle(base + i * span, 102, 101)); // 72 чисти свещи, покритие СТРОГО под horizonDueAt
+      candles.push(candle(base + horizonSpans * span, 111, 101)); // "възседналата" свещ - докосва TP(110)
+      const result = { c5Closed: candles };
+      expect(resolveEarlyEntryOutcome(episode, result, horizonDueAt)).toBe(true);
+      expect(episode.earlyEntryOutcome).toMatchObject({ resolved: true, status: 'unconfirmed_sequence', reliable: false, reason: 'horizon_boundary_candle_ambiguous_touch', firstHitAt: null });
+    });
   });
 });
 
@@ -286,6 +319,42 @@ describe('buildMechanismStatRow (задача №5 - генерична агре
     ];
     const row = buildMechanismStatRow(items);
     expect(row.maxDrawdownR).toBeCloseTo(1, 5); // win(1) после loss(-1) -> cum:1->0, peak=1, maxDd=1
+  });
+
+  // ПОПРАВКА (27.12.2026, трета независима проверка, преди deploy, т.4) -
+  // "а EXPIRED и UNKNOWN остават unresolved." Преди поправката resolvedState
+  // 'expired_no_touch'/'unknown_outcome' (вече стъпквани от item-билдъра в
+  // worker.js, виж coментара при resolvedState присвояването) падаха в
+  // default "unresolved" броя - неразличими от "още не сме и пробвали".
+  it('т.4 - resolvedState "expired_no_touch"/"unknown_outcome" получават СОБСТВЕНИ броячи, НЕ се бъркат с unresolvedCount (честно резолвирани, терминални състояния)', () => {
+    const items = [
+      { netR: 1.5, resolvedState: 'win', entryPriceTier: 'confirmed_quote' },
+      { netR: null, resolvedState: 'expired_no_touch', entryPriceTier: 'confirmed_quote' },
+      { netR: null, resolvedState: 'expired_no_touch', entryPriceTier: 'confirmed_quote' },
+      { netR: null, resolvedState: 'unknown_outcome', entryPriceTier: 'confirmed_quote' },
+      { netR: null, resolvedState: 'unresolved', entryPriceTier: 'confirmed_quote' }, // истински "още чакаме"
+    ];
+    const row = buildMechanismStatRow(items);
+    expect(row.expiredNoTouchCount).toBe(2);
+    expect(row.unknownOutcomeCount).toBe(1);
+    expect(row.unresolvedCount).toBe(1); // САМО истински still-pending, не 4
+  });
+
+  // "все още брои Binance, MEXC Spot и Futures резултати заедно... Разграничи
+  // източниците." - candleSource вече се стъпква на всеки EARLY ENTRY item
+  // (виж item-билдъра в worker.js) - bySource разбива win/loss/брой ПО
+  // източник, вместо да ги слива в един общ сбор.
+  it('т.4 - bySource разбива win/loss/entrySignals/totalNetR ПО candleSource (Binance analytical-only НЕ се слива с MEXC Futures/Spot)', () => {
+    const items = [
+      { netR: 1, resolvedState: 'win', entryPriceTier: 'confirmed_quote', candleSource: 'binanceAnalyticalOnly' },
+      { netR: -1, resolvedState: 'loss', entryPriceTier: 'confirmed_quote', candleSource: 'binanceAnalyticalOnly' },
+      { netR: 2, resolvedState: 'win', entryPriceTier: 'confirmed_quote', candleSource: 'mexcFutures' },
+      { netR: null, resolvedState: 'unresolved', entryPriceTier: 'confirmed_quote', candleSource: null }, // все още нерезолвиран - честно null, не отгатнат източник
+    ];
+    const row = buildMechanismStatRow(items);
+    expect(row.bySource.binanceAnalyticalOnly).toEqual({ entrySignals: 2, tpReached: 1, slReached: 1, totalNetR: 0 });
+    expect(row.bySource.mexcFutures).toEqual({ entrySignals: 1, tpReached: 1, slReached: 0, totalNetR: 2 });
+    expect(row.bySource.not_applicable).toEqual({ entrySignals: 1, tpReached: 0, slReached: 0, totalNetR: 0 });
   });
 });
 
