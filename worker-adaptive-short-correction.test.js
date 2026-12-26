@@ -21,6 +21,8 @@ import worker, {
   classifyEarlyEntryCrossSymbolRelationship, planEarlyEntryCrossSymbolShadow, sweepEarlyEntryCrossSymbolShadow,
   calcPostTouchExcursion, planEarlyEntryExcursionQueueDiscovery, planEarlyEntryExcursionQueueProcessing,
   resolveEarlyEntryExcursion, sweepEarlyEntryExcursionShadow, loadEarlyEntryExcursionQueue,
+  validateAnalyticsCandlesParams, checkAndIncrementAnalyticsCandlesRate, fetchAnalyticsCandles,
+  ANALYTICS_CANDLES_RATE_LIMIT_PER_HOUR,
 } from './worker/worker.js';
 
 const origFetch = global.fetch;
@@ -1214,5 +1216,108 @@ describe('(I) EARLY ENTRY потенциал след TP/SL - 30/60/120/360м ex
   it('липсва env.ALERT_STATE -> безопасно skipped, никога не хвърля', async () => {
     const result = await sweepEarlyEntryExcursionShadow({}, now);
     expect(result).toEqual({ skipped: 'no_kv' });
+  });
+});
+
+// ЗАЩИТЕН READ-ONLY АНАЛИТИЧЕН ENDPOINT (26.12.2026, собственикът одобри
+// workstream 3 - "защитен read-only endpoint... с контрол на достъпа,
+// обхвата и броя заявки. Преди активиране представи количествена оценка
+// на API/KV разхода. Binance може да служи като отделен аналитичен
+// източник, но не като доказателство за MEXC изпълнение.")
+describe('(J) /analytics-candles - validateAnalyticsCandlesParams/checkAndIncrementAnalyticsCandlesRate/fetchAnalyticsCandles (26.12.2026, workstream 3)', () => {
+  it('validateAnalyticsCandlesParams - липсващ/невалиден symbol -> ok:false', () => {
+    expect(validateAnalyticsCandlesParams(new URL('https://w.mock/analytics-candles')).ok).toBe(false);
+    expect(validateAnalyticsCandlesParams(new URL('https://w.mock/analytics-candles?symbol=BTC')).ok).toBe(false);
+  });
+  it('validateAnalyticsCandlesParams - невалиден interval/source -> ok:false', () => {
+    expect(validateAnalyticsCandlesParams(new URL('https://w.mock/analytics-candles?symbol=BTCUSDT&interval=1m')).ok).toBe(false);
+    expect(validateAnalyticsCandlesParams(new URL('https://w.mock/analytics-candles?symbol=BTCUSDT&source=bogus')).ok).toBe(false);
+  });
+  it('validateAnalyticsCandlesParams - валидни параметри, default-и (interval=5m, source=mexcFutures, limit=200), limit КЛАМПНАТ до ANALYTICS_CANDLES_MAX_LIMIT', () => {
+    const r1 = validateAnalyticsCandlesParams(new URL('https://w.mock/analytics-candles?symbol=btcusdt'));
+    expect(r1).toEqual({ ok: true, params: { symbol: 'BTCUSDT', interval: '5m', source: 'mexcFutures', limit: 200 } });
+    const r2 = validateAnalyticsCandlesParams(new URL('https://w.mock/analytics-candles?symbol=BTCUSDT&limit=99999'));
+    expect(r2.params.limit).toBe(1000);
+  });
+  it('fetchAnalyticsCandles - source:binanceAnalyticalOnly вика СЪЩИЯ established RELAY път (fetchKlinesWorker), НЕ MEXC', async () => {
+    const env = { RELAY_URL: 'https://relay.test', RELAY_TOKEN: 'tok' };
+    const origFetchLocal = global.fetch;
+    let calledUrl = null;
+    global.fetch = async (u) => { calledUrl = String(u); return { ok: true, text: async () => '[[1,"1","2","0","1","1"]]' }; };
+    const klines = await fetchAnalyticsCandles(env, { symbol: 'BTCUSDT', interval: '5m', limit: 10, source: 'binanceAnalyticalOnly' });
+    global.fetch = origFetchLocal;
+    expect(calledUrl).toContain('relay.test');
+    expect(klines).toEqual([[1, '1', '2', '0', '1', '1']]);
+  });
+  it('checkAndIncrementAnalyticsCandlesRate - уважава часовия ANALYTICS_CANDLES_RATE_LIMIT_PER_HOUR таван, после allowed:false', async () => {
+    const kv = makeKv({});
+    const env = { ALERT_STATE: kv };
+    const now = Date.now();
+    let last;
+    for (let i = 0; i < ANALYTICS_CANDLES_RATE_LIMIT_PER_HOUR; i++) last = await checkAndIncrementAnalyticsCandlesRate(env, now);
+    expect(last.allowed).toBe(true);
+    expect(last.remaining).toBe(0);
+    const overLimit = await checkAndIncrementAnalyticsCandlesRate(env, now);
+    expect(overLimit).toEqual({ allowed: false, remaining: 0 });
+  });
+});
+
+describe('/analytics-candles - route (26.12.2026, workstream 3)', () => {
+  const call = (qs, env) => worker.fetch(new Request(`https://w.mock/analytics-candles${qs}`), env, { waitUntil() {} });
+  const mexcFuturesFetchMock = async (url) => {
+    const u = String(url);
+    if (u.includes('/contract/kline/')) {
+      return {
+        ok: true,
+        json: async () => ({ success: true, data: { time: [1000, 1300], realOpen: ['1', '1'], realHigh: ['2', '2'], realLow: ['0', '0'], realClose: ['1.5', '1.5'], vol: ['9', '9'] } }),
+      };
+    }
+    return { ok: true, text: async () => '[]' };
+  };
+
+  it('без token -> 401', async () => {
+    const res = await call('?symbol=BTCUSDT', { TELEMETRY_TOKEN: 'tok' });
+    expect(res.status).toBe(401);
+  });
+  it('грешен token -> 401', async () => {
+    const res = await call('?symbol=BTCUSDT&token=wrong', { TELEMETRY_TOKEN: 'tok' });
+    expect(res.status).toBe(401);
+  });
+  it('невалиден symbol -> 400', async () => {
+    const res = await call('?symbol=BTC&token=tok', { TELEMETRY_TOKEN: 'tok' });
+    expect(res.status).toBe(400);
+  });
+  it('валидна заявка, source=mexcFutures (default) -> 200, честно sourceNote БЕЗ MEXC изпълнение claim за Binance', async () => {
+    const origFetchLocal = global.fetch;
+    global.fetch = mexcFuturesFetchMock;
+    const res = await call('?symbol=BTCUSDT&token=tok', { ALERT_STATE: makeKv({}), TELEMETRY_TOKEN: 'tok' });
+    global.fetch = origFetchLocal;
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.source).toBe('mexcFutures');
+    expect(body.candles.length).toBe(2);
+    expect(body.sourceNote).toContain('MEXC Futures контракт');
+    expect(body.requestsRemainingThisHour).toBe(ANALYTICS_CANDLES_RATE_LIMIT_PER_HOUR - 1);
+  });
+  it('source=binanceAnalyticalOnly -> sourceNote изрично предупреждава, НЕ доказателство за MEXC изпълнение', async () => {
+    const origFetchLocal = global.fetch;
+    global.fetch = async () => ({ ok: true, text: async () => '[[1,"1","2","0","1","1"]]' });
+    const res = await call('?symbol=BTCUSDT&source=binanceAnalyticalOnly&token=tok', { ALERT_STATE: makeKv({}), TELEMETRY_TOKEN: 'tok', RELAY_URL: 'https://relay.test', RELAY_TOKEN: 'rtok' });
+    global.fetch = origFetchLocal;
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.sourceNote).toContain('НЕ доказателство за MEXC изпълнение');
+  });
+  it('часовият rate limit изчерпан -> 429', async () => {
+    const kv = makeKv({});
+    const env = { ALERT_STATE: kv, TELEMETRY_TOKEN: 'tok' };
+    const now = Date.now();
+    const hourBucket = Math.floor(now / 3600000);
+    await kv.put(`analyticscandlesrate:${hourBucket}`, String(ANALYTICS_CANDLES_RATE_LIMIT_PER_HOUR));
+    const origFetchLocal = global.fetch;
+    global.fetch = mexcFuturesFetchMock;
+    const res = await call('?symbol=BTCUSDT&token=tok', env);
+    global.fetch = origFetchLocal;
+    expect(res.status).toBe(429);
   });
 });

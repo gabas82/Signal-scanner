@@ -5127,6 +5127,57 @@ async function fetchMexcFuturesKlinesRaw(symbol, interval, limit, fetchImpl = fe
   return klines.slice(-limit); // последните `limit` - най-новите, както Binance limit семантиката.
 }
 
+// /analytics-candles (workstream 3, 26.12.2026) - validation + rate limit +
+// dispatcher, разделени от самия route handler, за да са directly testable
+// чисти/почти-чисти функции без да вдигаме целия fetch handler.
+// Ограничено до интервалите, които И ДВАТА MEXC map-а (spot/futures) реално
+// поддържат (виж MEXC_SPOT_INTERVAL_MAP/MEXC_FUTURES_INTERVAL_MAP по-горе) -
+// '1m' НЕ е сред тях, затова не е в списъка (би пратило undefined интервал
+// към MEXC REST-а).
+const ANALYTICS_CANDLES_ALLOWED_INTERVALS = new Set(['5m', '15m', '1h', '4h', '1d']);
+const ANALYTICS_CANDLES_ALLOWED_SOURCES = new Set(['mexcFutures', 'mexcSpot', 'binanceAnalyticalOnly']);
+// СЪЩИЯТ established таван като ADAPTIVE_SHORT_ORPHAN_SWEEP_5M_LIMIT/
+// EARLY_ENTRY_OUTCOME... дълбочини другаде в тоя файл - не нов изфабрикуван брой.
+const ANALYTICS_CANDLES_MAX_LIMIT = 1000;
+function validateAnalyticsCandlesParams(url) {
+  const symbol = (url.searchParams.get('symbol') || '').trim().toUpperCase();
+  if (!symbol || !symbol.endsWith('USDT')) return { ok: false, error: 'symbol задължителен, *USDT формат (системата борави изключително с USDT двойки)' };
+  const interval = url.searchParams.get('interval') || '5m';
+  if (!ANALYTICS_CANDLES_ALLOWED_INTERVALS.has(interval)) {
+    return { ok: false, error: `interval трябва да е едно от: ${[...ANALYTICS_CANDLES_ALLOWED_INTERVALS].join(', ')}` };
+  }
+  const source = url.searchParams.get('source') || 'mexcFutures';
+  if (!ANALYTICS_CANDLES_ALLOWED_SOURCES.has(source)) {
+    return { ok: false, error: `source трябва да е едно от: ${[...ANALYTICS_CANDLES_ALLOWED_SOURCES].join(', ')}` };
+  }
+  const limitRaw = parseInt(url.searchParams.get('limit') || '200', 10);
+  const limit = Math.min(Math.max(Number.isFinite(limitRaw) ? limitRaw : 200, 1), ANALYTICS_CANDLES_MAX_LIMIT);
+  return { ok: true, params: { symbol, interval, source, limit } };
+}
+// "контрол на... броя заявки" - часови KV брояч, established TTL идиом
+// (expirationTtl), НЕ нов тип state.
+const ANALYTICS_CANDLES_RATE_LIMIT_KEY_PREFIX = 'analyticscandlesrate:';
+// Умишлено малко число - тоя endpoint е за ИНТЕРАКТИВЕН диагностичен анализ
+// (не periodic/cron - виж "количествена оценка на разхода" в отчета), 30/ч е
+// достатъчно за ръчна аналитична сесия, без да отваря path към скрито
+// периодично нарастване на разхода.
+const ANALYTICS_CANDLES_RATE_LIMIT_PER_HOUR = 30;
+async function checkAndIncrementAnalyticsCandlesRate(env, now) {
+  if (!env.ALERT_STATE) return { allowed: true, remaining: null };
+  const hourBucket = Math.floor(now / 3600000);
+  const key = `${ANALYTICS_CANDLES_RATE_LIMIT_KEY_PREFIX}${hourBucket}`;
+  const raw = await env.ALERT_STATE.get(key);
+  const count = raw ? parseInt(raw, 10) : 0;
+  if (count >= ANALYTICS_CANDLES_RATE_LIMIT_PER_HOUR) return { allowed: false, remaining: 0 };
+  await env.ALERT_STATE.put(key, String(count + 1), { expirationTtl: 7200 });
+  return { allowed: true, remaining: ANALYTICS_CANDLES_RATE_LIMIT_PER_HOUR - count - 1 };
+}
+async function fetchAnalyticsCandles(env, { symbol, interval, limit, source }) {
+  if (source === 'binanceAnalyticalOnly') return await fetchKlinesWorker(env, symbol, interval, limit);
+  if (source === 'mexcSpot') return await fetchMexcSpotKlinesRaw(symbol, interval, limit);
+  return await fetchMexcFuturesKlinesRaw(symbol, interval, limit); // default - СЪЩИЯТ MEXC Futures контракт
+}
+
 // ORCHESTRATOR - извиква Binance (fetchKlinesWorker) за ВСИЧКИТЕ 5 интервала
 // наведнъж, и само при провал (Promise.all reject - липсващ Binance Futures
 // листинг е най-честата причина) пада към MEXC futures, после MEXC spot.
@@ -11379,6 +11430,8 @@ export {
   calcPostTouchExcursion, planEarlyEntryExcursionQueueDiscovery, planEarlyEntryExcursionQueueProcessing,
   resolveEarlyEntryExcursion, sweepEarlyEntryExcursionShadow, loadEarlyEntryExcursionQueue,
   EARLY_ENTRY_EXCURSION_HORIZONS_MIN,
+  validateAnalyticsCandlesParams, checkAndIncrementAnalyticsCandlesRate, fetchAnalyticsCandles,
+  ANALYTICS_CANDLES_RATE_LIMIT_PER_HOUR, ANALYTICS_CANDLES_MAX_LIMIT,
   findEntryCandleAmbiguousBreach,
   // DISCOVERY TOP5 ЗАКЛЮЧЕНИ СЛОТОВЕ - МИНИМАЛНО ДИАГНОСТИЧНО ДОПЪЛНЕНИЕ
   // (задача №5, 24.12.2026) - изложени само за unit тестове (виж
@@ -22465,6 +22518,61 @@ export default {
         })),
         summary: buildEarlyEntryShadowSummary(records),
       }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
+    }
+
+    // ЗАЩИТЕН READ-ONLY АНАЛИТИЧЕН ENDPOINT ЗА ИСТОРИЧЕСКИ СВЕЩИ (workstream 3,
+    // 26.12.2026, собственикът одобри - "защитен read-only endpoint за
+    // историческите свещи на същия MEXC Futures контракт, с контрол на
+    // достъпа, обхвата и броя заявки... Преди активиране представи
+    // количествена оценка на API/KV разхода. Binance може да служи като
+    // отделен аналитичен източник, но не като доказателство за MEXC
+    // изпълнение."). Reuse на СЪЩИТЕ, вече established fetch функции -
+    // fetchMexcFuturesKlinesRaw (default, СЪЩИЯТ контракт, върху който
+    // РЕАЛНО се изпълнява системата, публично MEXC REST, без API ключ,
+    // нулев нов разход) / fetchMexcSpotKlinesRaw / fetchKlinesWorker (Binance
+    // през СЪЩИЯ вече платен RELAY) - НУЛЕВ нов external dependency. Token-
+    // gated СЪС СЪЩИЯ TELEMETRY_TOKEN пазач като /early-entry-shadow +
+    // отделен часови брой-заявки таван (checkAndIncrementAnalyticsCandlesRate)
+    // - "контрол на... броя заявки".
+    if (path === "/analytics-candles" && request.method === "GET") {
+      const corsHeaders = { "Access-Control-Allow-Origin": "*" };
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      if (!expectedToken || suppliedToken !== expectedToken) {
+        return new Response(JSON.stringify({ error: "Unauthorized" }), {
+          status: 401, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      const parsed = validateAnalyticsCandlesParams(url);
+      if (!parsed.ok) {
+        return new Response(JSON.stringify({ error: parsed.error }), {
+          status: 400, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      const rate = await checkAndIncrementAnalyticsCandlesRate(env, Date.now());
+      if (!rate.allowed) {
+        return new Response(JSON.stringify({ error: "Rate limit exceeded", limitPerHour: ANALYTICS_CANDLES_RATE_LIMIT_PER_HOUR }), {
+          status: 429, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
+      try {
+        const klines = await fetchAnalyticsCandles(env, parsed.params);
+        return new Response(JSON.stringify({
+          symbol: parsed.params.symbol, interval: parsed.params.interval, source: parsed.params.source,
+          // Явно, честно предупреждение в самия отговор - НЕ само в коментар -
+          // "Binance може да служи като отделен аналитичен източник, но не
+          // като доказателство за MEXC изпълнение."
+          sourceNote: parsed.params.source === 'binanceAnalyticalOnly'
+            ? 'Binance - само отделен аналитичен източник, НЕ доказателство за MEXC изпълнение.'
+            : 'Същия MEXC Futures контракт, върху който системата реално се изпълнява.',
+          requestsRemainingThisHour: rate.remaining,
+          candles: klinesToCandles(klines),
+        }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
+      } catch (e) {
+        return new Response(JSON.stringify({ error: e.message }), {
+          status: 502, headers: { "Content-Type": "application/json", ...corsHeaders }
+        });
+      }
     }
 
     // АРХИВ ЗА ПЪЛНОТО 24Ч НАБЛЮДЕНИЕ (находка №11а, одобрено от
