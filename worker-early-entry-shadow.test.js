@@ -192,6 +192,44 @@ describe('(B) buildEarlyEntryShadowSummary - А/Б/В агрегиран изг�
     expect(s.top5.earlyEntry.notifiedBefore).toBe(0); // известието закъсня спрямо EARLY ENTRY
     expect(s.top5.earlyEntry.leadTimeSampleCount).toBe(0);
   });
+
+  // ТРЕТА НЕЗАВИСИМА ПРОВЕРКА (28.12.2026), т.4 - "Покажи и общия брой
+  // реални ENTRY без предизвестие." realEntryTotal/realEntryWithoutNotification
+  // броят r.earlyEntry/r.ss.entry ДИРЕКТНО (независимо от top5History) -
+  // покрива и episode-и БЕЗ top5History изобщо (TOP5 никога не ги е
+  // проследил), не само "имаше история, но firstNotifiedAt е null".
+  it('top5.earlyEntry/ssEntry.realEntryTotal/realEntryWithoutNotification -брои РЕАЛНИТЕ earlyEntry/ss.entry записи, вкл. такива БЕЗ top5History изобщо', () => {
+    const t0 = 1_800_000_000_000;
+    const records = [
+      // r1 - реален earlyEntry, УСПЕШНО предизвестен (top5History notifiedBefore).
+      {
+        id: 'r1', earlyEntry: { at: t0 + 5 * 60000, direction: 'long' },
+        top5History: [{ direction: 'long', firstSeenAt: t0, firstNotifiedAt: t0, endedAt: t0 + 5 * 60000, endedReason: 'graduated_early_entry', earlyEntryAt: t0 + 5 * 60000, ssEntryAt: null, version: TOP5_LOGIC_VERSION }],
+      },
+      // r2 - реален earlyEntry, top5History съществува, НО firstNotifiedAt е null (никога известен).
+      {
+        id: 'r2', earlyEntry: { at: t0 + 5 * 60000, direction: 'long' },
+        top5History: [{ direction: 'long', firstSeenAt: t0, firstNotifiedAt: null, endedAt: t0 + 5 * 60000, endedReason: 'graduated_early_entry', earlyEntryAt: t0 + 5 * 60000, ssEntryAt: null, version: TOP5_LOGIC_VERSION }],
+      },
+      // r3 - реален earlyEntry, БЕЗ top5History ИЗОБЩО (TOP5 никога не го е проследил).
+      { id: 'r3', earlyEntry: { at: t0 + 5 * 60000, direction: 'long' } },
+      // r4 - реален ss.entry, УСПЕШНО предизвестен.
+      {
+        id: 'r4', ss: { entry: { at: t0 + 10 * 60000, direction: 'short' } },
+        top5History: [{ direction: 'short', firstSeenAt: t0, firstNotifiedAt: t0, endedAt: t0 + 10 * 60000, endedReason: 'graduated_ss_entry', earlyEntryAt: null, ssEntryAt: t0 + 10 * 60000, version: TOP5_LOGIC_VERSION }],
+      },
+      // r5 - реален ss.entry, БЕЗ top5History ИЗОБЩО.
+      { id: 'r5', ss: { entry: { at: t0 + 10 * 60000, direction: 'short' } } },
+    ];
+    const s = buildEarlyEntryShadowSummary(records);
+    expect(s.top5.earlyEntry.realEntryTotal).toBe(3); // r1, r2, r3
+    expect(s.top5.earlyEntry.realEntryWithoutNotification).toBe(2); // r2, r3 (само r1 реално известен)
+    expect(s.top5.ssEntry.realEntryTotal).toBe(2); // r4, r5
+    expect(s.top5.ssEntry.realEntryWithoutNotification).toBe(1); // r5 (r4 известен)
+    // "Не наричай това пълна фуния без ... ясна отметка за непълно покритие."
+    expect(typeof s.top5.coverageCaveat).toBe('string');
+    expect(s.top5.coverageCaveat.length).toBeGreaterThan(0);
+  });
 });
 
 describe('(C) GET /early-entry-shadow - read-only диагностичен endpoint, главен TELEMETRY_TOKEN само', () => {
@@ -244,5 +282,27 @@ describe('(C) GET /early-entry-shadow - read-only диагностичен endpo
     expect(body.count).toBe(1);
     expect(body.records[0].id).toBe('evt-shadow');
     expect(body.summary.a.eligible).toBe(1);
+  });
+
+  // ТРЕТА НЕЗАВИСИМА ПРОВЕРКА (28.12.2026), т.4 - "top5History липсва в
+  // per-record JSON на /early-entry-shadow (23349-23365)... достъп до
+  // записите." Вече персистиран на episode-а (established) - само изложен
+  // тук, нулев нов KV ключ/заявка.
+  it('главен TELEMETRY_TOKEN -> per-record JSON ВКЛЮЧВА top5History (established полето на episode-а, вече персистирано)', async () => {
+    const received = Date.now() - 60000;
+    const dayKey = `mrepdayidx:${new Date(received).toISOString().slice(0, 10)}`;
+    const top5History = [{ direction: 'long', firstSeenAt: received, firstNotifiedAt: received, endedAt: null, endedReason: null, earlyEntryAt: null, ssEntryAt: null, version: TOP5_LOGIC_VERSION }];
+    const kv = makeKv({
+      'mrepisode:evt-top5hist': JSON.stringify({
+        id: 'evt-top5hist', symbol: 'HISTUSDT', ss: { received },
+        earlyEntryShadow: { a: { signal: { at: 1000, netRiskRewardRatio: 1.5 }, lastMiss: null }, b: { long: { signal: null, lastMiss: null }, short: { signal: null, lastMiss: null } } },
+        top5History,
+      }),
+      [`${dayKey}:evt-top5hist`]: '1',
+    });
+    const res = await worker.fetch(new Request('https://w.mock/early-entry-shadow?token=main-secret'), { ALERT_STATE: kv, TELEMETRY_TOKEN: 'main-secret' }, { waitUntil() {} });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.records[0].top5History).toEqual(top5History);
   });
 });

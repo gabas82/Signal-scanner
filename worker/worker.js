@@ -18293,6 +18293,13 @@ async function maybeSendQueueImpulseTop5Notification(env, candidate, rank, now) 
     const mexcExecutionConfirmed = calcMexcExecutionConfirmed(mexcLivePrice, now);
     const text = buildQueueImpulseTop5Message({ candidate, rank, mexcLivePrice, mexcExecutionConfirmed, now });
     const deliveryResult = await sendTelegram(env, text, env.MR_TOP5_TELEGRAM_CHAT_ID);
+    // ТРЕТА НЕЗАВИСИМА ПРОВЕРКА (28.12.2026), т.4 - "firstNotifiedAt все още
+    // получава началното now на цикъла, не момента на успешната доставка."
+    // `now` е цикловият момент, ПРЕДИ fetchMexcLivePrice/sendTelegram await-
+    // ите по-горе (реално мрежово време) - честният delivery timestamp е
+    // ВЗЕТ ТУК, веднага след като sendTelegram се ВЪРНЕ, нулево допълнително
+    // мрежово извикване (само Date.now()).
+    const deliveredAt = Date.now();
     // ПОТВЪРДЕНА ДОСТАВКА (established - "queueImpulseTop5Notified.at да се
     // записва само при успешно публикуване... неуспешното изпращане да се
     // отчита отделно и да не блокира повторния опит") - на успех пазим
@@ -18300,7 +18307,7 @@ async function maybeSendQueueImpulseTop5Notification(env, candidate, rank, now) 
     // неуспех пишем ОТДЕЛНО поле - guard-ът не го вижда, следващия цикъл пак
     // пробва, докато не успее.
     if (deliveryResult.ok) {
-      episode.queueImpulseTop5Notified = { rank, reason: candidate.reason, firstSeenAt: candidate.firstSeenAt, at: now, delivery: deliveryResult };
+      episode.queueImpulseTop5Notified = { rank, reason: candidate.reason, firstSeenAt: candidate.firstSeenAt, at: deliveredAt, delivery: deliveryResult };
       // Т.5/6 от втората проверка - "използвай ПЪРВОТО действително успешно
       // TOP5 известие за СЪЩИЯ импулс/посока, с реален delivery timestamp" -
       // пишем firstNotifiedAt ВЕДНЪЖ на top5History записа за тая конкретна
@@ -18309,10 +18316,10 @@ async function maybeSendQueueImpulseTop5Notification(env, candidate, rank, now) 
       const hist = Array.isArray(episode.top5History) ? episode.top5History : null;
       const openEntry = hist && hist.length ? hist[hist.length - 1] : null;
       if (openEntry && openEntry.firstSeenAt === candidate.firstSeenAt && openEntry.firstNotifiedAt == null) {
-        openEntry.firstNotifiedAt = now;
+        openEntry.firstNotifiedAt = deliveredAt;
       }
     } else {
-      episode.queueImpulseTop5LastFailure = { rank, reason: candidate.reason, firstSeenAt: candidate.firstSeenAt, at: now, delivery: deliveryResult };
+      episode.queueImpulseTop5LastFailure = { rank, reason: candidate.reason, firstSeenAt: candidate.firstSeenAt, at: deliveredAt, delivery: deliveryResult };
     }
     await saveMrEpisode(env, episode);
   } catch (e) { /* best-effort известие - никога не чупи ранкинг цикъла, виж ERE прецедента другаде */ }
@@ -18343,15 +18350,17 @@ async function runQueueImpulseTop5Ranking(env, pool, now) {
     // при races между членове), не дублирана логика.
     if (!episode || !episode.top5Candidate || episode.ss?.entry || episode.earlyEntry) continue;
     const tc = episode.top5Candidate;
-    // Т.1 от втората независима проверка (28.12.2026) - "mock тест: кандидат
-    // с оценка отпреди 60 мин успешно стига до изпращане... Въведи реална
-    // проверка на свежестта непосредствено преди класиране и известяване" -
-    // tc.lastEvaluatedAt трябва да е ТОЯ тик (evaluateTop5CandidateForEpisode
-    // пресмята го всеки път episode-ът реално се преоценява); ако episode-ът
-    // не е бил преоценен тоя цикъл (напр. pool churn/race), честно изключен -
-    // не остарял TOP5. Реюзва established QUEUE_TIMELY_ENTRY_WINDOW_MIN, не
-    // нов праг.
-    if ((now - tc.lastEvaluatedAt) > QUEUE_TIMELY_ENTRY_WINDOW_MIN * 60000) continue;
+    // ТРЕТА НЕЗАВИСИМА ПРОВЕРКА (28.12.2026), т.2 - "допуска оценка отпреди
+    // 10 минути, въпреки че не е преоценена в настоящия цикъл... Покажи
+    // само реално актуални кандидати за този цикъл или изрично UNKNOWN без
+    // известяване." 20-мин прозорец (предходна поправка) беше твърде
+    // хлабав - "актуален за ТОЯ цикъл" значи ТОЧНО тоя `now`
+    // (evaluateTop5CandidateForEpisode пресмята lastEvaluatedAt=now ВСЕКИ
+    // път episode-ът РЕАЛНО е преоценен в СЪЩИЯ runMrPoolAnalysis извикване -
+    // established, same `now` подаден и на двете; активен член, пропуснат
+    // от adaptive-интервалния гейт, ИЛИ queued член извън тоя цикъл на
+    // бюджетно ограничения FastLook - честно изключени, не "почти свежи").
+    if (tc.lastEvaluatedAt !== now) continue;
     // Т.4 от втората проверка - "Queued ranking използва member.lastPrice,
     // която може да е цена от първоначалната аномалия; FastLook не я
     // обновява. Покажи цената от последната реална TOP5 оценка" -
@@ -19447,6 +19456,16 @@ const TOP5_SHOWABLE_MISS_REASONS = new Set([
   'volume_dried_up', 'insufficient_recovery', 'last_candle_reversed_against_direction',
 ]);
 
+// ТРЕТА НЕЗАВИСИМА ПРОВЕРКА (28.12.2026), т.1 - терминални
+// episode.earlyEntryGateMiss.reason стойности, НИКОГА показваеми като TOP5
+// "building" кандидат, дори сигналът да е shadow-eligible (замразен). За
+// разлика от TOP5_SHOWABLE_MISS_REASONS по-горе (кое е показваемо), това е
+// изричен ИЗКЛЮЧВАЩ филтър, специфичен за gate-miss пътя - 'too_late'
+// (established в evaluateEarlyEntryLiveEval по-горе) буквално значи
+// "прозорецът на тоя импулс вече изтече", не "конкретно условие still
+// pending".
+const TOP5_TERMINAL_GATE_MISS_REASONS = new Set(['too_late']);
+
 // Версия на TOP5 логиката, записвана на всеки top5History запис (т.5 от
 // втората проверка - "стари TOP5 известия да не се смесват с новата
 // версия") - честен маркер за buildEarlyEntryShadowSummary по-долу да
@@ -19466,12 +19485,37 @@ function evaluateTop5CandidateForEpisode(episode, marketResult, now) {
   // Graduated (реален ENTRY/EARLY ENTRY вече показан на собственика) -
   // премахни (т.5 "премахвай при ENTRY") - "вече получената" възможност НЕ
   // е повече "предстояща". Архивираме крайния изход в top5History (т.6).
+  //
+  // ТРЕТА НЕЗАВИСИМА ПРОВЕРКА (28.12.2026), т.3 - "TOP5 LONG, успешно
+  // известен, последван 5 мин по-късно от EARLY SHORT, се отчита като
+  // успешното предизвестие... Провери същата посока и същия импулс, преди
+  // да запишеш graduation. При смяна на посоката затвори предишния запис с
+  // причина, а не като успех." Поправка - ENTRY/EARLY ENTRY credit-ва
+  // graduation на ТЕКУЩИЯ top5History запис САМО ако посоката съвпада (И,
+  // когато и двете страни носят impulse anchor - само earlyEntry.
+  // minutesSinceImpulseStart, established по-горе, ss.entry няма такова
+  // поле - честно ограничение, не фабрикуван анкер - проверяваме и импулса).
+  // Несъвпадение -> затваря се с 'superseded_by_unrelated_entry', НЕ като
+  // graduated - не лъжлива конверсия на НЕСВЪРЗАНА възможност.
   if (episode.ss?.entry || episode.earlyEntry) {
     const hadCandidate = !!episode.top5Candidate;
-    if (hadCandidate) closeCurrentTop5HistoryEntry(episode, now, {
-      endedReason: episode.earlyEntry ? 'graduated_early_entry' : 'graduated_ss_entry',
-      earlyEntryAt: episode.earlyEntry?.at ?? null, ssEntryAt: episode.ss?.entry?.at ?? null,
-    });
+    if (hadCandidate) {
+      const c = episode.top5Candidate;
+      const entryDirection = episode.earlyEntry?.direction ?? episode.ss?.entry?.direction ?? null;
+      let sameOpportunity = entryDirection != null && entryDirection === c.direction;
+      if (sameOpportunity && episode.earlyEntry && c.impulseStartAt != null && episode.earlyEntry.minutesSinceImpulseStart != null) {
+        const entryImpulseStartAt = episode.earlyEntry.at - episode.earlyEntry.minutesSinceImpulseStart * 60000;
+        sameOpportunity = Math.abs(entryImpulseStartAt - c.impulseStartAt) < 60000; // 1мин толеранс за закръгляне
+      }
+      if (sameOpportunity) {
+        closeCurrentTop5HistoryEntry(episode, now, {
+          endedReason: episode.earlyEntry ? 'graduated_early_entry' : 'graduated_ss_entry',
+          earlyEntryAt: episode.earlyEntry?.at ?? null, ssEntryAt: episode.ss?.entry?.at ?? null,
+        });
+      } else {
+        closeCurrentTop5HistoryEntry(episode, now, { endedReason: 'superseded_by_unrelated_entry' });
+      }
+    }
     episode.top5Candidate = null;
     return hadCandidate;
   }
@@ -19510,8 +19554,15 @@ function evaluateTop5CandidateForEpisode(episode, marketResult, now) {
     // точно "актуалните gate-miss данни". Сигналът е ВЕЧЕ shadow-eligible
     // (по-силно потвърден от обикновен lastMiss) - честно показваем, без да
     // пипаме самия гейт.
+    // ТРЕТА НЕЗАВИСИМА ПРОВЕРКА (28.12.2026), т.1 - "Отделно свеж
+    // earlyEntryGateMiss с reason=too_late се приема за TOP5 кандидат...
+    // изключи терминалните причини, включително too_late." too_late
+    // (established в evaluateEarlyEntryLiveEval по-горе) значи ИМЕННО
+    // "прозорецът за ТОЯ импулс вече изтече" - терминално, НЕ "building,
+    // чака конкретно условие" (противоположно на duха на показваемите
+    // lastMiss причини по-горе).
     const gm = episode.earlyEntryGateMiss;
-    if (gm && gm.at === now && gm.direction) {
+    if (gm && gm.at === now && gm.direction && !TOP5_TERMINAL_GATE_MISS_REASONS.has(gm.reason)) {
       const sigA = shadow.a?.signal?.direction === gm.direction ? shadow.a.signal : null;
       const sigB = !sigA ? (shadow.b?.[gm.direction]?.signal ?? null) : null;
       const sig = sigA ?? sigB;
@@ -19558,6 +19609,16 @@ function evaluateTop5CandidateForEpisode(episode, marketResult, now) {
       closeCurrentTop5HistoryEntry(episode, now, {
         endedReason: stale ? 'stale' : (invalidated ? 'invalidated' : 'not_reconfirmed'),
       });
+      // ТРЕТА НЕЗАВИСИМА ПРОВЕРКА (28.12.2026), т.1 - "На 25-ата минута
+      // кандидатът се затваря като stale, но В СЪЩИЯ тик се създава отново
+      // с firstSeenAt=now... Замрази истинския импулсен анкер." Запазваме
+      // РЕАЛНИЯ импулсен анкер на ЗАТВАРЯНИЯ кандидат (impulseStartAt -
+      // стабилен между тикове за СЪЩИЯ импулс, established по-долу; при
+      // липса - mrDetectedAt, оригиналната MR аномалия, established) - по-
+      // долу НЕ позволяваме незабавно повторно отваряне на СЪЩИЯ импулс.
+      if (!episode.top5ExpiredAnchors) episode.top5ExpiredAnchors = {};
+      const expiredAnchor = c.impulseStartAt ?? c.mrDetectedAt ?? null;
+      episode.top5ExpiredAnchors[c.direction] = expiredAnchor;
       episode.top5Candidate = null;
       episode.queueImpulseTop5Notified = null;
       episode.queueImpulseRank = null;
@@ -19582,6 +19643,17 @@ function evaluateTop5CandidateForEpisode(episode, marketResult, now) {
   const sameOpportunity = prior && prior.direction === best.direction;
   const mrDetectedAt = episode.mr?.detected != null ? episode.mr.detected * 1000 : null; // секунди -> мс, established конвенция
   const impulseStartAt = best.minutesSinceImpulseStart != null ? now - best.minutesSinceImpulseStart * 60000 : null;
+  // Т.1 (продължение) - "Не допускай повторно отваряне без доказан нов
+  // импулс" - СЪЩИЯТ анкер (±1мин толеранс за закръгляне) като ПРЕДИ малко
+  // затворения кандидат за ТАЯ посока -> НЕ е доказано нов импулс, отказва
+  // отваряне тоя тик (остава без top5Candidate, не фабрикуван firstSeenAt=now).
+  if (!sameOpportunity) {
+    const candidateAnchor = impulseStartAt ?? mrDetectedAt ?? null;
+    const expiredAnchor = episode.top5ExpiredAnchors?.[best.direction] ?? null;
+    if (candidateAnchor != null && expiredAnchor != null && Math.abs(candidateAnchor - expiredAnchor) < 60000) {
+      return removed;
+    }
+  }
   const firstSeenAt = sameOpportunity ? prior.firstSeenAt : now;
   if (!sameOpportunity) openNewTop5HistoryEntry(episode, { mechanism: best.mechanism, direction: best.direction, firstSeenAt, mrDetectedAt, impulseStartAt });
   episode.top5Candidate = {
@@ -22785,12 +22857,29 @@ function buildEarlyEntryShadowSummary(records) {
       earlyEntry: {
         total: top5EarlyEntryTotal, notifiedBefore: top5EarlyEntryNotifiedBefore,
         leadTimeMinAvg: avg(top5EarlyEntryLeadTimeMin), leadTimeMinMedian: median(top5EarlyEntryLeadTimeMin), leadTimeSampleCount: top5EarlyEntryLeadTimeMin.length,
+        // ТРЕТА НЕЗАВИСИМА ПРОВЕРКА (28.12.2026), т.4 - "Покажи и общия
+        // брой реални ENTRY без предизвестие" - liveTotal (established
+        // по-горе, брои ВСЕКИ r.earlyEntry, независимо от top5History) минус
+        // notifiedBefore - покрива и записи БЕЗ top5History изобщо, не само
+        // "имаше история, но firstNotifiedAt е null".
+        realEntryTotal: liveTotal, realEntryWithoutNotification: liveTotal - top5EarlyEntryNotifiedBefore,
       },
       ssEntry: {
         total: top5SsEntryTotal, notifiedBefore: top5SsEntryNotifiedBefore,
         leadTimeMinAvg: avg(top5SsEntryLeadTimeMin), leadTimeMinMedian: median(top5SsEntryLeadTimeMin), leadTimeSampleCount: top5SsEntryLeadTimeMin.length,
+        realEntryTotal: cRealEntry, realEntryWithoutNotification: cRealEntry - top5SsEntryNotifiedBefore,
       },
       dropped: { total: top5DroppedTotal, byReason: top5DroppedByReason },
+      // ТРЕТА НЕЗАВИСИМА ПРОВЕРКА (28.12.2026), т.4 - "Не наричай това пълна
+      // фуния без достъп до записите и ясна отметка за непълно покритие."
+      // Честно ограничение, не "пълна фуния": (1) top5History на episode-а
+      // е capped на TOP5_HISTORY_MAX_ENTRIES (по-стари появи на СЪЩИЯ
+      // episode отпадат мълчаливо); (2) records (аргументът тук) идва от
+      // /early-entry-shadow филтъра по earlyEntryShadowRelevantAt
+      // (earlyEntry.at ИЛИ ss.received "приемане", established по-горе), НЕ
+      // по собствено TOP5 събитие - TOP5 поява/отпадане на episode ИЗВЪН
+      // тоя прозорец не е представена тук.
+      coverageCaveat: `Честна извадка, не пълна фуния: top5History на всеки episode е ограничен до последните ${TOP5_HISTORY_MAX_ENTRIES} появи; населението идва от filter-а по ENTRY/приемане (earlyEntryShadowRelevantAt), не по самите TOP5 събития - TOP5 активност извън since/until прозореца тук не е представена.`,
     },
   };
 }
@@ -23362,6 +23451,11 @@ export default {
           top5Candidate: r.top5Candidate ?? null,
           queueImpulseRank: r.queueImpulseRank ?? null,
           queueImpulseTop5Notified: r.queueImpulseTop5Notified ?? null,
+          // ТРЕТА НЕЗАВИСИМА ПРОВЕРКА (28.12.2026), т.4 - "top5History липсва
+          // в per-record JSON... достъп до записите" - вече персистиран на
+          // episode-а (established по-горе), само изложен тук, нулев нов
+          // KV ключ/заявка.
+          top5History: r.top5History ?? null,
         })),
         summary: buildEarlyEntryShadowSummary(records),
       }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });

@@ -2511,6 +2511,42 @@ describe('QUEUE IMPULSE + TOP 5 POTENTIAL (20.12.2026, финално одобр
       expect(telegramCalls.length).toBe(0);
     });
 
+    // ТРЕТА НЕЗАВИСИМА ПРОВЕРКА (28.12.2026), т.2 - "допуска оценка отпреди
+    // 10 минути, въпреки че не е преоценена в настоящия цикъл. В mock тест
+    // тя стигна до изпращане. Покажи само реално актуални кандидати за
+    // този цикъл." 10 мин < 20-мин прозореца (предходната поправка) -
+    // точно примерът, който показва защо тоя праг сам по себе си не стига -
+    // "актуален за ТОЯ цикъл" изисква lastEvaluatedAt===now, не "скорошен".
+    it('т.2 (трета проверка) - top5Candidate.lastEvaluatedAt отпреди 10 мин (В рамките на старите 20 мин, но НЕ преоценен ТОЯ цикъл) -> ИЗКЛЮЧЕН от ранкинга/известията', async () => {
+      Date.now = () => FIXED_NOW;
+      const telegramCalls = [];
+      globalThis.fetch = router(telegramCalls);
+      const kv = makeKv();
+      const env = { ALERT_STATE: kv, TELEGRAM_BOT_TOKEN: 'tok', MR_TOP5_TELEGRAM_CHAT_ID: 'top5-chat' };
+      const episode = makeTop5Episode('evt-stale10', 'STALE10USDT', { netRR: 5.0, lastEvaluatedAt: FIXED_NOW - 10 * 60000 }); // 10 мин стар, иначе щеше да спечели TOP1
+      await kv.put('mrepisode:evt-stale10', JSON.stringify(episode));
+      const pool = [{ id: 'evt-stale10', symbol: 'STALE10USDT', active: true, lastPrice: 100 }];
+      await runQueueImpulseTop5Ranking(env, pool, FIXED_NOW);
+      const saved = JSON.parse(kv.m.get('mrepisode:evt-stale10'));
+      expect(saved.queueImpulseRank).toBeUndefined(); // ПРЕДИ тая поправка - 10 мин < 20-мин прозореца, преминаваше
+      expect(telegramCalls.length).toBe(0);
+    });
+
+    it('т.2 (трета проверка, контролен случай) - top5Candidate.lastEvaluatedAt === now (реално преоценен ТОЯ цикъл) -> УЧАСТВА в ранкинга/известията, не регресия', async () => {
+      Date.now = () => FIXED_NOW;
+      const telegramCalls = [];
+      globalThis.fetch = router(telegramCalls);
+      const kv = makeKv();
+      const env = { ALERT_STATE: kv, TELEGRAM_BOT_TOKEN: 'tok', MR_TOP5_TELEGRAM_CHAT_ID: 'top5-chat' };
+      const episode = makeTop5Episode('evt-fresh0', 'FRESH0USDT', { netRR: 5.0, lastEvaluatedAt: FIXED_NOW });
+      await kv.put('mrepisode:evt-fresh0', JSON.stringify(episode));
+      const pool = [{ id: 'evt-fresh0', symbol: 'FRESH0USDT', active: true, lastPrice: 100 }];
+      await runQueueImpulseTop5Ranking(env, pool, FIXED_NOW);
+      const saved = JSON.parse(kv.m.get('mrepisode:evt-fresh0'));
+      expect(saved.queueImpulseRank).toBeTruthy();
+      expect(telegramCalls.length).toBe(1);
+    });
+
     // Т.4 (втора проверка) - "Queued ranking използва member.lastPrice,
     // която може да е цена от първоначалната аномалия; FastLook не я
     // обновява. Покажи цената от последната реална TOP5 оценка."
@@ -2529,6 +2565,40 @@ describe('QUEUE IMPULSE + TOP 5 POTENTIAL (20.12.2026, финално одобр
       expect(telegramCalls.length).toBe(1);
       expect(telegramCalls[0].text).toContain('123.45'); // реалната TOP5 оценена цена
       expect(telegramCalls[0].text).not.toContain('55'); // НЕ старата пулова цена
+    });
+
+    // ТРЕТА НЕЗАВИСИМА ПРОВЕРКА (28.12.2026), т.4 - "firstNotifiedAt все
+    // още получава началното now на цикъла, не момента на успешната
+    // доставка." Симулираме реално мрежово забавяне при sendTelegram-ия
+    // await (Date.now() се "придвижва" точно когато Telegram router-ът
+    // отговори) - честният delivery timestamp трябва да е ТОЗИ по-късен
+    // момент, не цикловия FIXED_NOW.
+    it('т.4 (трета проверка) - firstNotifiedAt/queueImpulseTop5Notified.at = РЕАЛНИЯТ delivery timestamp (СЛЕД sendTelegram await-а), не цикловия now', async () => {
+      let mockNow = FIXED_NOW;
+      Date.now = () => mockNow;
+      const deliveredAt = FIXED_NOW + 3000; // реално мрежово забавяне (3с) при самата доставка
+      globalThis.fetch = async (url, options) => {
+        const s = String(url);
+        if (s.includes('api.mexc.com')) return new Response(JSON.stringify({ success: false }), { status: 200 });
+        if (s.includes('api.telegram.org')) {
+          mockNow = deliveredAt; // "мрежовото забавяне" вече е минало, Telegram ТОКУ-ЩО е потвърдил доставка
+          return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ code: -1 }), { status: 503 });
+      };
+      const kv = makeKv();
+      const env = { ALERT_STATE: kv, TELEGRAM_BOT_TOKEN: 'tok', MR_TOP5_TELEGRAM_CHAT_ID: 'top5-chat' };
+      const episode = makeTop5Episode('evt-realdeliver', 'REALDELIVERUSDT', { netRR: 2.0 });
+      episode.top5History = [{
+        direction: 'long', firstSeenAt: episode.top5Candidate.firstSeenAt, firstNotifiedAt: null,
+        endedAt: null, endedReason: null, earlyEntryAt: null, ssEntryAt: null, version: 2, // TOP5_LOGIC_VERSION, established текуща стойност
+      }];
+      await kv.put('mrepisode:evt-realdeliver', JSON.stringify(episode));
+      const pool = [{ id: 'evt-realdeliver', symbol: 'REALDELIVERUSDT', active: true, lastPrice: 100 }];
+      await runQueueImpulseTop5Ranking(env, pool, FIXED_NOW);
+      const saved = JSON.parse(kv.m.get('mrepisode:evt-realdeliver'));
+      expect(saved.queueImpulseTop5Notified.at).toBe(deliveredAt); // НЕ FIXED_NOW (цикловия момент)
+      expect(saved.top5History[0].firstNotifiedAt).toBe(deliveredAt);
     });
 
     it('wiring - runMrPoolAnalysis извиква runQueueImpulseTop5Ranking в собствен try/catch, СЛЕД exited-цикъла, ПРЕДИ финалния catch (структурна проверка)', () => {
@@ -2759,22 +2829,50 @@ describe('evaluateTop5CandidateForEpisode (задача №68, 27.12.2026) - п�
   // възпроизведено: lastEvaluatedAt се опреснява ВСЕКИ тик (реконфирмиран),
   // firstSeenAt е отпреди 25 мин (>20мин QUEUE_TIMELY_ENTRY_WINDOW_MIN) ->
   // сега СЕ премахва (анкерирано на firstSeenAt, не lastEvaluatedAt).
-  it('т.2 (втора проверка) - непрекъснато реконфирмиран кандидат, firstSeenAt отпреди 25 мин (lastEvaluatedAt опреснен ТОЯ тик) -> старата поява изтича (анкер на firstSeenAt, не lastEvaluatedAt) - свеж slot тоя тик рестартира от НУЛА, не продължава стария 25-мин firstSeenAt', () => {
+  // ТРЕТА НЕЗАВИСИМА ПРОВЕРКА (28.12.2026), т.1 - "подадох един и същ
+  // импулс на всеки 5 мин. На 25-ата минута кандидатът се затваря като
+  // stale, но В СЪЩИЯ тик се създава отново с firstSeenAt=now... Замрази
+  // истинския импулсен анкер." Поправка над предходната версия на тоя тест
+  // (която НЕ слагаше mrDetectedAt/impulseStartAt на фиктурата, затова
+  // случайно НЕ хващаше бъга) - СЪЩИЯТ импулс (mrDetectedAt/impulseStartAt
+  // съвпадат) не бива да отваря нова поява веднага след staleness.
+  it('т.1 (трета проверка) - СЪЩИЯТ импулс подаван на всеки 5 мин, кандидатът изтича като stale на 25-ата минута -> НЕ се отваря отново тоя тик (замразен импулсен анкер, без доказан нов импулс)', () => {
     const episode = baseEpisode('evt-t5-15', 'T5FIFTEENUSDT');
-    episode.top5Candidate = { mechanism: 'a', direction: 'long', firstSeenAt: FIXED_NOW - 25 * 60000, lastEvaluatedAt: FIXED_NOW - 300000, lastEvaluatedPrice: 100, reason: 'net_rr_below_threshold', netRiskRewardRatio: 1.1, entryPrice: 100, primarySl: 95, primaryTp: 108 };
+    const impulseStartAt = FIXED_NOW - 32 * 60000; // стабилен анкер на СЪЩИЯ импулс, established по-горе
+    episode.top5Candidate = {
+      mechanism: 'a', direction: 'long', firstSeenAt: FIXED_NOW - 25 * 60000, lastEvaluatedAt: FIXED_NOW - 5 * 60000,
+      lastEvaluatedPrice: 100, reason: 'net_rr_below_threshold', netRiskRewardRatio: 1.1, entryPrice: 100, primarySl: 95, primaryTp: 108,
+      mrDetectedAt: episode.mr.detected * 1000, impulseStartAt,
+    };
     episode.earlyEntryShadow = {
-      a: { lastMiss: { at: FIXED_NOW, direction: 'long', reason: 'net_rr_below_threshold', netRiskRewardRatio: 1.1 } }, // реконфирмиран ТОЧНО тоя тик
+      // СЪЩИЯТ импулс (minutesSinceImpulseStart=32 -> impulseStartAt=FIXED_NOW-32*60000, ИДЕНТИЧЕН) - реконфирмиран ТОЧНО тоя тик
+      a: { lastMiss: { at: FIXED_NOW, direction: 'long', reason: 'net_rr_below_threshold', netRiskRewardRatio: 1.1, entryPrice: 100, primarySl: 95, primaryTp: 108, minutesSinceImpulseStart: 32 } },
       b: { long: { lastMiss: null }, short: { lastMiss: null } },
     };
     const changed = evaluateTop5CandidateForEpisode(episode, { price: 100 }, FIXED_NOW);
+    expect(changed).toBe(true); // премахнат (removed=true), но БЕЗ заместител
+    expect(episode.top5Candidate).toBeNull(); // блокирано отваряне - НЕ фабрикуван нов firstSeenAt=now
+    expect(episode.top5ExpiredAnchors.long).toBe(impulseStartAt);
+  });
+
+  it('т.1 (трета проверка) - НОВ, различен импулс (друг impulseStartAt) СЛЕД изтекла поява -> разрешено честно ново отваряне, firstSeenAt=now', () => {
+    const episode = baseEpisode('evt-t5-15b', 'T5FIFTEENBUSDT');
+    const oldImpulseStartAt = FIXED_NOW - 40 * 60000;
+    episode.top5Candidate = {
+      mechanism: 'a', direction: 'long', firstSeenAt: FIXED_NOW - 25 * 60000, lastEvaluatedAt: FIXED_NOW - 5 * 60000,
+      lastEvaluatedPrice: 100, reason: 'net_rr_below_threshold', netRiskRewardRatio: 1.1, entryPrice: 100, primarySl: 95, primaryTp: 108,
+      mrDetectedAt: episode.mr.detected * 1000, impulseStartAt: oldImpulseStartAt,
+    };
+    episode.earlyEntryShadow = {
+      // ГЕНУИННО НОВ импулс (minutesSinceImpulseStart=3, съвсем различен anchor от oldImpulseStartAt)
+      a: { lastMiss: { at: FIXED_NOW, direction: 'long', reason: 'net_rr_below_threshold', netRiskRewardRatio: 1.1, entryPrice: 102, primarySl: 97, primaryTp: 112, minutesSinceImpulseStart: 3 } },
+      b: { long: { lastMiss: null }, short: { lastMiss: null } },
+    };
+    const changed = evaluateTop5CandidateForEpisode(episode, { price: 102 }, FIXED_NOW);
     expect(changed).toBe(true);
-    // ПРЕДИ поправката - старият firstSeenAt (отпреди 25 мин) се пазеше
-    // ЗАВИНАГИ, докато mechanism+direction съвпада (lastEvaluatedAt винаги
-    // "свеж"). Сега - изтеклата 20-мин поява приключва; ако slot-ът пак
-    // стане показваем СЪЩИЯ тик, той е ЧЕСТНО НОВА поява (firstSeenAt=now),
-    // не наследява стария прозорец.
     expect(episode.top5Candidate).toBeTruthy();
-    expect(episode.top5Candidate.firstSeenAt).toBe(FIXED_NOW); // рестартирано, НЕ FIXED_NOW-25*60000
+    expect(episode.top5Candidate.firstSeenAt).toBe(FIXED_NOW); // честно нова поява
+    expect(episode.top5Candidate.impulseStartAt).toBe(FIXED_NOW - 3 * 60000);
   });
 
   // Изрично БЕЗ реконфирмация тоя тик - демонстрира "честно изтекла,
@@ -2842,6 +2940,23 @@ describe('evaluateTop5CandidateForEpisode (задача №68, 27.12.2026) - п�
     expect(episode.top5Candidate.reason).toBe('mexc_quote_stale');
   });
 
+  // ТРЕТА НЕЗАВИСИМА ПРОВЕРКА (28.12.2026), т.1 (продължение) - "свеж
+  // earlyEntryGateMiss с reason=too_late се приема за TOP5 кандидат...
+  // изключи терминалните причини, включително too_late." too_late значи
+  // "прозорецът на тоя импулс вече изтече" - терминално, за разлика от
+  // т.3б по-горе (mexc_quote_stale - все още "чакащо", не терминално).
+  it('т.1 (трета проверка) - earlyEntryGateMiss.reason=too_late (терминално - прозорецът на импулса изтече) -> НЕ показваем TOP5 кандидат, дори signal-ът да е замразен', () => {
+    const episode = baseEpisode('evt-t5-18b', 'T5EIGHTEENBUSDT');
+    episode.earlyEntryShadow = {
+      a: { signal: { direction: 'long', at: FIXED_NOW - 600000, netRiskRewardRatio: 1.6, entryPrice: 100, primarySl: 95, primaryTp: 112, minutesSinceImpulseStart: 15 }, lastMiss: null },
+      b: { long: { lastMiss: null }, short: { lastMiss: null } },
+    };
+    episode.earlyEntryGateMiss = { at: FIXED_NOW, direction: 'long', mechanism: 'a', reason: 'too_late' };
+    const changed = evaluateTop5CandidateForEpisode(episode, { price: 100 }, FIXED_NOW);
+    expect(changed).toBe(false);
+    expect(episode.top5Candidate).toBeFalsy();
+  });
+
   // Т.6 - "пълна фуния" - episode.top5History трябва да записва пълния
   // жизнен цикъл (откриване, известяване, отпадане/причина, последващ
   // ENTRY), ВЪПРЕКИ изчистването на episode.top5Candidate.
@@ -2877,6 +2992,43 @@ describe('evaluateTop5CandidateForEpisode (задача №68, 27.12.2026) - п�
     expect(episode.top5History).toHaveLength(1);
     expect(episode.top5History[0].endedReason).toBe('graduated_early_entry');
     expect(episode.top5History[0].earlyEntryAt).toBe(FIXED_NOW + 60000);
+  });
+
+  // ТРЕТА НЕЗАВИСИМА ПРОВЕРКА (28.12.2026), т.3 - "TOP5 LONG, успешно
+  // известен, последван 5 мин по-късно от EARLY SHORT, се отчита като
+  // успешното предизвестие... Провери същата посока и същия импулс, преди
+  // да запишеш graduation. При смяна на посоката затвори предишния запис с
+  // причина, а не като успех."
+  it('т.3 (трета проверка) - TOP5 LONG отворен, после EARLY SHORT (ПРОТИВОПОЛОЖНА посока, НЕСВЪРЗАНА възможност) -> top5History записът на LONG се затваря с superseded_by_unrelated_entry, НЕ graduated_early_entry', () => {
+    const episode = baseEpisode('evt-t5-21', 'T5TWENTYONEUSDT');
+    episode.earlyEntryShadow = {
+      a: { lastMiss: { at: FIXED_NOW, direction: 'long', reason: 'net_rr_below_threshold', netRiskRewardRatio: 1.1 } },
+      b: { long: { lastMiss: null }, short: { lastMiss: null } },
+    };
+    evaluateTop5CandidateForEpisode(episode, { price: 100 }, FIXED_NOW);
+    expect(episode.top5Candidate.direction).toBe('long');
+    // 5 мин по-късно - НЕСВЪРЗАН EARLY SHORT (обратна посока) сработва на СЪЩИЯ episode.
+    episode.earlyEntry = { at: FIXED_NOW + 5 * 60000, direction: 'short', mechanism: 'a', entryPrice: 90, sl: 95, tp: 80, minutesSinceImpulseStart: 2 };
+    const changed = evaluateTop5CandidateForEpisode(episode, { price: 90 }, FIXED_NOW + 5 * 60000);
+    expect(changed).toBe(true);
+    expect(episode.top5Candidate).toBeNull();
+    expect(episode.top5History).toHaveLength(1); // СЪЩИЯТ LONG запис, затворен - не нов
+    expect(episode.top5History[0].endedReason).toBe('superseded_by_unrelated_entry'); // НЕ graduated_early_entry
+    expect(episode.top5History[0].earlyEntryAt).toBeNull(); // без лъжлив кредит на конверсия
+  });
+
+  it('т.3 (трета проверка) - TOP5 LONG, после EARLY LONG (СЪЩАТА посока) -> коректно graduated_early_entry (контролен случай, не регресия)', () => {
+    const episode = baseEpisode('evt-t5-22', 'T5TWENTYTWOUSDT');
+    episode.earlyEntryShadow = {
+      a: { lastMiss: { at: FIXED_NOW, direction: 'long', reason: 'net_rr_below_threshold', netRiskRewardRatio: 1.1 } },
+      b: { long: { lastMiss: null }, short: { lastMiss: null } },
+    };
+    evaluateTop5CandidateForEpisode(episode, { price: 100 }, FIXED_NOW);
+    episode.earlyEntry = { at: FIXED_NOW + 5 * 60000, direction: 'long', mechanism: 'a', entryPrice: 101, sl: 95, tp: 112, minutesSinceImpulseStart: 2 };
+    evaluateTop5CandidateForEpisode(episode, { price: 101 }, FIXED_NOW + 5 * 60000);
+    expect(episode.top5History).toHaveLength(1);
+    expect(episode.top5History[0].endedReason).toBe('graduated_early_entry');
+    expect(episode.top5History[0].earlyEntryAt).toBe(FIXED_NOW + 5 * 60000);
   });
 });
 
