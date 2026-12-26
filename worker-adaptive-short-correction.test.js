@@ -17,7 +17,7 @@ import worker, {
   resolveOrphanSymbolPendingOutcomes, planMrQueueShadowOrphanSweep, sweepOrphanedMrPoolPendingOutcomes,
   fetchDeepKlinesForOrphanSweep, ADAPTIVE_SHORT_ORPHAN_SWEEP_5M_LIMIT, summarizeAdaptiveShortOutcomeClasses,
   planEarlyEntryOutcomeQueueDiscovery, planEarlyEntryOutcomeQueueProcessing, resolveOrphanEarlyEntryOutcome,
-  sweepOrphanedEarlyEntryOutcomes, loadEarlyEntryOutcomeQueue, findEntryCandleAmbiguousBreach,
+  sweepOrphanedEarlyEntryOutcomes, loadEarlyEntryOutcomeQueue, findEntryCandleAmbiguousBreach, resolveEarlyEntryOutcome,
   classifyEarlyEntryCrossSymbolRelationship, planEarlyEntryCrossSymbolShadow, sweepEarlyEntryCrossSymbolShadow,
   calcPostTouchExcursion, planEarlyEntryExcursionQueueDiscovery, planEarlyEntryExcursionQueueProcessing,
   resolveEarlyEntryExcursion, sweepEarlyEntryExcursionShadow, loadEarlyEntryExcursionQueue,
@@ -791,14 +791,28 @@ describe('(G) sweepOrphanedEarlyEntryOutcomes (Жокер одит т.16) - EARL
     expect(discovered).toEqual([{ id: 'ancient', symbol: 'ANCIENTUSDT', enqueuedAt: now - 800 * 60000, attempts: 0 }]);
   });
 
-  it('planEarlyEntryOutcomeQueueProcessing - подрежда НАЙ-СТАРИТЕ (по enqueuedAt) първо, отрязва до бюджета - "справедлива обработка", нулева зависимост от произволния ред на опашката', () => {
+  it('planEarlyEntryOutcomeQueueProcessing - при РАВЕН брой опити подрежда НАЙ-СТАРИТЕ (по enqueuedAt) първо, отрязва до бюджета', () => {
     const queueItems = [
       { id: 'newest', symbol: 'NEWUSDT', enqueuedAt: now - 10 * 60000, attempts: 0 },
-      { id: 'oldest', symbol: 'OLDUSDT', enqueuedAt: now - 600 * 60000, attempts: 3 },
-      { id: 'middle', symbol: 'MIDUSDT', enqueuedAt: now - 300 * 60000, attempts: 1 },
+      { id: 'oldest', symbol: 'OLDUSDT', enqueuedAt: now - 600 * 60000, attempts: 0 },
+      { id: 'middle', symbol: 'MIDUSDT', enqueuedAt: now - 300 * 60000, attempts: 0 },
     ];
     const toProcess = planEarlyEntryOutcomeQueueProcessing(queueItems, 2);
     expect(toProcess.map(i => i.id)).toEqual(['oldest', 'middle']);
+  });
+
+  // 26.12.2026, собственикът провери преди deploy - "сортирането само по
+  // възраст може да задържи първите пет неуспешни записи" - при РАЗЛИЧЕН
+  // брой опити, по-малко опитаните печелят реда, независимо от възрастта -
+  // честна ротация, "заседналите" не ядат бюджета завинаги.
+  it('planEarlyEntryOutcomeQueueProcessing - по-малко опитани печелят реда ПРЕД по-стари, но многократно неуспешни записи ("справедлива ротация")', () => {
+    const queueItems = [
+      { id: 'veryOldStuck', symbol: 'STUCKUSDT', enqueuedAt: now - 600 * 60000, attempts: 10 }, // най-стар, но вече 10 неуспешни опита
+      { id: 'freshArrival', symbol: 'FRESHUSDT', enqueuedAt: now - 10 * 60000, attempts: 0 }, // съвсем нов, нулеви опити
+      { id: 'onceAttempted', symbol: 'ONCEUSDT', enqueuedAt: now - 300 * 60000, attempts: 1 },
+    ];
+    const toProcess = planEarlyEntryOutcomeQueueProcessing(queueItems, 2);
+    expect(toProcess.map((i) => i.id)).toEqual(['freshArrival', 'onceAttempted']); // veryOldStuck НЕ изяжда реда на по-малко опитаните
   });
 
   it('resolveOrphanEarlyEntryOutcome - довършва нерезолвиран earlyEntry с пресни свещи, записва episode.earlyEntryOutcome', async () => {
@@ -842,6 +856,46 @@ describe('(G) sweepOrphanedEarlyEntryOutcomes (Жокер одит т.16) - EARL
     global.fetch = origFetchLocal;
     expect(result).toBe(false);
     expect(fetchCalled).toBe(false);
+  });
+
+  // ПОПРАВКА (26.12.2026, независима проверка на собственика, преди deploy,
+  // т.7) - "Ако ENTRY е в 05:40:15, крайният срок е 11:40:15. Последната
+  // разрешена затворена 5m свещ приключва в 11:40:00. Условието
+  // lastCandleCloseAt < horizonDueAt връща false безкрайно, въпреки че
+  // реално хоризонтът е изтекъл." ENTRY структурно пада по средата на своя
+  // 5м свещ (:15 сек отместване тук) - horizonDueAt (ENTRY+360м) наследява
+  // СЪЩОТО отместване, затова НИКОГА точно не съвпада със затваряне на
+  // свещ - старата строга проверка би останала 'active' завинаги.
+  it('resolveEarlyEntryOutcome - РЕГРЕСИЯ: ENTRY не на свещна граница (05:40:15 тип случай) -> хоризонтът коректно се разпознава за изтекъл с ТОЧНО достатъчно (не повече) покритие, НЕ остава active безкрайно', () => {
+    const candleSpanMs = 300000;
+    const entryCandleOpenTime = Math.floor(now / candleSpanMs) * candleSpanMs;
+    const entryAt = entryCandleOpenTime + 15000; // 15 сек навътре в своята свещ - точно owner-ския 05:40:15 случай
+    const horizonDueAt = entryAt + 360 * 60000; // 11:40:15 тип граница
+    // Точно 72 свещи (360м/5м) СЛЕД входната свещ, последната затваря на
+    // horizonDueAt-15000 (11:40:00 тип) - СЪЩОТО структурно отместване,
+    // никога точно horizonDueAt.
+    const candles = [];
+    for (let i = 0; i <= 72; i++) {
+      candles.push({ openTime: entryCandleOpenTime + i * candleSpanMs, high: 95, low: 85, close: 90 }); // никога не докосва SL(80)/TP(110) - остава 'active'
+    }
+    const episode = { earlyEntry: { at: entryAt, direction: 'long', sl: 80, tp: 110 }, earlyEntryOutcome: null };
+    const changed = resolveEarlyEntryOutcome(episode, { c5Closed: candles }, now);
+    expect(changed).toBe(true); // НЕ false - старият бъг би върнал false тук завинаги
+    expect(episode.earlyEntryOutcome).toEqual({ resolved: true, status: 'horizon_expired_no_touch', reliable: true, reason: null, firstHitAt: null, resolvedAt: now });
+  });
+
+  it('resolveEarlyEntryOutcome - истински непълно покритие (>=1 цяла свещ липсва преди хоризонта) все още честно връща false (чака нови данни), НЕ се бърка с горния случай', () => {
+    const candleSpanMs = 300000;
+    const entryCandleOpenTime = Math.floor(now / candleSpanMs) * candleSpanMs;
+    const entryAt = entryCandleOpenTime + 15000;
+    const horizonDueAt = entryAt + 360 * 60000;
+    // Само 70 от нужните 72 свещи - липсват ЦЕЛИ 2 свещи (10 мин) преди хоризонта.
+    const candles = [];
+    for (let i = 0; i <= 70; i++) candles.push({ openTime: entryCandleOpenTime + i * candleSpanMs, high: 95, low: 85, close: 90 });
+    const episode = { earlyEntry: { at: entryAt, direction: 'long', sl: 80, tp: 110 }, earlyEntryOutcome: null };
+    const changed = resolveEarlyEntryOutcome(episode, { c5Closed: candles }, now);
+    expect(changed).toBe(false); // честно "чакай пак", НЕ фабрикуван horizon_expired_no_touch
+    expect(episode.earlyEntryOutcome).toBeNull();
   });
 
   it('пълна интеграция - mrpool празен (символът демотиран/излязъл от active:true), ден-индекс сочи към епизода -> sweep-ът го намира и резолвва самостоятелно', async () => {
@@ -927,6 +981,93 @@ describe('(G) sweepOrphanedEarlyEntryOutcomes (Жокер одит т.16) - EARL
     expect(queueAfter.items.find(i => i.id === 'ep_stuck_ee')).toBeUndefined();
   });
 
+  // "Discovery търси в инкрементален прозорец по дневния индекс и пропуска
+  // active:true епизодите. Стар епизод, демотиран по-късно, може да остане
+  // извън тоя прозорец и никога да не влезе в опашката." - episode, записан
+  // на ден 36ч назад (различен ден-бъкет от "днес"), все още active:true при
+  // ПЪРВИЯ sweep (затова не влиза в опашката, макар discovery-то да го
+  // "вижда" в рамките на 48ч backfill-а), демотиран между тик 1 и тик 2.
+  // Чисто инкрементален тик 2 (discoverySince = lastDiscoveryAt-40мин, "днес"
+  // само) НЕ преглежда отново вчерашния ден-бъкет -> никога не го намира без
+  // periodic full-rescan. Тик 3, след EARLY_ENTRY_OUTCOME_QUEUE_FULL_RESCAN_INTERVAL_MS
+  // (6ч), прави пълен 48ч backfill отново -> намира го, вече демотиран.
+  it('sweepOrphanedEarlyEntryOutcomes - periodic full-rescan намира епизод, активен при ВСЕКИ инкрементален sweep, по-късно демотиран извън инкременталния прозорец (реален структурен риск от т.3)', async () => {
+    const priorDayTs = now - 36 * 3600000; // гарантирано различен календарен ден от "now"
+    const priorDayKey = `${MR_EPISODE_DAY_INDEX_PREFIX}${new Date(priorDayTs).toISOString().slice(0, 10)}`;
+    const kv = makeKv({
+      'mrpool': JSON.stringify([{ id: 'ep_demoted', symbol: 'DEMOUSDT', active: true }]),
+      [priorDayKey]: JSON.stringify(['ep_demoted']),
+      'mrepisode:ep_demoted': JSON.stringify({
+        id: 'ep_demoted', symbol: 'DEMOUSDT',
+        earlyEntry: { at: priorDayTs, direction: 'long', sl: 90, tp: 110 },
+        earlyEntryOutcome: null,
+      }),
+    });
+    const env = { ALERT_STATE: kv, RELAY_URL: 'https://relay.test', RELAY_TOKEN: 'tok' };
+    const origFetchLocal = global.fetch;
+    global.fetch = async () => ({ ok: true, status: 200, text: async () => '[]' }); // без данни - само discovery/queue се интересува тоя тест
+
+    // Тик 1 (now) - първи run, пълен 48ч backfill вижда ep_demoted, НО
+    // activePoolIds все още го съдържа (active:true) -> НЕ влиза в опашката.
+    const tick1 = await sweepOrphanedEarlyEntryOutcomes(env, now);
+    expect(tick1.discovered).toBe(0);
+    let queueAfterTick1 = await loadEarlyEntryOutcomeQueue(env);
+    expect(queueAfterTick1.items.find(i => i.id === 'ep_demoted')).toBeUndefined();
+
+    // Демотиране между тиковете - излиза от active:true пула.
+    await kv.put('mrpool', JSON.stringify([]));
+
+    // Тик 2 - 21мин по-късно (над throttle-а), НО под 6ч full-rescan
+    // интервала -> чисто инкрементален discoverySince ("днес" само) -
+    // вчерашният ден-бъкет НЕ се преглежда отново -> пропуснат, въпреки
+    // демотирането.
+    const tick2 = await sweepOrphanedEarlyEntryOutcomes(env, now + 21 * 60000);
+    expect(tick2.discovered).toBe(0);
+    let queueAfterTick2 = await loadEarlyEntryOutcomeQueue(env);
+    expect(queueAfterTick2.items.find(i => i.id === 'ep_demoted')).toBeUndefined();
+
+    // Тик 3 - над 6ч от последния full-rescan -> периодичен пълен 48ч
+    // backfill отново -> вчерашният ден-бъкет се преглежда -> ep_demoted вече
+    // НЕ е active -> най-сетне влиза в опашката.
+    const tick3At = now + 6 * 3600000 + 21 * 60000;
+    const tick3 = await sweepOrphanedEarlyEntryOutcomes(env, tick3At);
+    global.fetch = origFetchLocal;
+    expect(tick3.discovered).toBe(1);
+    const queueAfterTick3 = await loadEarlyEntryOutcomeQueue(env);
+    expect(queueAfterTick3.items.find(i => i.id === 'ep_demoted')).toBeDefined();
+  });
+
+  // "exception пътят не увеличава attempts" - ПОПРАВКА (26.12.2026,
+  // собственикът провери преди deploy): resolveOrphanEarlyEntryOutcome,
+  // хвърлящ грешка (напр. мрежов отказ на И трите fallback източника), все
+  // пак трябва да увеличи item.attempts, иначе перманентно проблемен символ
+  // би заседнал в опашката завинаги при attempts:0, ядейки слот всеки тик.
+  it('sweepOrphanedEarlyEntryOutcomes - exception от resolveOrphanEarlyEntryOutcome (И трите fallback източника отказват) все пак УВЕЛИЧАВА item.attempts, не заседва на attempts:0', async () => {
+    const entryAt = now - 2 * 3600000;
+    const todayKey = `${MR_EPISODE_DAY_INDEX_PREFIX}${new Date(now).toISOString().slice(0, 10)}`;
+    const kv = makeKv({
+      'mrpool': JSON.stringify([]),
+      [todayKey]: JSON.stringify(['ep_throws']),
+      'mrepisode:ep_throws': JSON.stringify({
+        id: 'ep_throws', symbol: 'THROWSUSDT',
+        earlyEntry: { at: entryAt, direction: 'long', sl: 90, tp: 110 },
+        earlyEntryOutcome: null,
+      }),
+    });
+    const env = { ALERT_STATE: kv, RELAY_URL: 'https://relay.test', RELAY_TOKEN: 'tok' };
+    const origFetchLocal = global.fetch;
+    // ВСИЧКИ заявки отказват (relay/MEXC Futures/MEXC Spot) -
+    // fetchDeepKlinesForOrphanSweepWithSource хвърля, resolveOrphanEarlyEntryOutcome го пропуска нагоре.
+    global.fetch = async () => ({ ok: false, status: 500, text: async () => 'err', json: async () => ({}) });
+    const result = await sweepOrphanedEarlyEntryOutcomes(env, now);
+    global.fetch = origFetchLocal;
+    expect(result.checked).toBe(1);
+    const queueAfter = await loadEarlyEntryOutcomeQueue(env);
+    const item = queueAfter.items.find(i => i.id === 'ep_throws');
+    expect(item).toBeDefined();
+    expect(item.attempts).toBe(1); // НЕ 0 - exception пътят брои опита
+  });
+
   it('заседнал запис (вечно празни свещи) НЕ блокира обработката на ДРУГ здрав запис в СЪЩИЯ цикъл - всеки запис харчи само СВОЙ слот от бюджета', async () => {
     const stuckAt = now - 500 * 60000;
     const healthyAt = now - 2 * 3600000; // в рамките на хоризонта, ще резолвира чисто
@@ -983,25 +1124,52 @@ describe('(H) EARLY ENTRY cross-symbol SHADOW диагностика (26.12.2026
     const long = { id: 'dia_long', direction: 'long', at: 1798233182000, outcome: null }; // 23:13:02 UTC
     const short = { id: 'dia_short', direction: 'short', at: 1798233315000, outcome: null }; // 23:15:15 UTC
     const rel = classifyEarlyEntryCrossSymbolRelationship(short, long);
-    expect(rel).toEqual({ otherId: 'dia_long', relationship: 'opposing_active_signal', reason: 'opposite_direction_other_still_unresolved' });
+    expect(rel).toEqual({ otherId: 'dia_long', relationship: 'opposing_active_signal', reason: 'opposite_direction_other_still_open_at_signal_time' });
+  });
+
+  // ПОПРАВКА (26.12.2026, независима проверка на собственика, преди deploy) -
+  // "classifyEarlyEntryCrossSymbolRelationship гледа дали предишният outcome
+  // е resolved СЕГА, не дали е бил разрешен КЪМ МОМЕНТА на новия вход. В
+  // изолиран тест с DIA LONG, последван 2 минути по-късно от SHORT, при SL
+  // на LONG след 52 минути, кодът връща genuinely_new_impulse. Това е
+  // погрешно." - точно тоя сценарий: по времето на SHORT-а (current.at)
+  // LONG-ът още НЕ е бил резолвиран (resolvedAt идва 52 мин по-късно) -
+  // трябва opposing_active_signal, НЕ genuinely_new_impulse, независимо че
+  // към момента, в който sweep-ът РЕАЛНО проверява двата записа, LONG-ът
+  // вече Е resolved:true.
+  it('classifyEarlyEntryCrossSymbolRelationship - РЕГРЕСИЯ: другият СЕГА е resolved:true, но е бил ОТВОРЕН към момента на новия сигнал -> opposing_active_signal, НЕ genuinely_new_impulse', () => {
+    const longAt = 1798233182000; // 23:13:02 UTC
+    const shortAt = 1798233315000; // 23:15:15 UTC, 2 мин по-късно
+    const longResolvedAt = longAt + 52 * 60000; // SL на LONG-а, 52 мин СЛЕД SHORT-а
+    const long = { id: 'dia_long', direction: 'long', at: longAt, outcome: { resolved: true, status: 'invalidation_breached', resolvedAt: longResolvedAt } };
+    const short = { id: 'dia_short', direction: 'short', at: shortAt, outcome: null };
+    const rel = classifyEarlyEntryCrossSymbolRelationship(short, long);
+    expect(rel).toEqual({ otherId: 'dia_long', relationship: 'opposing_active_signal', reason: 'opposite_direction_other_still_open_at_signal_time' });
+  });
+
+  it('classifyEarlyEntryCrossSymbolRelationship - "не приемай неизвестен резултат за потвърден нов импулс" - resolved:true БЕЗ записан resolvedAt -> третира се като ВСЕ ОЩЕ отворен, не genuinely_new_impulse', () => {
+    const other = { id: 'unknownTiming', direction: 'long', at: now - 6 * 3600000, outcome: { resolved: true, status: 'tp_reached' } }; // resolved:true, но БЕЗ resolvedAt
+    const current = { id: 'new', direction: 'short', at: now, outcome: null };
+    const rel = classifyEarlyEntryCrossSymbolRelationship(current, other);
+    expect(rel.relationship).toBe('opposing_active_signal');
   });
 
   it('classifyEarlyEntryCrossSymbolRelationship - СЪЩАТА посока, другият ВСЕ ОЩЕ нерезолвиран -> duplicated_opportunity (реалния SCRUSDT случай - две LONG записи)', () => {
     const first = { id: 'scr1', direction: 'long', at: now - 30 * 60000, outcome: null };
     const second = { id: 'scr2', direction: 'long', at: now, outcome: null };
     const rel = classifyEarlyEntryCrossSymbolRelationship(second, first);
-    expect(rel).toEqual({ otherId: 'scr1', relationship: 'duplicated_opportunity', reason: 'same_direction_other_still_unresolved' });
+    expect(rel).toEqual({ otherId: 'scr1', relationship: 'duplicated_opportunity', reason: 'same_direction_other_still_open_at_signal_time' });
   });
 
-  it('classifyEarlyEntryCrossSymbolRelationship - другият вече резолвиран И достатъчно отдалечен (>QUEUE_TIMELY_ENTRY_WINDOW_MIN) -> genuinely_new_impulse', () => {
-    const first = { id: 'old', direction: 'long', at: now - 6 * 3600000, outcome: { resolved: true, status: 'tp_reached' } };
+  it('classifyEarlyEntryCrossSymbolRelationship - другият резолвиран ПРЕДИ новия сигнал И достатъчно отдалечен (>QUEUE_TIMELY_ENTRY_WINDOW_MIN) -> genuinely_new_impulse', () => {
+    const first = { id: 'old', direction: 'long', at: now - 6 * 3600000, outcome: { resolved: true, status: 'tp_reached', resolvedAt: now - 6 * 3600000 } };
     const second = { id: 'new', direction: 'long', at: now, outcome: null };
     const rel = classifyEarlyEntryCrossSymbolRelationship(second, first);
-    expect(rel).toEqual({ otherId: 'old', relationship: 'genuinely_new_impulse', reason: 'other_already_resolved_sufficiently_separated' });
+    expect(rel).toEqual({ otherId: 'old', relationship: 'genuinely_new_impulse', reason: 'other_already_resolved_before_signal_time_and_sufficiently_separated' });
   });
 
-  it('classifyEarlyEntryCrossSymbolRelationship - другият вече резолвиран, но все още В прозореца (<=20мин), СЪЩАТА посока -> duplicated_opportunity (вероятно СЪЩАТА видяна двукратно)', () => {
-    const first = { id: 'old2', direction: 'short', at: now - 10 * 60000, outcome: { resolved: true, status: 'sl_breached_needs_reassessment' } };
+  it('classifyEarlyEntryCrossSymbolRelationship - другият резолвиран ПРЕДИ новия сигнал, но все още В прозореца (<=20мин), СЪЩАТА посока -> duplicated_opportunity (вероятно СЪЩАТА видяна двукратно)', () => {
+    const first = { id: 'old2', direction: 'short', at: now - 10 * 60000, outcome: { resolved: true, status: 'sl_breached_needs_reassessment', resolvedAt: now - 10 * 60000 } };
     const second = { id: 'new2', direction: 'short', at: now, outcome: null };
     const rel = classifyEarlyEntryCrossSymbolRelationship(second, first);
     expect(rel).toEqual({ otherId: 'old2', relationship: 'duplicated_opportunity', reason: 'same_direction_overlapping_window_after_other_resolved' });
@@ -1017,13 +1185,13 @@ describe('(H) EARLY ENTRY cross-symbol SHADOW диагностика (26.12.2026
     expect(plan.find(p => p.id === 'dia_long')).toBeUndefined();
     expect(plan.find(p => p.id === 'dia_short')).toEqual({
       id: 'dia_short',
-      relationships: [{ otherId: 'dia_long', relationship: 'opposing_active_signal', reason: 'opposite_direction_other_still_unresolved' }],
+      relationships: [{ otherId: 'dia_long', relationship: 'opposing_active_signal', reason: 'opposite_direction_other_still_open_at_signal_time' }],
     });
   });
 
   it('planEarlyEntryCrossSymbolShadow - CHILLGUYUSDT/AINUSDT тип случай (две СЕПАРАТНИ, но ДОСТАТЪЧНО отдалечени, вече резолвирани episode-и) -> genuinely_new_impulse, НЕ флагва като конфликт', () => {
     const episodes = [
-      { id: 'cg1', symbol: 'CHILLGUYUSDT', earlyEntry: { direction: 'long', at: now - 6 * 3600000 }, earlyEntryOutcome: { resolved: true, status: 'tp_reached' } },
+      { id: 'cg1', symbol: 'CHILLGUYUSDT', earlyEntry: { direction: 'long', at: now - 6 * 3600000 }, earlyEntryOutcome: { resolved: true, status: 'tp_reached', resolvedAt: now - 6 * 3600000 } },
       { id: 'cg2', symbol: 'CHILLGUYUSDT', earlyEntry: { direction: 'short', at: now }, earlyEntryOutcome: null },
     ];
     const plan = planEarlyEntryCrossSymbolShadow(episodes);
@@ -1056,8 +1224,39 @@ describe('(H) EARLY ENTRY cross-symbol SHADOW диагностика (26.12.2026
     expect(longAfter.earlyEntryCrossSymbolShadow).toBeUndefined(); // по-ранният НЕ се анотира - няма по-ранен конфликт срещу него
     const shortAfter = JSON.parse(await kv.get('mrepisode:dia_short'));
     expect(shortAfter.earlyEntryCrossSymbolShadow.relationships).toEqual([
-      { otherId: 'dia_long', relationship: 'opposing_active_signal', reason: 'opposite_direction_other_still_unresolved' },
+      { otherId: 'dia_long', relationship: 'opposing_active_signal', reason: 'opposite_direction_other_still_open_at_signal_time' },
     ]);
+  });
+
+  // ПОПРАВКА (26.12.2026, собственикът провери преди deploy) - "Cross-symbol
+  // сравнява целия JSON с checkedAt:now, което води до повторен запис дори
+  // при непроменени relationships." - вторият тик, БЕЗ никаква промяна в
+  // данните, НЕ трябва да пренапише episode-а.
+  it('sweepEarlyEntryCrossSymbolShadow - втори тик БЕЗ промяна в relationships -> нулев допълнителен save (записва само при смислена промяна)', async () => {
+    const todayKey = `${MR_EPISODE_DAY_INDEX_PREFIX}${new Date(now).toISOString().slice(0, 10)}`;
+    const kv = makeKv({
+      'mrpool': JSON.stringify([]),
+      [todayKey]: JSON.stringify(['dia_long2', 'dia_short2']),
+      'mrepisode:dia_long2': JSON.stringify({
+        id: 'dia_long2', symbol: 'DIA2USDT',
+        earlyEntry: { direction: 'long', at: now - 2 * 60000 }, earlyEntryOutcome: null,
+      }),
+      'mrepisode:dia_short2': JSON.stringify({
+        id: 'dia_short2', symbol: 'DIA2USDT',
+        earlyEntry: { direction: 'short', at: now }, earlyEntryOutcome: null,
+      }),
+    });
+    const env = { ALERT_STATE: kv };
+    const first = await sweepEarlyEntryCrossSymbolShadow(env, now);
+    expect(first.annotated).toBe(1);
+    const afterFirst = JSON.parse(await kv.get('mrepisode:dia_short2'));
+    const checkedAtAfterFirst = afterFirst.earlyEntryCrossSymbolShadow.checkedAt;
+    // Втори тик, достатъчно по-късно да мине throttle-а, БЕЗ никаква
+    // промяна в епизодите - relationships остават идентични.
+    const second = await sweepEarlyEntryCrossSymbolShadow(env, now + 21 * 60000); // над established 20-мин throttle интервала
+    expect(second.annotated).toBe(0); // нулев save - честна проверка само на relationships, не на целия обект с нов checkedAt
+    const afterSecond = JSON.parse(await kv.get('mrepisode:dia_short2'));
+    expect(afterSecond.earlyEntryCrossSymbolShadow.checkedAt).toBe(checkedAtAfterFirst); // checkedAt НЕ е обновен - нищо не е презаписано
   });
 
   it('sweepEarlyEntryCrossSymbolShadow - символ с ЕДИНСТВЕН earlyEntry запис -> нулев cross-episode риск по дефиниция, нищо не се анотира', async () => {
@@ -1094,13 +1293,14 @@ describe('(I) EARLY ENTRY потенциал след TP/SL - 30/60/120/360м ex
   const now = Date.now();
   const MR_EPISODE_DAY_INDEX_PREFIX = 'mrepdayidx:';
 
-  it('calcPostTouchExcursion - LONG, достатъчно свещи за ВСИЧКИ 4 хоризонта -> всеки хоризонт пресметнат, tpReachedWithinHorizon вярно', () => {
+  it('calcPostTouchExcursion - LONG, достатъчно свещи за ВСИЧКИ 4 хоризонта -> всеки хоризонт пресметнат, tpReachedWithinHorizon вярно, beyondTouchLevel спрямо TP', () => {
     const firstHitAt = now;
     const candles = [];
     for (let i = 0; i <= 72; i++) candles.push({ openTime: firstHitAt + i * 300000, high: 112, low: 90, close: 105 });
-    const horizons = calcPostTouchExcursion({ direction: 'long', entryPrice: 100, tp: 110, candles, firstHitAt });
-    expect(horizons[30]).toEqual({ maxFavorablePct: 12, maxAdversePct: 10, closeAtHorizonPct: 5, tpReachedWithinHorizon: true });
-    expect(horizons[360]).toEqual({ maxFavorablePct: 12, maxAdversePct: 10, closeAtHorizonPct: 5, tpReachedWithinHorizon: true });
+    const horizons = calcPostTouchExcursion({ direction: 'long', entryPrice: 100, sl: 90, tp: 110, touchPrice: 110, candles, firstHitAt });
+    // touchPct = (110-100)/100*100 = 10, riskPct = (100-90)/100*100 = 10
+    expect(horizons[30]).toEqual({ maxFavorablePct: 12, maxAdversePct: 10, closeAtHorizonPct: 5, tpReachedWithinHorizon: true, beyondTouchLevelPct: 2, beyondTouchLevelR: 0.2 });
+    expect(horizons[360]).toEqual({ maxFavorablePct: 12, maxAdversePct: 10, closeAtHorizonPct: 5, tpReachedWithinHorizon: true, beyondTouchLevelPct: 2, beyondTouchLevelR: 0.2 });
   });
 
   it('calcPostTouchExcursion - недостатъчна свещна дълбочина за по-дългите хоризонти -> честно null, НЕ фабрикувана стойност', () => {
@@ -1112,6 +1312,49 @@ describe('(I) EARLY ENTRY потенциал след TP/SL - 30/60/120/360м ex
     expect(horizons[60]).not.toBeNull();
     expect(horizons[120]).toBeNull(); // нужни 24 свещи напред, имаме само 20
     expect(horizons[360]).toBeNull();
+  });
+
+  // ПОПРАВКА (26.12.2026, независима проверка на собственика, преди deploy) -
+  // "calcPostTouchExcursion използва startIdx + candlesNeeded и включва и
+  // крайната свещ. За 30 минути това са 7 вместо 6 петминутни свещи. Тест с
+  // екстремум в седмата свещ го отчита неправилно като част от 30-минутния
+  // хоризонт." - точно тоя сценарий: екстремум (high=130) точно в 7-та свещ
+  // СЛЕД докосването - трябва да НЕ влиза в 30-мин (6-свещен) прозорец, но
+  // ДА влиза в 360-мин прозореца (който обхваща и нея).
+  it('calcPostTouchExcursion - РЕГРЕСИЯ: екстремум в 7-та свещ след докосването НЕ влиза в 30-мин (6-свещен) прозорец, но влиза в 360-мин', () => {
+    const firstHitAt = now;
+    const candles = [];
+    // Самата ТОЧКА НА ДОКОСВАНЕ (i=0) - умишлено екстремна (200), трябва да е
+    // ИЗКЛЮЧЕНА от всички пост-докосване прозорци ("не включвай неизвестната
+    // последователност вътре в свещта на докосването").
+    candles.push({ openTime: firstHitAt, high: 200, low: 10, close: 150 });
+    for (let i = 1; i <= 72; i++) {
+      // 7-мата свещ СЛЕД докосването (i=7) - екстремум 130, извън 30-мин (6-свещен) прозорец.
+      const high = i === 7 ? 130 : 112;
+      candles.push({ openTime: firstHitAt + i * 300000, high, low: 98, close: 105 });
+    }
+    const horizons = calcPostTouchExcursion({ direction: 'long', entryPrice: 100, sl: 90, tp: 110, touchPrice: 110, candles, firstHitAt });
+    expect(horizons[30].maxFavorablePct).toBe(12); // НЕ 30 (130-100)/100*100 - 7-мата свещ е извън прозореца
+    expect(horizons[360].maxFavorablePct).toBe(30); // 360-мин прозорецът Я ОБХВАЩА - (130-100)/100*100
+  });
+
+  // "Втори тест: липсват 10 минути от свещната история, но функцията пак
+  // връща завършен 360-минутен резултат... Проверявай timestamps,
+  // непрекъснатост и реален край на хоризонта."
+  it('calcPostTouchExcursion - РЕГРЕСИЯ: 10-минутна дупка в свещната история (2 липсващи 5м свещи) ВЪТРЕ в 360-мин прозореца -> честен null, НЕ "завършен" резултат; по-късите хоризонти (без дупката) остават валидни', () => {
+    const firstHitAt = now;
+    const candles = [];
+    candles.push({ openTime: firstHitAt, high: 200, low: 10, close: 150 }); // touch свещ, изключена
+    let t = firstHitAt;
+    for (let i = 1; i <= 72; i++) {
+      if (i === 51) t += 2 * 300000; // "липсват 10 минути" - прескачаме 2 свещи тук, веригата продължава от нов anchor
+      t += 300000;
+      candles.push({ openTime: t, high: 112, low: 98, close: 105 });
+    }
+    const horizons = calcPostTouchExcursion({ direction: 'long', entryPrice: 100, sl: 90, tp: 110, touchPrice: 110, candles, firstHitAt });
+    expect(horizons[30]).not.toBeNull(); // прозорецът (свещи 1-6) е ПРЕДИ дупката - непрекъснат
+    expect(horizons[120]).not.toBeNull(); // прозорецът (свещи 1-24) е ПРЕДИ дупката - непрекъснат
+    expect(horizons[360]).toBeNull(); // 360-мин прозорецът ОБХВАЩА дупката при свещ 51 - честно null, НЕ фабрикуван "пълен" резултат
   });
 
   it('planEarlyEntryExcursionQueueDiscovery - само РЕАЛНО докоснати (tp_reached/invalidation_breached/sl_breached_needs_reassessment), не unconfirmed/expired/unknown/вече пълни/вече в опашката', () => {
@@ -1137,6 +1380,19 @@ describe('(I) EARLY ENTRY потенциал след TP/SL - 30/60/120/360м ex
     ];
     const toProcess = planEarlyEntryExcursionQueueProcessing(queueItems, now, 5);
     expect(toProcess.map((i) => i.id)).toEqual(['due2older', 'due1']);
+  });
+
+  // "Сортирането само по възраст може да задържи първите пет неуспешни
+  // записи... Нужни са справедливо редуване и ограничени опити и при
+  // exception." - СЪЩАТА поправка като при planEarlyEntryOutcomeQueueProcessing.
+  it('planEarlyEntryExcursionQueueProcessing - "справедлива ротация": по-малко опитани печелят реда пред многократно неуспешен, но по-стар запис', () => {
+    const queueItems = [
+      { id: 'veryOldStuck', symbol: 'STUCKUSDT', firstHitAt: now - 800 * 60000, attempts: 10 },
+      { id: 'freshDue', symbol: 'FRESHUSDT', firstHitAt: now - 400 * 60000, attempts: 0 },
+      { id: 'onceAttempted', symbol: 'ONCEUSDT', firstHitAt: now - 500 * 60000, attempts: 1 },
+    ];
+    const toProcess = planEarlyEntryExcursionQueueProcessing(queueItems, now, 2);
+    expect(toProcess.map((i) => i.id)).toEqual(['freshDue', 'onceAttempted']);
   });
 
   it('sweepEarlyEntryExcursionShadow - пълна интеграция, TP first случай -> episode.earlyEntryExcursion.complete=true с всички 4 хоризонта', async () => {
@@ -1168,6 +1424,71 @@ describe('(I) EARLY ENTRY потенциал след TP/SL - 30/60/120/360м ex
     expect(updated.earlyEntryExcursion.complete).toBe(true);
     expect(updated.earlyEntryExcursion.reliable).toBe(true);
     expect(updated.earlyEntryExcursion.horizons[360].tpReachedWithinHorizon).toBe(true);
+  });
+
+  // "Същият риск съществува при късно разрешен outcome за excursion." -
+  // СЪЩИЯТ periodic full-rescan механизъм (т.3), сега доказан и за
+  // excursion опашката: episode, чиито ден-бъкет (от момента на ENTRY, 36ч
+  // назад - различен календарен ден) вече е извън чисто инкременталния
+  // discoverySince прозорец към момента, в който outcome-ът му реално се
+  // докосва/резолвира - само periodic full-rescan (не чистата инкрементална
+  // стъпка) го намира.
+  it('sweepEarlyEntryExcursionShadow - periodic full-rescan намира episode с докоснат outcome на ден-бъкет извън инкременталния прозорец (огледално на outcome опашката, т.3)', async () => {
+    const priorDayTs = now - 36 * 3600000; // гарантирано различен календарен ден от "now"
+    const priorDayKey = `${MR_EPISODE_DAY_INDEX_PREFIX}${new Date(priorDayTs).toISOString().slice(0, 10)}`;
+    const kv = makeKv({
+      [priorDayKey]: JSON.stringify(['ep_exc_demoted']),
+      'mrepisode:ep_exc_demoted': JSON.stringify({
+        id: 'ep_exc_demoted', symbol: 'EXCDEMOUSDT',
+        earlyEntry: { direction: 'long', entryPrice: 100, tp: 110, sl: 90, at: priorDayTs },
+        earlyEntryOutcome: { resolved: true, status: 'tp_reached', firstHitAt: priorDayTs },
+      }),
+      // Симулира предходен sweep, вече минал точно СЕГА (lastDiscoveryAt=
+      // lastFullRescanAt=now), БЕЗ да е видял тоя запис (outcome-ът му се е
+      // докоснал/резолвирал точно след тая сверка).
+      'earlyentryexcursionqueue': JSON.stringify({ items: [], lastDiscoveryAt: now, lastFullRescanAt: now }),
+    });
+    const env = { ALERT_STATE: kv, RELAY_URL: 'https://relay.test', RELAY_TOKEN: 'tok' };
+    const origFetchLocal = global.fetch;
+    global.fetch = async () => ({ ok: true, status: 200, text: async () => '[]' });
+
+    // Тик 2 (21мин по-късно, над throttle-а, под 6ч full-rescan интервала) -
+    // чисто инкрементален discoverySince ("днес" само) - НЕ вижда вчерашния
+    // ден-бъкет.
+    const tick2 = await sweepEarlyEntryExcursionShadow(env, now + 21 * 60000);
+    expect(tick2.discovered).toBe(0);
+
+    // Тик 3 - над 6ч от последния full-rescan -> периодичен пълен 48ч
+    // backfill -> вчерашният ден-бъкет се преглежда -> намира се.
+    const tick3 = await sweepEarlyEntryExcursionShadow(env, now + 6 * 3600000 + 21 * 60000);
+    global.fetch = origFetchLocal;
+    expect(tick3.discovered).toBe(1);
+  });
+
+  // "exception пътят не увеличава attempts" - СЪЩАТА поправка като при
+  // sweepOrphanedEarlyEntryOutcomes, сега за excursion опашката.
+  it('sweepEarlyEntryExcursionShadow - exception от resolveEarlyEntryExcursion (И трите fallback източника отказват) все пак УВЕЛИЧАВА item.attempts', async () => {
+    const entryAt = now - 460 * 60000;
+    const firstHitAt = now - 400 * 60000;
+    const todayKey = `${MR_EPISODE_DAY_INDEX_PREFIX}${new Date(now).toISOString().slice(0, 10)}`;
+    const kv = makeKv({
+      [todayKey]: JSON.stringify(['ep_exc_throws']),
+      'mrepisode:ep_exc_throws': JSON.stringify({
+        id: 'ep_exc_throws', symbol: 'EXCTHROWSUSDT',
+        earlyEntry: { direction: 'long', entryPrice: 100, tp: 110, sl: 90, at: entryAt },
+        earlyEntryOutcome: { resolved: true, status: 'tp_reached', firstHitAt },
+      }),
+    });
+    const env = { ALERT_STATE: kv, RELAY_URL: 'https://relay.test', RELAY_TOKEN: 'tok' };
+    const origFetchLocal = global.fetch;
+    global.fetch = async () => ({ ok: false, status: 500, text: async () => 'err', json: async () => ({}) });
+    const result = await sweepEarlyEntryExcursionShadow(env, now);
+    global.fetch = origFetchLocal;
+    expect(result.checked).toBe(1);
+    const queueAfter = await loadEarlyEntryExcursionQueue(env);
+    const item = queueAfter.items.find((i) => i.id === 'ep_exc_throws');
+    expect(item).toBeDefined();
+    expect(item.attempts).toBe(1); // НЕ 0
   });
 
   it('ограничени повторни опити - ПОСТОЯННО недостатъчна свещна дълбочина -> терминално reliable:false след EARLY_ENTRY_EXCURSION_MAX_ATTEMPTS опити', async () => {
@@ -1233,11 +1554,29 @@ describe('(J) /analytics-candles - validateAnalyticsCandlesParams/checkAndIncrem
     expect(validateAnalyticsCandlesParams(new URL('https://w.mock/analytics-candles?symbol=BTCUSDT&interval=1m')).ok).toBe(false);
     expect(validateAnalyticsCandlesParams(new URL('https://w.mock/analytics-candles?symbol=BTCUSDT&source=bogus')).ok).toBe(false);
   });
-  it('validateAnalyticsCandlesParams - валидни параметри, default-и (interval=5m, source=mexcFutures, limit=200), limit КЛАМПНАТ до ANALYTICS_CANDLES_MAX_LIMIT', () => {
+  it('validateAnalyticsCandlesParams - валидни параметри, default-и (interval=5m, source=mexcFutures, limit=200, since/until null), limit КЛАМПНАТ до ANALYTICS_CANDLES_MAX_LIMIT', () => {
     const r1 = validateAnalyticsCandlesParams(new URL('https://w.mock/analytics-candles?symbol=btcusdt'));
-    expect(r1).toEqual({ ok: true, params: { symbol: 'BTCUSDT', interval: '5m', source: 'mexcFutures', limit: 200 } });
+    expect(r1).toEqual({ ok: true, params: { symbol: 'BTCUSDT', interval: '5m', source: 'mexcFutures', limit: 200, since: null, until: null } });
     const r2 = validateAnalyticsCandlesParams(new URL('https://w.mock/analytics-candles?symbol=BTCUSDT&limit=99999'));
     expect(r2.params.limit).toBe(1000);
+  });
+  // "Липсват и параметри за конкретен исторически времеви прозорец" -
+  // (26.12.2026, собственикът провери преди deploy)
+  it('validateAnalyticsCandlesParams - since/until валидни ms timestamps, подават се в params', () => {
+    const r = validateAnalyticsCandlesParams(new URL('https://w.mock/analytics-candles?symbol=BTCUSDT&since=1000&until=2000'));
+    expect(r).toEqual({ ok: true, params: { symbol: 'BTCUSDT', interval: '5m', source: 'mexcFutures', limit: 200, since: 1000, until: 2000 } });
+  });
+  it('validateAnalyticsCandlesParams - невалиден since/until -> ok:false', () => {
+    expect(validateAnalyticsCandlesParams(new URL('https://w.mock/analytics-candles?symbol=BTCUSDT&since=abc')).ok).toBe(false);
+    expect(validateAnalyticsCandlesParams(new URL('https://w.mock/analytics-candles?symbol=BTCUSDT&until=xyz')).ok).toBe(false);
+  });
+  it('fetchAnalyticsCandles - since/until филтрират върху вече фетчнатите свещи (пост-филтър, не нов fetch параметър)', async () => {
+    const env = {};
+    const origFetchLocal = global.fetch;
+    global.fetch = async () => ({ ok: true, json: async () => ({ success: true, data: { time: [100, 200, 300, 400], realOpen: ['1', '1', '1', '1'], realHigh: ['2', '2', '2', '2'], realLow: ['0', '0', '0', '0'], realClose: ['1', '1', '1', '1'], vol: ['1', '1', '1', '1'] } }) });
+    const klines = await fetchAnalyticsCandles(env, { symbol: 'BTCUSDT', interval: '5m', limit: 10, source: 'mexcFutures', since: 150000, until: 350000 });
+    global.fetch = origFetchLocal;
+    expect(klines.map((k) => k[0])).toEqual([200000, 300000]); // MEXC futures timestamps идват в секунди -> *1000 вътре във fetchMexcFuturesKlinesRaw
   });
   it('fetchAnalyticsCandles - source:binanceAnalyticalOnly вика СЪЩИЯ established RELAY път (fetchKlinesWorker), НЕ MEXC', async () => {
     const env = { RELAY_URL: 'https://relay.test', RELAY_TOKEN: 'tok' };
@@ -1307,6 +1646,19 @@ describe('/analytics-candles - route (26.12.2026, workstream 3)', () => {
     expect(res.status).toBe(200);
     const body = await res.json();
     expect(body.sourceNote).toContain('НЕ доказателство за MEXC изпълнение');
+  });
+  // ПОПРАВКА (26.12.2026, собственикът провери преди deploy) - "При
+  // source=mexcSpot route също връща текста 'Същия MEXC Futures контракт'.
+  // Това е невярно. Разграничи MEXC Futures, MEXC Spot и Binance."
+  it('source=mexcSpot -> sourceNote РАЗГРАНИЧАВА Spot от Futures, НЕ твърди "Същия MEXC Futures контракт"', async () => {
+    const origFetchLocal = global.fetch;
+    global.fetch = async () => ({ ok: true, json: async () => [[1000, '1', '2', '0', '1.5', '9']] });
+    const res = await call('?symbol=BTCUSDT&source=mexcSpot&token=tok', { ALERT_STATE: makeKv({}), TELEMETRY_TOKEN: 'tok' });
+    global.fetch = origFetchLocal;
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.sourceNote).toContain('MEXC SPOT');
+    expect(body.sourceNote).not.toContain('Същия MEXC Futures контракт');
   });
   it('часовият rate limit изчерпан -> 429', async () => {
     const kv = makeKv({});

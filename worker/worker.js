@@ -5152,10 +5152,32 @@ function validateAnalyticsCandlesParams(url) {
   }
   const limitRaw = parseInt(url.searchParams.get('limit') || '200', 10);
   const limit = Math.min(Math.max(Number.isFinite(limitRaw) ? limitRaw : 200, 1), ANALYTICS_CANDLES_MAX_LIMIT);
-  return { ok: true, params: { symbol, interval, source, limit } };
+  // "Липсват и параметри за конкретен исторически времеви прозорец" -
+  // (26.12.2026, собственикът провери преди deploy) - MEXC/Binance
+  // fetcher-ите по-долу вземат само "последните N свещи" (без start/end),
+  // затова since/until се прилагат като пост-филтър ВЪРХУ вече фетчнатите
+  // (established fetchAnalyticsCandles по-долу) - честно подмножество,
+  // не нов fetch параметър към самите MEXC/Binance извиквания.
+  const sinceRaw = url.searchParams.get('since');
+  const untilRaw = url.searchParams.get('until');
+  const since = sinceRaw != null ? Number(sinceRaw) : null;
+  const until = untilRaw != null ? Number(untilRaw) : null;
+  if (sinceRaw != null && !Number.isFinite(since)) return { ok: false, error: 'since трябва да е валиден ms timestamp' };
+  if (untilRaw != null && !Number.isFinite(until)) return { ok: false, error: 'until трябва да е валиден ms timestamp' };
+  return { ok: true, params: { symbol, interval, source, limit, since, until } };
 }
 // "контрол на... броя заявки" - часови KV брояч, established TTL идиом
-// (expirationTtl), НЕ нов тип state.
+// (expirationTtl), НЕ нов тип state. ЧЕСТНО ОГРАНИЧЕНИЕ (26.12.2026,
+// собственикът провери преди deploy - "KV rate limit използва GET→PUT,
+// което не гарантира атомарен часови таван при паралелни заявки.") -
+// Cloudflare KV няма compare-and-swap/атомарен increment; две ПАРАЛЕЛНИ
+// заявки в същата милисекунда теоретично могат двете да видят count=N и
+// двете да минат. За тоя endpoint (единствен интерактивен потребител -
+// собственикът, при ръчен диагностичен анализ, не публичен high-concurrency
+// API) рискът от реално превишаване е пренебрежим и НЕ оправдава нова
+// инфраструктура (Durable Object) само за точен atomic brояч - "без
+// увеличение на бюджета". Таванът тук е МЕК guard срещу случаен bulk-loop,
+// не твърда гаранция - честно обявено, не представено като hard limit.
 const ANALYTICS_CANDLES_RATE_LIMIT_KEY_PREFIX = 'analyticscandlesrate:';
 // Умишлено малко число - тоя endpoint е за ИНТЕРАКТИВЕН диагностичен анализ
 // (не periodic/cron - виж "количествена оценка на разхода" в отчета), 30/ч е
@@ -5172,10 +5194,12 @@ async function checkAndIncrementAnalyticsCandlesRate(env, now) {
   await env.ALERT_STATE.put(key, String(count + 1), { expirationTtl: 7200 });
   return { allowed: true, remaining: ANALYTICS_CANDLES_RATE_LIMIT_PER_HOUR - count - 1 };
 }
-async function fetchAnalyticsCandles(env, { symbol, interval, limit, source }) {
-  if (source === 'binanceAnalyticalOnly') return await fetchKlinesWorker(env, symbol, interval, limit);
-  if (source === 'mexcSpot') return await fetchMexcSpotKlinesRaw(symbol, interval, limit);
-  return await fetchMexcFuturesKlinesRaw(symbol, interval, limit); // default - СЪЩИЯТ MEXC Futures контракт
+async function fetchAnalyticsCandles(env, { symbol, interval, limit, source, since, until }) {
+  const klines = source === 'binanceAnalyticalOnly' ? await fetchKlinesWorker(env, symbol, interval, limit)
+    : source === 'mexcSpot' ? await fetchMexcSpotKlinesRaw(symbol, interval, limit)
+    : await fetchMexcFuturesKlinesRaw(symbol, interval, limit); // default - СЪЩИЯТ MEXC Futures контракт
+  if (since == null && until == null) return klines;
+  return klines.filter((k) => (since == null || k[0] >= since) && (until == null || k[0] <= until));
 }
 
 // ORCHESTRATOR - извиква Binance (fetchKlinesWorker) за ВСИЧКИТЕ 5 интервала
@@ -14457,6 +14481,25 @@ async function fetchDeepKlinesForOrphanSweep(env, symbol, fetchImpl = fetch) {
     }
   }
 }
+// СЪЩИЯТ fallback верига като fetchDeepKlinesForOrphanSweep по-горе, но
+// запазва КОЙ източник реално е отговорил (26.12.2026, собственикът провери
+// преди deploy - "fetchDeepKlinesForOrphanSweep може да падне към Binance
+// или Spot без запазен източник на резултата"). Нарочно ОТДЕЛНА функция,
+// не промяна на fetchDeepKlinesForOrphanSweep самата - тя вече има 2
+// established, непроменени call site-а (ADAPTIVE SHORT/MR pool orphan
+// sweep-овете) и смяна на нейния return shape би ги засегнала без нужда.
+// Ползва се САМО от новите EARLY ENTRY outcome/excursion опашки по-долу.
+async function fetchDeepKlinesForOrphanSweepWithSource(env, symbol, fetchImpl = fetch) {
+  try {
+    return { klines: await fetchKlinesWorker(env, symbol, '5m', ADAPTIVE_SHORT_ORPHAN_SWEEP_5M_LIMIT), source: 'binanceAnalyticalOnly' };
+  } catch (binanceErr) {
+    try {
+      return { klines: await fetchMexcFuturesKlinesRaw(symbol, '5m', ADAPTIVE_SHORT_ORPHAN_SWEEP_5M_LIMIT, fetchImpl), source: 'mexcFutures' };
+    } catch (mexcFuturesErr) {
+      return { klines: await fetchMexcSpotKlinesRaw(symbol, '5m', ADAPTIVE_SHORT_ORPHAN_SWEEP_5M_LIMIT, fetchImpl), source: 'mexcSpot' };
+    }
+  }
+}
 // Чиста (без KV) планираща функция - за unit тестовете по-долу. Връща
 // групираните по (kvPrefix, symbol) overdue ключове, БЕЗ да прави мрежови/KV
 // извиквания.
@@ -20098,8 +20141,27 @@ function resolveEarlyEntryOutcome(episode, result, now) {
     // покритието още не стига до хоризонта, липсата на докосване НЕ е
     // достоверна (само началото е наблюдавано) - пробваме пак на следващия
     // тик, вместо преждевременно да приключим.
+    //
+    // ПОПРАВКА (26.12.2026, независима проверка на собственика, преди
+    // deploy, т.7) - "Ако ENTRY е в 05:40:15, крайният срок е 11:40:15.
+    // Последната разрешена затворена 5m свещ приключва в 11:40:00.
+    // Условието lastCandleCloseAt < horizonDueAt връща false безкрайно,
+    // въпреки че реално хоризонтът е изтекъл." Точно така - `relevant` е
+    // филтриран да включва САМО свещи, чието затваряне е <=horizonDueAt
+    // (ред 20103 по-горе), а ENTRY структурно пада по средата на своята
+    // свещ (виж СЪЩИЯТ established принцип при V2_STALE_COVERAGE_GAP_MS/
+    // resolveHorizonMetricsFromClosedCandles по-горе) - horizonDueAt
+    // практически НИКОГА не съвпада точно със затваряне на свещ, затова
+    // точното равенство `>= horizonDueAt` никога не се достига и старата
+    // строга проверка оставаше 'active' завинаги. Поправка: СЪЩИЯТ
+    // established толеранс (1 свещен span) - разлика СТРОГО ПОД 1 span е
+    // нормална резолюционна разлика, НЕ липсващи данни; разлика >=1 span Е
+    // реално непълно покритие - пробваме пак (без да го бъркаме с ACTIVE
+    // или измислено докосване).
     const lastCandleCloseAt = relevant[relevant.length - 1].openTime + V2_CANDLE_SPAN_MS;
-    if (lastCandleCloseAt < horizonDueAt) return false;
+    // СТРОГО ПОД 1 span е нормалната резолюционна разлика (виж коментара при
+    // V2_STALE_COVERAGE_GAP_MS по-горе); >=1 span Е реално непълно покритие.
+    if (horizonDueAt - lastCandleCloseAt >= V2_STALE_COVERAGE_GAP_MS) return false;
     episode.earlyEntryOutcome = { resolved: true, status: 'horizon_expired_no_touch', reliable: true, reason: null, firstHitAt: null, resolvedAt: now };
     return true;
   }
@@ -20151,12 +20213,19 @@ function planEarlyEntryOutcomeQueueDiscovery(episodes, activePoolIds, existingQu
   }
   return result;
 }
-// Най-старите (по enqueuedAt) печелят бюджета първи - "справедлива
-// обработка" от директивата: нулева зависимост от произволния ред, в който
-// KV връща записите.
+// ПОПРАВКА (26.12.2026, собственикът провери преди deploy) - "сортирането
+// само по възраст може да задържи първите пет неуспешни записи" - ако
+// точно MAX_PER_TICK на брой записи са ПЕРМАНЕНТНО неуспешни (напр.
+// символ с недостъпна история), те винаги остават НАЙ-СТАРИ и изяждат
+// ЦЕЛИЯ бюджет всеки тик, докато не изчерпат опитите си (~5ч) - през
+// цялото това време НИТО ЕДИН друг запис (вкл. много по-стари healthy
+// такива зад тях) не получава обработка. Честна ротация: първо по БРОЙ
+// опити (по-малко опитани печелят), сетне по възраст като tie-breaker -
+// всеки запис получава "ред" преди заседналите да повторят своя,
+// независимо колко стари са те.
 function planEarlyEntryOutcomeQueueProcessing(queueItems, maxPerTick) {
   return [...(queueItems || [])]
-    .sort((a, b) => (a.enqueuedAt ?? 0) - (b.enqueuedAt ?? 0))
+    .sort((a, b) => ((a.attempts ?? 0) - (b.attempts ?? 0)) || ((a.enqueuedAt ?? 0) - (b.enqueuedAt ?? 0)))
     .slice(0, maxPerTick);
 }
 const EARLY_ENTRY_OUTCOME_QUEUE_KV_KEY = 'earlyentryoutcomequeue';
@@ -20177,11 +20246,15 @@ const EARLY_ENTRY_OUTCOME_QUEUE_DISCOVERY_OVERLAP_MS = 2 * 20 * 60000;
 const EARLY_ENTRY_OUTCOME_QUEUE_MAX_ATTEMPTS = 15;
 const EARLY_ENTRY_OUTCOME_QUEUE_UNKNOWN_GRACE_MS = 2 * 3600000;
 async function loadEarlyEntryOutcomeQueue(env) {
-  if (!env.ALERT_STATE) return { items: [], lastDiscoveryAt: 0 };
+  if (!env.ALERT_STATE) return { items: [], lastDiscoveryAt: 0, lastFullRescanAt: 0 };
   const raw = await env.ALERT_STATE.get(EARLY_ENTRY_OUTCOME_QUEUE_KV_KEY);
-  if (!raw) return { items: [], lastDiscoveryAt: 0 };
+  if (!raw) return { items: [], lastDiscoveryAt: 0, lastFullRescanAt: 0 };
   const parsed = JSON.parse(raw);
-  return { items: Array.isArray(parsed.items) ? parsed.items : [], lastDiscoveryAt: parsed.lastDiscoveryAt ?? 0 };
+  return {
+    items: Array.isArray(parsed.items) ? parsed.items : [],
+    lastDiscoveryAt: parsed.lastDiscoveryAt ?? 0,
+    lastFullRescanAt: parsed.lastFullRescanAt ?? 0,
+  };
 }
 async function saveEarlyEntryOutcomeQueue(env, queue) {
   if (!env.ALERT_STATE) return;
@@ -20190,16 +20263,34 @@ async function saveEarlyEntryOutcomeQueue(env, queue) {
 async function resolveOrphanEarlyEntryOutcome(env, episodeId, now) {
   const episode = await loadMrEpisode(env, episodeId);
   if (!episode?.earlyEntry || episode.earlyEntryOutcome?.resolved) return false;
-  const k5 = await fetchDeepKlinesForOrphanSweep(env, episode.symbol);
+  const { klines: k5, source } = await fetchDeepKlinesForOrphanSweepWithSource(env, episode.symbol);
   const c5 = klinesToCandles(k5);
   if (!c5.length) return false;
   const changed = resolveEarlyEntryOutcome(episode, { c5Closed: c5.slice(0, -1) }, now);
+  // Provenance (26.12.2026, собственикът провери преди deploy) - честно
+  // записваме КОЙ от fallback източниците реално е отговорил, БЕЗ да
+  // пипаме resolveEarlyEntryOutcome самата (споделена с LIVE processMrPoolMember).
+  if (changed && episode.earlyEntryOutcome) episode.earlyEntryOutcome.candleSource = source;
   if (changed) await saveMrEpisode(env, episode);
   return changed;
 }
 const EARLY_ENTRY_OUTCOME_ORPHAN_SWEEP_STATE_KEY = 'earlyentryoutcomeorphansweep';
 const EARLY_ENTRY_OUTCOME_ORPHAN_SWEEP_INTERVAL_MIN = 20; // СЪЩИЯТ интервал като останалите orphan sweep-ове
 const EARLY_ENTRY_OUTCOME_ORPHAN_SWEEP_MAX_PER_TICK = 5;
+// ПЕРИОДИЧЕН ПЪЛЕН RESCAN (26.12.2026, собственикът провери преди deploy) -
+// "Discovery търси в инкрементален прозорец по дневния индекс и пропуска
+// active:true епизодите. Стар епизод, демотиран по-късно, може да остане
+// извън този прозорец и никога да не влезе в опашката." Чисто
+// инкременталният прозорец никога не хваща тоя случай сам по себе си -
+// episode-ът е бил active:true (изрично изключен от discovery) към
+// момента, в който последно е попадал в обхвата; докато стане eligible
+// (демотиран), прозорецът вече е отминал напред и никога не се връща.
+// Поправка: ПЕРИОДИЧЕН пълен 48ч rescan (не само инкрементален) - всеки
+// демотиран-но-пропуснат episode бива хванат при следващия пълен rescan,
+// най-много EARLY_ENTRY_OUTCOME_QUEUE_FULL_RESCAN_INTERVAL_MS по-късно -
+// ограничен, предвидим допълнителен разход (едно 48ч четене на ден-
+// индекса на тая честота, не на всеки 20-мин тик).
+const EARLY_ENTRY_OUTCOME_QUEUE_FULL_RESCAN_INTERVAL_MS = 6 * 3600000;
 async function sweepOrphanedEarlyEntryOutcomes(env, now = Date.now()) {
   if (!env.ALERT_STATE) return { skipped: 'no_kv' };
   try {
@@ -20209,8 +20300,9 @@ async function sweepOrphanedEarlyEntryOutcomes(env, now = Date.now()) {
     await env.ALERT_STATE.put(EARLY_ENTRY_OUTCOME_ORPHAN_SWEEP_STATE_KEY, JSON.stringify({ at: now }));
 
     const queue = await loadEarlyEntryOutcomeQueue(env);
-    const isFirstRun = !queue.lastDiscoveryAt;
-    const discoverySince = isFirstRun
+    const dueForFullRescan = !queue.lastDiscoveryAt
+      || (now - (queue.lastFullRescanAt ?? 0) >= EARLY_ENTRY_OUTCOME_QUEUE_FULL_RESCAN_INTERVAL_MS);
+    const discoverySince = dueForFullRescan
       ? now - EARLY_ENTRY_OUTCOME_QUEUE_BACKFILL_MS
       : queue.lastDiscoveryAt - EARLY_ENTRY_OUTCOME_QUEUE_DISCOVERY_OVERLAP_MS;
     const byRange = await loadMrEpisodesByDayRange(env, discoverySince, now);
@@ -20219,15 +20311,31 @@ async function sweepOrphanedEarlyEntryOutcomes(env, now = Date.now()) {
     const existingQueueIds = new Set(queue.items.map(i => i.id));
     const discovered = planEarlyEntryOutcomeQueueDiscovery(byRange.records, activePoolIds, existingQueueIds);
     queue.items.push(...discovered);
-    queue.lastDiscoveryAt = now;
+    // "При truncated discovery не придвижвай маркера мълчаливо" - отрязана
+    // заявка НЕ е видяла целия прозорец; запазваме старите маркери, за да
+    // не пропуснем тихо остатъка на следващия тик.
+    if (!byRange.truncated) {
+      queue.lastDiscoveryAt = now;
+      if (dueForFullRescan) queue.lastFullRescanAt = now;
+    }
 
     const toProcess = planEarlyEntryOutcomeQueueProcessing(queue.items, EARLY_ENTRY_OUTCOME_ORPHAN_SWEEP_MAX_PER_TICK);
     let checked = 0, resolvedNow = 0, markedUnknown = 0;
     for (const item of toProcess) {
       checked++;
+      // "Нужни са справедливо редуване и ограничени опити и при exception" -
+      // resolveOrphanEarlyEntryOutcome е ИЗВАДЕНА от вторичната try/catch,
+      // за да стигнем до attempts++ ДОРИ когато fetch-ът хвърли (старата
+      // версия просто логваше и пропускаше - заседнал/грешен символ никога
+      // не достигаше retry capacity-та си).
+      let resolvedOk = false;
       try {
-        const changed = await resolveOrphanEarlyEntryOutcome(env, item.id, now);
-        if (changed) { resolvedNow++; queue.items = queue.items.filter(i => i.id !== item.id); continue; }
+        resolvedOk = await resolveOrphanEarlyEntryOutcome(env, item.id, now);
+      } catch (e) {
+        console.error(`EARLY ENTRY outcome queue sweep error (${item.symbol}): ${e.message}`);
+      }
+      if (resolvedOk) { resolvedNow++; queue.items = queue.items.filter(i => i.id !== item.id); continue; }
+      try {
         // Или вече резолвиран през нормалния active:true път (евтина KV
         // проверка, БЕЗ klines fetch), или episode-ът вече не съществува -
         // премахваме от опашката без да харчим допълнителен опит.
@@ -20248,7 +20356,10 @@ async function sweepOrphanedEarlyEntryOutcomes(env, now = Date.now()) {
           markedUnknown++;
           queue.items = queue.items.filter(i => i.id !== item.id);
         }
-      } catch (e) { console.error(`EARLY ENTRY outcome queue sweep error (${item.symbol}): ${e.message}`); }
+      } catch (e) {
+        console.error(`EARLY ENTRY outcome queue sweep error (${item.symbol}): ${e.message}`);
+        item.attempts = (item.attempts ?? 0) + 1; // дори провал ТУК не оставя attempts "замръзнал"
+      }
     }
     await saveEarlyEntryOutcomeQueue(env, queue);
     return { checked, resolvedNow, markedUnknown, discovered: discovered.length, queueSize: queue.items.length, truncated: byRange.truncated };
@@ -20274,25 +20385,40 @@ async function sweepOrphanedEarlyEntryOutcomes(env, now = Date.now()) {
 // (same direction), противоположен АКТИВЕН сигнал (different direction,
 // другият ВСЕ ОЩЕ нерезолвиран - точно DIAUSDT случая), или действително
 // нов импулс (другият вече приключил И достатъчно отдалечен във времето).
+// ПОПРАВКА (26.12.2026, независима проверка на собственика, преди deploy) -
+// предходната версия гледаше дали other.outcome.resolved е true СЕГА
+// (в момента, в който sweep-ът се изпълнява), не дали е бил разрешен КЪМ
+// МОМЕНТА на новия сигнал (current.at). В реалния DIA случай LONG-ът
+// получава SL чак 52 мин след SHORT-а - towards момента на SHORT-а
+// LONG-ът е бил ВСЕ ОЩЕ отворен, но ако sweep-ът провери episode-ите
+// по-късно (след като LONG вече е резолвиран), старата логика сгрешено
+// връщаше "genuinely_new_impulse". Честно сравнение: other е бил отворен
+// към current.at, освен ако РЕАЛНО знаем точния момент на резолюция
+// (other.outcome.resolvedAt) И той Е ПРЕДИ current.at. Липсващ resolvedAt
+// (resolved:true, но без записан момент - не би трябвало да се случва по
+// конструкция, но честно - "не приемай неизвестен резултат за потвърден
+// нов импулс") НИКОГА не се третира като "вече приключил навреме".
 function classifyEarlyEntryCrossSymbolRelationship(current, other) {
   if (!current || !other || current.id === other.id) return null;
-  const otherResolved = !!(other.outcome && other.outcome.resolved);
   const sameDirection = current.direction === other.direction;
-  if (!otherResolved) {
+  const otherResolvedAt = (other.outcome && other.outcome.resolved) ? (other.outcome.resolvedAt ?? null) : null;
+  const otherWasOpenAtSignalTime = otherResolvedAt == null || current.at < otherResolvedAt;
+  if (otherWasOpenAtSignalTime) {
     return sameDirection
-      ? { otherId: other.id, relationship: 'duplicated_opportunity', reason: 'same_direction_other_still_unresolved' }
-      : { otherId: other.id, relationship: 'opposing_active_signal', reason: 'opposite_direction_other_still_unresolved' };
+      ? { otherId: other.id, relationship: 'duplicated_opportunity', reason: 'same_direction_other_still_open_at_signal_time' }
+      : { otherId: other.id, relationship: 'opposing_active_signal', reason: 'opposite_direction_other_still_open_at_signal_time' };
   }
-  // Другият вече е приключил (TP/SL/изтекъл/непотвърден) - проверяваме дали
-  // импулсите реално се застъпват (вероятно СЪЩАТА възможност, видяна
-  // двукратно) или е достатъчно отдалечен, независим нов импулс. Same
-  // established QUEUE_TIMELY_ENTRY_WINDOW_MIN праг като навсякъде другаде
-  // в тоя файл за "импулсен прозорец" - не нов изфабрикуван брой минути.
+  // Другият вече е приключил ПРЕДИ current.at (TP/SL/изтекъл/непотвърден с
+  // ИЗВЕСТЕН resolvedAt) - проверяваме дали импулсите реално се застъпват
+  // (вероятно СЪЩАТА възможност, видяна двукратно) или е достатъчно
+  // отдалечен, независим нов импулс. Same established
+  // QUEUE_TIMELY_ENTRY_WINDOW_MIN праг като навсякъде другаде в тоя файл
+  // за "импулсен прозорец" - не нов изфабрикуван брой минути.
   const anchorGapMin = Math.abs((current.at ?? 0) - (other.at ?? 0)) / 60000;
   if (sameDirection && anchorGapMin <= QUEUE_TIMELY_ENTRY_WINDOW_MIN) {
     return { otherId: other.id, relationship: 'duplicated_opportunity', reason: 'same_direction_overlapping_window_after_other_resolved' };
   }
-  return { otherId: other.id, relationship: 'genuinely_new_impulse', reason: 'other_already_resolved_sufficiently_separated' };
+  return { otherId: other.id, relationship: 'genuinely_new_impulse', reason: 'other_already_resolved_before_signal_time_and_sufficiently_separated' };
 }
 // Чиста функция - за всеки earlyEntry запис на символа, проверява САМО
 // СРЕЩУ ПО-РАННИ записи ("последващ противоположен вход, докато
@@ -20341,10 +20467,17 @@ async function sweepEarlyEntryCrossSymbolShadow(env, now = Date.now()) {
       for (const item of plan) {
         const ep = episodes.find((e) => e.id === item.id);
         if (!ep) continue;
-        const prevJson = JSON.stringify(ep.earlyEntryCrossSymbolShadow ?? null);
-        const nextValue = { checkedAt: now, relationships: item.relationships };
-        if (JSON.stringify(nextValue) === prevJson) continue; // нулева промяна - без излишен save
-        ep.earlyEntryCrossSymbolShadow = nextValue;
+        // ПОПРАВКА (26.12.2026, собственикът провери преди deploy) - старата
+        // проверка сравняваше ЦЕЛИЯ next обект (вкл. checkedAt:now) срещу
+        // предходния - checkedAt винаги е различен (текущ timestamp), затова
+        // проверката никога не хващаше "без промяна" и пишеше ВСЕКИ тик,
+        // дори relationships да са напълно идентични. Честно сравняваме
+        // САМО relationships - checkedAt се обновява единствено заедно с
+        // РЕАЛНА промяна ("записвай само при смислена промяна").
+        const prevRelJson = JSON.stringify(ep.earlyEntryCrossSymbolShadow?.relationships ?? null);
+        const nextRelJson = JSON.stringify(item.relationships);
+        if (nextRelJson === prevRelJson) continue; // нулева реална промяна - без излишен save
+        ep.earlyEntryCrossSymbolShadow = { checkedAt: now, relationships: item.relationships };
         await saveMrEpisode(env, ep);
         annotated++;
         if (item.relationships.some((r) => r.relationship === 'opposing_active_signal')) flagged++;
@@ -20364,20 +20497,56 @@ async function sweepEarlyEntryCrossSymbolShadow(env, now = Date.now()) {
 // EARLY_ENTRY_EXCURSION_HORIZONS_MIN вече established числа от самата
 // директива на собственика - не нов изфабрикуван избор.
 const EARLY_ENTRY_EXCURSION_HORIZONS_MIN = [30, 60, 120, 360];
-function calcPostTouchExcursion({ direction, entryPrice, tp, candles, firstHitAt }) {
+// Непрекъснатост (СЪЩИЯТ принцип като resolveEarlyEntryOutcome's coveredUntil
+// проверка по-горе) - `count` последователни свещи от candles[startIdx],
+// всяка точно `intervalMs` след предходната. Дупка в историята (пропусната
+// свещ) означава, че НЕ знаем реално какво се е случило в тоя участък -
+// честно null за целия хоризонт, никога доверие само на масивни индекси.
+function candlesAreContiguous(candles, startIdx, count, intervalMs = 300000) {
+  for (let i = startIdx; i < startIdx + count - 1; i++) {
+    if (candles[i + 1].openTime - candles[i].openTime !== intervalMs) return false;
+  }
+  return true;
+}
+// ПОПРАВКИ (26.12.2026, независима проверка на собственика, преди deploy):
+// (1) off-by-one - старата `candles.slice(startIdx, endIdx+1)` с
+// `endIdx=startIdx+candlesNeeded` връщаше candlesNeeded+1 свещи (за 30м:
+// 7 вместо 6 петминутни свещи) - свещ №7 (минути [30,35)) погрешно влизаше
+// в "30-минутния" хоризонт.
+// (2) "не включвай неизвестната последователност вътре в свещта на
+// докосването" - свещта, в която е станало самото докосване, може да
+// съдържа ценово движение ПРЕДИ докосването (не знаем точния intra-candle
+// момент) - затова измерването за "СЛЕД докосването" стартира от СЛЕДВАЩАТА
+// свещ (touchIdx+1), не от самата touch свещ.
+// (3) непрекъснатост - вече явно проверена (candlesAreContiguous) вместо
+// просто да се доверяваме на масивни индекси - пропусната свещ вече НЕ се
+// отчита мълчаливо като "завършен" хоризонт.
+// (4) "допълнителен потенциал спрямо TP/SL, не само спрямо ENTRY" -
+// добавени beyondTouchLevelPct/beyondTouchLevelR, измерени СПРЯМО реално
+// докоснатото ниво (touchPrice), не спрямо входната цена.
+function calcPostTouchExcursion({ direction, entryPrice, sl, tp, touchPrice, candles, firstHitAt }) {
   if (!candles?.length || entryPrice == null || firstHitAt == null) return null;
-  const startIdx = candles.findIndex((c) => c.openTime >= firstHitAt);
-  if (startIdx === -1) return null; // нямаме нито една свещ ОТ момента на докосването нататък
+  // Точно съвпадение по openTime - firstHitAt по конструкция Е candle.openTime
+  // (виж classifyMrPathStatus) - честно null при разминаване, никога
+  // приблизително/най-близко подравняване.
+  const touchIdx = candles.findIndex((c) => c.openTime === firstHitAt);
+  if (touchIdx === -1) return null;
+  const startIdx = touchIdx + 1; // ПЪРВАТА свещ ИЗЦЯЛО след докосването
   const sign = direction === 'long' ? 1 : -1;
   const favSidePrice = (c) => (direction === 'long' ? c.high : c.low); // по-благоприятната за посоката цена
   const advSidePrice = (c) => (direction === 'long' ? c.low : c.high); // по-неблагоприятната
   const pctFromEntry = (price) => (sign * (price - entryPrice)) / entryPrice * 100;
+  const riskPct = sl != null ? (direction === 'long' ? (entryPrice - sl) / entryPrice * 100 : (sl - entryPrice) / entryPrice * 100) : null;
+  const touchPct = touchPrice != null ? pctFromEntry(touchPrice) : null;
   const horizons = {};
   for (const minutes of EARLY_ENTRY_EXCURSION_HORIZONS_MIN) {
     const candlesNeeded = minutes / 5; // established 5м свещи навсякъде другаде в тоя sweep
-    const endIdx = startIdx + candlesNeeded;
-    if (endIdx >= candles.length) { horizons[minutes] = null; continue; } // хоризонтът още НЕ Е завършен в реално време - честно null, не "0" и не extrapolation
-    const window = candles.slice(startIdx, endIdx + 1);
+    const endIdxExclusive = startIdx + candlesNeeded;
+    if (endIdxExclusive > candles.length) { horizons[minutes] = null; continue; } // хоризонтът още НЕ Е завършен в реално време - честно null, не "0" и не extrapolation
+    // Непрекъснатост от САМАТА touch свещ (touchIdx) до края на прозореца -
+    // candlesNeeded+1 свещи общо (touch + candlesNeeded след нея).
+    if (!candlesAreContiguous(candles, touchIdx, candlesNeeded + 1)) { horizons[minutes] = null; continue; }
+    const window = candles.slice(startIdx, endIdxExclusive); // точно candlesNeeded свещи, БЕЗ touch свещта
     let maxFavorablePct = -Infinity, minPct = Infinity, tpReachedWithinHorizon = tp == null ? null : false;
     for (const c of window) {
       maxFavorablePct = Math.max(maxFavorablePct, pctFromEntry(favSidePrice(c)));
@@ -20388,6 +20557,12 @@ function calcPostTouchExcursion({ direction, entryPrice, tp, candles, firstHitAt
       maxFavorablePct, maxAdversePct: -minPct,
       closeAtHorizonPct: pctFromEntry(window[window.length - 1].close),
       tpReachedWithinHorizon,
+      // "допълнителен потенциал спрямо TP/SL в % и R" - колко ОЩЕ
+      // благоприятно движение е имало ОТВЪД точно докоснатото ниво (не
+      // спрямо ENTRY) - в % (на ENTRY база, за съпоставимост) и в R
+      // (R = риск разстоянието ENTRY->SL, established convention).
+      beyondTouchLevelPct: touchPct != null ? maxFavorablePct - touchPct : null,
+      beyondTouchLevelR: (touchPct != null && riskPct > 0) ? (maxFavorablePct - touchPct) / riskPct : null,
     };
   }
   return horizons;
@@ -20407,29 +20582,34 @@ function planEarlyEntryExcursionQueueDiscovery(episodes, existingQueueIds) {
   }
   return result;
 }
-// Обработва САМО записи, за които целият 360м хоризонт вече Е изтекъл в
-// РЕАЛНОТО време (иначе честно изчакваме - нулев смисъл да фетчваме
-// свещи за хоризонт, който физически още не може да е завършен) -
-// най-старите (по firstHitAt) първи измежду тях, "справедлива обработка".
+// ПОПРАВКА (26.12.2026, собственикът провери преди deploy) - "справедливо
+// редуване" - СЪЩИЯТ принцип като planEarlyEntryOutcomeQueueProcessing
+// по-горе: по-малко опитани печелят реда пред по-стари, но многократно
+// неуспешни записи, за да не изядат ЦЕЛИЯ бюджет завинаги.
 function planEarlyEntryExcursionQueueProcessing(queueItems, now, maxPerTick) {
   const maxHorizonMin = EARLY_ENTRY_EXCURSION_HORIZONS_MIN[EARLY_ENTRY_EXCURSION_HORIZONS_MIN.length - 1];
   return (queueItems || [])
     .filter((i) => now - (i.firstHitAt ?? 0) >= maxHorizonMin * 60000)
-    .sort((a, b) => (a.firstHitAt ?? 0) - (b.firstHitAt ?? 0))
+    .sort((a, b) => ((a.attempts ?? 0) - (b.attempts ?? 0)) || ((a.firstHitAt ?? 0) - (b.firstHitAt ?? 0)))
     .slice(0, maxPerTick);
 }
 async function resolveEarlyEntryExcursion(env, episodeId, now) {
   const episode = await loadMrEpisode(env, episodeId);
   if (!episode?.earlyEntryOutcome?.resolved || episode.earlyEntryExcursion?.complete) return false;
-  const k5 = await fetchDeepKlinesForOrphanSweep(env, episode.symbol);
+  const { klines: k5, source } = await fetchDeepKlinesForOrphanSweepWithSource(env, episode.symbol);
   const c5 = klinesToCandles(k5);
+  const outcome = episode.earlyEntryOutcome;
+  const touchPrice = outcome.status === 'tp_reached' ? episode.earlyEntry.tp
+    : (outcome.status === 'invalidation_breached' || outcome.status === 'sl_breached_needs_reassessment') ? episode.earlyEntry.sl
+    : null;
   const horizons = calcPostTouchExcursion({
-    direction: episode.earlyEntry.direction, entryPrice: episode.earlyEntry.entryPrice, tp: episode.earlyEntry.tp,
-    candles: c5.slice(0, -1), firstHitAt: episode.earlyEntryOutcome.firstHitAt,
+    direction: episode.earlyEntry.direction, entryPrice: episode.earlyEntry.entryPrice,
+    sl: episode.earlyEntry.sl, tp: episode.earlyEntry.tp, touchPrice,
+    candles: c5.slice(0, -1), firstHitAt: outcome.firstHitAt,
   });
   const maxHorizonMin = EARLY_ENTRY_EXCURSION_HORIZONS_MIN[EARLY_ENTRY_EXCURSION_HORIZONS_MIN.length - 1];
-  if (!horizons || horizons[maxHorizonMin] == null) return false; // недостатъчна свещна дълбочина за ПЪЛНИЯ хоризонт - опитай пак следващ цикъл
-  episode.earlyEntryExcursion = { complete: true, reliable: true, computedAt: now, horizons };
+  if (!horizons || horizons[maxHorizonMin] == null) return false; // недостатъчна свещна дълбочина/непрекъснатост за ПЪЛНИЯ хоризонт - опитай пак следващ цикъл
+  episode.earlyEntryExcursion = { complete: true, reliable: true, computedAt: now, candleSource: source, horizons };
   await saveMrEpisode(env, episode);
   return true;
 }
@@ -20446,12 +20626,19 @@ const EARLY_ENTRY_EXCURSION_DISCOVERY_OVERLAP_MS = 2 * 20 * 60000;
 // пак не стига до пълния 360м хоризонт, честно отбелязваме reliable:false
 // вместо да го оставим завинаги в опашката.
 const EARLY_ENTRY_EXCURSION_MAX_ATTEMPTS = 15;
+// СЪЩИЯТ периодичен-пълен-rescan принцип като EARLY_ENTRY_OUTCOME_QUEUE_FULL_RESCAN_INTERVAL_MS
+// по-горе - "Същият риск съществува при късно разрешен outcome за excursion."
+const EARLY_ENTRY_EXCURSION_QUEUE_FULL_RESCAN_INTERVAL_MS = 6 * 3600000;
 async function loadEarlyEntryExcursionQueue(env) {
-  if (!env.ALERT_STATE) return { items: [], lastDiscoveryAt: 0 };
+  if (!env.ALERT_STATE) return { items: [], lastDiscoveryAt: 0, lastFullRescanAt: 0 };
   const raw = await env.ALERT_STATE.get(EARLY_ENTRY_EXCURSION_QUEUE_KV_KEY);
-  if (!raw) return { items: [], lastDiscoveryAt: 0 };
+  if (!raw) return { items: [], lastDiscoveryAt: 0, lastFullRescanAt: 0 };
   const parsed = JSON.parse(raw);
-  return { items: Array.isArray(parsed.items) ? parsed.items : [], lastDiscoveryAt: parsed.lastDiscoveryAt ?? 0 };
+  return {
+    items: Array.isArray(parsed.items) ? parsed.items : [],
+    lastDiscoveryAt: parsed.lastDiscoveryAt ?? 0,
+    lastFullRescanAt: parsed.lastFullRescanAt ?? 0,
+  };
 }
 async function saveEarlyEntryExcursionQueue(env, queue) {
   if (!env.ALERT_STATE) return;
@@ -20466,23 +20653,36 @@ async function sweepEarlyEntryExcursionShadow(env, now = Date.now()) {
     await env.ALERT_STATE.put(EARLY_ENTRY_EXCURSION_SWEEP_STATE_KEY, JSON.stringify({ at: now }));
 
     const queue = await loadEarlyEntryExcursionQueue(env);
-    const isFirstRun = !queue.lastDiscoveryAt;
-    const discoverySince = isFirstRun
+    const dueForFullRescan = !queue.lastDiscoveryAt
+      || (now - (queue.lastFullRescanAt ?? 0) >= EARLY_ENTRY_EXCURSION_QUEUE_FULL_RESCAN_INTERVAL_MS);
+    const discoverySince = dueForFullRescan
       ? now - EARLY_ENTRY_EXCURSION_BACKFILL_MS
       : queue.lastDiscoveryAt - EARLY_ENTRY_EXCURSION_DISCOVERY_OVERLAP_MS;
     const byRange = await loadMrEpisodesByDayRange(env, discoverySince, now);
     const existingQueueIds = new Set(queue.items.map((i) => i.id));
     const discovered = planEarlyEntryExcursionQueueDiscovery(byRange.records, existingQueueIds);
     queue.items.push(...discovered);
-    queue.lastDiscoveryAt = now;
+    // "При truncated discovery не придвижвай маркера мълчаливо" - виж
+    // СЪЩИЯТ коментар в sweepOrphanedEarlyEntryOutcomes по-горе.
+    if (!byRange.truncated) {
+      queue.lastDiscoveryAt = now;
+      if (dueForFullRescan) queue.lastFullRescanAt = now;
+    }
 
     const toProcess = planEarlyEntryExcursionQueueProcessing(queue.items, now, EARLY_ENTRY_EXCURSION_SWEEP_MAX_PER_TICK);
     let checked = 0, completed = 0, markedUnreliable = 0;
     for (const item of toProcess) {
       checked++;
+      // "Нужни са... ограничени опити и при exception" - СЪЩАТА поправка
+      // като в sweepOrphanedEarlyEntryOutcomes по-горе.
+      let done = false;
       try {
-        const done = await resolveEarlyEntryExcursion(env, item.id, now);
-        if (done) { completed++; queue.items = queue.items.filter((i) => i.id !== item.id); continue; }
+        done = await resolveEarlyEntryExcursion(env, item.id, now);
+      } catch (e) {
+        console.error(`EARLY ENTRY excursion sweep error (${item.symbol}): ${e.message}`);
+      }
+      if (done) { completed++; queue.items = queue.items.filter((i) => i.id !== item.id); continue; }
+      try {
         const episode = await loadMrEpisode(env, item.id);
         if (!episode?.earlyEntryOutcome?.resolved || episode.earlyEntryExcursion?.complete) {
           queue.items = queue.items.filter((i) => i.id !== item.id);
@@ -20495,7 +20695,10 @@ async function sweepEarlyEntryExcursionShadow(env, now = Date.now()) {
           markedUnreliable++;
           queue.items = queue.items.filter((i) => i.id !== item.id);
         }
-      } catch (e) { console.error(`EARLY ENTRY excursion sweep error (${item.symbol}): ${e.message}`); }
+      } catch (e) {
+        console.error(`EARLY ENTRY excursion sweep error (${item.symbol}): ${e.message}`);
+        item.attempts = (item.attempts ?? 0) + 1;
+      }
     }
     await saveEarlyEntryExcursionQueue(env, queue);
     return { checked, completed, markedUnreliable, discovered: discovered.length, queueSize: queue.items.length, truncated: byRange.truncated };
@@ -22561,10 +22764,16 @@ export default {
           symbol: parsed.params.symbol, interval: parsed.params.interval, source: parsed.params.source,
           // Явно, честно предупреждение в самия отговор - НЕ само в коментар -
           // "Binance може да служи като отделен аналитичен източник, но не
-          // като доказателство за MEXC изпълнение."
+          // като доказателство за MEXC изпълнение." ПОПРАВКА (26.12.2026,
+          // собственикът провери преди deploy) - старата версия третираше
+          // mexcSpot СЪЩО като "Същия MEXC Futures контракт" - невярно,
+          // Spot е РАЗЛИЧЕН пазар/книга от Futures контракта, върху който
+          // системата реално се изпълнява. Три отделни, честни етикета.
           sourceNote: parsed.params.source === 'binanceAnalyticalOnly'
             ? 'Binance - само отделен аналитичен източник, НЕ доказателство за MEXC изпълнение.'
-            : 'Същия MEXC Futures контракт, върху който системата реално се изпълнява.',
+            : parsed.params.source === 'mexcSpot'
+              ? 'MEXC SPOT - различен пазар от Futures контракта, върху който системата реално се изпълнява; аналитичен източник, не Futures изпълнение.'
+              : 'Същия MEXC Futures контракт, върху който системата реално се изпълнява.',
           requestsRemainingThisHour: rate.remaining,
           candles: klinesToCandles(klines),
         }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
@@ -25429,6 +25638,22 @@ export default {
     whatsAppChain = Promise.resolve();
     // Огледално на whatsAppChain по-горе - виж appendRecentTelemetryIndex.
     telemetryRecentIndexChain = Promise.resolve();
-    ctx.waitUntil(Promise.all([checkDcaLevels(env), checkMarketSignals(env), checkMacroSqueeze(env), checkPriceLevels(env), updateDiscoverySnapshotState(env), runDiscoveryFullAnalysis(env), trackCoinRotation(env).then(() => maybeSendDailyRotationDigest(env)), runMrPoolAnalysis(env), runMrShadowTracking(env), checkLiqRelayHealth(env), runMrRewatchAnalysis(env), runMrPoolOrphanRecoverySweep(env), sweepOrphanedAdaptiveShortOutcomes(env), sweepOrphanedMrPoolPendingOutcomes(env), sweepOrphanedEarlyEntryOutcomes(env), sweepEarlyEntryCrossSymbolShadow(env), sweepEarlyEntryExcursionShadow(env)]));
+    // ПОСЛЕДОВАТЕЛНО, НЕ успоредно (26.12.2026, собственикът провери преди
+    // deploy - "scheduled() стартира outcome, cross-symbol и excursion
+    // sweep-овете паралелно. Всички използват saveMrEpisode, който
+    // презаписва целия episode JSON. Един sweep може да заличи резултата
+    // на друг или актуализация от основния анализ.") - saveMrEpisode няма
+    // optimistic concurrency/merge - "last write wins" би могло реално да
+    // изтрие поле, записано от runMrPoolAnalysis/processMrPoolMember (който
+    // пише active:true episode-и) ИЛИ от друг от трите нови sweep-а в
+    // СЪЩИЯ тик. Поправка: трите нови EARLY ENTRY sweep-а (outcome queue,
+    // cross-symbol, excursion) се изпълняват ПОСЛЕДОВАТЕЛНО, едва СЛЕД
+    // като основният Promise.all приключи - никога не се препокриват нито
+    // помежду си, нито с активния pool анализ В РАМКИТЕ НА ЕДИН тик.
+    ctx.waitUntil(Promise.all([checkDcaLevels(env), checkMarketSignals(env), checkMacroSqueeze(env), checkPriceLevels(env), updateDiscoverySnapshotState(env), runDiscoveryFullAnalysis(env), trackCoinRotation(env).then(() => maybeSendDailyRotationDigest(env)), runMrPoolAnalysis(env), runMrShadowTracking(env), checkLiqRelayHealth(env), runMrRewatchAnalysis(env), runMrPoolOrphanRecoverySweep(env), sweepOrphanedAdaptiveShortOutcomes(env), sweepOrphanedMrPoolPendingOutcomes(env)])
+      .then(() => sweepOrphanedEarlyEntryOutcomes(env))
+      .then(() => sweepEarlyEntryCrossSymbolShadow(env))
+      .then(() => sweepEarlyEntryExcursionShadow(env))
+      .catch((e) => console.error(`EARLY ENTRY diagnostic sweep chain error: ${e.message}`)));
   }
 };
