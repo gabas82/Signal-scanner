@@ -11376,6 +11376,9 @@ export {
   planEarlyEntryOutcomeQueueDiscovery, planEarlyEntryOutcomeQueueProcessing, resolveOrphanEarlyEntryOutcome,
   sweepOrphanedEarlyEntryOutcomes, loadEarlyEntryOutcomeQueue, earlyEntryShadowRelevantAt,
   classifyEarlyEntryCrossSymbolRelationship, planEarlyEntryCrossSymbolShadow, sweepEarlyEntryCrossSymbolShadow,
+  calcPostTouchExcursion, planEarlyEntryExcursionQueueDiscovery, planEarlyEntryExcursionQueueProcessing,
+  resolveEarlyEntryExcursion, sweepEarlyEntryExcursionShadow, loadEarlyEntryExcursionQueue,
+  EARLY_ENTRY_EXCURSION_HORIZONS_MIN,
   findEntryCandleAmbiguousBreach,
   // DISCOVERY TOP5 ЗАКЛЮЧЕНИ СЛОТОВЕ - МИНИМАЛНО ДИАГНОСТИЧНО ДОПЪЛНЕНИЕ
   // (задача №5, 24.12.2026) - изложени само за unit тестове (виж
@@ -20298,6 +20301,154 @@ async function sweepEarlyEntryCrossSymbolShadow(env, now = Date.now()) {
   } catch (e) { console.error(`EARLY ENTRY cross-symbol shadow sweep error: ${e.message}`); return { error: e.message }; }
 }
 
+// ═══ ПОТЕНЦИАЛ СЛЕД TP/SL (26.12.2026, собственикът одобри - workstream 2)
+// ═══════════════════════════════════════════════════════════════════════
+// "Одобрявам диагностичния проход върху вече наличните свещи както за TP
+// FIRST, така и за SL FIRST. Измервай 30/60/120/360 минути след първото
+// докосване. Не отчитай незавършен хоризонт като пълен." Чиста функция -
+// за всеки от 4-те хоризонта, САМО ако фетчнатите свещи РЕАЛНО стигат
+// дотам (иначе честно null, никога fabricated/extrapolated стойност).
+// EARLY_ENTRY_EXCURSION_HORIZONS_MIN вече established числа от самата
+// директива на собственика - не нов изфабрикуван избор.
+const EARLY_ENTRY_EXCURSION_HORIZONS_MIN = [30, 60, 120, 360];
+function calcPostTouchExcursion({ direction, entryPrice, tp, candles, firstHitAt }) {
+  if (!candles?.length || entryPrice == null || firstHitAt == null) return null;
+  const startIdx = candles.findIndex((c) => c.openTime >= firstHitAt);
+  if (startIdx === -1) return null; // нямаме нито една свещ ОТ момента на докосването нататък
+  const sign = direction === 'long' ? 1 : -1;
+  const favSidePrice = (c) => (direction === 'long' ? c.high : c.low); // по-благоприятната за посоката цена
+  const advSidePrice = (c) => (direction === 'long' ? c.low : c.high); // по-неблагоприятната
+  const pctFromEntry = (price) => (sign * (price - entryPrice)) / entryPrice * 100;
+  const horizons = {};
+  for (const minutes of EARLY_ENTRY_EXCURSION_HORIZONS_MIN) {
+    const candlesNeeded = minutes / 5; // established 5м свещи навсякъде другаде в тоя sweep
+    const endIdx = startIdx + candlesNeeded;
+    if (endIdx >= candles.length) { horizons[minutes] = null; continue; } // хоризонтът още НЕ Е завършен в реално време - честно null, не "0" и не extrapolation
+    const window = candles.slice(startIdx, endIdx + 1);
+    let maxFavorablePct = -Infinity, minPct = Infinity, tpReachedWithinHorizon = tp == null ? null : false;
+    for (const c of window) {
+      maxFavorablePct = Math.max(maxFavorablePct, pctFromEntry(favSidePrice(c)));
+      minPct = Math.min(minPct, pctFromEntry(advSidePrice(c)));
+      if (tp != null && ((direction === 'long' && c.high >= tp) || (direction === 'short' && c.low <= tp))) tpReachedWithinHorizon = true;
+    }
+    horizons[minutes] = {
+      maxFavorablePct, maxAdversePct: -minPct,
+      closeAtHorizonPct: pctFromEntry(window[window.length - 1].close),
+      tpReachedWithinHorizon,
+    };
+  }
+  return horizons;
+}
+// Открива вече резолвирани (TP/SL реално докоснат, не unconfirmed/expired/unknown
+// - за тях няма чист "момент на докосване" откъдето да се мери excursion)
+// episode-и БЕЗ завършено excursion измерване, още не в опашката.
+const EARLY_ENTRY_EXCURSION_TOUCH_STATUSES = new Set(['tp_reached', 'invalidation_breached', 'sl_breached_needs_reassessment']);
+function planEarlyEntryExcursionQueueDiscovery(episodes, existingQueueIds) {
+  const result = [];
+  for (const ep of (episodes || [])) {
+    if (!ep?.earlyEntryOutcome?.resolved || ep.earlyEntryOutcome.firstHitAt == null) continue;
+    if (!EARLY_ENTRY_EXCURSION_TOUCH_STATUSES.has(ep.earlyEntryOutcome.status)) continue;
+    if (ep.earlyEntryExcursion?.complete) continue;
+    if (existingQueueIds.has(ep.id)) continue;
+    result.push({ id: ep.id, symbol: ep.symbol, firstHitAt: ep.earlyEntryOutcome.firstHitAt, attempts: 0 });
+  }
+  return result;
+}
+// Обработва САМО записи, за които целият 360м хоризонт вече Е изтекъл в
+// РЕАЛНОТО време (иначе честно изчакваме - нулев смисъл да фетчваме
+// свещи за хоризонт, който физически още не може да е завършен) -
+// най-старите (по firstHitAt) първи измежду тях, "справедлива обработка".
+function planEarlyEntryExcursionQueueProcessing(queueItems, now, maxPerTick) {
+  const maxHorizonMin = EARLY_ENTRY_EXCURSION_HORIZONS_MIN[EARLY_ENTRY_EXCURSION_HORIZONS_MIN.length - 1];
+  return (queueItems || [])
+    .filter((i) => now - (i.firstHitAt ?? 0) >= maxHorizonMin * 60000)
+    .sort((a, b) => (a.firstHitAt ?? 0) - (b.firstHitAt ?? 0))
+    .slice(0, maxPerTick);
+}
+async function resolveEarlyEntryExcursion(env, episodeId, now) {
+  const episode = await loadMrEpisode(env, episodeId);
+  if (!episode?.earlyEntryOutcome?.resolved || episode.earlyEntryExcursion?.complete) return false;
+  const k5 = await fetchDeepKlinesForOrphanSweep(env, episode.symbol);
+  const c5 = klinesToCandles(k5);
+  const horizons = calcPostTouchExcursion({
+    direction: episode.earlyEntry.direction, entryPrice: episode.earlyEntry.entryPrice, tp: episode.earlyEntry.tp,
+    candles: c5.slice(0, -1), firstHitAt: episode.earlyEntryOutcome.firstHitAt,
+  });
+  const maxHorizonMin = EARLY_ENTRY_EXCURSION_HORIZONS_MIN[EARLY_ENTRY_EXCURSION_HORIZONS_MIN.length - 1];
+  if (!horizons || horizons[maxHorizonMin] == null) return false; // недостатъчна свещна дълбочина за ПЪЛНИЯ хоризонт - опитай пак следващ цикъл
+  episode.earlyEntryExcursion = { complete: true, reliable: true, computedAt: now, horizons };
+  await saveMrEpisode(env, episode);
+  return true;
+}
+const EARLY_ENTRY_EXCURSION_QUEUE_KV_KEY = 'earlyentryexcursionqueue';
+const EARLY_ENTRY_EXCURSION_SWEEP_STATE_KEY = 'earlyentryexcursionsweep';
+const EARLY_ENTRY_EXCURSION_SWEEP_INTERVAL_MIN = 20; // СЪЩИЯТ интервал като останалите sweep-ове
+const EARLY_ENTRY_EXCURSION_SWEEP_MAX_PER_TICK = 5; // СЪЩИЯТ established бюджет като останалите
+// Established MR_POOL_MAX_AGE_MS 48ч прецедент - еднократен backfill при
+// първо пускане.
+const EARLY_ENTRY_EXCURSION_BACKFILL_MS = 48 * 3600000;
+const EARLY_ENTRY_EXCURSION_DISCOVERY_OVERLAP_MS = 2 * 20 * 60000;
+// "Ограничени повторни опити" - ако дори след толкова опити (всеки
+// установения 20-мин интервал по-късно) дълбочината на фетчнатите свещи
+// пак не стига до пълния 360м хоризонт, честно отбелязваме reliable:false
+// вместо да го оставим завинаги в опашката.
+const EARLY_ENTRY_EXCURSION_MAX_ATTEMPTS = 15;
+async function loadEarlyEntryExcursionQueue(env) {
+  if (!env.ALERT_STATE) return { items: [], lastDiscoveryAt: 0 };
+  const raw = await env.ALERT_STATE.get(EARLY_ENTRY_EXCURSION_QUEUE_KV_KEY);
+  if (!raw) return { items: [], lastDiscoveryAt: 0 };
+  const parsed = JSON.parse(raw);
+  return { items: Array.isArray(parsed.items) ? parsed.items : [], lastDiscoveryAt: parsed.lastDiscoveryAt ?? 0 };
+}
+async function saveEarlyEntryExcursionQueue(env, queue) {
+  if (!env.ALERT_STATE) return;
+  await env.ALERT_STATE.put(EARLY_ENTRY_EXCURSION_QUEUE_KV_KEY, JSON.stringify(queue));
+}
+async function sweepEarlyEntryExcursionShadow(env, now = Date.now()) {
+  if (!env.ALERT_STATE) return { skipped: 'no_kv' };
+  try {
+    const rawState = await env.ALERT_STATE.get(EARLY_ENTRY_EXCURSION_SWEEP_STATE_KEY);
+    const state = rawState ? JSON.parse(rawState) : { at: 0 };
+    if (now - state.at < EARLY_ENTRY_EXCURSION_SWEEP_INTERVAL_MIN * 60000) return { skipped: 'not_due' };
+    await env.ALERT_STATE.put(EARLY_ENTRY_EXCURSION_SWEEP_STATE_KEY, JSON.stringify({ at: now }));
+
+    const queue = await loadEarlyEntryExcursionQueue(env);
+    const isFirstRun = !queue.lastDiscoveryAt;
+    const discoverySince = isFirstRun
+      ? now - EARLY_ENTRY_EXCURSION_BACKFILL_MS
+      : queue.lastDiscoveryAt - EARLY_ENTRY_EXCURSION_DISCOVERY_OVERLAP_MS;
+    const byRange = await loadMrEpisodesByDayRange(env, discoverySince, now);
+    const existingQueueIds = new Set(queue.items.map((i) => i.id));
+    const discovered = planEarlyEntryExcursionQueueDiscovery(byRange.records, existingQueueIds);
+    queue.items.push(...discovered);
+    queue.lastDiscoveryAt = now;
+
+    const toProcess = planEarlyEntryExcursionQueueProcessing(queue.items, now, EARLY_ENTRY_EXCURSION_SWEEP_MAX_PER_TICK);
+    let checked = 0, completed = 0, markedUnreliable = 0;
+    for (const item of toProcess) {
+      checked++;
+      try {
+        const done = await resolveEarlyEntryExcursion(env, item.id, now);
+        if (done) { completed++; queue.items = queue.items.filter((i) => i.id !== item.id); continue; }
+        const episode = await loadMrEpisode(env, item.id);
+        if (!episode?.earlyEntryOutcome?.resolved || episode.earlyEntryExcursion?.complete) {
+          queue.items = queue.items.filter((i) => i.id !== item.id);
+          continue;
+        }
+        item.attempts = (item.attempts ?? 0) + 1;
+        if (item.attempts >= EARLY_ENTRY_EXCURSION_MAX_ATTEMPTS) {
+          episode.earlyEntryExcursion = { complete: true, reliable: false, reason: 'insufficient_candle_depth_after_retries', computedAt: now, horizons: null };
+          await saveMrEpisode(env, episode);
+          markedUnreliable++;
+          queue.items = queue.items.filter((i) => i.id !== item.id);
+        }
+      } catch (e) { console.error(`EARLY ENTRY excursion sweep error (${item.symbol}): ${e.message}`); }
+    }
+    await saveEarlyEntryExcursionQueue(env, queue);
+    return { checked, completed, markedUnreliable, discovered: discovered.length, queueSize: queue.items.length, truncated: byRange.truncated };
+  } catch (e) { console.error(`EARLY ENTRY excursion sweep error: ${e.message}`); return { error: e.message }; }
+}
+
 // Нетен R-multiple за ADAPTIVE SHORT В ЕДИННАТА методология за сравнение
 // (задача №5) - reuse на СЪЩИЯ candle-walk резолвер (classifyAdaptiveShortOutcomeR,
 // НЕПИПНАТ) + СЪЩИЯ разходен модел като buildAdaptiveShortSignal по-горе
@@ -25170,6 +25321,6 @@ export default {
     whatsAppChain = Promise.resolve();
     // Огледално на whatsAppChain по-горе - виж appendRecentTelemetryIndex.
     telemetryRecentIndexChain = Promise.resolve();
-    ctx.waitUntil(Promise.all([checkDcaLevels(env), checkMarketSignals(env), checkMacroSqueeze(env), checkPriceLevels(env), updateDiscoverySnapshotState(env), runDiscoveryFullAnalysis(env), trackCoinRotation(env).then(() => maybeSendDailyRotationDigest(env)), runMrPoolAnalysis(env), runMrShadowTracking(env), checkLiqRelayHealth(env), runMrRewatchAnalysis(env), runMrPoolOrphanRecoverySweep(env), sweepOrphanedAdaptiveShortOutcomes(env), sweepOrphanedMrPoolPendingOutcomes(env), sweepOrphanedEarlyEntryOutcomes(env), sweepEarlyEntryCrossSymbolShadow(env)]));
+    ctx.waitUntil(Promise.all([checkDcaLevels(env), checkMarketSignals(env), checkMacroSqueeze(env), checkPriceLevels(env), updateDiscoverySnapshotState(env), runDiscoveryFullAnalysis(env), trackCoinRotation(env).then(() => maybeSendDailyRotationDigest(env)), runMrPoolAnalysis(env), runMrShadowTracking(env), checkLiqRelayHealth(env), runMrRewatchAnalysis(env), runMrPoolOrphanRecoverySweep(env), sweepOrphanedAdaptiveShortOutcomes(env), sweepOrphanedMrPoolPendingOutcomes(env), sweepOrphanedEarlyEntryOutcomes(env), sweepEarlyEntryCrossSymbolShadow(env), sweepEarlyEntryExcursionShadow(env)]));
   }
 };
