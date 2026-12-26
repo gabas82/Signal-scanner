@@ -11373,7 +11373,8 @@ export {
   // за unit тестове (виж worker-mechanism-comparison.test.js).
   resolveEarlyEntryOutcome, EARLY_ENTRY_OUTCOME_HORIZON_MS, classifyAdaptiveShortOutcomeNetR, buildMechanismStatRow,
   pickFirstValidPlanPerEpisode, buildMechanismComparisonSummary, MECHANISM_COMPARISON_LABELS, calcSymmetricLossNetR,
-  planEarlyEntryOutcomeOrphanSweep, resolveOrphanEarlyEntryOutcome, sweepOrphanedEarlyEntryOutcomes, earlyEntryShadowRelevantAt,
+  planEarlyEntryOutcomeQueueDiscovery, planEarlyEntryOutcomeQueueProcessing, resolveOrphanEarlyEntryOutcome,
+  sweepOrphanedEarlyEntryOutcomes, loadEarlyEntryOutcomeQueue, earlyEntryShadowRelevantAt,
   findEntryCandleAmbiguousBreach,
   // DISCOVERY TOP5 ЗАКЛЮЧЕНИ СЛОТОВЕ - МИНИМАЛНО ДИАГНОСТИЧНО ДОПЪЛНЕНИЕ
   // (задача №5, 24.12.2026) - изложени само за unit тестове (виж
@@ -20067,27 +20068,67 @@ function resolveEarlyEntryOutcome(episode, result, now) {
 // (СЪЩИЯТ бюджетен профил - ограничен interval+MAX_PER_TICK, nулев нов ВИД
 // разход, само разширява вече одобрена sweep инфраструктура до тоя
 // необхванат пропуск).
-// НАЙ-СТАРИТЕ ORPHAN-И ПЪРВО (26.12.2026, собственикът донесе реален
-// BCHUSDT случай - "активен" 561 мин след входа, далеч отвъд 360м
-// хоризонта) - MAX_PER_TICK бюджетът е нарочно малък (established бюджетен
-// профил, виж коментара над sweepOrphanedEarlyEntryOutcomes); БЕЗ подредба
-// loadMrEpisodesByDayRange връщаше произволен (по KV ключ) ред - при обем
-// orphan-и над бюджета за 20-мин цикъл по-старите системно "гладуваха" зад
-// непрекъснат поток от по-нови, докато не остареят извън СОБСТВЕНИЯ since
-// прозорец на sweep-а (now - (HORIZON+4ч)) - тогава ставаха ЗАВИНАГИ
-// нерезолвируеми (loadMrEpisodesByDayRange вече не ги връща). Поправка:
-// сортировка по възраст на earlyEntry.at (най-стари първи) ПРЕДИ отрязване
-// до MAX_PER_TICK - нулев нов разход (същия брой klines fetch-ове), само
-// друг избор КОИ 5 печелят бюджета всеки цикъл.
-function planEarlyEntryOutcomeOrphanSweep(episodes, activePoolIds) {
+// ТРАЙНА ОПАШКА ВМЕСТО ДАТИРАН ПРОЗОРЕЦ (26.12.2026, собственикът одобри
+// след реалния BCHUSDT случай - "активен" 561 мин, и 29 episode-а вече
+// извън старото since=now-(HORIZON+4ч) четене - "Необходимо е трайно
+// проследяване на всички неразрешени EARLY ENTRY независимо от възрастта
+// им и присъствието им в пула... справедлива обработка и ограничени
+// повторни опити, така че проблемен запис да не блокира останалите.")
+// Старата версия (сортировка по възраст, виж git history) поправи РЕДА,
+// но НЕ самия структурен проблем - датираният since прозорец все още
+// изключваше episode-и, остарели достатъчно. Поправка: явна, персистирана
+// в KV опашка (earlyEntryOutcomeQueue) - веднъж добавен ID, остава в нея
+// ДОКАТО не се резолвира или не изчерпа опитите си (терминално UNKNOWN) -
+// никога не "изпада" само защото е остарял. ОТКРИВАНЕ (planEarlyEntry-
+// OutcomeQueueDiscovery) е ОТДЕЛНО от ОБРАБОТКА (planEarlyEntryOutcome-
+// QueueProcessing) - откриването е малък, евтин, ИНКРЕМЕНТАЛЕН прозорец
+// (малко застъпване от последното откриване, не цял ден всеки тик) - нов
+// ID, видян веднъж, остава в опашката завинаги, докато не бъде премахнат.
+function planEarlyEntryOutcomeQueueDiscovery(episodes, activePoolIds, existingQueueIds) {
   const result = [];
   for (const ep of (episodes || [])) {
     if (!ep || !ep.earlyEntry || ep.earlyEntryOutcome?.resolved) continue;
     if (activePoolIds.has(ep.id)) continue; // още active:true в пула - processMrPoolMember вече го тиктака.
-    result.push({ id: ep.id, symbol: ep.symbol, at: ep.earlyEntry.at });
+    if (existingQueueIds.has(ep.id)) continue; // вече в опашката от предходен цикъл.
+    result.push({ id: ep.id, symbol: ep.symbol, enqueuedAt: ep.earlyEntry.at, attempts: 0 });
   }
-  result.sort((a, b) => (a.at ?? 0) - (b.at ?? 0));
-  return result.map(({ id, symbol }) => ({ id, symbol }));
+  return result;
+}
+// Най-старите (по enqueuedAt) печелят бюджета първи - "справедлива
+// обработка" от директивата: нулева зависимост от произволния ред, в който
+// KV връща записите.
+function planEarlyEntryOutcomeQueueProcessing(queueItems, maxPerTick) {
+  return [...(queueItems || [])]
+    .sort((a, b) => (a.enqueuedAt ?? 0) - (b.enqueuedAt ?? 0))
+    .slice(0, maxPerTick);
+}
+const EARLY_ENTRY_OUTCOME_QUEUE_KV_KEY = 'earlyentryoutcomequeue';
+// Еднократен широк backfill САМО при първо пускане на тая версия (за да
+// "възстановим" вече съществуващите нерезолвирани episode-и, вкл. 29-те
+// вече "загубени" извън старото since окно) - established MR_POOL_MAX_AGE_MS
+// 48ч прецедент другаде в тоя файл, не нов изфабрикуван брой.
+const EARLY_ENTRY_OUTCOME_QUEUE_BACKFILL_MS = 48 * 3600000;
+// Малко застъпване (2х интервала) на всяко СЛЕДВАЩО откриване - защитава
+// от пропуск при закъснял/пропуснат тик, без да препрочита цял ден всеки път.
+const EARLY_ENTRY_OUTCOME_QUEUE_DISCOVERY_OVERLAP_MS = 2 * 20 * 60000;
+// "Ограничени повторни опити" - след толкова неуспешни опити (всеки на
+// established 20-мин интервал - виж EARLY_ENTRY_OUTCOME_ORPHAN_SWEEP_INTERVAL_MIN
+// по-долу, ~5ч допълнителни опити), И само ако вече сме отвъд хоризонт+грейс
+// (episode-ът е ДЕФИНИТИВНО закъснял, не просто "още не му е дошло
+// времето"), отбелязваме терминално UNKNOWN - "проблемен запис да не
+// блокира останалите" (не продължава да яде бюджет завинаги).
+const EARLY_ENTRY_OUTCOME_QUEUE_MAX_ATTEMPTS = 15;
+const EARLY_ENTRY_OUTCOME_QUEUE_UNKNOWN_GRACE_MS = 2 * 3600000;
+async function loadEarlyEntryOutcomeQueue(env) {
+  if (!env.ALERT_STATE) return { items: [], lastDiscoveryAt: 0 };
+  const raw = await env.ALERT_STATE.get(EARLY_ENTRY_OUTCOME_QUEUE_KV_KEY);
+  if (!raw) return { items: [], lastDiscoveryAt: 0 };
+  const parsed = JSON.parse(raw);
+  return { items: Array.isArray(parsed.items) ? parsed.items : [], lastDiscoveryAt: parsed.lastDiscoveryAt ?? 0 };
+}
+async function saveEarlyEntryOutcomeQueue(env, queue) {
+  if (!env.ALERT_STATE) return;
+  await env.ALERT_STATE.put(EARLY_ENTRY_OUTCOME_QUEUE_KV_KEY, JSON.stringify(queue));
 }
 async function resolveOrphanEarlyEntryOutcome(env, episodeId, now) {
   const episode = await loadMrEpisode(env, episodeId);
@@ -20110,23 +20151,51 @@ async function sweepOrphanedEarlyEntryOutcomes(env, now = Date.now()) {
     if (now - state.at < EARLY_ENTRY_OUTCOME_ORPHAN_SWEEP_INTERVAL_MIN * 60000) return { skipped: 'not_due' };
     await env.ALERT_STATE.put(EARLY_ENTRY_OUTCOME_ORPHAN_SWEEP_STATE_KEY, JSON.stringify({ at: now }));
 
-    // хоризонт+буфер - по-стари episode-и вече не могат да имат "все още
-    // неизтекъл" earlyEntryOutcome, honest bounded прозорец, СЪЩИЯТ идиом
-    // като останалите orphan sweep-ове по-горе.
-    const since = now - (EARLY_ENTRY_OUTCOME_HORIZON_MS + 4 * 3600000);
-    const byRange = await loadMrEpisodesByDayRange(env, since, now);
+    const queue = await loadEarlyEntryOutcomeQueue(env);
+    const isFirstRun = !queue.lastDiscoveryAt;
+    const discoverySince = isFirstRun
+      ? now - EARLY_ENTRY_OUTCOME_QUEUE_BACKFILL_MS
+      : queue.lastDiscoveryAt - EARLY_ENTRY_OUTCOME_QUEUE_DISCOVERY_OVERLAP_MS;
+    const byRange = await loadMrEpisodesByDayRange(env, discoverySince, now);
     const pool = await loadMrPool(env);
     const activePoolIds = new Set(pool.filter(m => m.active).map(m => m.id));
-    const orphans = planEarlyEntryOutcomeOrphanSweep(byRange.records, activePoolIds);
-    let checked = 0, resolvedNow = 0;
-    for (const o of orphans.slice(0, EARLY_ENTRY_OUTCOME_ORPHAN_SWEEP_MAX_PER_TICK)) {
+    const existingQueueIds = new Set(queue.items.map(i => i.id));
+    const discovered = planEarlyEntryOutcomeQueueDiscovery(byRange.records, activePoolIds, existingQueueIds);
+    queue.items.push(...discovered);
+    queue.lastDiscoveryAt = now;
+
+    const toProcess = planEarlyEntryOutcomeQueueProcessing(queue.items, EARLY_ENTRY_OUTCOME_ORPHAN_SWEEP_MAX_PER_TICK);
+    let checked = 0, resolvedNow = 0, markedUnknown = 0;
+    for (const item of toProcess) {
       checked++;
       try {
-        if (await resolveOrphanEarlyEntryOutcome(env, o.id, now)) resolvedNow++;
-      } catch (e) { console.error(`EARLY ENTRY outcome orphan sweep error (${o.symbol}): ${e.message}`); }
+        const changed = await resolveOrphanEarlyEntryOutcome(env, item.id, now);
+        if (changed) { resolvedNow++; queue.items = queue.items.filter(i => i.id !== item.id); continue; }
+        // Или вече резолвиран през нормалния active:true път (евтина KV
+        // проверка, БЕЗ klines fetch), или episode-ът вече не съществува -
+        // премахваме от опашката без да харчим допълнителен опит.
+        const episode = await loadMrEpisode(env, item.id);
+        if (!episode?.earlyEntry || episode.earlyEntryOutcome?.resolved) {
+          queue.items = queue.items.filter(i => i.id !== item.id);
+          continue;
+        }
+        item.attempts = (item.attempts ?? 0) + 1;
+        const ageMs = now - (episode.earlyEntry.at ?? now);
+        if (item.attempts >= EARLY_ENTRY_OUTCOME_QUEUE_MAX_ATTEMPTS
+          && ageMs > EARLY_ENTRY_OUTCOME_HORIZON_MS + EARLY_ENTRY_OUTCOME_QUEUE_UNKNOWN_GRACE_MS) {
+          episode.earlyEntryOutcome = {
+            resolved: true, status: 'unknown', reliable: false,
+            reason: 'insufficient_candle_history_after_retries', firstHitAt: null, resolvedAt: now,
+          };
+          await saveMrEpisode(env, episode);
+          markedUnknown++;
+          queue.items = queue.items.filter(i => i.id !== item.id);
+        }
+      } catch (e) { console.error(`EARLY ENTRY outcome queue sweep error (${item.symbol}): ${e.message}`); }
     }
-    return { checked, resolvedNow, totalOrphans: orphans.length, truncated: byRange.truncated };
-  } catch (e) { console.error(`EARLY ENTRY outcome orphan sweep error: ${e.message}`); return { error: e.message }; }
+    await saveEarlyEntryOutcomeQueue(env, queue);
+    return { checked, resolvedNow, markedUnknown, discovered: discovered.length, queueSize: queue.items.length, truncated: byRange.truncated };
+  } catch (e) { console.error(`EARLY ENTRY outcome queue sweep error: ${e.message}`); return { error: e.message }; }
 }
 
 // Нетен R-multiple за ADAPTIVE SHORT В ЕДИННАТА методология за сравнение

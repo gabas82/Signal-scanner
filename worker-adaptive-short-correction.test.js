@@ -16,8 +16,8 @@ import worker, {
   buildPendingOutcomeHorizons, ADAPTIVE_SHORT_SL_ATR_MULT, ADAPTIVE_SHORT_TP_ATR_MULT, ADAPTIVE_SHORT_COOLDOWN_MIN,
   resolveOrphanSymbolPendingOutcomes, planMrQueueShadowOrphanSweep, sweepOrphanedMrPoolPendingOutcomes,
   fetchDeepKlinesForOrphanSweep, ADAPTIVE_SHORT_ORPHAN_SWEEP_5M_LIMIT, summarizeAdaptiveShortOutcomeClasses,
-  planEarlyEntryOutcomeOrphanSweep, resolveOrphanEarlyEntryOutcome, sweepOrphanedEarlyEntryOutcomes,
-  findEntryCandleAmbiguousBreach,
+  planEarlyEntryOutcomeQueueDiscovery, planEarlyEntryOutcomeQueueProcessing, resolveOrphanEarlyEntryOutcome,
+  sweepOrphanedEarlyEntryOutcomes, loadEarlyEntryOutcomeQueue, findEntryCandleAmbiguousBreach,
 } from './worker/worker.js';
 
 const origFetch = global.fetch;
@@ -761,30 +761,39 @@ describe('(G) sweepOrphanedEarlyEntryOutcomes (Жокер одит т.16) - EARL
   const now = Date.now();
   const MR_EPISODE_DAY_INDEX_PREFIX = 'mrepdayidx:';
 
-  it('planEarlyEntryOutcomeOrphanSweep - чиста функция, връща само епизоди С нерезолвиран earlyEntry, вече извън active:true пула', () => {
+  it('planEarlyEntryOutcomeQueueDiscovery - чиста функция, връща само епизоди С нерезолвиран earlyEntry, вече извън active:true пула, И още не в опашката', () => {
     const episodes = [
       { id: 'ep1', symbol: 'EEUSDT', earlyEntry: { at: now }, earlyEntryOutcome: null }, // orphan - има earlyEntry, нерезолвиран, вече не active
       { id: 'ep2', symbol: 'ACTUSDT', earlyEntry: { at: now }, earlyEntryOutcome: null }, // все още active:true - processMrPoolMember вече го тиктака
       { id: 'ep3', symbol: 'NOENTRYUSDT' }, // никога earlyEntry - извън обхват
       { id: 'ep4', symbol: 'RESOLVEDUSDT', earlyEntry: { at: now }, earlyEntryOutcome: { resolved: true, status: 'tp_reached' } }, // вече резолвиран
+      { id: 'ep5', symbol: 'ALREADYQUEUEDUSDT', earlyEntry: { at: now }, earlyEntryOutcome: null }, // orphan, но вече в опашката от предходен цикъл
     ];
     const activePoolIds = new Set(['ep2']);
-    const orphans = planEarlyEntryOutcomeOrphanSweep(episodes, activePoolIds);
-    expect(orphans).toEqual([{ id: 'ep1', symbol: 'EEUSDT' }]);
+    const existingQueueIds = new Set(['ep5']);
+    const discovered = planEarlyEntryOutcomeQueueDiscovery(episodes, activePoolIds, existingQueueIds);
+    expect(discovered).toEqual([{ id: 'ep1', symbol: 'EEUSDT', enqueuedAt: now, attempts: 0 }]);
   });
 
-  it('planEarlyEntryOutcomeOrphanSweep - подрежда НАЙ-СТАРИТЕ orphan-и първо (26.12.2026, реален BCHUSDT случай - 561 мин "активен" без резолюция), за да не гладуват зад поток от по-нови под MAX_PER_TICK бюджета', () => {
-    const episodes = [
-      { id: 'newest', symbol: 'NEWUSDT', earlyEntry: { at: now - 10 * 60000 }, earlyEntryOutcome: null },
-      { id: 'oldest', symbol: 'OLDUSDT', earlyEntry: { at: now - 600 * 60000 }, earlyEntryOutcome: null },
-      { id: 'middle', symbol: 'MIDUSDT', earlyEntry: { at: now - 300 * 60000 }, earlyEntryOutcome: null },
+  it('26.12.2026, собственикът одобри ТРАЙНА опашка (не само сортировка) - ЗАПИС, остарял отвъд всеки датиран прозорец (реален BCHUSDT случай, 561+ мин), ОСТАВА откриваем, щом вече е веднъж минал', () => {
+    // Старата версия (since=now-(HORIZON+4ч)) би ИЗКЛЮЧИЛА тоя запис от
+    // самата заявка; новата discovery функция няма никакъв date guard -
+    // датираният прозорец се прилага САМО при самата loadMrEpisodesByDayRange
+    // заявка (вика се с достатъчно widе/incremental диапазон от sweep-а),
+    // НЕ вътре в чистата функция - веднъж видяна, остава в опашката завинаги.
+    const veryOldEpisode = { id: 'ancient', symbol: 'ANCIENTUSDT', earlyEntry: { at: now - 800 * 60000 }, earlyEntryOutcome: null };
+    const discovered = planEarlyEntryOutcomeQueueDiscovery([veryOldEpisode], new Set(), new Set());
+    expect(discovered).toEqual([{ id: 'ancient', symbol: 'ANCIENTUSDT', enqueuedAt: now - 800 * 60000, attempts: 0 }]);
+  });
+
+  it('planEarlyEntryOutcomeQueueProcessing - подрежда НАЙ-СТАРИТЕ (по enqueuedAt) първо, отрязва до бюджета - "справедлива обработка", нулева зависимост от произволния ред на опашката', () => {
+    const queueItems = [
+      { id: 'newest', symbol: 'NEWUSDT', enqueuedAt: now - 10 * 60000, attempts: 0 },
+      { id: 'oldest', symbol: 'OLDUSDT', enqueuedAt: now - 600 * 60000, attempts: 3 },
+      { id: 'middle', symbol: 'MIDUSDT', enqueuedAt: now - 300 * 60000, attempts: 1 },
     ];
-    const orphans = planEarlyEntryOutcomeOrphanSweep(episodes, new Set());
-    expect(orphans).toEqual([
-      { id: 'oldest', symbol: 'OLDUSDT' },
-      { id: 'middle', symbol: 'MIDUSDT' },
-      { id: 'newest', symbol: 'NEWUSDT' },
-    ]);
+    const toProcess = planEarlyEntryOutcomeQueueProcessing(queueItems, 2);
+    expect(toProcess.map(i => i.id)).toEqual(['oldest', 'middle']);
   });
 
   it('resolveOrphanEarlyEntryOutcome - довършва нерезолвиран earlyEntry с пресни свещи, записва episode.earlyEntryOutcome', async () => {
@@ -876,5 +885,81 @@ describe('(G) sweepOrphanedEarlyEntryOutcomes (Жокер одит т.16) - EARL
   it('липсва env.ALERT_STATE -> безопасно skipped, никога не хвърля', async () => {
     const result = await sweepOrphanedEarlyEntryOutcomes({}, now);
     expect(result).toEqual({ skipped: 'no_kv' });
+  });
+
+  // 26.12.2026, собственикът одобри - "Осигури... ограничени повторни
+  // опити, така че проблемен запис да не блокира останалите... При
+  // недостъпна история отбележи UNKNOWN."
+  it('ограничени повторни опити - запис с ПОСТОЯННО недостъпна история (празни свещи) след EARLY_ENTRY_OUTCOME_QUEUE_MAX_ATTEMPTS опити И отвъд хоризонт+грейс -> терминално UNKNOWN, премахнат от опашката', async () => {
+    const entryAt = now - 500 * 60000; // 500 мин назад - отвъд 360м хоризонт + 120м грейс (480м) ВЕЧЕ при първия тик
+    const todayKey = `${MR_EPISODE_DAY_INDEX_PREFIX}${new Date(now).toISOString().slice(0, 10)}`;
+    const kv = makeKv({
+      'mrpool': JSON.stringify([]),
+      [todayKey]: JSON.stringify(['ep_stuck_ee']),
+      'mrepisode:ep_stuck_ee': JSON.stringify({
+        id: 'ep_stuck_ee', symbol: 'STUCKUSDT',
+        earlyEntry: { at: entryAt, direction: 'long', sl: 90, tp: 110 },
+        earlyEntryOutcome: null,
+      }),
+    });
+    const env = { ALERT_STATE: kv, RELAY_URL: 'https://relay.test', RELAY_TOKEN: 'tok' };
+    const origFetchLocal = global.fetch;
+    global.fetch = async () => ({ ok: true, status: 200, text: async () => '[]' }); // ВИНАГИ празни свещи - никога не може да резолвира
+    let tick = now;
+    let last;
+    for (let i = 0; i < 15; i++) {
+      last = await sweepOrphanedEarlyEntryOutcomes(env, tick);
+      tick += 21 * 60000; // над established 20-мин throttle интервала всеки път
+    }
+    global.fetch = origFetchLocal;
+    expect(last.markedUnknown).toBe(1);
+    const updated = JSON.parse(await kv.get('mrepisode:ep_stuck_ee'));
+    expect(updated.earlyEntryOutcome).toEqual({
+      resolved: true, status: 'unknown', reliable: false,
+      reason: 'insufficient_candle_history_after_retries', firstHitAt: null, resolvedAt: tick - 21 * 60000,
+    });
+    const queueAfter = await loadEarlyEntryOutcomeQueue(env);
+    expect(queueAfter.items.find(i => i.id === 'ep_stuck_ee')).toBeUndefined();
+  });
+
+  it('заседнал запис (вечно празни свещи) НЕ блокира обработката на ДРУГ здрав запис в СЪЩИЯ цикъл - всеки запис харчи само СВОЙ слот от бюджета', async () => {
+    const stuckAt = now - 500 * 60000;
+    const healthyAt = now - 2 * 3600000; // в рамките на хоризонта, ще резолвира чисто
+    const todayKey = `${MR_EPISODE_DAY_INDEX_PREFIX}${new Date(now).toISOString().slice(0, 10)}`;
+    const kv = makeKv({
+      'mrpool': JSON.stringify([]),
+      [todayKey]: JSON.stringify(['ep_stuck2', 'ep_healthy']),
+      'mrepisode:ep_stuck2': JSON.stringify({
+        id: 'ep_stuck2', symbol: 'STUCKUSDT2',
+        earlyEntry: { at: stuckAt, direction: 'long', sl: 90, tp: 110 },
+        earlyEntryOutcome: null,
+      }),
+      'mrepisode:ep_healthy': JSON.stringify({
+        id: 'ep_healthy', symbol: 'HEALTHYUSDT',
+        earlyEntry: { at: healthyAt, direction: 'long', sl: 90, tp: 110 },
+        earlyEntryOutcome: null,
+      }),
+    });
+    const env = { ALERT_STATE: kv, RELAY_URL: 'https://relay.test', RELAY_TOKEN: 'tok' };
+    const origFetchLocal = global.fetch;
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (!u.includes('interval=5m')) return { ok: true, status: 200, text: async () => '[]' };
+      if (u.includes('STUCKUSDT2')) return { ok: true, status: 200, text: async () => '[]' }; // вечно без данни
+      // HEALTHYUSDT - TP (110) докоснат на свещ 29, свещ 30 (незатворена) отрязана
+      const k5 = Array.from({ length: 31 }, (_, i) => {
+        const openTime = healthyAt + i * 300000;
+        return i === 29 ? [openTime, '100', '111', '99', '110', '10'] : [openTime, '100', '101', '99', '100', '10'];
+      });
+      return { ok: true, status: 200, text: async () => JSON.stringify(k5) };
+    };
+    const result = await sweepOrphanedEarlyEntryOutcomes(env, now);
+    global.fetch = origFetchLocal;
+    expect(result.checked).toBe(2); // и двата в бюджета (под MAX_PER_TICK=5) - старото НЕ "изяжда" целия бюджет
+    expect(result.resolvedNow).toBe(1); // само здравото се резолвира тоя тик
+    const stuckAfter = JSON.parse(await kv.get('mrepisode:ep_stuck2'));
+    expect(stuckAfter.earlyEntryOutcome).toBeNull(); // заседналото остава в опашката, НЕ терминално още (attempts=1 < 15)
+    const healthyAfter = JSON.parse(await kv.get('mrepisode:ep_healthy'));
+    expect(healthyAfter.earlyEntryOutcome.status).toBe('tp_reached');
   });
 });
