@@ -247,6 +247,50 @@ describe('resolveEarlyEntryOutcome (задача №5 - нова резолюц�
       expect(resolveEarlyEntryOutcome(episode, result, horizonDueAt)).toBe(true);
       expect(episode.earlyEntryOutcome).toMatchObject({ resolved: true, status: 'unconfirmed_sequence', reliable: false, reason: 'horizon_boundary_candle_ambiguous_touch', firstHitAt: null });
     });
+
+    // ПОПРАВКА (27.12.2026, четвърта независима проверка, преди deploy) -
+    // "При ENTRY в 05:40:15 хоризонтът изтича в 11:40:15. Ако резолверът се
+    // изпълни в 11:40:25, свещта 11:40-11:45 още не е затворена... Дори след
+    // 11:45... резултатът остава непотвърден завинаги." Точно тоя сценарий -
+    // "възседналата" свещ липсва от c5Closed, НЕ защото данните реално липсват,
+    // а защото просто още не Е затворила (10 сек СЛЕД horizonDueAt, свещта
+    // затваря чак след още ~4м50с).
+    it('ENTRY не на свещна граница, "възседналата" свещ ОЩЕ НЕ Е затворила (10 сек след horizonDueAt, owner-ска репродукция 11:40:25) -> честно false (опитай пак), НЕ терминално unconfirmed', () => {
+      const entryAt = base + 15000;
+      const horizonDueAt = entryAt + EARLY_ENTRY_OUTCOME_HORIZON_MS;
+      const episode = { earlyEntry: { at: entryAt, direction: 'long', sl: 95, tp: 110 } };
+      const candles = [];
+      for (let i = 0; i < horizonSpans; i++) candles.push(candle(base + i * span, 102, 101)); // 72 чисти свещи, "възседналата" липсва изцяло (още не е затворила)
+      const result = { c5Closed: candles };
+      expect(resolveEarlyEntryOutcome(episode, result, horizonDueAt + 10000)).toBe(false);
+      expect(episode.earlyEntryOutcome).toBeUndefined(); // НЕ заключено терминално - следващият опит трябва да може да резолвира честно
+    });
+
+    it('СЪЩИЯТ случай, СЛЕД като "възседналата" свещ РЕАЛНО затвори и доказва липса на TP/SL -> вече честно "horizon_expired_no_touch" (НЕ остава непотвърден завинаги)', () => {
+      const entryAt = base + 15000;
+      const horizonDueAt = entryAt + EARLY_ENTRY_OUTCOME_HORIZON_MS;
+      const episode = { earlyEntry: { at: entryAt, direction: 'long', sl: 95, tp: 110 } };
+      const candles = [];
+      for (let i = 0; i < horizonSpans; i++) candles.push(candle(base + i * span, 102, 101));
+      candles.push(candle(base + horizonSpans * span, 102, 101)); // "възседналата" свещ вече Е затворила, НЕ докосва 95/110
+      const result = { c5Closed: candles };
+      const straddlingCloseAt = base + (horizonSpans + 1) * span;
+      expect(resolveEarlyEntryOutcome(episode, result, straddlingCloseAt)).toBe(true);
+      expect(episode.earlyEntryOutcome).toMatchObject({ resolved: true, status: 'horizon_expired_no_touch', reliable: true, firstHitAt: null });
+    });
+
+    it('"възседналата" свещ ДЕЙСТВИТЕЛНО липсва и след допустимия срок (established V2_STALE_COVERAGE_GAP_MS толеранс СЛЕД очакваното ѝ затваряне) -> честно терминално unconfirmed_sequence/horizon_boundary_candle_missing (UNCONFIRMED, не вечно чакане)', () => {
+      const entryAt = base + 15000;
+      const horizonDueAt = entryAt + EARLY_ENTRY_OUTCOME_HORIZON_MS;
+      const episode = { earlyEntry: { at: entryAt, direction: 'long', sl: 95, tp: 110 } };
+      const candles = [];
+      for (let i = 0; i < horizonSpans; i++) candles.push(candle(base + i * span, 102, 101)); // "възседналата" липсва - дори след допустимия срок
+      const result = { c5Closed: candles };
+      const straddlingExpectedCloseAt = base + (horizonSpans + 1) * span;
+      const V2_STALE_COVERAGE_GAP_MS = span; // established толеранс = 1 span, виж коментара в worker.js
+      expect(resolveEarlyEntryOutcome(episode, result, straddlingExpectedCloseAt + V2_STALE_COVERAGE_GAP_MS)).toBe(true);
+      expect(episode.earlyEntryOutcome).toMatchObject({ resolved: true, status: 'unconfirmed_sequence', reliable: false, reason: 'horizon_boundary_candle_missing', firstHitAt: null });
+    });
   });
 });
 

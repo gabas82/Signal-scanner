@@ -1502,6 +1502,23 @@ describe('(I) EARLY ENTRY потенциал след TP/SL - 30/60/120/360м ex
     expect(toProcess.map((i) => i.id)).toEqual(['due2older', 'due1', 'tooNew']);
   });
 
+  // ПОПРАВКА (27.12.2026, четвърта независима проверка, преди deploy) -
+  // "планирай excursion заявките при следващия незавършен хоризонт, вместо
+  // да теглиш същите свещи на всеки 20 мин без нов резултат." item.nextDueAt
+  // (веднъж вече напреднал до 60м - виж resolveEarlyEntryExcursion/sweep-а)
+  // прицелва ТОЧНО следващия липсващ хоризонт (120м), не прави item due на
+  // всеки следващ тик само защото 30м прагът отдавна е минал.
+  it('planEarlyEntryExcursionQueueProcessing - item с nextDueAt (вече напреднал до 60м, целящ 120м) НЕ е due преждевременно, дори старият МИН-хоризонт праг (30м) отдавна да е минал', () => {
+    const firstHitAt = now - 65 * 60000;
+    const queueItems = [
+      // 65м от firstHitAt - старият МИН-хоризонт (30м) праг отдавна е минал, НО nextDueAt (120м от touchCloseAt) все още не.
+      { id: 'scheduled120', symbol: 'SCHEDUSDT', firstHitAt, attempts: 0, nextDueAt: firstHitAt + 5 * 60000 + 120 * 60000 },
+      { id: 'legacyNoNextDueAt', symbol: 'LEGACYUSDT', firstHitAt, attempts: 0 }, // старо queue item БЕЗ nextDueAt - established fallback формула (30м праг) все още важи
+    ];
+    const toProcess = planEarlyEntryExcursionQueueProcessing(queueItems, now, 5);
+    expect(toProcess.map((i) => i.id)).toEqual(['legacyNoNextDueAt']); // САМО legacy item-ът (fallback due), НЕ scheduled120 (все още чака 120м прага)
+  });
+
   // "Сортирането само по възраст може да задържи първите пет неуспешни
   // записи... Нужни са справедливо редуване и ограничени опити и при
   // exception." - СЪЩАТА поправка като при planEarlyEntryOutcomeQueueProcessing.

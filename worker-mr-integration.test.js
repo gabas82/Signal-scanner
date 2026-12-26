@@ -3381,6 +3381,28 @@ describe('(D4) MR EPISODE DAY INDEX (2026-12-04, находка на MR→SS р�
     expect(truncated).toBe(false);
     expect(totalIndexed).toBe(600);
   });
+
+  // ПОПРАВКА (27.12.2026, четвърта независима проверка, преди deploy) - "не
+  // представяй 48ч day-walk като абсолютна гаранция (самият дневен list е
+  // ограничен до 2000 ключа, а неговият truncated флаг не се използва)."
+  // Точно - listKvKeysWithTruncation(..., MR_EPISODE_DAY_INDEX_MAX_PER_DAY)
+  // вече връщаше truncated:true, щом ЕДИН ден сам по себе си има >2000
+  // различни episode ID-та, но loadMrEpisodesByDayRange го ИГНОРИРАШЕ -
+  // честно повдига го до собствения си truncated резултат.
+  it('ЕДИН ден, сам по себе си, с >2000 различни episode ID-та (над MR_EPISODE_DAY_INDEX_MAX_PER_DAY) -> truncated:true (вече не се губи мълчаливо)', async () => {
+    const seed = {};
+    const day = Date.parse('2026-12-04T00:00:00Z');
+    const bucketPrefix = mrEpisodeDayBucketKey(day);
+    for (let i = 0; i < 2001; i++) {
+      seed[`${bucketPrefix}:evt-${i}`] = '1';
+      seed[`mrepisode:evt-${i}`] = JSON.stringify({ id: `evt-${i}`, symbol: 'ZZZUSDT', status: 'queued', ss: { received: day + i } });
+    }
+    const kv = makeKv(seed);
+    const { truncated, totalIndexed } = await loadMrEpisodesByDayRange({ ALERT_STATE: kv }, day, day + 86400000);
+    expect(truncated).toBe(true); // ПРЕДИ поправката: false - мълчаливо игнорирания ден-бъкет флаг
+    expect(totalIndexed).toBe(2000); // capped на MR_EPISODE_DAY_INDEX_MAX_PER_DAY, не 2001
+  });
+
   it('без бъкет за деня -> празен резултат, без грешка', async () => {
     const kv = makeKv({});
     const { records, truncated, totalIndexed } = await loadMrEpisodesByDayRange({ ALERT_STATE: kv }, 1000, 2000);

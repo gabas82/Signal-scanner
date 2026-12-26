@@ -13372,7 +13372,18 @@ async function loadMrEpisodesByDayRange(env, sinceMs, untilMs, maxRecords = MR_E
     }
     // НОВ формат - индивидуален ключ на episode (виж appendMrEpisodeDayIndex
     // по-горе) - изброяваме с .list({prefix}) вместо един голям GET.
-    const { keys } = await listKvKeysWithTruncation(env.ALERT_STATE, `${bucketKey}:`, MR_EPISODE_DAY_INDEX_MAX_PER_DAY);
+    const { keys, truncated: dayBucketTruncated } = await listKvKeysWithTruncation(env.ALERT_STATE, `${bucketKey}:`, MR_EPISODE_DAY_INDEX_MAX_PER_DAY);
+    // ПОПРАВКА (27.12.2026, четвърта независима проверка, преди deploy) -
+    // "самият дневен list е ограничен до 2000 ключа, а неговият truncated
+    // флаг не се използва." Точно - listKvKeysWithTruncation вече връща
+    // truncated:true, ако САМИЯТ ден има >2000 различни episode ID-та
+    // (MR_EPISODE_DAY_INDEX_MAX_PER_DAY), но досега се игнорираше тук -
+    // day-walk гаранцията (виж planMrEpisodeDayRangeDiscoveryWindow по-горе)
+    // пази САМО от truncation на АГРЕГАТНАТА заявка между дни, НЕ от тая,
+    // по-дълбока ВЪТРЕ-в-деня truncation. Честно я повдига до горното ниво -
+    // не "абсолютна гаранция", а доказана защита САМО срещу cross-day
+    // truncation.
+    if (dayBucketTruncated) truncated = true;
     for (const k of keys) {
       const id = k.name.slice(bucketKey.length + 1);
       if (id) dayIds.push(id);
@@ -20217,6 +20228,22 @@ function resolveEarlyEntryOutcome(episode, result, now) {
     if (lastCandleCloseAt < horizonDueAt) {
       const straddling = c5.find((c) => c && c.openTime === lastCandleCloseAt && c.high != null && c.low != null);
       if (!straddling) {
+        // ПОПРАВКА (27.12.2026, четвърта независима проверка, преди deploy) -
+        // "При ENTRY в 05:40:15... ако резолверът се изпълни в 11:40:25,
+        // свещта 11:40-11:45 още НЕ Е затворена... Дори след 11:45, когато
+        // свещта се появи... резултатът остава непотвърден завинаги."
+        // Точно - връщането на `true` тук заключва episode.earlyEntryOutcome
+        // ВЕДНЪЖ завинаги (установеният "без презаписване на историята"
+        // guard в началото на тая функция), въпреки че свещта просто ОЩЕ
+        // не Е затворила (нужни са V2_CANDLE_SPAN_MS СЛЕД lastCandleCloseAt).
+        // Поправка: докато свещта реално няма как да е затворила, честно
+        // false (опитай пак следващия тик/sweep - established attempts
+        // бюджет другаде вече пази от вечно чакане); заключва терминално
+        // САМО ако свещта трябваше ВЕЧЕ да е там (+established
+        // V2_STALE_COVERAGE_GAP_MS толеранс за API латентност) и пак липсва -
+        // "действително липсваща история след допустимия срок".
+        const straddlingExpectedCloseAt = lastCandleCloseAt + V2_CANDLE_SPAN_MS;
+        if (now < straddlingExpectedCloseAt + V2_STALE_COVERAGE_GAP_MS) return false;
         episode.earlyEntryOutcome = { resolved: true, status: 'unconfirmed_sequence', reliable: false, reason: 'horizon_boundary_candle_missing', firstHitAt: null, resolvedAt: now };
         return true;
       }
@@ -20721,6 +20748,17 @@ function calcPostTouchExcursion({ direction, entryPrice, sl, tp, touchPrice, can
 // - за тях няма чист "момент на докосване" откъдето да се мери excursion)
 // episode-и БЕЗ завършено excursion измерване, още не в опашката.
 const EARLY_ENTRY_EXCURSION_TOUCH_STATUSES = new Set(['tp_reached', 'invalidation_breached', 'sl_breached_needs_reassessment']);
+// ПОПРАВКА (27.12.2026, четвърта независима проверка, преди deploy) - виж
+// пълния коментар при planEarlyEntryExcursionQueueProcessing по-долу.
+// Детерминистичният момент, в който СЛЕДВАЩИЯТ все още липсващ хоризонт
+// МОЖЕ да стане готов - touchCloseAt (краят на touch свещта, established
+// база, виж т.5 по-горе) + тоя хоризонт в минути. null, щом всички
+// установени хоризонти вече са готови (нищо повече за планиране).
+function nextMissingExcursionHorizonDueAt(firstHitAt, horizons) {
+  const touchCloseAt = (firstHitAt ?? 0) + V2_CANDLE_SPAN_MS;
+  const nextMissingMin = EARLY_ENTRY_EXCURSION_HORIZONS_MIN.find((m) => !horizons || horizons[m] == null);
+  return nextMissingMin != null ? touchCloseAt + nextMissingMin * 60000 : null;
+}
 function planEarlyEntryExcursionQueueDiscovery(episodes, existingQueueIds) {
   const result = [];
   for (const ep of (episodes || [])) {
@@ -20728,7 +20766,9 @@ function planEarlyEntryExcursionQueueDiscovery(episodes, existingQueueIds) {
     if (!EARLY_ENTRY_EXCURSION_TOUCH_STATUSES.has(ep.earlyEntryOutcome.status)) continue;
     if (ep.earlyEntryExcursion?.complete) continue;
     if (existingQueueIds.has(ep.id)) continue;
-    result.push({ id: ep.id, symbol: ep.symbol, firstHitAt: ep.earlyEntryOutcome.firstHitAt, attempts: 0 });
+    // nextDueAt - при откриване НИКОЙ хоризонт още не е постигнат, затова
+    // прицелваме НАЙ-КЪСИЯ (30м) - вторият аргумент (horizons) е null.
+    result.push({ id: ep.id, symbol: ep.symbol, firstHitAt: ep.earlyEntryOutcome.firstHitAt, attempts: 0, nextDueAt: nextMissingExcursionHorizonDueAt(ep.earlyEntryOutcome.firstHitAt, null) });
   }
   return result;
 }
@@ -20748,10 +20788,23 @@ function planEarlyEntryExcursionQueueDiscovery(episodes, existingQueueIds) {
 // не най-дългият (360м) - за да опитваме и записваме 30/60/120-мин
 // резултатите възможно най-рано, не чак след цели 6ч (виж частичния запис в
 // resolveEarlyEntryExcursion по-долу).
+// ПОПРАВКА (27.12.2026, четвърта независима проверка, преди deploy) -
+// "планирай excursion заявките при следващия незавършен 30/60/120/360-мин
+// хоризонт, вместо да теглиш същите свещи на всеки 20 мин без нов резултат.
+// Това е важно за оставащия бюджет." Старата версия due-гейтваше само по
+// НАЙ-КЪСИЯ хоризонт (30м) ВЕДНЪЖ, после ставаше due на ВСЕКИ следващ тик
+// завинаги - теглеше/опитваше напразно между 30м и 60м, между 60м и 120м
+// и т.н., въпреки че следващият хоризонт детерминистично НЕ може да е готов
+// по-рано. item.nextDueAt (виж planEarlyEntryExcursionQueueDiscovery/
+// sweepEarlyEntryExcursionShadow по-долу) се преизчислява след ВСЕКИ
+// напредък към точния момент на СЛЕДВАЩИЯ незавършен хоризонт - due само
+// тогава, не на всеки тик. Honest fallback (?? established МИН-хоризонт
+// формула) за стари queue items, записани ПРЕДИ тая поправка, без
+// nextDueAt поле.
 function planEarlyEntryExcursionQueueProcessing(queueItems, now, maxPerTick) {
   const minHorizonMin = EARLY_ENTRY_EXCURSION_HORIZONS_MIN[0];
   return (queueItems || [])
-    .filter((i) => now - ((i.firstHitAt ?? 0) + V2_CANDLE_SPAN_MS) >= minHorizonMin * 60000)
+    .filter((i) => now >= (i.nextDueAt ?? ((i.firstHitAt ?? 0) + V2_CANDLE_SPAN_MS + minHorizonMin * 60000)))
     .sort((a, b) => ((a.attempts ?? 0) - (b.attempts ?? 0)) || ((a.firstHitAt ?? 0) - (b.firstHitAt ?? 0)))
     .slice(0, maxPerTick);
 }
@@ -20770,7 +20823,7 @@ function planEarlyEntryExcursionQueueProcessing(queueItems, now, maxPerTick) {
 // за разлика от "нищо ново" (брои опит, за да не остане заседнал завинаги).
 async function resolveEarlyEntryExcursion(env, episodeId, now) {
   const episode = await loadMrEpisode(env, episodeId);
-  if (!episode?.earlyEntryOutcome?.resolved || episode.earlyEntryExcursion?.complete) return { saved: false, complete: false, progressed: false };
+  if (!episode?.earlyEntryOutcome?.resolved || episode.earlyEntryExcursion?.complete) return { saved: false, complete: false, progressed: false, horizons: null };
   const { klines: k5, source } = await fetchDeepKlinesForOrphanSweepWithSource(env, episode.symbol);
   const c5 = klinesToCandles(k5);
   const outcome = episode.earlyEntryOutcome;
@@ -20782,17 +20835,17 @@ async function resolveEarlyEntryExcursion(env, episodeId, now) {
     sl: episode.earlyEntry.sl, tp: episode.earlyEntry.tp, touchPrice,
     candles: c5.slice(0, -1), firstHitAt: outcome.firstHitAt,
   });
-  if (!horizons) return { saved: false, complete: false, progressed: false };
+  if (!horizons) return { saved: false, complete: false, progressed: false, horizons: null };
   const readyCount = EARLY_ENTRY_EXCURSION_HORIZONS_MIN.filter((m) => horizons[m] != null).length;
-  if (readyCount === 0) return { saved: false, complete: false, progressed: false }; // нищо ново все още - честно null, не фабрикуван "0" резултат
+  if (readyCount === 0) return { saved: false, complete: false, progressed: false, horizons }; // нищо ново все още - честно null, не фабрикуван "0" резултат
   const priorHorizons = episode.earlyEntryExcursion?.horizons ?? null;
   const priorReadyCount = priorHorizons ? EARLY_ENTRY_EXCURSION_HORIZONS_MIN.filter((m) => priorHorizons[m] != null).length : 0;
   const allReady = readyCount === EARLY_ENTRY_EXCURSION_HORIZONS_MIN.length;
   const progressed = readyCount > priorReadyCount;
-  if (!progressed && !allReady) return { saved: false, complete: false, progressed: false }; // идентично на предходния запис - реално "нищо ново"
+  if (!progressed && !allReady) return { saved: false, complete: false, progressed: false, horizons }; // идентично на предходния запис - реално "нищо ново"
   episode.earlyEntryExcursion = { complete: allReady, reliable: allReady, computedAt: now, candleSource: source, horizons };
   await saveMrEpisode(env, episode);
-  return { saved: true, complete: allReady, progressed };
+  return { saved: true, complete: allReady, progressed, horizons };
 }
 const EARLY_ENTRY_EXCURSION_QUEUE_KV_KEY = 'earlyentryexcursionqueue';
 const EARLY_ENTRY_EXCURSION_SWEEP_STATE_KEY = 'earlyentryexcursionsweep';
@@ -20875,7 +20928,16 @@ async function sweepEarlyEntryExcursionShadow(env, now = Date.now()) {
       // записани, 360м още не) НЕ е провал - item остава в опашката за
       // по-дългите хоризонти, БЕЗ да харчи от MAX_ATTEMPTS бюджета (виж
       // пълния коментар при resolveEarlyEntryExcursion по-горе).
-      if (result.progressed) { continue; }
+      if (result.progressed) {
+        // ПОПРАВКА (27.12.2026, четвърта независима проверка) - "планирай
+        // excursion заявките при следващия незавършен хоризонт, вместо да
+        // теглиш същите свещи на всеки 20 мин без нов резултат." Пренасочва
+        // item.nextDueAt към ТОЧНИЯ момент на СЛЕДВАЩИЯ все още липсващ
+        // хоризонт - планиращата функция по-горе няма да го сметне за due
+        // отново ПРЕДИ това, вместо да го опитва на всеки следващ тик.
+        item.nextDueAt = nextMissingExcursionHorizonDueAt(item.firstHitAt, result.horizons);
+        continue;
+      }
       try {
         const episode = await loadMrEpisode(env, item.id);
         if (!episode?.earlyEntryOutcome?.resolved || episode.earlyEntryExcursion?.complete) {
