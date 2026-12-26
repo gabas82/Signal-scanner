@@ -20067,14 +20067,27 @@ function resolveEarlyEntryOutcome(episode, result, now) {
 // (СЪЩИЯТ бюджетен профил - ограничен interval+MAX_PER_TICK, nулев нов ВИД
 // разход, само разширява вече одобрена sweep инфраструктура до тоя
 // необхванат пропуск).
+// НАЙ-СТАРИТЕ ORPHAN-И ПЪРВО (26.12.2026, собственикът донесе реален
+// BCHUSDT случай - "активен" 561 мин след входа, далеч отвъд 360м
+// хоризонта) - MAX_PER_TICK бюджетът е нарочно малък (established бюджетен
+// профил, виж коментара над sweepOrphanedEarlyEntryOutcomes); БЕЗ подредба
+// loadMrEpisodesByDayRange връщаше произволен (по KV ключ) ред - при обем
+// orphan-и над бюджета за 20-мин цикъл по-старите системно "гладуваха" зад
+// непрекъснат поток от по-нови, докато не остареят извън СОБСТВЕНИЯ since
+// прозорец на sweep-а (now - (HORIZON+4ч)) - тогава ставаха ЗАВИНАГИ
+// нерезолвируеми (loadMrEpisodesByDayRange вече не ги връща). Поправка:
+// сортировка по възраст на earlyEntry.at (най-стари първи) ПРЕДИ отрязване
+// до MAX_PER_TICK - нулев нов разход (същия брой klines fetch-ове), само
+// друг избор КОИ 5 печелят бюджета всеки цикъл.
 function planEarlyEntryOutcomeOrphanSweep(episodes, activePoolIds) {
   const result = [];
   for (const ep of (episodes || [])) {
     if (!ep || !ep.earlyEntry || ep.earlyEntryOutcome?.resolved) continue;
     if (activePoolIds.has(ep.id)) continue; // още active:true в пула - processMrPoolMember вече го тиктака.
-    result.push({ id: ep.id, symbol: ep.symbol });
+    result.push({ id: ep.id, symbol: ep.symbol, at: ep.earlyEntry.at });
   }
-  return result;
+  result.sort((a, b) => (a.at ?? 0) - (b.at ?? 0));
+  return result.map(({ id, symbol }) => ({ id, symbol }));
 }
 async function resolveOrphanEarlyEntryOutcome(env, episodeId, now) {
   const episode = await loadMrEpisode(env, episodeId);

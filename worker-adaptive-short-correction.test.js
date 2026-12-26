@@ -773,6 +773,20 @@ describe('(G) sweepOrphanedEarlyEntryOutcomes (Жокер одит т.16) - EARL
     expect(orphans).toEqual([{ id: 'ep1', symbol: 'EEUSDT' }]);
   });
 
+  it('planEarlyEntryOutcomeOrphanSweep - подрежда НАЙ-СТАРИТЕ orphan-и първо (26.12.2026, реален BCHUSDT случай - 561 мин "активен" без резолюция), за да не гладуват зад поток от по-нови под MAX_PER_TICK бюджета', () => {
+    const episodes = [
+      { id: 'newest', symbol: 'NEWUSDT', earlyEntry: { at: now - 10 * 60000 }, earlyEntryOutcome: null },
+      { id: 'oldest', symbol: 'OLDUSDT', earlyEntry: { at: now - 600 * 60000 }, earlyEntryOutcome: null },
+      { id: 'middle', symbol: 'MIDUSDT', earlyEntry: { at: now - 300 * 60000 }, earlyEntryOutcome: null },
+    ];
+    const orphans = planEarlyEntryOutcomeOrphanSweep(episodes, new Set());
+    expect(orphans).toEqual([
+      { id: 'oldest', symbol: 'OLDUSDT' },
+      { id: 'middle', symbol: 'MIDUSDT' },
+      { id: 'newest', symbol: 'NEWUSDT' },
+    ]);
+  });
+
   it('resolveOrphanEarlyEntryOutcome - довършва нерезолвиран earlyEntry с пресни свещи, записва episode.earlyEntryOutcome', async () => {
     const entryAt = now - 2 * 3600000; // 2ч назад - в рамките на 360м хоризонта
     const kv = makeKv({
