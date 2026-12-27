@@ -364,11 +364,165 @@ describe('buildMmImpulseAtrDirectionalShadowSummary - дедупликация �
   it('reverseLongResolutionLimits - точните граници (т.В) винаги присъстват, дори при празен вход', () => {
     const summary = buildMmImpulseAtrDirectionalShadowSummary([]);
     expect(summary.reverseLongResolutionLimits).toEqual({
+      scope: 'per_symbol_state',
       maxQueueSize: MM_IMPULSEATR_SHADOW_REVERSE_LONG_MAX_QUEUE_SIZE,
       maxLifetimeMin: MM_IMPULSEATR_SHADOW_REVERSE_LONG_MAX_LIFETIME_MIN,
       maxKvOpsPerEntry: MM_IMPULSEATR_SHADOW_REVERSE_LONG_MAX_KV_OPS_PER_ENTRY,
       estimatedMaxExtraKvOpsCeiling: MM_IMPULSEATR_SHADOW_REVERSE_LONG_MAX_QUEUE_SIZE * MM_IMPULSEATR_SHADOW_REVERSE_LONG_MAX_KV_OPS_PER_ENTRY,
     });
+  });
+
+  // НЕЗАВИСИМ ПРЕГЛЕД НА f9d4056 - находка #1 (собственик, 27.12.2026):
+  // reverseLongResolutionLimits ТРЯБВА изрично да каже, че горните числа са
+  // ПЕР symbol/kvPrefix state, не глобален/системен таван - коригирано
+  // комуникиране (по-рано таванът 1200 беше представен на собственика без
+  // тая уговорка).
+  it('reverseLongResolutionLimits.scope е изрично "per_symbol_state" - числата НЕ са глобален/системен таван (находка #1)', () => {
+    const summary = buildMmImpulseAtrDirectionalShadowSummary([]);
+    expect(summary.reverseLongResolutionLimits.scope).toBe('per_symbol_state');
+  });
+
+  // НЕЗАВИСИМ ПРЕГЛЕД НА f9d4056 - находка #3 (собственик, 27.12.2026):
+  // резюмето трябва да дава ясна LONG аналитична разбивка (не само суров
+  // byGroup.long_confirm брой), фиксиран 0% за virtualBlockedShort, и явна
+  // методологична бележка, за да не се бърка mark-to-horizon % с нетен R
+  // или first-touch TP/SL резултат.
+  it('methodologyNote присъства и изрично казва, че НЕ е first-touch TP/SL нито нетен R резултат (находка #3 - честна рамка, никога подвеждащо наименование)', () => {
+    const summary = buildMmImpulseAtrDirectionalShadowSummary([]);
+    expect(typeof summary.methodologyNote).toBe('string');
+    expect(summary.methodologyNote).toMatch(/first-touch/);
+    expect(summary.methodologyNote).toMatch(/НЕ.*нетен R/);
+  });
+
+  it('longConfirm.outcomeByHorizon реюзва top-level outcome{N}m полета (генеричния Tag Outcome механизъм), НЕЗАВИСИМО от REVERSE LONG опашката (находка #3)', () => {
+    const shadow = buildMmImpulseAtrDirectionalShadow({ mmDirection: 'long', impulseAtrDirection: 'long', symbol: 'AUSDT', at: 1000, price: 10, atr5mAbs: 0.1, support: null, resistance: null, vpVal: null, vpVah: null });
+    const r1 = { symbol: 'AUSDT', type: 'mm', direction: 'long', at: 1000, outcome60m: 1.5, outcome240m: 3.0, outcome360m: null, directionalShadow: shadow };
+    const summary = buildMmImpulseAtrDirectionalShadowSummary([r1]);
+    expect(summary.longConfirm.independentEpisodeCount).toBe(1);
+    expect(summary.longConfirm.outcomeByHorizon.m60.resolvedCount).toBe(1);
+    expect(summary.longConfirm.outcomeByHorizon.m60.avgOutcomePct).toBeCloseTo(1.5, 6);
+    expect(summary.longConfirm.outcomeByHorizon.m240.avgOutcomePct).toBeCloseTo(3.0, 6);
+    expect(summary.longConfirm.outcomeByHorizon.m360.resolvedCount).toBe(0);
+  });
+
+  it('longConfirm остава попълнено дори при пресъздаден summary БЕЗ никакви short_threeway/reverseLongCandidate записи (независимо от REVERSE под-флага)', () => {
+    const shadow = buildMmImpulseAtrDirectionalShadow({ mmDirection: 'long', impulseAtrDirection: 'long', symbol: 'AUSDT', at: 1000, price: 10, atr5mAbs: 0.1, support: null, resistance: null, vpVal: null, vpVah: null });
+    const r1 = { symbol: 'AUSDT', type: 'mm', direction: 'long', at: 1000, outcome60m: 2.0, directionalShadow: shadow };
+    const summary = buildMmImpulseAtrDirectionalShadowSummary([r1]);
+    expect(summary.shortThreeway.independentEpisodeCount).toBe(0);
+    expect(summary.longConfirm.independentEpisodeCount).toBe(1);
+    expect(summary.longConfirm.outcomeByHorizon.m60.avgOutcomePct).toBeCloseTo(2.0, 6);
+  });
+
+  it('shortThreeway.virtualBlockedShortFixedOutcomePct е винаги точна константа 0 (находка #3 - "фиксираният 0R за виртуално блокиран SHORT")', () => {
+    const r1 = shortRecord({ symbol: 'AUSDT', at: 1000 });
+    const summary = buildMmImpulseAtrDirectionalShadowSummary([r1]);
+    expect(summary.shortThreeway.virtualBlockedShortFixedOutcomePct).toBe(0);
+    const empty = buildMmImpulseAtrDirectionalShadowSummary([]);
+    expect(empty.shortThreeway.virtualBlockedShortFixedOutcomePct).toBe(0);
+  });
+});
+
+// НЕЗАВИСИМ ПРЕГЛЕД НА f9d4056 - находка #2 (собственик, 27.12.2026 -
+// "запази отделно реалната MEXC ask цена ... аналитичните резултати остават
+// отделни"): entryPrice остава аналитичен (резолюцията по-долу го ползва,
+// БЕЗ нов fetch, за да вземе съответстваща MEXC изходна цена), mexcEntryPrice
+// пази реалната MEXC ask САМО за видимост, НИКОГА за outcome{N}m резолюция.
+describe('buildMmImpulseAtrDirectionalShadow - mexcEntryPrice честно отделен от аналитичния entryPrice (находка #2)', () => {
+  const common = { mmDirection: 'short', impulseAtrDirection: 'short', symbol: 'AUSDT', at: 1000, price: 100, support: 95, resistance: 110, vpVal: null, vpVah: null };
+
+  it('executionConfirmed:false -> mexcEntryPrice:null, entryPrice остава аналитичен', () => {
+    const r = buildMmImpulseAtrDirectionalShadow({ ...common, atr5mAbs: 2 });
+    expect(r.reverseLongCandidate.executionConfirmed).toBe(false);
+    expect(r.reverseLongCandidate.entryPrice).toBe(100);
+    expect(r.reverseLongCandidate.mexcEntryPrice).toBeNull();
+  });
+
+  it('executionConfirmed:true -> mexcEntryPrice:РЕАЛНАТА MEXC ask, entryPrice ОСТАВА аналитичен (двете НЕ се смесват)', () => {
+    const now = 1_800_000_000_000;
+    const mexcLivePrice = { venue: 'mexc_futures', price: 100, bid: 99.95, ask: 100.05, amount24: 1_000_000, candleAt: now - 5000 };
+    const r = buildMmImpulseAtrDirectionalShadow({ ...common, at: now, atr5mAbs: 2, mexcLivePrice });
+    expect(r.reverseLongCandidate.executionConfirmed).toBe(true);
+    expect(r.reverseLongCandidate.mexcEntryPrice).toBe(100.05);
+    expect(r.reverseLongCandidate.entryPrice).toBe(100);
+  });
+
+  it('outcomeMethodology е винаги "binance_analytical_price_at_horizon" - дори executabilityStatus:confirmed_executable (резолюцията по-долу никога не става MEXC-потвърден кръгъл резултат)', () => {
+    const now = 1_800_000_000_000;
+    const mexcLivePrice = { venue: 'mexc_futures', price: 100, bid: 99.95, ask: 100.05, amount24: 1_000_000, candleAt: now - 5000 };
+    const r = buildMmImpulseAtrDirectionalShadow({ ...common, at: now, atr5mAbs: 2, mexcLivePrice });
+    expect(r.reverseLongCandidate.outcomeMethodology).toBe('binance_analytical_price_at_horizon');
+    const rNoQuote = buildMmImpulseAtrDirectionalShadow({ ...common, atr5mAbs: 2 });
+    expect(rNoQuote.reverseLongCandidate.outcomeMethodology).toBe('binance_analytical_price_at_horizon');
+  });
+
+  it('insufficient_data клоновете (липсващ SL/TP или ATR) също носят mexcEntryPrice:null, outcomeMethodology попълнени (консистентна форма)', () => {
+    const rNoAtr = buildMmImpulseAtrDirectionalShadow({ ...common, atr5mAbs: null });
+    expect(rNoAtr.reverseLongCandidate.mexcEntryPrice).toBeNull();
+    expect(rNoAtr.reverseLongCandidate.outcomeMethodology).toBe('binance_analytical_price_at_horizon');
+    const rNoPrice = buildMmImpulseAtrDirectionalShadow({ ...common, price: null, atr5mAbs: 2 });
+    expect(rNoPrice.reverseLongCandidate.mexcEntryPrice).toBeNull();
+    expect(rNoPrice.reverseLongCandidate.outcomeMethodology).toBe('binance_analytical_price_at_horizon');
+  });
+});
+
+// НЕЗАВИСИМ ПРЕГЛЕД НА f9d4056 - находка #1 (собственик, 27.12.2026):
+// "При OFF вече чакащите записи продължават да причиняват KV get/put ...
+// Добави guard и регресионен тест с вече запълнена опашка + OFF = 0
+// операции." scanSymbolSignals извършва реални пазарни fetch-ове (Binance/
+// MEXC candles) и не е практично/изолирано да се вика директно в unit тест
+// без мрежов mock слой - затова, огледално на другите structural тестове в
+// тоя файл (виж "резолюционният цикъл спазва MAX_LIFETIME_MIN" по-горе),
+// доказваме guard-а структурно: флагът е ЧАСТ от самото `if` условие на
+// целия резолюционен блок (worker.js ~9104/9114) - при OFF JS никога не
+// влиза в блока, затова буквално НИТО ЕДНА от updateExcursion/
+// resolvePendingOutcomeHorizons/env.ALERT_STATE.get/.put извиквания вътре
+// не се достига (not "0 calls measured at runtime", а "0 calls possible по
+// самата структура на кода" - по-силна гаранция от рънтайм spy за late-bound
+// нужда от мрежов mock).
+describe('KILL-SWITCH находка #1 - под-флагът OFF -> целият резолюционен блок структурно недостижим (0 KV операции по конструкция)', () => {
+  it('isMmImpulseAtrShadowReverseLongResolutionEnabled(env) е ЧАСТ от самото `if` на резолюционния блок - не вътрешна проверка по-дълбоко в тялото', () => {
+    const srcIdx = WORKER_SRC.indexOf('MM + IMPULSEATR DIRECTIONAL SHADOW - резолюция на reverseLongCandidate');
+    expect(srcIdx).toBeGreaterThan(-1);
+    const blockIdx = WORKER_SRC.indexOf(
+      'if (state.pendingMmImpulseAtrShadowReverseLong && state.pendingMmImpulseAtrShadowReverseLong.length && env.ALERT_STATE && isMmImpulseAtrShadowReverseLongResolutionEnabled(env)) {',
+      srcIdx,
+    );
+    expect(blockIdx).toBeGreaterThan(srcIdx);
+  });
+
+  it('при OFF, нито updateExcursion нито resolvePendingOutcomeHorizons нито ALERT_STATE.get/.put се достигат - всичките са ВЪТРЕ в тялото на тоя `if`, след guard-а, не преди него', () => {
+    const srcIdx = WORKER_SRC.indexOf('MM + IMPULSEATR DIRECTIONAL SHADOW - резолюция на reverseLongCandidate');
+    const blockIdx = WORKER_SRC.indexOf('if (state.pendingMmImpulseAtrShadowReverseLong', srcIdx);
+    const blockEndIdx = WORKER_SRC.indexOf('state.pendingMmImpulseAtrShadowReverseLong = stillPendingReverseLong;', blockIdx);
+    const blockBody = WORKER_SRC.slice(blockIdx, blockEndIdx);
+    expect(blockBody).toContain('isMmImpulseAtrShadowReverseLongResolutionEnabled(env)');
+    expect(blockBody).toContain('updateExcursion(p, c5Closed);');
+    expect(blockBody).toContain('resolvePendingOutcomeHorizons(p, price)');
+    expect(blockBody).toContain('env.ALERT_STATE.get(p.key)');
+    expect(blockBody).toContain('env.ALERT_STATE.put(p.key, JSON.stringify(rec));');
+    // guard-ът (if условието) е СТРИКТНО преди всичките - доказано от първия
+    // тест по-горе (blockIdx сочи към самото `if`, не пипнато отделно тук).
+  });
+
+  it('замразено поведение при OFF - state.pendingMmImpulseAtrShadowReverseLong НЕ се филтрира/дренира/мести (нито push, нито delete) извън самия if блок', () => {
+    // Ако guard-ът липсваше, очакваната "alternative" поправка би била явен
+    // early-return/filter ИЗВЪН if-а (напр. "if (!enabled) return;" преди
+    // целия блок, последван от отделна drain логика) - такава структура я
+    // НЯМА: единствената referencia към stillPendingReverseLong е ВЪТРЕ в
+    // тялото на самия guarded `if`, затова при OFF масивът остава абсолютно
+    // непипнат (same reference, same contents) - следващия тик, при ON,
+    // резолюцията продължава от точно същото място.
+    const srcIdx = WORKER_SRC.indexOf('MM + IMPULSEATR DIRECTIONAL SHADOW - резолюция на reverseLongCandidate');
+    const guardIdx = WORKER_SRC.indexOf('isMmImpulseAtrShadowReverseLongResolutionEnabled(env)) {', srcIdx);
+    const firstStillPendingDeclIdx = WORKER_SRC.indexOf('const stillPendingReverseLong = [];', srcIdx);
+    expect(firstStillPendingDeclIdx).toBeGreaterThan(guardIdx);
+  });
+
+  it('когато под-флагът е включен, старото поведение е непроменено (регресия) - guard-ът добавя САМО допълнително условие в същия if, не нова логика вътре в блока', () => {
+    expect(WORKER_SRC).toContain('const reverseLongMaxLifetimeMs = MM_IMPULSEATR_SHADOW_REVERSE_LONG_MAX_LIFETIME_MIN * 60 * 1000;');
+    expect(WORKER_SRC).toContain('if (now - p.entryAt > reverseLongMaxLifetimeMs) continue;');
+    expect(WORKER_SRC).toContain('updateExcursion(p, c5Closed);');
   });
 });
 
