@@ -21463,6 +21463,48 @@ function evShadowResolveOutcomes(episode, c5Closed, klineSource, now) {
   }
   return changed;
 }
+
+// ── РЕАЛЕН KV РАЗХОД ────────────────────────────────────────────────────────
+// Вика се непосредствено преди saveMrEpisode, причинен ЕДИНСТВЕНО от SHADOW.
+// Броячът живее в самия episode и се записва със СЪЩИЯ put: нула допълнителни
+// KV операции (отделен KV брояч би удвоил точно разхода, който мери, и би губил
+// бройки при паралелни тикове). Ако put-ът се провали, и бройката не се записва.
+// bytes = дължината на SHADOW JSON-а (само ASCII -> символи = байтове), не на целия episode.
+// Активният път (processMrPoolMember) записва безусловно - там SHADOW не добавя
+// записи и не се брои тук.
+const EV_SHADOW_KV_STATS_HOURS = 12;
+const evShadowHourKey = (ms) => `${new Date(ms).toISOString().slice(0, 13)}:00Z`;
+function noteEvShadowOnlySave(episode, now) {
+  try {
+    const store = episode.earlyEntryVolumeShadow;
+    const bytes = JSON.stringify(store).length;
+    const oldest = evShadowHourKey(now - (EV_SHADOW_KV_STATS_HOURS - 1) * 3600000);
+    const hours = Object.fromEntries(Object.entries(store.kvSaves ?? {}).filter(([h]) => h >= oldest));
+    const h = hours[evShadowHourKey(now)] ??= { saves: 0, bytes: 0, maxBytes: 0 };
+    h.saves++; h.bytes += bytes; h.maxBytes = Math.max(h.maxBytes, bytes);
+    store.kvSaves = hours;
+  } catch (e) { console.error(`EARLY ENTRY VOLUME SHADOW kvSaves error (${episode?.symbol}): ${e.message}`); }
+}
+// Сумира броячите от вече заредените episode записи - нула допълнителни KV четения.
+function buildEvShadowKvImpact(episodes, now) {
+  const oldest = evShadowHourKey(now - (EV_SHADOW_KV_STATS_HOURS - 1) * 3600000);
+  const byHour = {}, total = { saves: 0, bytes: 0, maxBytes: 0 };
+  for (const ep of (episodes || [])) {
+    for (const [hour, x] of Object.entries(ep?.earlyEntryVolumeShadow?.kvSaves ?? {})) {
+      if (hour < oldest) continue;
+      for (const t of [byHour[hour] ??= { saves: 0, bytes: 0, maxBytes: 0 }, total]) {
+        t.saves += x.saves; t.bytes += x.bytes; t.maxBytes = Math.max(t.maxBytes, x.maxBytes);
+      }
+    }
+  }
+  const view = (t) => ({ shadowOnlySaves: t.saves, totalBytes: t.bytes, avgBytes: t.saves ? Math.round(t.bytes / t.saves) : null, maxBytes: t.saves ? t.maxBytes : null });
+  const all = view(total);
+  return {
+    retentionHours: EV_SHADOW_KV_STATS_HOURS,
+    byHour: Object.fromEntries(Object.keys(byHour).sort().map(h => [h, view(byHour[h])])),
+    sampleSizeBytes: { samples: all.shadowOnlySaves, total: all.totalBytes, avg: all.avgBytes, max: all.maxBytes },
+  };
+}
 function buildEarlyEntryVolumeShadowOutcome(direction, en, touch, c5, klineSource, now) {
   const result = touch.status === 'tp_reached' ? 'TP'
     : touch.status === 'sl_breached_needs_reassessment' ? 'SL'
@@ -21868,6 +21910,7 @@ async function resolveOrphanEarlyEntryOutcome(env, episodeId, now) {
     changedVolumeShadow = resolveEarlyEntryVolumeShadowOutcomes(env, episode, result.c5Closed, { binanceAnalyticalOnly: 'binance', mexcFutures: 'mexc_futures', mexcSpot: 'mexc_spot' }[source] ?? null, now);
   } catch (e) { /* SHADOW никога не чупи sweep-а */ }
   const changed = changedOriginal || changedReverse;
+  if (changedVolumeShadow && !changed) noteEvShadowOnlySave(episode, now); // записът долу е само заради SHADOW
   if (changed || changedVolumeShadow) await saveMrEpisode(env, episode);
   const originalPendingAfter = !episode.earlyEntryOutcome?.resolved;
   const reversePendingAfter = reverseEnabled && hasPendingReverseOutcome(episode);
@@ -22963,7 +23006,9 @@ async function evaluateQueueImpulseForQueuedMember(env, member, c5Candles, c15Ca
   // защото still-queued членове продължават да се обхождат от тая функция
   // на всеки следващ тик, дори СЛЕД собствения си EARLY ENTRY.
   const changedDelivery = episode.earlyEntry ? await attemptEarlyEntryDelivery(env, episode, now) : false;
-  if (changedMap || changedC || changedEarly || changedLive || changedTop5 || changedDelivery || changedVolumeShadow) await saveMrEpisode(env, episode);
+  const changedOther = changedMap || changedC || changedEarly || changedLive || changedTop5 || changedDelivery;
+  if (changedVolumeShadow && !changedOther) noteEvShadowOnlySave(episode, now); // записът долу е само заради SHADOW
+  if (changedOther || changedVolumeShadow) await saveMrEpisode(env, episode);
   // находка №11а - връщаме ТОЧНО вече актуализирания episode (всички
   // по-горни стъпки за тоя тик вече приключиха) на runMrFastLook-овия
   // onCandidateData caller, за да обогати архивния запис с direction/
@@ -24552,6 +24597,8 @@ export default {
       records.sort((a, b) => b.earlyEntryVolumeShadow.opportunities.at(-1).firstEvalAt - a.earlyEntryVolumeShadow.opportunities.at(-1).firstEvalAt);
       return new Response(JSON.stringify({
         since, until, truncated: loaded.truncated, count: records.length,
+        // От ВСИЧКИ заредени episode-и, не само филтрираните по since/until; при truncated:true е долна граница.
+        kvImpact: { enabled: isEarlyEntryVolumeShadowEnabled(env), ...buildEvShadowKvImpact(loaded.records, Date.now()) },
         report: buildEarlyEntryVolumeShadowReport(records, { since, until }),
         records: records.slice(0, limit).map(r => ({ id: r.id, symbol: r.symbol, earlyEntryVolumeShadow: r.earlyEntryVolumeShadow })),
       }), { headers });

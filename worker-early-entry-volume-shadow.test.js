@@ -594,3 +594,95 @@ describe('(11) Kill-switch EARLY_ENTRY_VOLUME_SHADOW_ENABLED - изключен 
     } finally { Date.now = realNow; }
   }, 20000);
 });
+
+describe('(12) kvImpact - реално измерен допълнителен KV разход', () => {
+  const later = (n, tpAt = null) => Array.from({ length: n }, (_, i) => candle(BASE + (80 + i) * SPAN, 100.2, i === tpAt ? 111 : 100.4, 100.0, 100.2, 1000));
+  const T = BASE + 90 * SPAN + 1000, hourKey = (ms) => `${new Date(ms).toISOString().slice(0, 13)}:00Z`;
+  const ids = ['w1', 'w2', 'w3'];
+  const makeKv = () => {
+    const m = new Map();
+    return { m, puts: [], gets: [], async get(k) { this.gets.push(k); return m.get(k) ?? null; }, async put(k, v) { this.puts.push(k); m.set(k, v); }, async list() { return { keys: [], list_complete: true }; } };
+  };
+  // Orphan: ORIGINAL чака (sl 50/tp 200), SHADOW TP е наличен -> SHADOW-only запис.
+  const seed = (kv, id, original) => {
+    const { now, marketResult } = fixture({ lastVolume: 700 });
+    Object.assign(marketResult.volumeShadowInputs, flowInputs(now));
+    const episode = { id, symbol: 'KVUSDT', ss: {}, mr: {} };
+    gateCall(episode, marketResult, now);
+    episode.earlyEntry = { at: now, direction: 'long', sl: 50, tp: 200, ...original };
+    kv.m.set(`mrepisode:${id}`, JSON.stringify(episode));
+    const raw = [...marketResult.c5Closed, ...later(11, 5)].map(c => [c.openTime, `${c.open}`, `${c.high}`, `${c.low}`, `${c.close}`, `${c.volume}`]);
+    globalThis.fetch = async () => new Response(JSON.stringify(raw), { status: 200 });
+  };
+  const orphan = (kv, id, at) => resolveOrphanEarlyEntryOutcome({ ...ON, ALERT_STATE: kv, RELAY_URL: 'https://relay.test', RELAY_TOKEN: 't' }, id, at);
+  const stored = (kv, id) => JSON.parse(kv.m.get(`mrepisode:${id}`));
+  const report = async (kv, at, env = ON) => {
+    kv.m.set('mrsymidx:KVUSDT', JSON.stringify(ids));
+    const realNow = Date.now; Date.now = () => at;
+    try { return (await (await worker.fetch(new Request('https://w.mock/early-entry-volume-shadow?token=main&symbol=KVUSDT'), { ...env, ALERT_STATE: kv, TELEMETRY_TOKEN: 'main' }, { waitUntil() {} })).json()).kvImpact; } finally { Date.now = realNow; }
+  };
+
+  it('няколко SHADOW-only записа в един час -> верен брой и размери; нула допълнителни KV операции', async () => {
+    const kv = makeKv();
+    const sizes = [];
+    for (const [i, id] of ids.entries()) {
+      seed(kv, id);
+      await orphan(kv, id, T + i * 60000);
+      const { kvSaves, ...store } = stored(kv, id).earlyEntryVolumeShadow; // размерът е взет преди самия брояч
+      sizes.push(JSON.stringify(store).length);
+      expect(kvSaves).toEqual({ [hourKey(T)]: { saves: 1, bytes: sizes[i], maxBytes: sizes[i] } });
+    }
+    expect(kv.puts).toEqual(ids.map(id => `mrepisode:${id}`)); // един put на промяна, без ключ за брояча
+    expect(kv.gets).toEqual(ids.map(id => `mrepisode:${id}`));
+    const total = sizes.reduce((a, b) => a + b, 0), avg = Math.round(total / 3), max = Math.max(...sizes);
+    expect(await report(kv, T + 300000)).toEqual({
+      enabled: true, retentionHours: 12,
+      byHour: { [hourKey(T)]: { shadowOnlySaves: 3, totalBytes: total, avgBytes: avg, maxBytes: max } },
+      sampleSizeBytes: { samples: 3, total, avg, max },
+    });
+    expect(kv.puts.length).toBe(3); // отчетът не пише
+    expect((await report(kv, T + 300000, {})).enabled).toBe(false);
+  });
+
+  it('ORIGINAL промяна (със или без SHADOW в същия тик) не увеличава статистиката', async () => {
+    const kv = makeKv();
+    seed(kv, 'w1', { tp: 110 }); // същата свещ затваря и ORIGINAL
+    await orphan(kv, 'w1', T);
+    expect(kv.puts).toEqual(['mrepisode:w1']);
+    expect(stored(kv, 'w1').earlyEntryOutcome.resolved).toBe(true);
+    expect(stored(kv, 'w1').earlyEntryVolumeShadow.opportunities[0].tracks.m2x.outcome.result).toBe('TP');
+    expect(stored(kv, 'w1').earlyEntryVolumeShadow.kvSaves).toBeUndefined();
+    expect(await report(kv, T)).toEqual({ enabled: true, retentionHours: 12, byHour: {}, sampleSizeBytes: { samples: 0, total: 0, avg: null, max: null } });
+  });
+
+  it('queued път: само SHADOW -> брои се; с промяна на картата в същия тик -> не', async () => {
+    const { now, marketResult } = fixture({ lastVolume: 700 });
+    Object.assign(marketResult.volumeShadowInputs, flowInputs(now));
+    const episode = { id: 'w1', symbol: 'KVUSDT', ss: {}, mr: {} };
+    gateCall(episode, marketResult, now);
+    Object.assign(episode, { queueShadowSignal: { at: now },
+      earlyEntryShadow: { a: { signal: { at: now, direction: 'long', minutesSinceImpulseStart: 5 }, lastMiss: null }, b: { long: { signal: { at: now }, lastMiss: null }, short: { signal: { at: now }, lastMiss: null } } },
+      earlyEntryConflict: { at: now, directions: ['long', 'short'], expired: true } });
+    const tick = async (map) => {
+      const kv = makeKv(); kv.m.set('mrepisode:w1', JSON.stringify({ ...episode, map }));
+      await evaluateQueueImpulseForQueuedMember({ ...ON, ALERT_STATE: kv }, { id: 'w1', symbol: 'KVUSDT', active: false }, [...marketResult.c5Closed, ...later(11, 5)], [], T, 'binance');
+      expect(kv.puts).toEqual(['mrepisode:w1']);
+      return stored(kv, 'w1');
+    };
+    const withMap = await tick(undefined);
+    expect(withMap.earlyEntryVolumeShadow.kvSaves).toBeUndefined();
+    expect((await tick(withMap.map)).earlyEntryVolumeShadow.kvSaves[hourKey(T)].saves).toBe(1);
+  });
+
+  it('часовете се разделят и се пазят само последните 12', async () => {
+    const kv = makeKv(); seed(kv, 'w1');
+    const ep = stored(kv, 'w1');
+    ep.earlyEntryVolumeShadow.kvSaves = Object.fromEntries([0, 1, 11, 12, 40].map(h => [hourKey(T - h * 3600000), { saves: 2, bytes: 20, maxBytes: 15 }]));
+    kv.m.set('mrepisode:w1', JSON.stringify(ep));
+    expect(Object.keys((await report(kv, T)).byHour)).toEqual([11, 1, 0].map(h => hourKey(T - h * 3600000)));
+    await orphan(kv, 'w1', T);
+    const kvSaves = stored(kv, 'w1').earlyEntryVolumeShadow.kvSaves;
+    expect(Object.keys(kvSaves).sort()).toEqual([11, 1, 0].map(h => hourKey(T - h * 3600000)));
+    expect(kvSaves[hourKey(T)].saves).toBe(3);
+  });
+});
