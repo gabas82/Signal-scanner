@@ -21440,7 +21440,13 @@ function buildEarlyEntryVolumeShadowOutcome(direction, en, touch, c5, now) {
 
 // ── ОТЧЕТ ───────────────────────────────────────────────────────────────────
 // `items` - [{ entry, outcome }]. netR само от надеждни изходи; чакащи и
-// непокрити се броят отделно, никога като 0.
+// непокрити се броят отделно, никога като 0. Всички net* показатели тук са САМО за
+// влезлите сделки с надежден изход (срв. summarizeEarlyEntryVolumeShadowPerOpportunity).
+//
+// Пазарният край на позицията: свещта на докосване при TP/SL, краят на хоризонта
+// при EXPIRED. НЕ outcome.resolvedAt - то е кога резолверът е минал. Изходи в една
+// и съща 5м свещ нямат известен взаимен ред - остават по ред на вход.
+const evShadowExitAt = (it) => it.outcome.firstHitAt ?? it.entry.at + EARLY_ENTRY_OUTCOME_HORIZON_MS;
 function summarizeEarlyEntryVolumeShadowItems(items, now) {
   const s = { entries: items.length, tp: 0, sl: 0, expired: 0, unconfirmed: 0, pending: 0, noCandleCoverage: 0 };
   const done = [];
@@ -21448,11 +21454,34 @@ function summarizeEarlyEntryVolumeShadowItems(items, now) {
     const o = it.outcome;
     if (!o) { if (now - it.entry.at > EARLY_ENTRY_OUTCOME_HORIZON_MS + EV_SHADOW_UNRESOLVED_GRACE_MS) s.noCandleCoverage++; else s.pending++; continue; }
     if (o.result === 'TP') s.tp++; else if (o.result === 'SL') s.sl++; else if (o.result === 'EXPIRED') s.expired++; else s.unconfirmed++;
-    if (o.netR != null) done.push(o);
+    if (o.netR != null) done.push(it);
   }
-  const r = summarizeAdaptiveShortRSeries(done.map(o => o.netR), null);
-  const avg = (k) => { const v = done.map(o => o[k]).filter(x => x != null); return v.length ? Math.round(v.reduce((a, b) => a + b, 0) / v.length * 1000) / 1000 : null; };
-  return { ...s, nNetR: r.n, netExpectancyR: r.expectancyR, netProfitFactor: r.profitFactor, netMaxDrawdownR: r.maxDrawdownR, netTotalR: r.totalR, avgMfePct: avg('mfePct'), avgMaePct: avg('maePct') };
+  done.sort((a, b) => evShadowExitAt(a) - evShadowExitAt(b)); // drawdown е по реда на ЗАТВАРЯНЕ
+  const r = summarizeAdaptiveShortRSeries(done.map(it => it.outcome.netR), null);
+  const avg = (k) => { const v = done.map(it => it.outcome[k]).filter(x => x != null); return v.length ? Math.round(v.reduce((a, b) => a + b, 0) / v.length * 1000) / 1000 : null; };
+  return { ...s, nNetR: r.n, netWinRatePct: r.winRatePct, netExpectancyR: r.expectancyR, netProfitFactor: r.profitFactor, netMaxDrawdownR: r.maxDrawdownR, netTotalR: r.totalR, avgMfePct: avg('mfePct'), avgMaePct: avg('maePct') };
+}
+// ВТОРИЯТ, отделен показател: знаменателят са ВСИЧКИ първоначални възможности в
+// групата - и блокираните/без вход, и тия с неизвестен или чакащ изход. Те не добавят
+// R и не са победа, затова се броят поотделно. Ако моделът няма нито един вход и
+// поне един вердикт е UNKNOWN (напр. m1/m2/m3 без калибрация) -> null, не 0%.
+function summarizeEarlyEntryVolumeShadowPerOpportunity(opps, track) {
+  const s = { basis: 'all_initial_opportunities', opportunities: opps.length, reliableResults: 0, wins: 0, noEntry: 0, undeterminedVerdict: 0, entryWithoutReliableResult: 0 };
+  let sumR = 0;
+  for (const o of opps) {
+    const t = o.tracks[track];
+    if (!t?.entry) {
+      if (!t?.lock && o.evals.some(e => e.nonVolumeOk && evShadowVerdictFromLetters(e.verdicts, track) === 'U')) s.undeterminedVerdict++;
+      else s.noEntry++;
+    } else if (t.outcome?.netR == null) s.entryWithoutReliableResult++;
+    else { s.reliableResults++; sumR += t.outcome.netR; if (t.outcome.netR > 0) s.wins++; }
+  }
+  const entries = s.reliableResults + s.entryWithoutReliableResult;
+  const measurable = opps.length > 0 && !(entries === 0 && s.undeterminedVerdict > 0);
+  return {
+    ...s, winRatePct: measurable ? Math.round(s.wins / opps.length * 1000) / 10 : null,
+    expectancyR: measurable ? Math.round(sumR / opps.length * 1000) / 1000 : null,
+  };
 }
 function buildEarlyEntryVolumeShadowReport(episodes, { now = Date.now(), since = null, until = null } = {}) {
   let duplicates = 0, droppedOpportunities = 0, droppedGateCalls = 0;
@@ -21485,7 +21514,7 @@ function buildEarlyEntryVolumeShadowReport(episodes, { now = Date.now(), since =
     for (const o of g) for (const [k, n] of Object.entries(o.reasons)) gateReasons[k] = (gateReasons[k] ?? 0) + n;
     const models = {};
     for (const k of EV_SHADOW_TRACKS) {
-      const m = { allEntries: summarize(g, k) };
+      const m = { allEntries: summarize(g, k), perInitialOpportunity: summarizeEarlyEntryVolumeShadowPerOpportunity(g, k) };
       if (k !== 'm0') {
         const controlEntries = g.filter(o => o.tracks.m0?.entry);
         const at = (letter) => summarize(controlEntries.filter(o => evShadowVerdictFromLetters(o.tracks.m0.lock.verdicts, k) === letter), 'm0');
@@ -21539,6 +21568,8 @@ function buildEarlyEntryVolumeShadowReport(episodes, { now = Date.now(), since =
       'circulatingMarketCapUsd идва само от MR handoff полетата mcap_usd/mcap_at; без тях или при възраст > 6ч е UNKNOWN.',
       'm1/m2/m3 никога не са PASS (само UNKNOWN или FAIL), докато липсва свежа mcap и докато mcap групите нямат записани percentiles; m2x/m3x са същите модели БЕЗ mcap компонентите.',
       'Групите А/Б не се събират - едно пазарно събитие може да присъства и в двете.',
+      'ДВА РАЗЛИЧНИ показателя: allEntries.netWinRatePct/netExpectancyR са само за влезлите сделки с надежден изход; perInitialOpportunity.winRatePct/expectancyR са спрямо ВСИЧКИ първоначални възможности (блокирани, без вход, с UNKNOWN или чакащ изход - без принос към R и победите).',
+      'netMaxDrawdownR е по реда на затваряне: свещта на TP/SL докосването, краят на хоризонта при EXPIRED.',
       'noCandleCoverage: монетата е напуснала пула и няма вече изтеглени свещи за изход - не е случайна липса.',
     ],
   };

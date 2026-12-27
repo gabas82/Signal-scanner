@@ -425,3 +425,47 @@ describe('(8) Дефект 1 - SHADOW-only промяна се записва п
     });
   }
 });
+
+describe('(9) Дефект 2 - MaxDD по ред на затваряне; два отделни показателя', () => {
+  const HORIZON = 360 * 60000;
+  // Възможност за мех. А LONG с готов вход/изход на m0; `letters` е вердиктът на всеки модел.
+  const opp = (i, { entryAt = BASE + i * 3600000, netR = null, result = null, firstHitAt = null, resolvedAt = null, entry = true, letters = 'PUUUPP' } = {}) => ({
+    symbol: `S${i}USDT`, earlyEntryVolumeShadow: { opportunities: [{
+      version: EARLY_ENTRY_VOLUME_SHADOW_VERSION, mechanism: 'a', direction: 'long', impulseStartAt: entryAt, firstEvalAt: entryAt, gateCalls: 1, reasons: {},
+      evals: [{ at: entryAt, nonVolumeOk: true, verdicts: letters }], firstMetrics: null,
+      tracks: entry ? { m0: { lock: { at: entryAt, verdicts: letters }, entry: { at: entryAt }, outcome: result ? { result, netR, firstHitAt, resolvedAt } : null } } : {},
+    }] },
+  });
+  const m0 = (eps) => buildEarlyEntryVolumeShadowReport(eps, { now: BASE + 48 * 3600000 }).groups.a_long.models;
+
+  it('вход -1R,+2R,-1R; изход -1R,-1R,+2R -> MaxDD 2R (не 1R)', () => {
+    const eps = [
+      opp(0, { result: 'SL', netR: -1, firstHitAt: BASE + 1 * 3600000 }),
+      opp(1, { result: 'TP', netR: 2, firstHitAt: BASE + 5 * 3600000 }),
+      opp(2, { result: 'SL', netR: -1, firstHitAt: BASE + 3 * 3600000 }),
+    ];
+    for (const order of [eps, [...eps].reverse()]) expect(m0(order).m0.allEntries).toMatchObject({ nNetR: 3, netMaxDrawdownR: 2, netTotalR: 0, netExpectancyR: 0, netWinRatePct: 33.3 });
+  });
+  it('EXPIRED се нарежда по края на хоризонта, не по закъснелия resolvedAt', () => {
+    // Хронологично: SL(-1) @2ч, EXPIRED(-1) @6ч, TP(+2) @7ч -> 2R. По resolvedAt EXPIRED би бил последен -> 1R.
+    const eps = [
+      opp(0, { result: 'EXPIRED', netR: -1, resolvedAt: BASE + 30 * 3600000 }),
+      opp(1, { result: 'SL', netR: -1, firstHitAt: BASE + 2 * 3600000, resolvedAt: BASE + 2 * 3600000 }),
+      opp(2, { result: 'TP', netR: 2, firstHitAt: BASE + HORIZON + 3600000, resolvedAt: BASE + HORIZON + 3600000 }),
+    ];
+    expect(m0(eps).m0.allEntries.netMaxDrawdownR).toBe(2);
+  });
+  it('Win Rate/E[R] на влезли срещу на ВСИЧКИ възможности; некалибриран модел -> null, не 0%', () => {
+    const eps = [
+      opp(0, { result: 'TP', netR: 2, firstHitAt: BASE + 3600000 }),
+      opp(1, { result: 'SL', netR: -1, firstHitAt: BASE + 2 * 3600000 }),
+      opp(2, { result: 'UNCONFIRMED' }), opp(3),
+      opp(4, { entry: false, letters: 'FUUUFF' }),
+    ];
+    const models = m0(eps);
+    expect(models.m0.allEntries).toMatchObject({ entries: 4, nNetR: 2, netWinRatePct: 50, netExpectancyR: 0.5 });
+    expect(models.m0.perInitialOpportunity).toEqual({ basis: 'all_initial_opportunities', opportunities: 5, reliableResults: 2, wins: 1, noEntry: 1, undeterminedVerdict: 0, entryWithoutReliableResult: 2, winRatePct: 20, expectancyR: 0.2 });
+    for (const k of ['m1', 'm2', 'm3']) expect(models[k].perInitialOpportunity).toMatchObject({ undeterminedVerdict: 5, winRatePct: null, expectancyR: null });
+    expect(m0([]).m0.perInitialOpportunity).toMatchObject({ opportunities: 0, winRatePct: null, expectancyR: null });
+  });
+});
