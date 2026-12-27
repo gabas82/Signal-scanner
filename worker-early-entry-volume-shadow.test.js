@@ -297,16 +297,16 @@ describe('(5) Проследяване и отчет', () => {
     expect(o.reasons).toEqual({ structure_opposite_15m: 1 });
     expect(Object.values(o.tracks).every(t => t.lock === null && t.entry === null)).toBe(true);
   });
-  it('препълване се брои; непокрит изход е отделно; дублиран импулс от втори episode се изключва; друга борса не резолвира', () => {
+  it('препълване се брои; неразрешен изход е отделно; дублиран импулс от втори episode се изключва; друга борса не резолвира', () => {
     const { now, marketResult, episode } = setup(700);
     gateCall(episode, marketResult, now);
     const store = episode.earlyEntryVolumeShadow;
     advanceEarlyEntryVolumeShadow(episode, { ...after(marketResult, 10, 5), volumeShadowInputs: { klineSource: 'mexc_futures' } }, BASE + 90 * SPAN);
-    expect(store.opportunities[0].tracks.m2x.outcome).toBeNull();
+    expect(store.opportunities[0].tracks.m2x.outcome).toMatchObject({ result: 'UNKNOWN', netR: null });
     const twin = { ...structuredClone(episode), id: 'y' };
     const r = buildEarlyEntryVolumeShadowReport([episode, twin], { now: now + 9 * 3600000 });
     expect(r).toMatchObject({ opportunities: 1, duplicatesExcluded: 1 });
-    expect(r.groups.a_long.models.m2x.saved).toMatchObject({ noCandleCoverage: 1, nNetR: 0, netExpectancyR: null });
+    expect(r.groups.a_long.models.m2x.saved).toMatchObject({ unknownSource: 1, noCandleCoverage: 0, tp: 0, nNetR: 0, netExpectancyR: null });
     while (store.opportunities.length < EV_SHADOW_MAX_OPPORTUNITIES) store.opportunities.unshift({ ...structuredClone(store.opportunities[0]), direction: 'short' });
     gateCall(episode, marketResult, now + 1000, { fromA: false, fromB: true });
     expect(store.droppedOpportunities).toBe(1);
@@ -467,5 +467,41 @@ describe('(9) Дефект 2 - MaxDD по ред на затваряне; два
     expect(models.m0.perInitialOpportunity).toEqual({ basis: 'all_initial_opportunities', opportunities: 5, reliableResults: 2, wins: 1, noEntry: 1, undeterminedVerdict: 0, entryWithoutReliableResult: 2, winRatePct: 20, expectancyR: 0.2 });
     for (const k of ['m1', 'm2', 'm3']) expect(models[k].perInitialOpportunity).toMatchObject({ undeterminedVerdict: 5, winRatePct: null, expectancyR: null });
     expect(m0([]).m0.perInitialOpportunity).toMatchObject({ opportunities: 0, winRatePct: null, expectancyR: null });
+  });
+});
+
+describe('(10) Дефект 3 - изход само от същия известен източник на свещи', () => {
+  const run = (entrySource, outcomeSource, tick = 0, prev = null) => {
+    const { now, marketResult } = fixture({ lastVolume: 700 });
+    Object.assign(marketResult.volumeShadowInputs, flowInputs(now));
+    const episode = prev ?? { id: 's', symbol: 'SUSDT', ss: {} };
+    if (!prev) { gateCall(episode, marketResult, now); advanceEarlyEntryVolumeShadow(episode, marketResult, now); }
+    const track = episode.earlyEntryVolumeShadow.opportunities[0].tracks.m2x;
+    if (!prev) for (const t of Object.values(episode.earlyEntryVolumeShadow.opportunities[0].tracks)) if (t.entry) t.entry.klineSource = entrySource;
+    const c5 = [...marketResult.c5Closed, ...Array.from({ length: 10 }, (_, i) => candle(BASE + (80 + i) * SPAN, 100.2, i === 5 ? 111 : 100.4, 100.0, 100.2, 1000))];
+    const changed = advanceEarlyEntryVolumeShadow(episode, { ...marketResult, c5Closed: c5, volumeShadowInputs: outcomeSource === null ? undefined : { klineSource: outcomeSource } }, BASE + 90 * SPAN + 1000 + tick * SPAN);
+    return { episode, track, changed };
+  };
+  it('вход mexc_futures, следващ ред null -> UNKNOWN, не TP; outcomeKlineSource е честно null', () => {
+    const { episode, track } = run('mexc_futures', null);
+    expect(track.entry.klineSource).toBe('mexc_futures');
+    expect(track.outcome).toEqual({ result: 'UNKNOWN', reason: 'outcome_kline_source_unknown', outcomeKlineSource: null, firstHitAt: null, resolvedAt: null, netR: null, mfePct: null, maePct: null });
+    const saved = (h) => buildEarlyEntryVolumeShadowReport([episode], { now: BASE + 80 * SPAN + h * 3600000 }).groups.a_long.models.m2x.saved;
+    expect(saved(1)).toMatchObject({ pending: 1, unknownSource: 0, tp: 0 });
+    expect(saved(9)).toMatchObject({ pending: 0, unknownSource: 1, noCandleCoverage: 0, tp: 0, sl: 0, nNetR: 0, netWinRatePct: null });
+  });
+  it('несъответстващ и неизвестен източник -> UNKNOWN с реалния източник на изхода', () => {
+    expect(run('mexc_futures', 'binance').track.outcome).toMatchObject({ result: 'UNKNOWN', reason: 'kline_source_mismatch', outcomeKlineSource: 'binance' });
+    expect(run('unknown', 'binance').track.outcome).toMatchObject({ result: 'UNKNOWN', reason: 'entry_kline_source_unknown', outcomeKlineSource: 'binance' });
+    expect(run('unknown', 'unknown').track.outcome).toMatchObject({ result: 'UNKNOWN', reason: 'outcome_kline_source_unknown', outcomeKlineSource: 'unknown' });
+  });
+  it('съвпадащ източник -> TP с outcomeKlineSource; UNKNOWN се преразрешава, но не се презаписва без промяна', () => {
+    expect(run('mexc_futures', 'mexc_futures').track.outcome).toMatchObject({ result: 'TP', outcomeKlineSource: 'mexc_futures' });
+    const { episode, changed } = run('mexc_futures', null);
+    expect(changed).toBe(true);
+    expect(run(null, null, 1, episode).changed).toBe(false);
+    const again = run(null, 'mexc_futures', 2, episode);
+    expect(again.changed).toBe(true); expect(again.track.outcome).toMatchObject({ result: 'TP', outcomeKlineSource: 'mexc_futures' });
+    expect(run(null, 'binance', 3, episode).track.outcome.result).toBe('TP'); // потвърден изход не се презаписва
   });
 });

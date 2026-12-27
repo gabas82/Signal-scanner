@@ -21399,6 +21399,12 @@ function advanceEarlyEntryVolumeShadow(episode, marketResult, now) {
 // и цената при изтичане през resolveHorizonMetricsFromClosedCandles. Разход:
 // ADAPTIVE_SHORT_TOTAL_COST_PCT (2x такса + 0.05% приплъзване), еднакъв за
 // всички модели и симетричен при TP/SL/EXPIRED. Връща true при записан изход.
+//
+// ИЗТОЧНИК НА ИЗХОДА: TP/SL/EXPIRED се приема само ако свещите, върху които се
+// проверява докосването, са от СЪЩИЯ известен източник като входа. Иначе изходът е
+// 'UNKNOWN' (outcomeKlineSource пази реалния източник, вкл. null). UNKNOWN не е
+// терминален: по-късен тик със съвпадащ източник преизчислява целия път от входа.
+const evShadowSourceKnown = (s) => s != null && s !== 'unknown';
 function resolveEarlyEntryVolumeShadowOutcomes(episode, c5Closed, klineSource, now) {
   const store = episode?.earlyEntryVolumeShadow;
   if (!store || !Array.isArray(c5Closed)) return false;
@@ -21407,25 +21413,33 @@ function resolveEarlyEntryVolumeShadowOutcomes(episode, c5Closed, klineSource, n
     const byEntry = new Map(); // еднакъв вход при няколко модела -> едно изчисление
     for (const t of Object.values(o.tracks)) {
       const en = t.entry;
-      if (!en || t.outcome || now <= en.at) continue;
-      // Никога не смесваме борси между вход и изход.
-      if (klineSource && en.klineSource !== 'unknown' && klineSource !== en.klineSource) continue;
+      if (!en || (t.outcome && t.outcome.result !== 'UNKNOWN') || now <= en.at) continue;
+      const reason = !evShadowSourceKnown(klineSource) ? 'outcome_kline_source_unknown'
+        : !evShadowSourceKnown(en.klineSource) ? 'entry_kline_source_unknown'
+          : klineSource !== en.klineSource ? 'kline_source_mismatch' : null;
+      if (reason) {
+        // Презапис само при промяна - иначе всеки тик би струвал KV запис.
+        if (t.outcome?.reason === reason && t.outcome.outcomeKlineSource === (klineSource ?? null)) continue;
+        t.outcome = { result: 'UNKNOWN', reason, outcomeKlineSource: klineSource ?? null, firstHitAt: null, resolvedAt: null, netR: null, mfePct: null, maePct: null };
+        changed = true;
+        continue;
+      }
       const key = `${en.at}|${en.price}|${en.sl}|${en.tp}`;
       if (!byEntry.has(key)) {
         const touch = resolveFirstTouchOutcomeGeneric({ direction: o.direction, sl: en.sl, tp: en.tp, entryAt: en.at, c5: c5Closed, horizonMs: EARLY_ENTRY_OUTCOME_HORIZON_MS, now });
-        byEntry.set(key, touch ? buildEarlyEntryVolumeShadowOutcome(o.direction, en, touch, c5Closed, now) : null);
+        byEntry.set(key, touch ? buildEarlyEntryVolumeShadowOutcome(o.direction, en, touch, c5Closed, klineSource, now) : null);
       }
-      t.outcome = byEntry.get(key);
-      if (t.outcome) changed = true;
+      const outcome = byEntry.get(key);
+      if (outcome) { t.outcome = outcome; changed = true; }
     }
   }
   return changed;
 }
-function buildEarlyEntryVolumeShadowOutcome(direction, en, touch, c5, now) {
+function buildEarlyEntryVolumeShadowOutcome(direction, en, touch, c5, klineSource, now) {
   const result = touch.status === 'tp_reached' ? 'TP'
     : touch.status === 'sl_breached_needs_reassessment' ? 'SL'
       : touch.status === 'horizon_expired_no_touch' ? 'EXPIRED' : 'UNCONFIRMED';
-  const out = { result, reason: touch.reason ?? null, firstHitAt: touch.firstHitAt, resolvedAt: now, netR: null, mfePct: null, maePct: null };
+  const out = { result, reason: touch.reason ?? null, outcomeKlineSource: klineSource, firstHitAt: touch.firstHitAt, resolvedAt: now, netR: null, mfePct: null, maePct: null };
   const riskPct = Math.abs(en.price - en.sl) / en.price * 100;
   if (result === 'UNCONFIRMED' || !(riskPct > 0)) return out;
   // До края на свещта с докосването (или хоризонта). В самата нея редът на
@@ -21448,11 +21462,15 @@ function buildEarlyEntryVolumeShadowOutcome(direction, en, touch, c5, now) {
 // и съща 5м свещ нямат известен взаимен ред - остават по ред на вход.
 const evShadowExitAt = (it) => it.outcome.firstHitAt ?? it.entry.at + EARLY_ENTRY_OUTCOME_HORIZON_MS;
 function summarizeEarlyEntryVolumeShadowItems(items, now) {
-  const s = { entries: items.length, tp: 0, sl: 0, expired: 0, unconfirmed: 0, pending: 0, noCandleCoverage: 0 };
+  const s = { entries: items.length, tp: 0, sl: 0, expired: 0, unconfirmed: 0, unknownSource: 0, pending: 0, noCandleCoverage: 0 };
   const done = [];
   for (const it of [...items].sort((a, b) => a.entry.at - b.entry.at)) {
     const o = it.outcome;
-    if (!o) { if (now - it.entry.at > EARLY_ENTRY_OUTCOME_HORIZON_MS + EV_SHADOW_UNRESOLVED_GRACE_MS) s.noCandleCoverage++; else s.pending++; continue; }
+    if (!o || o.result === 'UNKNOWN') {
+      if (now - it.entry.at <= EARLY_ENTRY_OUTCOME_HORIZON_MS + EV_SHADOW_UNRESOLVED_GRACE_MS) s.pending++;
+      else if (o) s.unknownSource++; else s.noCandleCoverage++;
+      continue;
+    }
     if (o.result === 'TP') s.tp++; else if (o.result === 'SL') s.sl++; else if (o.result === 'EXPIRED') s.expired++; else s.unconfirmed++;
     if (o.netR != null) done.push(it);
   }
@@ -21570,6 +21588,7 @@ function buildEarlyEntryVolumeShadowReport(episodes, { now = Date.now(), since =
       'Групите А/Б не се събират - едно пазарно събитие може да присъства и в двете.',
       'ДВА РАЗЛИЧНИ показателя: allEntries.netWinRatePct/netExpectancyR са само за влезлите сделки с надежден изход; perInitialOpportunity.winRatePct/expectancyR са спрямо ВСИЧКИ първоначални възможности (блокирани, без вход, с UNKNOWN или чакащ изход - без принос към R и победите).',
       'netMaxDrawdownR е по реда на затваряне: свещта на TP/SL докосването, краят на хоризонта при EXPIRED.',
+      'unknownSource: изходът е UNKNOWN, защото свещите за проверка са от различен или неизвестен източник спрямо входа (outcome.outcomeKlineSource) - не е TP, нито SL.',
       'noCandleCoverage: монетата е напуснала пула и няма вече изтеглени свещи за изход - не е случайна липса.',
     ],
   };
