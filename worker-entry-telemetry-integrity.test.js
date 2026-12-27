@@ -821,9 +821,12 @@ describe('updateExcursion - backfill при прекъснат/забавен sc
     expect(pending.mfePct).toBeCloseTo(3, 6); // НЕ 100 (от игнорираната по-ранна свещ)
   });
 
-  it('wiring: всичките 3 pending-outcome резолюционни блока подават c5Closed (целия масив), не само последната свещ', () => {
+  it('wiring: всичките 4 pending-outcome резолюционни блока подават c5Closed (целия масив), не само последната свещ', () => {
     const matches = [...workerSrc.matchAll(/updateExcursion\(p, c5Closed\)/g)];
-    expect(matches.length).toBe(3); // pendingOutcomes, pendingTagOutcomes, pendingTrendObservations
+    // pendingOutcomes, pendingTagOutcomes, pendingTrendObservations, +1 (27.12.2026
+    // MM+IMPULSEATR DIRECTIONAL SHADOW reverseLongCandidate опашка - виж
+    // worker-mm-impulseatr-directional-shadow.test.js).
+    expect(matches.length).toBe(4);
   });
 
   // bestPrice/worstPrice (2026-12-11, т.5 follow-up - "провери цялото ценово

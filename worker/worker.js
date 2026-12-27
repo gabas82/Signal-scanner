@@ -3213,7 +3213,121 @@ function buildTagOutcomeRecord({ symbol, type, direction, at, price, concurrentT
     mfe240m: null, mae240m: null, mfe240mAtr: null, mae240mAtr: null,
     mfe360m: null, mae360m: null, mfe360mAtr: null, mae360mAtr: null,
     timeToMfeMin: null, timeToMaeMin: null, maeBeforeMfePct: null, mfeBeforeMaePct: null,
+    // directionalShadow (27.12.2026) - null за 10 от 12-те TAG_OUTCOME_TRACKED_
+    // TYPES. Само mm/impulseAtr записи го получават, и то само когато И двата
+    // са newFired в СЪЩИЯ тик - виж MM_IMPULSEATR_DIRECTIONAL_SHADOW_ENABLED
+    // wiring-а в scanSymbolSignals.
+    directionalShadow: null,
   };
+}
+
+// ═══ MM + IMPULSEATR DIRECTIONAL SHADOW (наблюдателен, 27.12.2026) ══════════
+// Собственик - седмичният Tag Outcome Tracker доклад (27.12.2026) показа
+// устойчива асиметрия на 240 мин за mm+impulseAtr съвпадение по посока
+// (сурови записи: LONG ~64-67% win/+1.0%, SHORT ~13-14% win/-1.3%). Тоя
+// SHADOW слой следи ТРИ независими сценария, странично закачени към ВЕЧЕ
+// съществуващия tagoutcome запис на mm/impulseAtr (виж wiring-а в
+// scanSymbolSignals по-долу) - НУЛЕВА промяна на fired/newFired/самия
+// tag-detection код, НУЛЕВА промяна на ENTRY/VETO/ORIGINAL/REVERSE
+// EXPERIMENTAL. Без автоматично откриване на позиция - ЧИСТО observational,
+// дори reverseLongCandidate никога не се "изпраща"/отваря никъде.
+//
+// КИЛ СУИЧ: env.MM_IMPULSEATR_DIRECTIONAL_SHADOW_ENABLED==='1', изключен по
+// подразбиране, независим от VOLUME SHADOW/REVERSE EXPERIMENTAL/ADAPTIVE
+// SHORT/LIQ флаговете. Изключен = isMmImpulseAtrDirectionalShadowEnabled
+// връща false, нищо не се строи/записва (directionalShadow остава null,
+// нулева промяна на съществуващите tagoutcome записи).
+function isMmImpulseAtrDirectionalShadowEnabled(env) {
+  return String(env?.MM_IMPULSEATR_DIRECTIONAL_SHADOW_ENABLED ?? '').trim() === '1';
+}
+const MM_IMPULSEATR_SHADOW_VERSION = 'miads-v1';
+// Независим епизод (20.12.2026 прецедент, седмичния Tag Outcome dedup метод) -
+// 2-мин прозорец per символ. Пазим само КЛЮЧА тук (за по-късна dedup в
+// диагностиката) - НЕ дедуплицираме при самия запис (собственик - "без
+// селективно изключване, проследявай всички възможности").
+const MM_IMPULSEATR_SHADOW_EPISODE_WINDOW_MS = 120000;
+function mmImpulseAtrShadowEpisodeKey(symbol, at) {
+  return `${symbol}:${Math.floor(at / MM_IMPULSEATR_SHADOW_EPISODE_WINDOW_MS)}`;
+}
+// Собственик - изрично 60/240/360 мин за тоя експеримент (НЕ целия
+// OUTCOME_HORIZONS_MIN списък, различен от generic TAG_OUTCOME TRACKER-а).
+const MM_IMPULSEATR_SHADOW_HORIZONS_MIN = [60, 240, 360];
+function buildMmImpulseAtrShadowPendingHorizons(at) {
+  const horizons = {};
+  for (const m of MM_IMPULSEATR_SHADOW_HORIZONS_MIN) horizons[`m${m}`] = { dueAt: at + m * 60000, resolved: false };
+  return horizons;
+}
+
+// ЧИСТА функция, нулев I/O - вика се САМО когато mm И impulseAtr са ДВАТА
+// newFired в СЪЩИЯ тик (виж wiring-а по-долу). Реюзва established QUEUE
+// TIMELY ENTRY/REVERSE EXPERIMENTAL primitив-и (buildQueueTimelyEntrySlTp/
+// calcMrRevaluationRiskReward/calcMexcExecutionConfirmed/QUEUE_TIMELY_ENTRY_
+// MIN_NET_RR=1.30 - СЪЩИЯ праг, собственикът поиска изрично "≥1,30" тук) -
+// нулева нова математика.
+//
+// ЧЕСТНО ОГРАНИЧЕНИЕ (флагвано изрично на собственика, не скрито): тая
+// функция се вика от scanSymbolSignals, което за разлика от
+// processWatchlistSymbol НЯМА вече изтеглена MEXC котировка в обхват на тая
+// точка (мрежовите fetchMexcLivePrice повиквания там са условни - само при
+// ADAPTIVE SHORT тригер/MR entry поток, не per-тик). mexcLivePrice тук е
+// ОПЦИОНАЛЕН параметър (null по подразбиране от wiring-а по-долу) -
+// reverseLongCandidate пада на executionConfirmed:false/priceBasis:
+// 'binance_analytical' (виж calcMrRevaluationRiskReward) за ПОВЕЧЕТО случаи,
+// НЕ буквално "изпълними MEXC котировки" за всяка възможност - собственикът
+// трябва изрично да потвърди дали тоя компромис е приемлив, за да остане
+// "без допълнителен бюджет".
+function buildMmImpulseAtrDirectionalShadow({ mmDirection, impulseAtrDirection, symbol, at, price, atr5mAbs, support, resistance, vpVal, vpVah, mexcLivePrice = null }) {
+  if (!mmDirection || !impulseAtrDirection) return null;
+  const episodeKey = mmImpulseAtrShadowEpisodeKey(symbol, at);
+  if (mmDirection !== impulseAtrDirection) {
+    // CONFLICT (собственик, т.3) - двете страни се записват, БЕЗ автоматично
+    // определяне на посока/консенсус.
+    return { version: MM_IMPULSEATR_SHADOW_VERSION, relation: 'conflict', group: 'conflict', mmDirection, impulseAtrDirection, episodeKey, at };
+  }
+  const direction = mmDirection;
+  if (direction === 'long') {
+    // LONG - отделно допълнително потвърждение (собственик, т.2) - чисто
+    // observational тег, никаква допълнителна логика/изчисление поискано.
+    return { version: MM_IMPULSEATR_SHADOW_VERSION, relation: 'aligned', group: 'long_confirm', direction, episodeKey, at, confirmedBy: ['mm', 'impulseAtr'] };
+  }
+  // SHORT - 3-way сравнение (собственик, т.2): control / виртуално блокиран /
+  // независим REVERSE LONG.
+  const controlShort = { direction: 'short', at, entryPrice: price };
+  // virtualBlockedShort - ЧИСТО описателен маркер ("в тая SHADOW хипотеза тоя
+  // SHORT би бил задържан"), НИКОГА реален VETO/блокиране на живата логика.
+  // Неговият хипотетичен "резултат" е по дефиниция обратен на controlShort-ия
+  // РЕАЛЕН resolved изход (вече наличен на top-level outcome{N}m полета на
+  // СЪЩИЯ запис) - не преизчисляваме отделно число тук, за да избегнем
+  // дублирана/разминаваща се математика.
+  const virtualBlockedShort = { blocked: true, reason: 'directional_shadow_experiment_only_never_live_veto' };
+  let reverseLongCandidate;
+  if (price != null && atr5mAbs > 0) {
+    const { primarySl, primaryTp } = buildQueueTimelyEntrySlTp({
+      direction: 'long', entryPrice: price, atr: atr5mAbs, tpAtr: atr5mAbs,
+      support, resistance, vpVal, vpVah, targetDirection: null, targetPrice: null, targetMagnets: [],
+    });
+    if (primarySl != null && primaryTp != null) {
+      const executionConfirmed = calcMexcExecutionConfirmed(mexcLivePrice, at);
+      const executableRefPrice = executionConfirmed ? mexcLivePrice.ask : null;
+      const slippagePctEstimate = (executionConfirmed && mexcLivePrice.bid != null && mexcLivePrice.ask != null && mexcLivePrice.price > 0)
+        ? ((mexcLivePrice.ask - mexcLivePrice.bid) / mexcLivePrice.price * 100) / 2 : null;
+      const totalCostPct = MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE * 2 + (slippagePctEstimate ?? 0);
+      const rr = calcMrRevaluationRiskReward({ direction: 'long', currentPrice: price, primarySl, primaryTp, totalCostPct, executableRefPrice, executionConfirmed });
+      const netRiskRewardRatio = rr?.netRiskRewardRatio ?? null;
+      const eligible = netRiskRewardRatio != null && netRiskRewardRatio >= QUEUE_TIMELY_ENTRY_MIN_NET_RR;
+      reverseLongCandidate = {
+        entryPrice: price, sl: primarySl, tp: primaryTp, totalCostPct,
+        executionConfirmed, priceBasis: rr?.priceBasis ?? 'binance_analytical',
+        netRiskRewardRatio, eligible, reason: eligible ? null : 'net_rr_below_threshold', at,
+        outcome60m: null, outcome240m: null, outcome360m: null,
+      };
+    } else {
+      reverseLongCandidate = { entryPrice: price, sl: null, tp: null, eligible: false, reason: 'no_valid_sl_or_tp', at };
+    }
+  } else {
+    reverseLongCandidate = { entryPrice: price, sl: null, tp: null, eligible: false, reason: 'insufficient_data', at };
+  }
+  return { version: MM_IMPULSEATR_SHADOW_VERSION, relation: 'aligned', group: 'short_threeway', direction, episodeKey, at, controlShort, virtualBlockedShort, reverseLongCandidate };
 }
 
 // TYPE INDEX (2026-12-03, собственик одобри след находката с /mr-episodes
@@ -3721,6 +3835,74 @@ function buildTagOutcomeSummary(records) {
     bySolo: buildFieldHorizonBreakdown(records, tagSoloKey),
     byTypeSolo: buildTagOutcomeTypeSoloBreakdown(records),
     coFireCounts: buildTagCoFireCounts(records),
+  };
+}
+
+// ═══ MM + IMPULSEATR DIRECTIONAL SHADOW - диагностично резюме ══════════════
+// Вход: обикновени tagoutcome записи (type mm/impulseAtr), някои с
+// directionalShadow != null (виж buildMmImpulseAtrDirectionalShadow по-горе).
+// И mm-типовият, И impulseAtr-типовият запис на СЪЩОТО co-fire събитие носят
+// ИДЕНТИЧЕН directionalShadow обект (same episodeKey) - дедупликираме по
+// episodeKey за "независими епизоди" (собственик - "дедупликирани по
+// независими епизоди"), НО пазим и суровия брой явно, никога скрит.
+function buildMmImpulseAtrDirectionalShadowSummary(records) {
+  const withShadow = records.filter(r => r.directionalShadow);
+  const rawCount = withShadow.length;
+  const seenEpisodes = new Map();
+  for (const r of withShadow) {
+    const ek = r.directionalShadow.episodeKey;
+    if (ek && !seenEpisodes.has(ek)) seenEpisodes.set(ek, r);
+  }
+  const independent = [...seenEpisodes.values()];
+  const byGroup = { long_confirm: 0, short_threeway: 0, conflict: 0 };
+  for (const r of independent) {
+    const g = r.directionalShadow.group;
+    if (g in byGroup) byGroup[g] += 1;
+  }
+  const shortRecords = independent.filter(r => r.directionalShadow.group === 'short_threeway');
+  const reverseLongHorizons = ['60', '240', '360'];
+  const reverseLongEligible = shortRecords.filter(r => r.directionalShadow.reverseLongCandidate?.eligible === true);
+  const reverseLongOutcomeByHorizon = {};
+  for (const h of reverseLongHorizons) {
+    const field = `outcome${h}m`;
+    const vals = reverseLongEligible
+      .map(r => r.directionalShadow.reverseLongCandidate?.[field])
+      .filter(v => v != null);
+    reverseLongOutcomeByHorizon[`m${h}`] = {
+      resolvedCount: vals.length,
+      avgOutcomePct: vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : null,
+      winRatePct: vals.length ? (vals.filter(v => v > 0).length / vals.length) * 100 : null,
+    };
+  }
+  const controlShortOutcomeByHorizon = {};
+  for (const h of reverseLongHorizons) {
+    const field = `outcome${h}m`;
+    const vals = shortRecords.map(r => r[field]).filter(v => v != null);
+    controlShortOutcomeByHorizon[`m${h}`] = {
+      resolvedCount: vals.length,
+      avgOutcomePct: vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : null,
+      winRatePct: vals.length ? (vals.filter(v => v > 0).length / vals.length) * 100 : null,
+    };
+  }
+  const conflictRecords = independent.filter(r => r.directionalShadow.group === 'conflict');
+  const conflictByPair = {};
+  for (const r of conflictRecords) {
+    const key = `mm_${r.directionalShadow.mmDirection}_impulseAtr_${r.directionalShadow.impulseAtrDirection}`;
+    conflictByPair[key] = (conflictByPair[key] ?? 0) + 1;
+  }
+  return {
+    version: MM_IMPULSEATR_SHADOW_VERSION,
+    rawRecordCount: rawCount,
+    independentEpisodeCount: independent.length,
+    byGroup,
+    shortThreeway: {
+      independentEpisodeCount: shortRecords.length,
+      reverseLongEligibleCount: reverseLongEligible.length,
+      reverseLongIneligibleCount: shortRecords.length - reverseLongEligible.length,
+      controlShortOutcomeByHorizon,
+      reverseLongOutcomeByHorizon,
+    },
+    conflict: { independentEpisodeCount: conflictRecords.length, byPair: conflictByPair },
   };
 }
 
@@ -7580,13 +7762,46 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
     if (trackedNewFired.length) {
       if (!state.pendingTagOutcomes) state.pendingTagOutcomes = [];
       const allNewTypes = newFired.map(sig => sig.type);
+      // MM + IMPULSEATR DIRECTIONAL SHADOW (27.12.2026, виж функцията по-горе
+      // за пълния коментар) - изчислено ЕДНОКРАТНО тук (не във всяка
+      // итерация на цикъла по-долу), само ако mm И impulseAtr са ДВАТА
+      // генуинно нови (trackedNewFired) тоя тик - странично закачва новото
+      // поле САМО към техните вече-и-без-друго записвани записи, нулева
+      // промяна за останалите 10 типа в TAG_OUTCOME_TRACKED_TYPES.
+      let mmImpulseAtrShadow = null;
+      if (isMmImpulseAtrDirectionalShadowEnabled(env)) {
+        const mmSig = trackedNewFired.find(sig => sig.type === 'mm');
+        const impulseAtrSig = trackedNewFired.find(sig => sig.type === 'impulseAtr');
+        if (mmSig && impulseAtrSig) {
+          const atr5mAbs = impulseAtrSig.magnitude != null ? (impulseAtrSig.magnitude / 100) * price : null;
+          mmImpulseAtrShadow = buildMmImpulseAtrDirectionalShadow({
+            mmDirection: mmSig.direction, impulseAtrDirection: impulseAtrSig.direction,
+            symbol, at: now, price, atr5mAbs, support, resistance, vpVal: null, vpVah: null,
+          });
+        }
+      }
       for (const sig of trackedNewFired) {
         const concurrentTypes = allNewTypes.filter(t => t !== sig.type);
         const record = buildTagOutcomeRecord({ symbol, type: sig.type, direction: sig.direction, at: now, price, concurrentTypes, magnitude: sig.magnitude });
+        if (mmImpulseAtrShadow && (sig.type === 'mm' || sig.type === 'impulseAtr')) record.directionalShadow = mmImpulseAtrShadow;
         const tagOutcomeKey = `tagoutcome:${symbol}:${record.at}:${sig.type}`;
         await env.ALERT_STATE.put(tagOutcomeKey, JSON.stringify(record));
         await appendTagOutcomeTypeIndex(env, sig.type, tagOutcomeKey);
         state.pendingTagOutcomes.push({ key: tagOutcomeKey, horizons: buildPendingOutcomeHorizons(record.at), entryPrice: price, direction: sig.direction, entryAt: record.at });
+        // reverseLongCandidate има СОБСТВЕН вход/посока (long, обратна на
+        // SHORT mm/impulseAtr записа) - не може да дели pending записа на
+        // sig по-горе (различна посока/entryPrice би развалила НЕГОВАТА
+        // outcome{N}m сметка). Собствена опашка, пише в directionalShadow.
+        // reverseLongCandidate.outcome{N}m на СЪЩИЯ KV ключ (нулев нов
+        // ключ/namespace), само допълнителен get+put на резолюция - виж
+        // доклада за честно отбелязания разход тук.
+        if (mmImpulseAtrShadow?.group === 'short_threeway' && mmImpulseAtrShadow.reverseLongCandidate?.sl != null && sig.type === 'mm') {
+          if (!state.pendingMmImpulseAtrShadowReverseLong) state.pendingMmImpulseAtrShadowReverseLong = [];
+          state.pendingMmImpulseAtrShadowReverseLong.push({
+            key: tagOutcomeKey, horizons: buildMmImpulseAtrShadowPendingHorizons(record.at),
+            entryPrice: mmImpulseAtrShadow.reverseLongCandidate.entryPrice, direction: 'long', entryAt: record.at,
+          });
+        }
       }
     }
   }
@@ -8753,6 +8968,35 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
       if (!allResolved || !allResolvedV2) stillPendingTags.push(p);
     }
     state.pendingTagOutcomes = stillPendingTags;
+  }
+
+  // MM + IMPULSEATR DIRECTIONAL SHADOW - резолюция на reverseLongCandidate
+  // (27.12.2026, виж wiring-а по-горе и buildMmImpulseAtrDirectionalShadow).
+  // СЪЩИЯТ resolvePendingOutcomeHorizons primitив (нулева нова математика),
+  // но СОБСТВЕНА опашка (reverseLongCandidate има собствена посока/entryPrice,
+  // различни от самия SHORT tagoutcome запис) и запис в ВЛОЖЕН път
+  // (directionalShadow.reverseLongCandidate.outcome{N}m) - затова не може да
+  // дели Object.assign(rec, updates) цикъла по-горе непроменен. Само 60/240/
+  // 360м хоризонти (MM_IMPULSEATR_SHADOW_HORIZONS_MIN, собственик - изрично
+  // тия три, не целия OUTCOME_HORIZONS_MIN списък).
+  if (state.pendingMmImpulseAtrShadowReverseLong && state.pendingMmImpulseAtrShadowReverseLong.length && env.ALERT_STATE) {
+    const stillPendingReverseLong = [];
+    for (const p of state.pendingMmImpulseAtrShadowReverseLong) {
+      updateExcursion(p, c5Closed);
+      const { updates, allResolved } = resolvePendingOutcomeHorizons(p, price);
+      if (Object.keys(updates).length) {
+        const raw = await env.ALERT_STATE.get(p.key);
+        if (raw) {
+          const rec = JSON.parse(raw);
+          if (rec.directionalShadow?.reverseLongCandidate) {
+            Object.assign(rec.directionalShadow.reverseLongCandidate, updates);
+            await env.ALERT_STATE.put(p.key, JSON.stringify(rec));
+          }
+        }
+      }
+      if (!allResolved) stillPendingReverseLong.push(p);
+    }
+    state.pendingMmImpulseAtrShadowReverseLong = stillPendingReverseLong;
   }
 
   // TREND BALANCE OBSERVATION TRACKER - довършва чакащите наблюдения,
@@ -11366,6 +11610,9 @@ export {
   calcImpulseAtrSignal, calcMMx25Entry,
   buildTagOutcomeTypeSoloBreakdown, buildTagCoFireCounts, buildTagOutcomeSummary,
   TAG_OUTCOME_TYPE_INDEX_MAX, TAG_OUTCOME_TYPE_READ_MAX, tagOutcomeTypeIndexKey, appendTagOutcomeTypeIndex, loadTagOutcomeRecordsByType,
+  isMmImpulseAtrDirectionalShadowEnabled, MM_IMPULSEATR_SHADOW_VERSION, MM_IMPULSEATR_SHADOW_EPISODE_WINDOW_MS,
+  mmImpulseAtrShadowEpisodeKey, MM_IMPULSEATR_SHADOW_HORIZONS_MIN, buildMmImpulseAtrShadowPendingHorizons,
+  buildMmImpulseAtrDirectionalShadow, buildMmImpulseAtrDirectionalShadowSummary,
   // TREND BALANCE OBSERVATION TRACKER (Etап 2, observational) - изложени
   // само за unit тестове.
   buildTrendObservationRecord, resolveTargetHits, isValidTrendObservationPayload,
@@ -26893,6 +27140,33 @@ export default {
         count: records.length,
         truncated: listTruncated || records.length > limit,
         summary: buildTagOutcomeSummary(records),
+        records: records.slice(0, limit),
+      });
+    }
+    // MM + IMPULSEATR DIRECTIONAL SHADOW диагностика (27.12.2026, виж
+    // buildMmImpulseAtrDirectionalShadow/buildMmImpulseAtrDirectionalShadowSummary
+    // по-горе) - reuse-ва ТОЧНО същия type-index механизъм/токен проверка
+    // като /tag-outcome-diagnostics по-горе, само за mm+impulseAtr типовете
+    // (единствените два, които някога получават directionalShadow поле).
+    // Самостоятелен endpoint, не променя /tag-outcome-diagnostics.
+    if (path === "/mm-impulseatr-directional-shadow" && request.method === "GET") {
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { "Content-Type": "application/json" } });
+      if (!expectedToken || suppliedToken !== expectedToken) return json({ error: "Unauthorized" }, 401);
+      if (!env.ALERT_STATE) return json({ error: "ALERT_STATE not configured" }, 500);
+      const [mmResult, impulseAtrResult] = await Promise.all([
+        loadTagOutcomeRecordsByType(env, 'mm'),
+        loadTagOutcomeRecordsByType(env, 'impulseAtr'),
+      ]);
+      const records = [...mmResult.records, ...impulseAtrResult.records].filter(r => r.directionalShadow);
+      records.sort((a, b) => (b.at || 0) - (a.at || 0));
+      const limit = Math.min(parseInt(url.searchParams.get("limit") || "500", 10) || 500, 2000);
+      return json({
+        count: records.length,
+        truncated: mmResult.truncated || impulseAtrResult.truncated,
+        enabled: isMmImpulseAtrDirectionalShadowEnabled(env),
+        summary: buildMmImpulseAtrDirectionalShadowSummary(records),
         records: records.slice(0, limit),
       });
     }
