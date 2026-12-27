@@ -10,6 +10,7 @@ import worker, {
   buildTop5VolumeDiagnostics, formatTop5VolumeDiagnostics, fetchOpenInterestHistWorker,
   evaluateEarlyEntryGateLive, evaluateEarlyEntryShadowForMember, attemptEarlyEntryLivePromotion,
   evaluateTop5CandidateForEpisode, buildQueueImpulseTop5Message, detectFreshImpulseAtr,
+  evaluateQueueImpulseForQueuedMember, resolveOrphanEarlyEntryOutcome,
 } from './worker/worker.js';
 
 const realFetch = globalThis.fetch;
@@ -350,4 +351,77 @@ describe('(7) GET /early-entry-volume-shadow - read-only, TELEMETRY_TOKEN', () =
     expect(body.count).toBe(0); expect(Object.keys(body.report.groups)).toEqual(['a_long', 'a_short', 'b_long', 'b_short']);
     expect(kv.puts).toBe(0);
   });
+});
+
+describe('(8) Дефект 1 - SHADOW-only промяна се записва през съществуващия saveMrEpisode', () => {
+  const later = (n, tpAt = null) => Array.from({ length: n }, (_, i) => candle(BASE + (80 + i) * SPAN, 100.2, i === tpAt ? 111 : 100.4, 100.0, 100.2, 1000));
+  const kvWith = (episode) => {
+    const m = new Map([[`mrepisode:${episode.id}`, JSON.stringify(episode)]]);
+    return { m, puts: [], async get(k) { return m.get(k) ?? null; }, async put(k, v) { this.puts.push(k); m.set(k, v); }, async list() { return { keys: [], list_complete: true }; } };
+  };
+  const blockedEpisode = (id) => {
+    const { now, marketResult } = fixture({ lastVolume: 700 });
+    Object.assign(marketResult.volumeShadowInputs, flowInputs(now));
+    const episode = { id, symbol: `${id.toUpperCase()}USDT`, ss: {}, mr: {} };
+    expect(gateCall(episode, marketResult, now).gate.reason).toBe('volume_below_live_threshold');
+    return { now, marketResult, episode };
+  };
+  // Queued член, при който НИТО ЕДИН ORIGINAL флаг не се вдига: мех. А/Б/С вече са
+  // замразени, а конфликтът А/Б е изтекъл (реалното състояние, в което гейтът не се вика).
+  const frozen = (episode, now) => Object.assign(episode, {
+    queueShadowSignal: { at: now },
+    earlyEntryShadow: { a: { signal: { at: now, direction: 'long', minutesSinceImpulseStart: 5 }, lastMiss: null }, b: { long: { signal: { at: now }, lastMiss: null }, short: { signal: { at: now }, lastMiss: null } } },
+    earlyEntryConflict: { at: now, directions: ['long', 'short'], expired: true },
+  });
+  // Пуска тика веднъж само за да вземе картата, после го мери при вече съвпадаща карта (changedMap=false).
+  const measuredTick = async (episode, c5, at) => {
+    const member = { id: episode.id, symbol: episode.symbol, active: false };
+    const probe = kvWith({ ...episode, map: undefined });
+    await evaluateQueueImpulseForQueuedMember({ ALERT_STATE: probe }, member, c5, [], at, 'binance');
+    const map = JSON.parse(probe.m.get(`mrepisode:${episode.id}`)).map;
+    expect(map).toBeTruthy();
+    const kv = kvWith({ ...episode, map });
+    await evaluateQueueImpulseForQueuedMember({ ALERT_STATE: kv }, member, c5, [], at, 'binance');
+    return kv;
+  };
+
+  it('queued: всички ORIGINAL флагове false + SHADOW изход -> точно 1 запис, данните са в KV', async () => {
+    const { now, marketResult, episode } = blockedEpisode('evq1');
+    const kv = await measuredTick(frozen(episode, now), [...marketResult.c5Closed, ...later(11, 5)], BASE + 90 * SPAN + 1000);
+    expect(kv.puts).toEqual(['mrepisode:evq1']);
+    const saved = JSON.parse(kv.m.get('mrepisode:evq1'));
+    expect(saved.earlyEntryVolumeShadow.opportunities[0].tracks.m2x.outcome.result).toBe('TP');
+    expect(saved.earlyEntry).toBeUndefined(); expect(saved.earlyEntryGateMiss).toBeUndefined();
+  });
+  it('queued: нито ORIGINAL, нито SHADOW промяна -> 0 записа', async () => {
+    const { now, marketResult, episode } = blockedEpisode('evq2');
+    const kv = await measuredTick(frozen(episode, now), [...marketResult.c5Closed, ...later(11)], BASE + 90 * SPAN + 1000);
+    expect(kv.puts).toEqual([]);
+  });
+  it('advance връща true и за запис, направен от гейта в СЪЩИЯ тик, и за препълване; false без промяна', () => {
+    const { now, marketResult, episode } = blockedEpisode('evq3');
+    expect(advanceEarlyEntryVolumeShadow(episode, marketResult, now)).toBe(true);
+    expect(advanceEarlyEntryVolumeShadow(episode, marketResult, now)).toBe(false);
+    expect(advanceEarlyEntryVolumeShadow({ ss: {} }, marketResult, now)).toBe(false);
+    const store = episode.earlyEntryVolumeShadow;
+    while (store.opportunities.length < EV_SHADOW_MAX_OPPORTUNITIES) store.opportunities.unshift({ ...structuredClone(store.opportunities[0]), direction: 'short' });
+    gateCall(episode, marketResult, now, { fromA: false, fromB: true });
+    expect(store.droppedOpportunities).toBe(1);
+    expect(advanceEarlyEntryVolumeShadow(episode, marketResult, now)).toBe(true);
+  });
+  for (const [label, tpAt, puts] of [['SHADOW изход -> 1 запис', 5, 1], ['без промяна -> 0 записа', null, 0]]) {
+    it(`orphan резолвър: ORIGINAL остава чакащ, ${label}; върнатият changed описва само ORIGINAL/REVERSE`, async () => {
+      const { now, marketResult, episode } = blockedEpisode(`evo${puts}`);
+      episode.earlyEntry = { at: now, direction: 'long', sl: 50, tp: 200 };
+      const kv = kvWith(episode);
+      const raw = [...marketResult.c5Closed, ...later(11, tpAt)].map(c => [c.openTime, `${c.open}`, `${c.high}`, `${c.low}`, `${c.close}`, `${c.volume}`]);
+      globalThis.fetch = async () => ({ ok: true, status: 200, text: async () => JSON.stringify(raw), json: async () => raw });
+      const r = await resolveOrphanEarlyEntryOutcome({ ALERT_STATE: kv, RELAY_URL: 'https://relay.test', RELAY_TOKEN: 't' }, episode.id, BASE + 90 * SPAN + 1000);
+      expect(r).toEqual({ found: true, changed: false, originalPending: true, reversePending: false });
+      expect(kv.puts.length).toBe(puts);
+      const saved = JSON.parse(kv.m.get(`mrepisode:${episode.id}`));
+      expect(saved.earlyEntryVolumeShadow.opportunities[0].tracks.m2x.outcome?.result ?? null).toBe(puts ? 'TP' : null);
+      expect(saved.earlyEntryOutcome).toBeUndefined();
+    });
+  }
 });
