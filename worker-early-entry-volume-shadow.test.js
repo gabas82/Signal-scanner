@@ -635,16 +635,21 @@ describe('(12) kvImpact - реално измерен допълнителен K
     expect(kv.puts).toEqual(ids.map(id => `mrepisode:${id}`)); // един put на промяна, без ключ за брояча
     expect(kv.gets).toEqual(ids.map(id => `mrepisode:${id}`));
     const total = sizes.reduce((a, b) => a + b, 0), avg = Math.round(total / 3), max = Math.max(...sizes);
+    // ОБЩИЯТ storage отпечатък (вкл. самия kvSaves брояч) е ПО-ГОЛЯМ от sampleSizeBytes (взет ПРЕДИ брояча) - двете НЕ съвпадат.
+    const footprintSizes = ids.map(id => JSON.stringify(stored(kv, id).earlyEntryVolumeShadow).length);
+    const fTotal = footprintSizes.reduce((a, b) => a + b, 0), fAvg = Math.round(fTotal / 3), fMax = Math.max(...footprintSizes);
+    expect(fTotal).toBeGreaterThan(total); // доказва, че двете числа реално се различават
     expect(await report(kv, T + 300000)).toEqual({
       enabled: true, retentionHours: 12,
       byHour: { [hourKey(T)]: { shadowOnlySaves: 3, totalBytes: total, avgBytes: avg, maxBytes: max } },
       sampleSizeBytes: { samples: 3, total, avg, max },
+      currentStorageFootprint: { note: expect.any(String), episodes: 3, totalBytes: fTotal, avgBytes: fAvg, maxBytes: fMax },
     });
     expect(kv.puts.length).toBe(3); // отчетът не пише
     expect((await report(kv, T + 300000, {})).enabled).toBe(false);
   });
 
-  it('ORIGINAL промяна (със или без SHADOW в същия тик) не увеличава статистиката', async () => {
+  it('ORIGINAL промяна (със или без SHADOW в същия тик) не увеличава статистиката, но СЕ брои в storage отпечатъка', async () => {
     const kv = makeKv();
     seed(kv, 'w1', { tp: 110 }); // същата свещ затваря и ORIGINAL
     await orphan(kv, 'w1', T);
@@ -652,7 +657,11 @@ describe('(12) kvImpact - реално измерен допълнителен K
     expect(stored(kv, 'w1').earlyEntryOutcome.resolved).toBe(true);
     expect(stored(kv, 'w1').earlyEntryVolumeShadow.opportunities[0].tracks.m2x.outcome.result).toBe('TP');
     expect(stored(kv, 'w1').earlyEntryVolumeShadow.kvSaves).toBeUndefined();
-    expect(await report(kv, T)).toEqual({ enabled: true, retentionHours: 12, byHour: {}, sampleSizeBytes: { samples: 0, total: 0, avg: null, max: null } });
+    const fBytes = JSON.stringify(stored(kv, 'w1').earlyEntryVolumeShadow).length;
+    expect(await report(kv, T)).toEqual({
+      enabled: true, retentionHours: 12, byHour: {}, sampleSizeBytes: { samples: 0, total: 0, avg: null, max: null },
+      currentStorageFootprint: { note: expect.any(String), episodes: 1, totalBytes: fBytes, avgBytes: fBytes, maxBytes: fBytes },
+    });
   });
 
   it('queued път: само SHADOW -> брои се; с промяна на картата в същия тик -> не', async () => {

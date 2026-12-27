@@ -21499,10 +21499,26 @@ function buildEvShadowKvImpact(episodes, now) {
   }
   const view = (t) => ({ shadowOnlySaves: t.saves, totalBytes: t.bytes, avgBytes: t.saves ? Math.round(t.bytes / t.saves) : null, maxBytes: t.saves ? t.maxBytes : null });
   const all = view(total);
+  // РЕАЛЕН STORAGE отпечатък В МОМЕНТА, независимо от кой запис го е причинил - вкл.
+  // SHADOW данни, записани ЗАЕДНО с ORIGINAL/REVERSE при нормален (и без SHADOW неизбежен)
+  // запис. ИЗРИЧНО ОТДЕЛЕН от sampleSizeBytes по-горе: тоя там мери само записите, КОИТО
+  // SHADOW сам е причинил; тук се мери ОБЩИЯТ размер на вече съхранените SHADOW данни -
+  // двете числа НЕ са равни и не трябва да се бъркат (собственик, 27.12.2026).
+  let storeEpisodes = 0, storeBytes = 0, storeMax = 0;
+  for (const ep of (episodes || [])) {
+    if (!ep?.earlyEntryVolumeShadow) continue;
+    const n = JSON.stringify(ep.earlyEntryVolumeShadow).length;
+    storeEpisodes++; storeBytes += n; storeMax = Math.max(storeMax, n);
+  }
   return {
     retentionHours: EV_SHADOW_KV_STATS_HOURS,
     byHour: Object.fromEntries(Object.keys(byHour).sort().map(h => [h, view(byHour[h])])),
     sampleSizeBytes: { samples: all.shadowOnlySaves, total: all.totalBytes, avg: all.avgBytes, max: all.maxBytes },
+    currentStorageFootprint: {
+      note: 'общ размер на earlyEntryVolumeShadow в момента, вкл. данни записани заедно с ORIGINAL/REVERSE - НЕ е равно на sampleSizeBytes',
+      episodes: storeEpisodes, totalBytes: storeBytes,
+      avgBytes: storeEpisodes ? Math.round(storeBytes / storeEpisodes) : null, maxBytes: storeEpisodes ? storeMax : null,
+    },
   };
 }
 function buildEarlyEntryVolumeShadowOutcome(direction, en, touch, c5, klineSource, now) {
