@@ -188,7 +188,12 @@ describe('buildTelemetryRecord - priceSource (observability-only, не учас�
 
 describe('scanSymbolSignals wiring - структурна проверка (fixture-ниво end-to-end е извън обхват, виж другите *-integrity.test.js)', () => {
   it('scanSymbolSignals използва fetchAllKlinesForSymbol (НЕ директни inline fetchKlinesWorker извиквания)', () => {
-    const idx = workerSrc.indexOf("async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {");
+    // Сигнатурата получи 4-ти опционален параметър mexcLivePrice=null
+    // (27.12.2026, MM+IMPULSEATR DIRECTIONAL SHADOW т.А - reuse-only MEXC
+    // котировка, виж worker-mm-impulseatr-directional-shadow.test.js) -
+    // обратно съвместимо, самата проверка тук (fetchAllKlinesForSymbol vs
+    // inline fetchKlinesWorker) остава непроменена.
+    const idx = workerSrc.indexOf("async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate', mexcLivePrice = null) {");
     expect(idx).toBeGreaterThan(-1);
     const block = workerSrc.slice(idx, idx + 1200);
     expect(block).toContain('await fetchAllKlinesForSymbol(env, symbol)');

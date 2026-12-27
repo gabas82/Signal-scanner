@@ -10,6 +10,8 @@ import {
   isMmImpulseAtrDirectionalShadowEnabled, MM_IMPULSEATR_SHADOW_VERSION, MM_IMPULSEATR_SHADOW_EPISODE_WINDOW_MS,
   mmImpulseAtrShadowEpisodeKey, MM_IMPULSEATR_SHADOW_HORIZONS_MIN, buildMmImpulseAtrShadowPendingHorizons,
   buildMmImpulseAtrDirectionalShadow, buildMmImpulseAtrDirectionalShadowSummary,
+  isMmImpulseAtrShadowReverseLongResolutionEnabled, MM_IMPULSEATR_SHADOW_REVERSE_LONG_MAX_QUEUE_SIZE,
+  MM_IMPULSEATR_SHADOW_REVERSE_LONG_MAX_LIFETIME_MIN, MM_IMPULSEATR_SHADOW_REVERSE_LONG_MAX_KV_OPS_PER_ENTRY,
   buildTagOutcomeRecord, QUEUE_TIMELY_ENTRY_MIN_NET_RR,
 } from './worker/worker.js';
 import worker from './worker/worker.js';
@@ -42,6 +44,105 @@ describe('isMmImpulseAtrDirectionalShadowEnabled - независим кил с�
   });
   it('независим от другите кил суичове по име (EARLY_ENTRY_VOLUME_SHADOW_ENABLED не го включва)', () => {
     expect(isMmImpulseAtrDirectionalShadowEnabled({ EARLY_ENTRY_VOLUME_SHADOW_ENABLED: '1' })).toBe(false);
+  });
+});
+
+// Собственик (27.12.2026 follow-up) - "За допълнителната KV опашка... с
+// независим kill-switch" - ВТОРИ, ОТДЕЛЕН под-флаг, САМО за
+// reverseLongCandidate резолюционната опашка (единствения компонент с реален
+// допълнителен KV разход). Изключен по подразбиране, ДОРИ когато главният
+// MM_IMPULSEATR_DIRECTIONAL_SHADOW_ENABLED е включен.
+describe('isMmImpulseAtrShadowReverseLongResolutionEnabled - ВТОРИ, независим под-флаг само за KV опашката', () => {
+  it('изключен по подразбиране (undefined env поле)', () => {
+    expect(isMmImpulseAtrShadowReverseLongResolutionEnabled({})).toBe(false);
+  });
+  it('изключен дори когато главният флаг е включен (двата са независими)', () => {
+    expect(isMmImpulseAtrShadowReverseLongResolutionEnabled({ MM_IMPULSEATR_DIRECTIONAL_SHADOW_ENABLED: '1' })).toBe(false);
+  });
+  it('включен само при точно "1" на СОБСТВЕНОТО си име', () => {
+    expect(isMmImpulseAtrShadowReverseLongResolutionEnabled({ MM_IMPULSEATR_SHADOW_REVERSE_LONG_RESOLUTION_ENABLED: '1' })).toBe(true);
+  });
+  it('главният флаг включен И под-флагът включен -> и двата независимо true (нормалния пълен режим)', () => {
+    const env = { MM_IMPULSEATR_DIRECTIONAL_SHADOW_ENABLED: '1', MM_IMPULSEATR_SHADOW_REVERSE_LONG_RESOLUTION_ENABLED: '1' };
+    expect(isMmImpulseAtrDirectionalShadowEnabled(env)).toBe(true);
+    expect(isMmImpulseAtrShadowReverseLongResolutionEnabled(env)).toBe(true);
+  });
+});
+
+// Собственик - "представи точен лимит, срок на съхранение и максимален
+// допълнителен брой операции" - точните числа трябва да са явни константи,
+// не magic numbers, разпилени из wiring-а.
+describe('MM_IMPULSEATR_SHADOW_REVERSE_LONG опашка - точни, документирани граници', () => {
+  it('maxQueueSize=200 (предпазна спирачка, НЕ очакван обем - реалният седмичен обем е ~10-20)', () => {
+    expect(MM_IMPULSEATR_SHADOW_REVERSE_LONG_MAX_QUEUE_SIZE).toBe(200);
+  });
+  it('maxLifetimeMin=420 (последен хоризонт 360м + 60м буфер)', () => {
+    expect(MM_IMPULSEATR_SHADOW_REVERSE_LONG_MAX_LIFETIME_MIN).toBe(420);
+    expect(MM_IMPULSEATR_SHADOW_REVERSE_LONG_MAX_LIFETIME_MIN).toBeGreaterThan(Math.max(...MM_IMPULSEATR_SHADOW_HORIZONS_MIN));
+  });
+  it('maxKvOpsPerEntry=6 (3 хоризонта x 1 get+1 put на резолюция, горна граница)', () => {
+    expect(MM_IMPULSEATR_SHADOW_REVERSE_LONG_MAX_KV_OPS_PER_ENTRY).toBe(6);
+    expect(MM_IMPULSEATR_SHADOW_REVERSE_LONG_MAX_KV_OPS_PER_ENTRY).toBe(MM_IMPULSEATR_SHADOW_HORIZONS_MIN.length * 2);
+  });
+});
+
+// Собственик - "явен reject, не тихо препълване" - wiring-ът пише
+// queuedForResolution/reverseLongQueueDropped ЯВНО на reverseLongCandidate,
+// проверено структурно (пълен scanSymbolSignals интеграционен тест е
+// непропорционално скъп - WORKER_SRC needle-ове потвърждават точната логика,
+// огледално на другите structural тестове по-долу в тоя файл).
+describe('опашка лимити wiring (structural) - явен reject, никога тихо препълване/изместване', () => {
+  it('решението (queuedForResolution/reverseLongQueueDropped) се пресмята ЕДНОКРАТНО на тик, в самия mmImpulseAtrShadow обект - не във всяка итерация на for цикъла (избягва споделен обект race, виж коментара в кода)', () => {
+    const letIdx = WORKER_SRC.indexOf('let mmImpulseAtrShadow = null;');
+    const decisionIdx = WORKER_SRC.indexOf('rlc.queuedForResolution = true;');
+    const forIdx = WORKER_SRC.indexOf('for (const sig of trackedNewFired) {', letIdx);
+    expect(letIdx).toBeGreaterThan(-1);
+    expect(decisionIdx).toBeGreaterThan(letIdx);
+    expect(forIdx).toBeGreaterThan(decisionIdx);
+  });
+  it('под-флагът изключен -> queuedForResolution:false, reverseLongQueueDropped:false (наблюдение без резолюция, не "грешка")', () => {
+    expect(WORKER_SRC).toContain('} else if (!isMmImpulseAtrShadowReverseLongResolutionEnabled(env)) {');
+  });
+  it('достигнат MM_IMPULSEATR_SHADOW_REVERSE_LONG_MAX_QUEUE_SIZE -> reverseLongQueueDropped:true (явно, не тихо)', () => {
+    expect(WORKER_SRC).toContain('(state.pendingMmImpulseAtrShadowReverseLong?.length ?? 0) >= MM_IMPULSEATR_SHADOW_REVERSE_LONG_MAX_QUEUE_SIZE) {');
+    expect(WORKER_SRC).toContain('rlc.reverseLongQueueDropped = true;');
+  });
+  it('push-ът в state.pendingMmImpulseAtrShadowReverseLong четe ГОТОВОТО queuedForResolution решение, не го преизчислява', () => {
+    expect(WORKER_SRC).toContain("mmImpulseAtrShadow.reverseLongCandidate?.queuedForResolution === true && sig.type === 'mm'");
+  });
+  it('резолюционният цикъл спазва MAX_LIFETIME_MIN - запис, по-стар от границата, отпада без допълнителен KV запис', () => {
+    expect(WORKER_SRC).toContain('const reverseLongMaxLifetimeMs = MM_IMPULSEATR_SHADOW_REVERSE_LONG_MAX_LIFETIME_MIN * 60 * 1000;');
+    expect(WORKER_SRC).toContain('if (now - p.entryAt > reverseLongMaxLifetimeMs) continue;');
+  });
+  it('/mm-impulseatr-directional-shadow ендпойнтът излага reverseLongResolutionLimits (точните числа + enabled статус на под-флага)', () => {
+    expect(WORKER_SRC).toContain('summary.reverseLongResolutionLimits.enabled = isMmImpulseAtrShadowReverseLongResolutionEnabled(env);');
+  });
+});
+
+// Собственик (27.12.2026 follow-up, т.А) - "използвай наличната свежа MEXC
+// Futures котировка, когато вече е получена от системата... без нови MEXC
+// заявки" - ЧЕСТНО ПРОВЕРЕНО (пак): scanSymbolSignals вече приема опционален
+// mexcLivePrice параметър (backward compatible, default null), НО и 4-те
+// СЪЩЕСТВУВАЩИ call sites го НЕ подават - нито едно място няма вече
+// изтеглена MEXC котировка в обхват ПРЕДИ тая точка в собствения си тик/
+// заявка (виж коментара над scanSymbolSignals сигнатурата). Тестовете тук
+// доказват структурно, че параметърът съществува (reuse-ваем в бъдеще) БЕЗ
+// да е бил използван за измислен/нов fetch на никое от 4-те места.
+describe('scanSymbolSignals(mexcLivePrice) - честен reuse-only статус на 4-те call sites (т.А)', () => {
+  it('сигнатурата приема опционален 4-ти параметър mexcLivePrice=null, напълно обратно съвместимо', () => {
+    expect(WORKER_SRC).toContain("async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate', mexcLivePrice = null) {");
+  });
+  it('CORE processWatchlistSymbol (call site 1) - НЕ подава mexcLivePrice (fetchMexcLivePrice в тая функция тече СЛЕД тая точка, не преди)', () => {
+    expect(WORKER_SRC).toContain('const ereScanResult = await scanSymbolSignals(env, pos.symbol);');
+  });
+  it('MR processMrPoolMember (call site 2) - НЕ подава mexcLivePrice (извиква се на ПЪРВИЯ ред от функцията, преди всякакъв MEXC fetch)', () => {
+    expect(WORKER_SRC).toContain("const result = await scanSymbolSignals(env, member.symbol, 'mrsigstate');");
+  });
+  it('/mr-dynamic-rr диагностичен ендпойнт (call site 3) - ad-hoc read-only заявка, НЯМА MEXC fetch в обхват изобщо', () => {
+    expect(WORKER_SRC).toContain("const result = await scanSymbolSignals(env, episode.symbol, 'mrsigstate');");
+  });
+  it('/market-forensics диагностичен ендпойнт (call site 4) - ad-hoc read-only заявка, НЯМА MEXC fetch в обхват изобщо', () => {
+    expect(WORKER_SRC).toContain("const result = await scanSymbolSignals(env, symbol, 'mrsigstate');");
   });
 });
 
@@ -123,19 +224,38 @@ describe('buildMmImpulseAtrDirectionalShadow - SHORT съвпадение, 3-way
     expect(r.reverseLongCandidate.priceBasis).toBe('mexc_executable');
   });
 
-  it('netRiskRewardRatio под 1.30 -> eligible:false, reason:net_rr_below_threshold (СЪЩИЯТ праг като QUEUE_TIMELY_ENTRY_MIN_NET_RR)', () => {
+  // Собственик (27.12.2026 follow-up) - "при липса на свежа MEXC котировка
+  // REVERSE LONG остава UNKNOWN за изпълнимостта... без да се смесва с
+  // изпълнимите MEXC резултати" - ПОПРАВКА на бъг: eligible вече НЕ зависи
+  // само от netRiskRewardRatio, дори то да изглежда >=1.30 аналитично.
+  it('без прясна MEXC котировка -> eligible:ВИНАГИ false, executabilityStatus:unknown_no_fresh_quote, ДОРИ аналитичното R:R да е >=1.30', () => {
+    const r = buildMmImpulseAtrDirectionalShadow({ ...common, atr5mAbs: 2 });
+    expect(r.reverseLongCandidate.executionConfirmed).toBe(false);
+    expect(r.reverseLongCandidate.executabilityStatus).toBe('unknown_no_fresh_quote');
+    expect(r.reverseLongCandidate.eligible).toBe(false);
+    expect(r.reverseLongCandidate.reason).toBe('no_fresh_mexc_quote');
+  });
+
+  it('netRiskRewardRatio под 1.30 (С ПОТВЪРДЕНА MEXC котировка) -> eligible:false, executabilityStatus:ineligible_rr, reason:net_rr_below_threshold (СЪЩИЯТ праг като QUEUE_TIMELY_ENTRY_MIN_NET_RR)', () => {
     // Малък ATR -> тесен SL/TP спред -> нисък net R:R спрямо разходите.
-    const r = buildMmImpulseAtrDirectionalShadow({ ...common, atr5mAbs: 0.05 });
+    const now = 1_800_000_000_000;
+    const mexcLivePrice = { venue: 'mexc_futures', price: 100, bid: 99.95, ask: 100.05, amount24: 1_000_000, candleAt: now - 5000 };
+    const r = buildMmImpulseAtrDirectionalShadow({ ...common, at: now, atr5mAbs: 0.05, mexcLivePrice });
     expect(QUEUE_TIMELY_ENTRY_MIN_NET_RR).toBe(1.3);
     if (r.reverseLongCandidate.netRiskRewardRatio != null && r.reverseLongCandidate.netRiskRewardRatio < 1.3) {
+      expect(r.reverseLongCandidate.executabilityStatus).toBe('ineligible_rr');
       expect(r.reverseLongCandidate.eligible).toBe(false);
       expect(r.reverseLongCandidate.reason).toBe('net_rr_below_threshold');
     }
   });
 
-  it('eligible:true само когато netRiskRewardRatio >= 1.30', () => {
-    const r = buildMmImpulseAtrDirectionalShadow({ ...common, atr5mAbs: 2 });
+  it('eligible:true само когато executionConfirmed===true И netRiskRewardRatio >= 1.30 (executabilityStatus:confirmed_executable)', () => {
+    const now = 1_800_000_000_000;
+    const mexcLivePrice = { venue: 'mexc_futures', price: 100, bid: 99.95, ask: 100.05, amount24: 1_000_000, candleAt: now - 5000 };
+    const r = buildMmImpulseAtrDirectionalShadow({ ...common, at: now, atr5mAbs: 2, mexcLivePrice });
     if (r.reverseLongCandidate.eligible) {
+      expect(r.reverseLongCandidate.executabilityStatus).toBe('confirmed_executable');
+      expect(r.reverseLongCandidate.executionConfirmed).toBe(true);
       expect(r.reverseLongCandidate.netRiskRewardRatio).toBeGreaterThanOrEqual(1.3);
       expect(r.reverseLongCandidate.reason).toBeNull();
     }
@@ -188,19 +308,26 @@ describe('buildMmImpulseAtrDirectionalShadowSummary - дедупликация �
     expect(summary.byGroup.short_threeway).toBe(2);
   });
 
-  it('short_threeway разбивка: eligible/ineligible reverseLongCandidate броене', () => {
+  it('short_threeway разбивка: ТРИ explicit executabilityStatus категории, никога смесени в един eligible булев флаг (собственик, 27.12.2026 follow-up)', () => {
     const r1 = shortRecord({ symbol: 'AUSDT', at: 1000 });
+    r1.directionalShadow.reverseLongCandidate.executabilityStatus = 'confirmed_executable';
     r1.directionalShadow.reverseLongCandidate.eligible = true;
     const r2 = shortRecord({ symbol: 'BUSDT', at: 1000 });
+    r2.directionalShadow.reverseLongCandidate.executabilityStatus = 'ineligible_rr';
     r2.directionalShadow.reverseLongCandidate.eligible = false;
-    const summary = buildMmImpulseAtrDirectionalShadowSummary([r1, r2]);
-    expect(summary.shortThreeway.independentEpisodeCount).toBe(2);
-    expect(summary.shortThreeway.reverseLongEligibleCount).toBe(1);
-    expect(summary.shortThreeway.reverseLongIneligibleCount).toBe(1);
+    const r3 = shortRecord({ symbol: 'CUSDT', at: 1000 });
+    r3.directionalShadow.reverseLongCandidate.executabilityStatus = 'unknown_no_fresh_quote';
+    r3.directionalShadow.reverseLongCandidate.eligible = false;
+    const summary = buildMmImpulseAtrDirectionalShadowSummary([r1, r2, r3]);
+    expect(summary.shortThreeway.independentEpisodeCount).toBe(3);
+    expect(summary.shortThreeway.reverseLongConfirmedExecutableCount).toBe(1);
+    expect(summary.shortThreeway.reverseLongIneligibleRrCount).toBe(1);
+    expect(summary.shortThreeway.reverseLongUnknownNoFreshQuoteCount).toBe(1);
   });
 
-  it('m60/m240/m360 резултати ОТДЕЛНИ, никога смесени (собственик - "не смесвай m60 с m240/m360")', () => {
+  it('m60/m240/m360 резултати ОТДЕЛНИ, никога смесени (собственик - "не смесвай m60 с m240/m360") - само confirmed_executable влиза в reverseLongOutcomeByHorizon', () => {
     const r1 = shortRecord({ symbol: 'AUSDT', at: 1000 });
+    r1.directionalShadow.reverseLongCandidate.executabilityStatus = 'confirmed_executable';
     r1.directionalShadow.reverseLongCandidate.eligible = true;
     r1.directionalShadow.reverseLongCandidate.outcome60m = 2.5;
     r1.directionalShadow.reverseLongCandidate.outcome240m = -1.0;
@@ -232,6 +359,16 @@ describe('buildMmImpulseAtrDirectionalShadowSummary - дедупликация �
     expect(summary.rawRecordCount).toBe(0);
     expect(summary.independentEpisodeCount).toBe(0);
     expect(summary.byGroup).toEqual({ long_confirm: 0, short_threeway: 0, conflict: 0 });
+  });
+
+  it('reverseLongResolutionLimits - точните граници (т.В) винаги присъстват, дори при празен вход', () => {
+    const summary = buildMmImpulseAtrDirectionalShadowSummary([]);
+    expect(summary.reverseLongResolutionLimits).toEqual({
+      maxQueueSize: MM_IMPULSEATR_SHADOW_REVERSE_LONG_MAX_QUEUE_SIZE,
+      maxLifetimeMin: MM_IMPULSEATR_SHADOW_REVERSE_LONG_MAX_LIFETIME_MIN,
+      maxKvOpsPerEntry: MM_IMPULSEATR_SHADOW_REVERSE_LONG_MAX_KV_OPS_PER_ENTRY,
+      estimatedMaxExtraKvOpsCeiling: MM_IMPULSEATR_SHADOW_REVERSE_LONG_MAX_QUEUE_SIZE * MM_IMPULSEATR_SHADOW_REVERSE_LONG_MAX_KV_OPS_PER_ENTRY,
+    });
   });
 });
 
@@ -323,5 +460,18 @@ describe('/mm-impulseatr-directional-shadow endpoint', () => {
     expect(body.count).toBe(2);
     expect(body.summary.independentEpisodeCount).toBe(1);
     expect(body.summary.byGroup.long_confirm).toBe(1);
+  });
+  it('reverseLongResolutionLimits.enabled отразява ВТОРИЯ, независим под-флаг - false по подразбиране дори главният флаг да е включен', async () => {
+    const res = await call({ ALERT_STATE: makeKv(), TELEMETRY_TOKEN: 'secret', MM_IMPULSEATR_DIRECTIONAL_SHADOW_ENABLED: '1' }, '?token=secret');
+    const body = await res.json();
+    expect(body.enabled).toBe(true);
+    expect(body.summary.reverseLongResolutionLimits.enabled).toBe(false);
+    expect(body.summary.reverseLongResolutionLimits.maxQueueSize).toBe(MM_IMPULSEATR_SHADOW_REVERSE_LONG_MAX_QUEUE_SIZE);
+    expect(body.summary.reverseLongResolutionLimits.maxLifetimeMin).toBe(MM_IMPULSEATR_SHADOW_REVERSE_LONG_MAX_LIFETIME_MIN);
+  });
+  it('reverseLongResolutionLimits.enabled:true само когато ВТОРИЯТ под-флаг изрично е "1"', async () => {
+    const res = await call({ ALERT_STATE: makeKv(), TELEMETRY_TOKEN: 'secret', MM_IMPULSEATR_DIRECTIONAL_SHADOW_ENABLED: '1', MM_IMPULSEATR_SHADOW_REVERSE_LONG_RESOLUTION_ENABLED: '1' }, '?token=secret');
+    const body = await res.json();
+    expect(body.summary.reverseLongResolutionLimits.enabled).toBe(true);
   });
 });
