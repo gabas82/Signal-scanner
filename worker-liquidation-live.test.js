@@ -238,7 +238,9 @@ describe('(E) END-TO-END scanSymbolSignals - LIQ_LIVE_ENABLED', () => {
       // дефиниция" на EARLY ENTRY 15м структурата - вече изтеглените 15м
       // затворени свещи (виж c15Closed декларацията в scanSymbolSignals),
       // само изложени навън, чисто адитивно (огледално на c5Closed/c1hClosed).
-      const { liquidationCascade, liquidationHasData, liqLiveEnabled, flushFired, baseFired, atr1h, oiCross, capitulationExhaustionComposite, momentumAgreement, c5Closed, fundingPct, c1hClosed, newFiredTypes, priceSource, c15Closed, ...newResultOldShape } = newResult;
+      // плюс volumeShadowInputs - 27.12.2026, EARLY ENTRY VOLUME SHADOW - вече
+      // изтеглените OI/taker/funding серии, само изложени навън, чисто адитивно.
+      const { liquidationCascade, liquidationHasData, liqLiveEnabled, flushFired, baseFired, atr1h, oiCross, capitulationExhaustionComposite, momentumAgreement, c5Closed, fundingPct, c1hClosed, newFiredTypes, priceSource, c15Closed, volumeShadowInputs, ...newResultOldShape } = newResult;
       expect(JSON.stringify(newResultOldShape)).toBe(JSON.stringify(oldResult));
       expect(liqLiveEnabled).toBe(false);
       // legacy пътят (CoinGlass, без CG_API_KEY) си остава мъртъв - потвърждение,
