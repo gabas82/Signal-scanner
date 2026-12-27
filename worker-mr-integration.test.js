@@ -60,6 +60,7 @@ import {
   buildQueueImpulseTop5Message, maybeSendQueueImpulseTop5Notification, runQueueImpulseTop5Ranking,
   evaluateQueueImpulseForMember, evaluateQueueImpulseForQueuedMember,
   evaluateTop5CandidateForEpisode, evaluateEarlyEntryShadowForMember, TOP5_SHOWABLE_MISS_REASONS, formatTop5BuildingReason,
+  mapPriceSourceToCandleSource,
 } from './worker/worker.js';
 import worker from './worker/worker.js';
 import fs from 'fs';
@@ -1722,6 +1723,127 @@ describe('OI/PRICE CROSS SHADOW (2026-12-04, т.2 от директивата - 
     const saved = JSON.parse(kv.m.get('mrepisode:evt-recompute'));
     expect(saved.oiPriceCrossShadow).toEqual({ value: 'unknown', at: FIXED_NOW }); // презаписано на НОВИЯ тик, не остава старата стойност
   });
+});
+
+// REVERSE EXPERIMENTAL - ACTIVE PATH candleSource (27.12.2026, втори
+// независим преглед на f51afa1, собственик - "Активният пул path НЕ
+// записваше candleSource за REVERSE") - f51afa1 вече оправи ТОВА САМО за
+// ORPHAN sweep-a (resolveOrphanEarlyEntryOutcome, виж reverseResolvedBefore
+// там), но processMrPoolMember-ският ЖИВ active-path извикване на
+// resolveReverseEarlyEntryOutcome никога не получи огледалния stamp,
+// въпреки че ORIGINAL-ният съсед (earlyEntryOutcomeChangedLive) НА СЪЩОТО
+// МЯСТО вече го прави. Тук - истинска интеграция през processMrPoolMember
+// (не само чиста функция), за да хване реален регрес в самия wiring, не
+// само в resolveReverseEarlyEntryOutcome/mapPriceSourceToCandleSource
+// поотделно (и двете вече добре покрити другаде).
+describe('REVERSE EXPERIMENTAL ACTIVE PATH candleSource (27.12.2026, втори независим преглед) - processMrPoolMember вече стъпква candleSource и върху REVERSE outcome, огледално на ORIGINAL', () => {
+  const FIXED_NOW = 1_900_000_000_000;
+  const STEP = 300000; // 5 мин, V2_CANDLE_SPAN_MS
+  const ENTRY_IDX = 150; // в рамките на 200-свещовия 5m прозорец, достатъчно напред за continuity проверката
+  const ENTRY_AT = FIXED_NOW - (200 - ENTRY_IDX) * STEP;
+  const IV = { '5m': STEP, '15m': 900000, '1h': 3600000, '4h': 14400000, '1d': 86400000 };
+  function otherIntervalKlines(interval, limit) {
+    const step = IV[interval] || 60000;
+    const out = [];
+    for (let i = limit - 1; i >= 0; i--) {
+      const t = FIXED_NOW - (i + 1) * step;
+      const base = 100 + Math.sin((limit - i) / 7) * 2;
+      out.push([t, String(base), String(base * 1.004), String(base * 0.996), String(base * 1.001), '1234.5', t + step - 1, '123450000', 1000, '600', '60000000', '0']);
+    }
+    return out;
+  }
+  // 200 плоски 5m свещи около 100, с ЕДНА пробивна свещ ДИРЕКТНО след входа
+  // (ENTRY_IDX+1), чийто low (95.0) пробива structuralVariant.tp=96 за
+  // REVERSE SHORT - ЧИСТ, еднозначен tp_reached (high 100.1 остава далеч под
+  // sl=103, никаква двусмисленост в същата свещ).
+  function fiveMinKlines() {
+    const out = [];
+    for (let j = 0; j < 200; j++) {
+      const t = FIXED_NOW - (200 - j) * STEP;
+      if (j === ENTRY_IDX + 1) {
+        out.push([t, '100', '100.1', '95.0', '95.5', '1000', t + STEP - 1, '100000', 50, '500', '50000', '0']);
+      } else {
+        out.push([t, '100', '100.2', '99.8', '100', '1000', t + STEP - 1, '100000', 50, '500', '50000', '0']);
+      }
+    }
+    return out;
+  }
+  function router() {
+    return async (url) => {
+      const s = String(url);
+      if (s.includes('/klines')) {
+        const u = new URL(s);
+        const interval = u.searchParams.get('interval');
+        const limit = Number(u.searchParams.get('limit'));
+        const body = interval === '5m' ? fiveMinKlines() : otherIntervalKlines(interval, limit);
+        return new Response(JSON.stringify(body), { status: 200 });
+      }
+      if (s.includes('telegram.org')) return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      return new Response(JSON.stringify({ code: -1, msg: 'mock unavailable' }), { status: 503 });
+    };
+  }
+  function buildEpisode() {
+    const episode = buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-reverse2a' }), 'REVTWOUSDT', ENTRY_AT);
+    // ORIGINAL - далечни SL/TP (90/120), НИКОГА докоснати от пробивната
+    // свещ (95-100.2) - остава 'active'/нерезолвиран, за да изолираме
+    // проверката САМО върху REVERSE-ия stamp, без ORIGINAL странично ефект.
+    episode.earlyEntry = {
+      at: ENTRY_AT, direction: 'long', minutesSinceImpulseStart: 0, sl: 90, tp: 120, netRiskRewardRatio: 2,
+      reverseExperimental: {
+        originalOpportunityId: 'evt-reverse2a', id: 'reverse:evt-reverse2a', at: ENTRY_AT,
+        originalDirection: 'long', reverseDirection: 'short', mechanism: 'a',
+        reverseExecutableRefPrice: 100, reverseExecutionConfirmed: true, maxChase: null,
+        mexcLivePriceSnapshot: null,
+        // mirror (2a) нарочно невалиден/null SL/TP - resolveReverseEarlyEntryOutcome
+        // честно го прескача (виж guard-а там), тестваме САМО structural (2b) stamp-а.
+        mirrorVariant: { executable: false, reason: 'mirror_levels_invalid_at_current_price', sl: null, tp: null, netRiskRewardRatio: null, eligible: false },
+        structuralVariant: { executable: true, sl: 103, tp: 96, netRiskRewardRatio: 2.0, eligible: true, structuralTargetAvailable: true },
+        sentLive: false, delivery: null,
+        outcome: { mirror: null, structural: null }, excursion: { mirror: null, structural: null },
+      },
+    };
+    return episode;
+  }
+  function buildMember(id, symbol) {
+    return {
+      id, symbol, priority: 2, kind: 'anomaly', enteredAt: ENTRY_AT,
+      active: true, lastScore: null, lastPrice: null, weakStreak: 0,
+      everHadSetup: false, everHadEntry: false, setupInvalidatedCount: 0,
+      firstAnalysisPrice: null, firstAnalysisAtr1h: null, lastCheckedAt: null, nextCheckAt: FIXED_NOW,
+    };
+  }
+
+  it('флаг включен -> REVERSE structural се резолвира (tp_reached) И получава candleSource, огледално на ORIGINAL-ния stamp съседна редица', async () => {
+    Date.now = () => FIXED_NOW;
+    globalThis.fetch = router();
+    const kv = makeKv();
+    const env = { ALERT_STATE: kv, RELAY_URL: 'https://relay.mock', RELAY_TOKEN: 'secret', EARLY_ENTRY_REVERSE_EXPERIMENTAL_ENABLED: '1' };
+    await kv.put('mrepisode:evt-reverse2a', JSON.stringify(buildEpisode()));
+    await processMrPoolMember(env, buildMember('evt-reverse2a', 'REVTWOUSDT'), FIXED_NOW);
+    const saved = JSON.parse(kv.m.get('mrepisode:evt-reverse2a'));
+    const r = saved.earlyEntry.reverseExperimental;
+    expect(r.outcome.structural?.resolved).toBe(true);
+    expect(r.outcome.structural?.status).toBe('tp_reached');
+    // Фиксът - structural вариантът вече носи candleSource, СЪЩИЯТ
+    // mapPriceSourceToCandleSource(result.priceSource) вокабуляр като
+    // ORIGINAL-ния episode.earlyEntryOutcome.candleSource.
+    expect(r.outcome.structural?.candleSource).toBe(mapPriceSourceToCandleSource('binance'));
+    // mirror остава честно непокоснат (null SL/TP - прескочен) - НЕ получава candleSource
+    expect(r.outcome.mirror).toBeNull();
+    // ORIGINAL остана нерезолвиран (далечни SL/TP) - потвърждава изолацията на теста
+    expect(saved.earlyEntryOutcome).toBeUndefined();
+  }, 20000);
+
+  it('флаг изключен -> REVERSE изобщо не се резолвира (нулев странeн ефект), structural outcome остава null', async () => {
+    Date.now = () => FIXED_NOW;
+    globalThis.fetch = router();
+    const kv = makeKv();
+    const env = { ALERT_STATE: kv, RELAY_URL: 'https://relay.mock', RELAY_TOKEN: 'secret' }; // без EARLY_ENTRY_REVERSE_EXPERIMENTAL_ENABLED
+    await kv.put('mrepisode:evt-reverse2a-off', JSON.stringify(buildEpisode()));
+    await processMrPoolMember(env, buildMember('evt-reverse2a-off', 'REVTWOUSDT'), FIXED_NOW);
+    const saved = JSON.parse(kv.m.get('mrepisode:evt-reverse2a-off'));
+    expect(saved.earlyEntry.reverseExperimental.outcome.structural).toBeNull();
+  }, 20000);
 });
 
 describe('ДИНАМИЧЕН ПРОЦЕНТЕН ШАБЛОН ЗА ПОТВЪРЖДЕНИЕ НА ПОСОКАТА - SHADOW (12.12.2026, т.1 от окончателния списък - одобрен подход: SHADOW, историческа калибрация и сравнителна оценка ПРЕДИ активно приложение)', () => {

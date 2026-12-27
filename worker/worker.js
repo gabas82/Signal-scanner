@@ -17679,7 +17679,25 @@ async function processMrPoolMember(env, member, now) {
     // REVERSE EXPERIMENTAL FirstTouch (27.12.2026) - СЪЩИЯТ вече изтеглен
     // `result` - нулев нов fetch. Независим от ORIGINAL-ния earlyEntryOutcome
     // guard по-горе - продължава дори СЛЕД ORIGINAL вече resolved/expired.
-    if (isEarlyEntryReverseExperimentalEnabled(env)) resolveReverseEarlyEntryOutcome(episode, result, now);
+    // Provenance (27.12.2026, втори независим преглед на f51afa1) - "активният
+    // пул path НЕ записваше candleSource за REVERSE" (f51afa1 вече го оправи
+    // САМО за ORPHAN sweep-а - resolveOrphanEarlyEntryOutcome по-горе, виж
+    // reverseResolvedBefore там). Тук - СЪЩАТА "resolvedBefore vs resolvedAfter"
+    // diff техника, приложена към тоя active-path call, огледално на реда
+    // няколко реда по-горе (earlyEntryOutcomeChangedLive +
+    // episode.earlyEntryOutcome.candleSource = mapPriceSourceToCandleSource(...)) -
+    // само вариантите, РЕАЛНО резолвирани точно в тоя тик, не вече resolved отпреди.
+    if (isEarlyEntryReverseExperimentalEnabled(env)) {
+      const r = episode.earlyEntry.reverseExperimental;
+      const reverseResolvedBefore = r ? { mirror: !!r.outcome?.mirror?.resolved, structural: !!r.outcome?.structural?.resolved } : null;
+      const changedReverseLive = resolveReverseEarlyEntryOutcome(episode, result, now);
+      if (changedReverseLive && r) {
+        const candleSource = mapPriceSourceToCandleSource(result.priceSource);
+        for (const key of ['mirror', 'structural']) {
+          if (!reverseResolvedBefore[key] && r.outcome[key]?.resolved) r.outcome[key].candleSource = candleSource;
+        }
+      }
+    }
     // КОНТРОЛИРАН RETRY ЗА PENDING/FAILED КАНАЛИ (Жокер одит т.18,
     // 25.12.2026) - виж коментара над attemptEarlyEntryDelivery. Мутира
     // episode direct, персистирано от СЪЩИЯ saveMrEpisode в края на тая
@@ -20294,6 +20312,13 @@ function buildReverseEarlyEntryExperimental({ episode, direction, marketResult, 
       originalOpportunityId: e.id, id: `reverse:${e.id}`, at: now,
       originalDirection: direction, reverseDirection, mechanism: chosenMechanism ?? candidate.mechanism,
       reverseExecutableRefPrice: null, reverseExecutionConfirmed, maxChase: null,
+      // mexcLivePriceSnapshot (27.12.2026, втори независим преглед на
+      // f51afa1) - замразена референция към ТОЧНО тая вече изтеглена
+      // котировка (нулев нов fetch), за да може attemptReverseEarlyEntryDelivery
+      // по-долу честно да я препроверява за остарялост срещу РЕАЛНИЯ
+      // часовник в момента на самото изпращане, не само веднъж тук, при
+      // build-а на самия запис.
+      mexcLivePriceSnapshot: mexcLivePrice,
       mirrorVariant: { ...inexecutable }, structuralVariant: { ...inexecutable, structuralTargetAvailable: false },
       sentLive: false, delivery: null,
       outcome: { mirror: null, structural: null }, excursion: { mirror: null, structural: null },
@@ -20377,6 +20402,8 @@ function buildReverseEarlyEntryExperimental({ episode, direction, marketResult, 
     originalOpportunityId: e.id, id: `reverse:${e.id}`, at: now,
     originalDirection: direction, reverseDirection, mechanism: chosenMechanism ?? candidate.mechanism,
     reverseExecutableRefPrice, reverseExecutionConfirmed, maxChase: maxChaseReverse,
+    // mexcLivePriceSnapshot - виж коментара в "inexecutable" клона по-горе.
+    mexcLivePriceSnapshot: mexcLivePrice,
     mirrorVariant, structuralVariant,
     sentLive: false, delivery: null,
     outcome: { mirror: null, structural: null }, excursion: { mirror: null, structural: null },
@@ -20458,8 +20485,30 @@ async function attemptReverseEarlyEntryDelivery(env, episode, now) {
   // delivery таван. r.at === episode.earlyEntry.at (виж buildReverseEarly-
   // EntryExperimental по-горе), но minutesSinceImpulseStart живее на
   // episode.earlyEntry, не на `r` - подаваме episode.earlyEntry директно.
-  if (isEarlyEntryImpulseWindowExpired(episode.earlyEntry, now)) {
+  // ПОПРАВКА (27.12.2026, собственик, втори независим преглед на f51afa1) -
+  // ORIGINAL известието ВИНАГИ се await-ва първо (виж коментара над тая
+  // функция) - sendTelegram е реален мрежов await, който може честно да
+  // отнеме секунди до минути в продукция. Тиковият `now` (инжектиран,
+  // еднакъв за целия batch) НЕ напредва с тая реално изминала пауза -
+  // 19-мин-стар-при-`now`-импулс лесно се оказва РЕАЛНО 21-мин стар в
+  // момента, в който тая функция действително оценява прага. Затова - СЪЩИЯ
+  // established realNowBeforeSend прецедент като attemptEarlyEntryDelivery
+  // по-долу - проверката по-долу чете РЕАЛНИЯ часовник (Date.now()), НЕ
+  // инжектирания `now`.
+  const realNow = Date.now();
+  if (isEarlyEntryImpulseWindowExpired(episode.earlyEntry, realNow)) {
     r.delivery = { telegram: { status: 'expired', attempts: 0, lastAttemptAt: null, lastError: 'reverse_signal_window_expired', sentAt: null } };
+    return false;
+  }
+  // ПОПРАВКА - СЪЩИЯТ принцип, приложен към замразената MEXC котировка
+  // (r.mexcLivePriceSnapshot, вече изтеглена ВЕДНЪЖ при build-а на тоя запис -
+  // нулев нов fetch тук). calcMexcExecutionConfirmed (established
+  // MR_MEXC_QUOTE_MAX_AGE_MS = 60с) досега се викаше САМО веднъж, в момента
+  // на самия build - честно препроверяваме отново точно преди реалното
+  // изпращане, срещу realNow, защото котировката може вече да е остаряла
+  // по същата причина (ORIGINAL-овия await) като импулсния прозорец по-горе.
+  if (!calcMexcExecutionConfirmed(r.mexcLivePriceSnapshot, realNow)) {
+    r.delivery = { telegram: { status: 'expired', attempts: 0, lastAttemptAt: null, lastError: 'reverse_quote_stale_at_delivery', sentAt: null } };
     return false;
   }
   const text = buildReverseEarlyEntryNotificationText(episode);

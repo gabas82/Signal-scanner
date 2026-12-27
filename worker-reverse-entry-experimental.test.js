@@ -311,6 +311,12 @@ describe('(E) attemptReverseEarlyEntryDelivery - Фаза 1 САМО Telegram, �
   // delivery вече гейтва на ОРИГИНАЛНИЯ импулсен прозорец, не на отделен
   // 60-мин delivery таван) - импулсът е започнал ТОЧНО при оригиналния
   // сигнал (minutesSinceImpulseStart:0), 20-мин прозорецът тръгва от `at`.
+  // mexcLivePriceSnapshot (27.12.2026, втори независим преглед на f51afa1) -
+  // замразена котировка, нужна за НОВАТА calcMexcExecutionConfirmed(..., realNow)
+  // проверка на самата доставка; candleAt=now, За тестовете, които НЕ мокват
+  // Date.now(), реалният wall-clock по време на теста е винаги ПРЕДИ тая
+  // далечна фиктивна `now` (2027-ма константа) - разликата е отрицателна,
+  // честно "не остарял", без да пипа изрично реално изминалото време.
   function buildEligibleEpisode() {
     return {
       symbol: 'RDELUSDT',
@@ -319,6 +325,7 @@ describe('(E) attemptReverseEarlyEntryDelivery - Фаза 1 САМО Telegram, �
         reverseExperimental: {
           originalOpportunityId: 'orig1', originalDirection: 'long', reverseDirection: 'short', mechanism: 'a',
           reverseExecutableRefPrice: 9990, maxChase: 9940, at: now, sentLive: false, delivery: null,
+          mexcLivePriceSnapshot: mexcQuote({ bid: 9985, ask: 9995, price: 9990, now }),
           structuralVariant: { executable: true, sl: 10090, tp: 9690, netRiskRewardRatio: 2.0, eligible: true, structuralTargetAvailable: true },
         },
       },
@@ -356,27 +363,50 @@ describe('(E) attemptReverseEarlyEntryDelivery - Фаза 1 САМО Telegram, �
   // ORIGINAL" - реален бъг: REVERSE нямa собствен импулс, трябва да спре да
   // се изпраща ТОЧНО когато изтече ОРИГИНАЛНИЯТ 20-мин импулсен прозорец
   // (QUEUE_TIMELY_ENTRY_WINDOW_MIN), НЕ 60 мин по-късно.
-  it('T+25мин от началото на оригиналния импулс (ОТВЪД 20-мин QUEUE_TIMELY_ENTRY_WINDOW_MIN, но ВСЕ ОЩЕ под старите 60-мин EARLY_ENTRY_DELIVERY_EXPIRE_MS) -> честно "expired", никога закъсняло известие', async () => {
+  // ПОПРАВКА (27.12.2026, втори независим преглед на f51afa1) - прозорецът
+  // вече гейтва на РЕАЛНИЯ Date.now() (realNow), не на инжектирания тиков
+  // `now` параметър (виж коментара в attemptReverseEarlyEntryDelivery) -
+  // тестовете по-долу затова мокват Date.now(), НЕ подадения `now`, за да
+  // симулират изминалото РЕАЛНО време. candleAt на замразената котировка е
+  // освежен до СЪЩИЯ симулиран момент, за да изолираме теста САМО върху
+  // impulse-window проверката (quote staleness-ът е отделна, собствена
+  // проверка - виж (К) по-долу).
+  it('T+25мин РЕАЛНО изминало време от началото на оригиналния импулс (ОТВЪД 20-мин QUEUE_TIMELY_ENTRY_WINDOW_MIN, но ВСЕ ОЩЕ под старите 60-мин EARLY_ENTRY_DELIVERY_EXPIRE_MS) -> честно "expired", никога закъсняло известие', async () => {
     let fetchCount = 0;
     globalThis.fetch = async () => { fetchCount++; return new Response(JSON.stringify({ ok: true }), { status: 200 }); };
     const episode = buildEligibleEpisode();
-    const sent = await attemptReverseEarlyEntryDelivery(NOTIFY_ENV, episode, now + 25 * 60000);
+    const realDateNow = Date.now;
+    const simulatedRealNow = now + 25 * 60000;
+    Date.now = () => simulatedRealNow;
+    episode.earlyEntry.reverseExperimental.mexcLivePriceSnapshot.candleAt = simulatedRealNow;
+    let sent;
+    try {
+      sent = await attemptReverseEarlyEntryDelivery(NOTIFY_ENV, episode, now + 1000);
+    } finally { Date.now = realDateNow; }
     expect(sent).toBe(false);
     expect(fetchCount).toBe(0);
     expect(episode.earlyEntry.reverseExperimental.delivery.telegram.status).toBe('expired');
+    expect(episode.earlyEntry.reverseExperimental.delivery.telegram.lastError).toBe('reverse_signal_window_expired');
     // честна проверка, че старата (поправена) 60-мин граница НЕ е причината -
     // 25 мин < EARLY_ENTRY_DELIVERY_EXPIRE_MS (60 мин), значи само новата
     // impulse-window проверка може да е произвела 'expired' тук.
     expect(25 * 60000).toBeLessThan(EARLY_ENTRY_DELIVERY_EXPIRE_MS);
   });
-  it('T+10мин от началото на оригиналния импулс (В РАМКИТЕ на 20-мин прозореца) -> изпраща нормално', async () => {
+  it('T+10мин РЕАЛНО изминало време от началото на оригиналния импулс (В РАМКИТЕ на 20-мин прозореца, свежа котировка) -> изпраща нормално', async () => {
     let tgCalls = 0;
     globalThis.fetch = async (url) => {
       if (String(url).includes('telegram.org')) tgCalls++;
       return new Response(JSON.stringify({ ok: true }), { status: 200 });
     };
     const episode = buildEligibleEpisode();
-    const sent = await attemptReverseEarlyEntryDelivery(NOTIFY_ENV, episode, now + 10 * 60000);
+    const realDateNow = Date.now;
+    const simulatedRealNow = now + 10 * 60000;
+    Date.now = () => simulatedRealNow;
+    episode.earlyEntry.reverseExperimental.mexcLivePriceSnapshot.candleAt = simulatedRealNow;
+    let sent;
+    try {
+      sent = await attemptReverseEarlyEntryDelivery(NOTIFY_ENV, episode, now + 1000);
+    } finally { Date.now = realDateNow; }
     expect(sent).toBe(true);
     expect(tgCalls).toBe(1);
     expect(episode.earlyEntry.reverseExperimental.delivery.telegram.status).toBe('sent');
@@ -408,6 +438,88 @@ describe('(E) attemptReverseEarlyEntryDelivery - Фаза 1 САМО Telegram, �
     const sent = await attemptReverseEarlyEntryDelivery(NOTIFY_ENV, episode, now + 1000);
     expect(sent).toBe(false);
     expect(fetchCount).toBe(0);
+  });
+});
+
+// ПОПРАВКА (27.12.2026, втори независим преглед на f51afa1, собственик) -
+// ORIGINAL известието ВИНАГИ се await-ва ПЪРВО (установен ред) - sendTelegram
+// е реален мрежов await, който може честно да отнеме секунди-до-минути в
+// продукция. Тиковият `now` (инжектиран, еднакъв за целия batch) НЕ напредва
+// с тая реално изминала пауза - собственикът възпроизведе точния случай:
+// импулс, 19 мин стар СПРЯМО тиковия `now`, но между ORIGINAL-ния await и
+// момента, в който attemptReverseEarlyEntryDelivery РЕАЛНО оценява прага,
+// минават 2 РЕАЛНИ минути - импулсът е РЕАЛНО вече 21 мин стар (отвъд
+// 20-мин QUEUE_TIMELY_ENTRY_WINDOW_MIN), а старата (вече поправена) логика
+// пращаше REVERSE въпреки това, защото гледаше само логическия `now`.
+describe('(K) attemptReverseEarlyEntryDelivery - РЕАЛЕН часовник на самата доставка (owner repro: 19мин логически, 21мин реално), И честна quote staleness проверка на замразената котировка', () => {
+  const T0 = 1_800_000_000_000; // началото на ORIGINAL импулса (episode.earlyEntry.at, minutesSinceImpulseStart:0)
+  const NOTIFY_ENV = { TELEGRAM_BOT_TOKEN: 'tg-token', TELEGRAM_CHAT_ID: 'tg-chat' };
+  function buildEpisode(candleAt) {
+    return {
+      symbol: 'OWNERREPROUSDT',
+      earlyEntry: {
+        at: T0, minutesSinceImpulseStart: 0,
+        reverseExperimental: {
+          originalOpportunityId: 'orig-repro', originalDirection: 'long', reverseDirection: 'short', mechanism: 'a',
+          reverseExecutableRefPrice: 9990, maxChase: 9940, at: T0, sentLive: false, delivery: null,
+          mexcLivePriceSnapshot: mexcQuote({ bid: 9985, ask: 9995, price: 9990, now: candleAt }),
+          structuralVariant: { executable: true, sl: 10090, tp: 9690, netRiskRewardRatio: 2.0, eligible: true, structuralTargetAvailable: true },
+        },
+      },
+    };
+  }
+  it('(а) owner repro - 19мин стар при тиковия `now`, НО 2 РЕАЛНИ минути изминават до самата проверка (21мин реално) -> REVERSE НЕ се изпраща, честна "reverse_signal_window_expired", не тихо изпратен', async () => {
+    let tgCalls = 0;
+    globalThis.fetch = async (url) => { if (String(url).includes('telegram.org')) tgCalls++; return new Response(JSON.stringify({ ok: true }), { status: 200 }); };
+    const tickNow = T0 + 19 * 60000; // логическият тиков `now` - ВСЕ ОЩЕ в рамките на 20-мин прозореца
+    const realDeliveryMoment = T0 + 21 * 60000; // РЕАЛНОТО изминало време до самата проверка (ORIGINAL await-ът отне 2 реални минути повече)
+    const episode = buildEpisode(realDeliveryMoment); // котировката е свежа СПРЯМО реалния момент - изолираме теста САМО върху impulse-window-а
+    const realDateNow = Date.now;
+    Date.now = () => realDeliveryMoment;
+    let sent;
+    try {
+      sent = await attemptReverseEarlyEntryDelivery(NOTIFY_ENV, episode, tickNow);
+    } finally { Date.now = realDateNow; }
+    expect(sent).toBe(false);
+    expect(tgCalls).toBe(0); // никога изпратен - честно пропуснат, не тихо late
+    expect(episode.earlyEntry.reverseExperimental.delivery.telegram.status).toBe('expired');
+    expect(episode.earlyEntry.reverseExperimental.delivery.telegram.lastError).toBe('reverse_signal_window_expired');
+  });
+  it('(б) РЕГРЕСИЯ - реалното изминало време остава В РАМКИТЕ на 20-мин прозореца -> изпраща нормално, никакъв фалшив expire', async () => {
+    let tgCalls = 0;
+    globalThis.fetch = async (url) => { if (String(url).includes('telegram.org')) tgCalls++; return new Response(JSON.stringify({ ok: true }), { status: 200 }); };
+    const tickNow = T0 + 2 * 60000;
+    const realDeliveryMoment = T0 + 12 * 60000; // 12 реални минути - все още под 20-мин прага
+    const episode = buildEpisode(realDeliveryMoment);
+    const realDateNow = Date.now;
+    Date.now = () => realDeliveryMoment;
+    let sent;
+    try {
+      sent = await attemptReverseEarlyEntryDelivery(NOTIFY_ENV, episode, tickNow);
+    } finally { Date.now = realDateNow; }
+    expect(sent).toBe(true);
+    expect(tgCalls).toBe(1);
+    expect(episode.earlyEntry.reverseExperimental.delivery.telegram.status).toBe('sent');
+  });
+  it('(в) ЗАМРАЗЕНАТА MEXC котировка е остаряла СПРЯМО реалния часовник на доставката (>60с MR_MEXC_QUOTE_MAX_AGE_MS), ВЪПРЕКИ че импулсният прозорец ОЩЕ не е изтекъл -> честно "reverse_quote_stale_at_delivery", нулев нов MEXC fetch', async () => {
+    let fetchCount = 0;
+    globalThis.fetch = async () => { fetchCount++; return new Response(JSON.stringify({ ok: true }), { status: 200 }); };
+    const tickNow = T0 + 1000;
+    const realDeliveryMoment = T0 + 5000; // само 5 реални секунди - импулсният прозорец очевидно не е изтекъл
+    const staleCandleAt = T0 - 70000; // котировката е била "жива" 70с ПРЕДИ `at` - вече >60с стара спрямо realDeliveryMoment (75с разлика)
+    const episode = buildEpisode(staleCandleAt);
+    const realDateNow = Date.now;
+    Date.now = () => realDeliveryMoment;
+    let sent;
+    try {
+      sent = await attemptReverseEarlyEntryDelivery(NOTIFY_ENV, episode, tickNow);
+    } finally { Date.now = realDateNow; }
+    expect(sent).toBe(false);
+    expect(fetchCount).toBe(0); // нулев нов fetch - честно отказва, без да пробва да опресни котировката
+    expect(episode.earlyEntry.reverseExperimental.delivery.telegram.status).toBe('expired');
+    expect(episode.earlyEntry.reverseExperimental.delivery.telegram.lastError).toBe('reverse_quote_stale_at_delivery');
+    // честна проверка, че самият импулсен прозорец НЕ е причината тук (различен reason от (а)/(б) по-горе)
+    expect(episode.earlyEntry.reverseExperimental.delivery.telegram.lastError).not.toBe('reverse_signal_window_expired');
   });
 });
 
