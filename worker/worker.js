@@ -3213,7 +3213,213 @@ function buildTagOutcomeRecord({ symbol, type, direction, at, price, concurrentT
     mfe240m: null, mae240m: null, mfe240mAtr: null, mae240mAtr: null,
     mfe360m: null, mae360m: null, mfe360mAtr: null, mae360mAtr: null,
     timeToMfeMin: null, timeToMaeMin: null, maeBeforeMfePct: null, mfeBeforeMaePct: null,
+    // directionalShadow (27.12.2026) - null за 10 от 12-те TAG_OUTCOME_TRACKED_
+    // TYPES. Само mm/impulseAtr записи го получават, и то само когато И двата
+    // са newFired в СЪЩИЯ тик - виж MM_IMPULSEATR_DIRECTIONAL_SHADOW_ENABLED
+    // wiring-а в scanSymbolSignals.
+    directionalShadow: null,
   };
+}
+
+// ═══ MM + IMPULSEATR DIRECTIONAL SHADOW (наблюдателен, 27.12.2026) ══════════
+// Собственик - седмичният Tag Outcome Tracker доклад (27.12.2026) показа
+// устойчива асиметрия на 240 мин за mm+impulseAtr съвпадение по посока
+// (сурови записи: LONG ~64-67% win/+1.0%, SHORT ~13-14% win/-1.3%). Тоя
+// SHADOW слой следи ТРИ независими сценария, странично закачени към ВЕЧЕ
+// съществуващия tagoutcome запис на mm/impulseAtr (виж wiring-а в
+// scanSymbolSignals по-долу) - НУЛЕВА промяна на fired/newFired/самия
+// tag-detection код, НУЛЕВА промяна на ENTRY/VETO/ORIGINAL/REVERSE
+// EXPERIMENTAL. Без автоматично откриване на позиция - ЧИСТО observational,
+// дори reverseLongCandidate никога не се "изпраща"/отваря никъде.
+//
+// КИЛ СУИЧ: env.MM_IMPULSEATR_DIRECTIONAL_SHADOW_ENABLED==='1', изключен по
+// подразбиране, независим от VOLUME SHADOW/REVERSE EXPERIMENTAL/ADAPTIVE
+// SHORT/LIQ флаговете. Изключен = isMmImpulseAtrDirectionalShadowEnabled
+// връща false, нищо не се строи/записва (directionalShadow остава null,
+// нулева промяна на съществуващите tagoutcome записи).
+function isMmImpulseAtrDirectionalShadowEnabled(env) {
+  return String(env?.MM_IMPULSEATR_DIRECTIONAL_SHADOW_ENABLED ?? '').trim() === '1';
+}
+// ВТОРИ, НЕЗАВИСИМ под-флаг (собственик, 27.12.2026 follow-up - "за
+// допълнителната KV опашка... независим kill-switch") - САМО за
+// reverseLongCandidate РЕЗОЛЮЦИОННАТА опашка (единствения компонент с реален
+// допълнителен KV разход, виж границите по-долу). Изключен по подразбиране,
+// дори когато главния MM_IMPULSEATR_DIRECTIONAL_SHADOW_ENABLED е включен -
+// LONG/CONFLICT/control-SHORT наблюдение (нулев extra KV, виж wiring-а) може
+// да тече самостоятелно. Изключен = reverseLongCandidate все още се строи
+// in-memory/записва СЪС record-а (нулев extra KV за самото строене), но
+// НИКОГА не влиза в state.pendingMmImpulseAtrShadowReverseLong -
+// outcome{60,240,360}m остават null завинаги, честно видимо в диагностиката.
+function isMmImpulseAtrShadowReverseLongResolutionEnabled(env) {
+  return String(env?.MM_IMPULSEATR_SHADOW_REVERSE_LONG_RESOLUTION_ENABLED ?? '').trim() === '1';
+}
+// ТОЧНИ ГРАНИЦИ (собственик - "точен лимит, срок на съхранение и максимален
+// допълнителен брой операции"):
+//
+// ВАЖНО - ОБХВАТ (собственик, независим преглед на f9d4056, находка #1 -
+// поправено 27.12.2026): `state` тук е резултатът на loadSymbolState(env,
+// symbol, kvPrefix) - СТРИКТНО ПЕР symbol+kvPrefix (sigstate/mrsigstate -
+// отделен namespace), НЕ споделена/глобална структура. Затова ВСИЧКИ граници
+// по-долу са таван ЗА СЪСТОЯНИЕТО НА КОНКРЕТЕН символ/kvPrefix, НЕ таван за
+// цялата система наведнъж (при N едновременно активни символа теоретичната
+// горна граница е N пъти по-голяма от числата тук). По-рано това беше
+// комуникирано без това уточнение - коригирано тук И в
+// reverseLongResolutionLimits.scope по-долу.
+// - MAX_QUEUE_SIZE=200 - твърд таван на едновременно чакащи записи ЗА ЕДИН
+//   symbol/kvPrefix. Реалният обем (SHORT co-fire, ~10-20/седмица по
+//   наблюдаваната рядкост) е далеч под тавана - той е само предпазна спирачка
+//   срещу абнормален изблик, НЕ очаквано ниво. Достигнат таван -> новият
+//   кандидат се ОТХВЪРЛЯ явно (reverseLongQueueDropped:true на самия запис,
+//   вижда се в диагностиката), НИКОГА тихо изместване/презаписване на по-стар
+//   запис.
+// - MAX_LIFETIME_MIN=420 (последния хоризонт 360м + 60м буфер за тикова
+//   неточност) - запис, по-стар от това, отпада от ЖИВАТА опашка (спира да
+//   харчи cron цикли). Нулев допълнителен KV запис при самото отпадане - вече
+//   резолвираните хоризонти до тоя момент са си already persisted от
+//   предходните резолюционни събития; оставащите null хоризонти си остават
+//   честно null (виж reverseLongResolutionLimits в диагностичния ендпойнт).
+// - MAX извънредни KV операции НА ЕДИН запис = 3 хоризонта × (1 get + 1 put
+//   на резолюция) = 6 (горна граница, в най-лошия случай без bundling на
+//   няколко хоризонта в едно събитие - реално почти винаги по-малко).
+//   Умножено по MAX_QUEUE_SIZE=200 -> таван 1200 допълнителни KV операции ЗА
+//   СЪСТОЯНИЕТО НА ЕДИН symbol/kvPrefix (предпазна горна граница на ТОЗИ
+//   state, НЕ глобален/системен таван - виж ОБХВАТ по-горе; очакваният
+//   седмичен обем е ~10-20 записа × до 6 = 60-120 допълнителни операции/
+//   седмица за целия watchlist).
+const MM_IMPULSEATR_SHADOW_REVERSE_LONG_MAX_QUEUE_SIZE = 200;
+const MM_IMPULSEATR_SHADOW_REVERSE_LONG_MAX_LIFETIME_MIN = 420;
+const MM_IMPULSEATR_SHADOW_REVERSE_LONG_MAX_KV_OPS_PER_ENTRY = 6;
+const MM_IMPULSEATR_SHADOW_VERSION = 'miads-v1';
+// Независим епизод (20.12.2026 прецедент, седмичния Tag Outcome dedup метод) -
+// 2-мин прозорец per символ. Пазим само КЛЮЧА тук (за по-късна dedup в
+// диагностиката) - НЕ дедуплицираме при самия запис (собственик - "без
+// селективно изключване, проследявай всички възможности").
+const MM_IMPULSEATR_SHADOW_EPISODE_WINDOW_MS = 120000;
+function mmImpulseAtrShadowEpisodeKey(symbol, at) {
+  return `${symbol}:${Math.floor(at / MM_IMPULSEATR_SHADOW_EPISODE_WINDOW_MS)}`;
+}
+// Собственик - изрично 60/240/360 мин за тоя експеримент (НЕ целия
+// OUTCOME_HORIZONS_MIN списък, различен от generic TAG_OUTCOME TRACKER-а).
+const MM_IMPULSEATR_SHADOW_HORIZONS_MIN = [60, 240, 360];
+function buildMmImpulseAtrShadowPendingHorizons(at) {
+  const horizons = {};
+  for (const m of MM_IMPULSEATR_SHADOW_HORIZONS_MIN) horizons[`m${m}`] = { dueAt: at + m * 60000, resolved: false };
+  return horizons;
+}
+
+// ЧИСТА функция, нулев I/O - вика се САМО когато mm И impulseAtr са ДВАТА
+// newFired в СЪЩИЯ тик (виж wiring-а по-долу). Реюзва established QUEUE
+// TIMELY ENTRY/REVERSE EXPERIMENTAL primitив-и (buildQueueTimelyEntrySlTp/
+// calcMrRevaluationRiskReward/calcMexcExecutionConfirmed/QUEUE_TIMELY_ENTRY_
+// MIN_NET_RR=1.30 - СЪЩИЯ праг, собственикът поиска изрично "≥1,30" тук) -
+// нулева нова математика.
+//
+// MEXC КОТИРОВКА - САМО REUSE, НИКОГА НОВ FETCH (собственик, 27.12.2026
+// follow-up - "използвай наличната свежа MEXC Futures котировка, когато вече
+// е получена от системата... без нови MEXC заявки"). ПРОВЕРЕНО НАНОВО (пак
+// 27.12.2026): scanSymbolSignals се вика от 4 места (CORE processWatchlistSymbol
+// ред ~9192, MR processMrPoolMember ред ~17840, /mr-dynamic-rr ред ~25641,
+// /market-forensics ред ~25674) - във ВСИЧКИТЕ 4, scanSymbolSignals е ПЪРВОТО
+// нещо, извикано за символа в тоя тик/заявка; fetchMexcLivePrice в
+// processWatchlistSymbol тече СЛЕД тая точка (условно, само при ADAPTIVE
+// SHORT тригер/LIQ-freed поток), не преди нея. Честно: към тоя commit НИТО
+// ЕДИН от 4-те call sites не подава реална котировка - mexcLivePrice тук е
+// ОПЦИОНАЛЕН параметър (null по подразбиране), reuse-ваем в бъдеще, ако
+// caller-а събере собствена свежа котировка по-рано в тика (виж
+// scanSymbolSignals сигнатурата по-долу) - НЕ добавяме нов fetch сега, както
+// собственикът изрично поиска "на тоя етап".
+function buildMmImpulseAtrDirectionalShadow({ mmDirection, impulseAtrDirection, symbol, at, price, atr5mAbs, support, resistance, vpVal, vpVah, mexcLivePrice = null }) {
+  if (!mmDirection || !impulseAtrDirection) return null;
+  const episodeKey = mmImpulseAtrShadowEpisodeKey(symbol, at);
+  if (mmDirection !== impulseAtrDirection) {
+    // CONFLICT (собственик, т.3) - двете страни се записват, БЕЗ автоматично
+    // определяне на посока/консенсус.
+    return { version: MM_IMPULSEATR_SHADOW_VERSION, relation: 'conflict', group: 'conflict', mmDirection, impulseAtrDirection, episodeKey, at };
+  }
+  const direction = mmDirection;
+  if (direction === 'long') {
+    // LONG - отделно допълнително потвърждение (собственик, т.2) - чисто
+    // observational тег, никаква допълнителна логика/изчисление поискано.
+    return { version: MM_IMPULSEATR_SHADOW_VERSION, relation: 'aligned', group: 'long_confirm', direction, episodeKey, at, confirmedBy: ['mm', 'impulseAtr'] };
+  }
+  // SHORT - 3-way сравнение (собственик, т.2): control / виртуално блокиран /
+  // независим REVERSE LONG.
+  const controlShort = { direction: 'short', at, entryPrice: price };
+  // virtualBlockedShort - ЧИСТО описателен маркер ("в тая SHADOW хипотеза тоя
+  // SHORT би бил задържан"), НИКОГА реален VETO/блокиране на живата логика.
+  // Неговият хипотетичен "резултат" е по дефиниция обратен на controlShort-ия
+  // РЕАЛЕН resolved изход (вече наличен на top-level outcome{N}m полета на
+  // СЪЩИЯ запис) - не преизчисляваме отделно число тук, за да избегнем
+  // дублирана/разминаваща се математика.
+  const virtualBlockedShort = { blocked: true, reason: 'directional_shadow_experiment_only_never_live_veto' };
+  let reverseLongCandidate;
+  if (price != null && atr5mAbs > 0) {
+    const { primarySl, primaryTp } = buildQueueTimelyEntrySlTp({
+      direction: 'long', entryPrice: price, atr: atr5mAbs, tpAtr: atr5mAbs,
+      support, resistance, vpVal, vpVah, targetDirection: null, targetPrice: null, targetMagnets: [],
+    });
+    if (primarySl != null && primaryTp != null) {
+      const executionConfirmed = calcMexcExecutionConfirmed(mexcLivePrice, at);
+      const executableRefPrice = executionConfirmed ? mexcLivePrice.ask : null;
+      const slippagePctEstimate = (executionConfirmed && mexcLivePrice.bid != null && mexcLivePrice.ask != null && mexcLivePrice.price > 0)
+        ? ((mexcLivePrice.ask - mexcLivePrice.bid) / mexcLivePrice.price * 100) / 2 : null;
+      const totalCostPct = MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE * 2 + (slippagePctEstimate ?? 0);
+      const rr = calcMrRevaluationRiskReward({ direction: 'long', currentPrice: price, primarySl, primaryTp, totalCostPct, executableRefPrice, executionConfirmed });
+      const netRiskRewardRatio = rr?.netRiskRewardRatio ?? null;
+      const clearsRrThreshold = netRiskRewardRatio != null && netRiskRewardRatio >= QUEUE_TIMELY_ENTRY_MIN_NET_RR;
+      // ПОПРАВКА (собственик, 27.12.2026 follow-up - "при липса на свежа MEXC
+      // котировка REVERSE LONG остава UNKNOWN за изпълнимостта... без да се
+      // смесва с изпълнимите MEXC резултати"). ПРЕДИ: eligible зависеше САМО
+      // от netRiskRewardRatio - кандидат без прясна котировка (executionConfirmed:
+      // false, аналитична binance цена) можеше да излезе eligible:true само
+      // защото аналитичното R:R случайно е >=1.30 - точно смесването, което
+      // собственикът забрани. СЕГА: eligible изисква И executionConfirmed===true
+      // И прага - executabilityStatus прави трите изхода explicit, никога
+      // скрито зад само eligible булев флаг.
+      const executabilityStatus = !executionConfirmed
+        ? 'unknown_no_fresh_quote'
+        : (clearsRrThreshold ? 'confirmed_executable' : 'ineligible_rr');
+      const eligible = executabilityStatus === 'confirmed_executable';
+      reverseLongCandidate = {
+        // ПОПРАВКА (собственик, независим преглед на f9d4056, находка #2) -
+        // ПРЕДИ: executableRefPrice (реалната MEXC ask) се ползваше САМО
+        // вътре в calcMrRevaluationRiskReward за R:R математиката - самото
+        // entryPrice ТУК винаги оставаше аналитичната Binance цена, дори
+        // executionConfirmed===true, а по-долу резолюционния цикъл (виж
+        // worker.js ~9104) смята outcome{N}m спрямо ТЕКУЩАТА `price` на
+        // всеки тик - която е ВИНАГИ аналитична (scanSymbolSignals никога не
+        // тегли нова MEXC котировка, виж коментара над функцията). Това
+        // смесваше REALEN MEXC вход с аналитичен изход, без явен маркер за
+        // източника. СЕГА: `entryPrice` остава аналитичната цена (резолюцията
+        // по-долу е и си остава ИЗЦЯЛО аналитична - НЯМА нов fetch, за да
+        // вземе съответстваща MEXC изходна цена), а `mexcEntryPrice` пази
+        // РЕАЛНАТА MEXC ask (само когато executionConfirmed===true, иначе
+        // null) ОТДЕЛНО, само за честна видимост на какво R:R-то реално е
+        // било смятано - НИКОГА не се ползва за outcome{N}m резолюция.
+        // `outcomeMethodology` прави явно, че outcome{N}m по-долу е mark-to-
+        // horizon % СПРЯМО аналитичната entryPrice - за ВСИЧКИ executabilityStatus
+        // стойности, включително 'confirmed_executable' - никога MEXC-
+        // потвърден кръгъл резултат дори когато входът е бил изпълним.
+        entryPrice: price, mexcEntryPrice: executionConfirmed ? mexcLivePrice.ask : null,
+        outcomeMethodology: 'binance_analytical_price_at_horizon',
+        sl: primarySl, tp: primaryTp, totalCostPct,
+        executionConfirmed, priceBasis: rr?.priceBasis ?? 'binance_analytical',
+        // netRiskRewardRatio тук е ВИНАГИ смятано спрямо priceBasis-а по-горе
+        // (mexc_executable, когато executionConfirmed, иначе binance_analytical
+        // - виж calcMrRevaluationRiskReward) - честно наблюдение, НИКОГА
+        // представяно като еквивалент на реална изпълнимост при
+        // executabilityStatus==='unknown_no_fresh_quote'.
+        netRiskRewardRatio, eligible, executabilityStatus,
+        reason: eligible ? null : (executabilityStatus === 'unknown_no_fresh_quote' ? 'no_fresh_mexc_quote' : 'net_rr_below_threshold'),
+        at, outcome60m: null, outcome240m: null, outcome360m: null,
+      };
+    } else {
+      reverseLongCandidate = { entryPrice: price, mexcEntryPrice: null, outcomeMethodology: 'binance_analytical_price_at_horizon', sl: null, tp: null, eligible: false, executabilityStatus: 'insufficient_data', reason: 'no_valid_sl_or_tp', at };
+    }
+  } else {
+    reverseLongCandidate = { entryPrice: price, mexcEntryPrice: null, outcomeMethodology: 'binance_analytical_price_at_horizon', sl: null, tp: null, eligible: false, executabilityStatus: 'insufficient_data', reason: 'insufficient_data', at };
+  }
+  return { version: MM_IMPULSEATR_SHADOW_VERSION, relation: 'aligned', group: 'short_threeway', direction, episodeKey, at, controlShort, virtualBlockedShort, reverseLongCandidate };
 }
 
 // TYPE INDEX (2026-12-03, собственик одобри след находката с /mr-episodes
@@ -3721,6 +3927,161 @@ function buildTagOutcomeSummary(records) {
     bySolo: buildFieldHorizonBreakdown(records, tagSoloKey),
     byTypeSolo: buildTagOutcomeTypeSoloBreakdown(records),
     coFireCounts: buildTagCoFireCounts(records),
+  };
+}
+
+// ═══ MM + IMPULSEATR DIRECTIONAL SHADOW - диагностично резюме ══════════════
+// Вход: обикновени tagoutcome записи (type mm/impulseAtr), някои с
+// directionalShadow != null (виж buildMmImpulseAtrDirectionalShadow по-горе).
+// И mm-типовият, И impulseAtr-типовият запис на СЪЩОТО co-fire събитие носят
+// ИДЕНТИЧЕН directionalShadow обект (same episodeKey) - дедупликираме по
+// episodeKey за "независими епизоди" (собственик - "дедупликирани по
+// независими епизоди"), НО пазим и суровия брой явно, никога скрит.
+function buildMmImpulseAtrDirectionalShadowSummary(records) {
+  const withShadow = records.filter(r => r.directionalShadow);
+  const rawCount = withShadow.length;
+  const seenEpisodes = new Map();
+  for (const r of withShadow) {
+    const ek = r.directionalShadow.episodeKey;
+    if (ek && !seenEpisodes.has(ek)) seenEpisodes.set(ek, r);
+  }
+  const independent = [...seenEpisodes.values()];
+  const byGroup = { long_confirm: 0, short_threeway: 0, conflict: 0 };
+  for (const r of independent) {
+    const g = r.directionalShadow.group;
+    if (g in byGroup) byGroup[g] += 1;
+  }
+  const shortRecords = independent.filter(r => r.directionalShadow.group === 'short_threeway');
+  const longRecords = independent.filter(r => r.directionalShadow.group === 'long_confirm');
+  const reverseLongHorizons = ['60', '240', '360'];
+  // LONG АНАЛИТИЧНА РАЗБИВКА (собственик, независим преглед на f9d4056,
+  // находка #3) - ПРЕДИ: резюмето даваше САМО byGroup.long_confirm суров
+  // брой - без нито едно outcome число за LONG, докато SHORT тройката имаше
+  // пълна разбивка. Тук, огледално на controlShortOutcomeByHorizon по-долу,
+  // реюзваме ТОЧНО СЪЩИЯ вече-resolved top-level outcome{N}m (generic Tag
+  // Outcome Tracker механизъм, нулева нова математика/KV) - НЕЗАВИСИМО от
+  // REVERSE LONG под-опашката/под-флага (long_confirm записите никога не
+  // влизат в state.pendingMmImpulseAtrShadowReverseLong - виж wiring-а по-
+  // горе), затова тая разбивка е видима и полезна дори при изключена REVERSE
+  // опашка (собственик - "първият SHADOW старт трябва да е използваем ... и
+  // с изключена REVERSE опашка").
+  const longConfirmOutcomeByHorizon = {};
+  for (const h of reverseLongHorizons) {
+    const field = `outcome${h}m`;
+    const vals = longRecords.map(r => r[field]).filter(v => v != null);
+    longConfirmOutcomeByHorizon[`m${h}`] = {
+      resolvedCount: vals.length,
+      avgOutcomePct: vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : null,
+      winRatePct: vals.length ? (vals.filter(v => v > 0).length / vals.length) * 100 : null,
+    };
+  }
+  // Собственик (27.12.2026 follow-up) - "без да се смесва с изпълнимите MEXC
+  // резултати" - ТРИ explicit, никога смесени категории по executabilityStatus
+  // (виж buildMmImpulseAtrDirectionalShadow). Само confirmed_executable влиза
+  // в reverseLongOutcomeByHorizon - ineligible_rr/unknown_no_fresh_quote/
+  // insufficient_data НИКОГА не се броят като "резолвиран реален резултат",
+  // дори техния binance_analytical netRiskRewardRatio да е видимо >=1.30 в
+  // суровия запис (вижда се в `records`, никога агрегирано тук).
+  const reverseLongConfirmedExecutable = shortRecords.filter(r => r.directionalShadow.reverseLongCandidate?.executabilityStatus === 'confirmed_executable');
+  const reverseLongIneligibleRr = shortRecords.filter(r => r.directionalShadow.reverseLongCandidate?.executabilityStatus === 'ineligible_rr');
+  const reverseLongUnknownNoFreshQuote = shortRecords.filter(r => r.directionalShadow.reverseLongCandidate?.executabilityStatus === 'unknown_no_fresh_quote');
+  const reverseLongInsufficientData = shortRecords.filter(r => r.directionalShadow.reverseLongCandidate?.executabilityStatus === 'insufficient_data');
+  const reverseLongOutcomeByHorizon = {};
+  for (const h of reverseLongHorizons) {
+    const field = `outcome${h}m`;
+    const vals = reverseLongConfirmedExecutable
+      .map(r => r.directionalShadow.reverseLongCandidate?.[field])
+      .filter(v => v != null);
+    reverseLongOutcomeByHorizon[`m${h}`] = {
+      resolvedCount: vals.length,
+      avgOutcomePct: vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : null,
+      winRatePct: vals.length ? (vals.filter(v => v > 0).length / vals.length) * 100 : null,
+    };
+  }
+  const controlShortOutcomeByHorizon = {};
+  for (const h of reverseLongHorizons) {
+    const field = `outcome${h}m`;
+    const vals = shortRecords.map(r => r[field]).filter(v => v != null);
+    controlShortOutcomeByHorizon[`m${h}`] = {
+      resolvedCount: vals.length,
+      avgOutcomePct: vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : null,
+      winRatePct: vals.length ? (vals.filter(v => v > 0).length / vals.length) * 100 : null,
+    };
+  }
+  const conflictRecords = independent.filter(r => r.directionalShadow.group === 'conflict');
+  const conflictByPair = {};
+  for (const r of conflictRecords) {
+    const key = `mm_${r.directionalShadow.mmDirection}_impulseAtr_${r.directionalShadow.impulseAtrDirection}`;
+    conflictByPair[key] = (conflictByPair[key] ?? 0) + 1;
+  }
+  return {
+    version: MM_IMPULSEATR_SHADOW_VERSION,
+    // МЕТОДОЛОГИЯ (собственик, независим преглед на f9d4056, находка #3) -
+    // ЯВНО казано веднъж тук, важи за ВСЯКО outcome{N}m/avgOutcomePct/
+    // winRatePct поле в ЦЯЛОТО резюме (longConfirm/controlShort/reverseLong
+    // по-долу): това е mark-to-horizon % ПРОМЯНА НА ЦЕНАТА на ФИКСИРАН
+    // времеви хоризонт (60/240/360м) спрямо entryPrice - resolvePendingOutcomeHorizons
+    // просто мери текущата `price` на due-момента, СЪЩИЯТ primitив като
+    // целия generic Tag Outcome Tracker. ТОВА НЕ Е first-touch TP/SL
+    // поредица (тая детекция съществува отделно другаде в кодовата база -
+    // classifyMrPathStatus/EARLY ENTRY FirstTouch - НЕ се ползва тук) и НЕ
+    // Е нетен R/TP/SL резултат на реална позиция - нито една от трите групи
+    // (long_confirm/controlShort/virtualBlockedShort) никога не отваря
+    // реална позиция; reverseLongCandidate е единствената с executability
+    // статус, но дори нейният confirmed_executable резултат остава тая
+    // СЪЩА аналитична price-at-horizon % мярка (виж outcomeMethodology на
+    // самия candidate обект по-горе), никога MEXC-потвърден кръгъл резултат.
+    methodologyNote: 'outcome{N}m/avgOutcomePct/winRatePct = % промяна на цената на фиксиран хоризонт спрямо entryPrice (mark-to-horizon), НЕ first-touch TP/SL поредица и НЕ нетен R/TP/SL резултат на реална позиция.',
+    rawRecordCount: rawCount,
+    independentEpisodeCount: independent.length,
+    byGroup,
+    // LONG (находка #3) - огледално на shortThreeway по-долу, НЕЗАВИСИМО от
+    // REVERSE LONG под-флага/опашката (виж коментара при longConfirmOutcomeByHorizon
+    // по-горе) - затова винаги попълнено, дори под-флагът да е изключен.
+    longConfirm: {
+      independentEpisodeCount: longRecords.length,
+      outcomeByHorizon: longConfirmOutcomeByHorizon,
+    },
+    shortThreeway: {
+      independentEpisodeCount: shortRecords.length,
+      // ФИКСИРАН 0% (находка #3, собственик - "фиксираният 0R за виртуално
+      // блокиран SHORT") - virtualBlockedShort по дефиниция НИКОГА не отваря
+      // позиция (виж virtualBlockedShort обекта - чисто описателен маркер),
+      // затова "резултатът" му е винаги точно 0% за ВСЕКИ независим short_
+      // threeway епизод - не изчислена статистика, явна константа, за да не
+      // се обърка с реален/аналитичен резултат. Независимо от REVERSE LONG
+      // под-флага.
+      virtualBlockedShortFixedOutcomePct: 0,
+      // ЧЕСТНО РАЗДЕЛЕНИ - никога сумирани в един "eligible" булев флаг (виж
+      // коментара по-горе). confirmed_executable e единствената категория, в
+      // която reverseLongOutcomeByHorizon има реално значение за сравнение
+      // срещу controlShort.
+      reverseLongConfirmedExecutableCount: reverseLongConfirmedExecutable.length,
+      reverseLongIneligibleRrCount: reverseLongIneligibleRr.length,
+      reverseLongUnknownNoFreshQuoteCount: reverseLongUnknownNoFreshQuote.length,
+      reverseLongInsufficientDataCount: reverseLongInsufficientData.length,
+      controlShortOutcomeByHorizon,
+      reverseLongOutcomeByHorizon,
+    },
+    conflict: { independentEpisodeCount: conflictRecords.length, byPair: conflictByPair },
+    // Собственик - "представи точен лимит, срок на съхранение и максимален
+    // допълнителен брой операции, с независим kill-switch" - виж константите/
+    // isMmImpulseAtrShadowReverseLongResolutionEnabled по-горе. `enabled`
+    // отразява реалното състояние на под-флага в тоя момент (не исторически -
+    // ако е бил сменян по време на прозореца, по-старите записи в `records`
+    // може вече да имат резолюция, дори под-флагът сега да е изключен).
+    reverseLongResolutionLimits: {
+      // scope (находка #1, 27.12.2026) - горните 4 числа са таван ЗА
+      // СЪСТОЯНИЕТО НА ЕДИН symbol/kvPrefix (state = loadSymbolState(env,
+      // symbol, kvPrefix) - СТРИКТНО per-symbol), НЕ глобален/системен
+      // таван за целия watchlist наведнъж. Виж коментара над
+      // MM_IMPULSEATR_SHADOW_REVERSE_LONG_MAX_QUEUE_SIZE по-горе.
+      scope: 'per_symbol_state',
+      maxQueueSize: MM_IMPULSEATR_SHADOW_REVERSE_LONG_MAX_QUEUE_SIZE,
+      maxLifetimeMin: MM_IMPULSEATR_SHADOW_REVERSE_LONG_MAX_LIFETIME_MIN,
+      maxKvOpsPerEntry: MM_IMPULSEATR_SHADOW_REVERSE_LONG_MAX_KV_OPS_PER_ENTRY,
+      estimatedMaxExtraKvOpsCeiling: MM_IMPULSEATR_SHADOW_REVERSE_LONG_MAX_QUEUE_SIZE * MM_IMPULSEATR_SHADOW_REVERSE_LONG_MAX_KV_OPS_PER_ENTRY,
+    },
   };
 }
 
@@ -7304,7 +7665,16 @@ async function saveSymbolState(env, symbol, state, kvPrefix = 'sigstate') {
 // checkMarketSignals -> processWatchlistSymbol -> тук, за да позволи на MR
 // INTEGRATION-а собствен, изолиран sigstate namespace (mrsigstate) - 100%
 // същото поведение за всеки съществуващ caller (CORE/DISCOVERY), които не го подават.
-async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
+// mexcLivePrice (собственик, 27.12.2026 follow-up - "използвай наличната
+// свежа MEXC Futures котировка, когато вече е получена от системата... без
+// нови MEXC заявки") - НОВ, опционален, ПОСЛЕДЕН параметър. Напълно обратно
+// съвместим - и 4-те съществуващи call sites остават непипнати, подразбиращ
+// се null (виж честния коментар при buildMmImpulseAtrDirectionalShadow по-
+// долу - проверени ПОВТОРНО и четирите, НИТО едно няма вече изтеглена
+// котировка преди тая точка в тика/заявката). Съществува тук само за да
+// може бъдещ caller, който РЕАЛНО вече държи прясна котировка по-рано в
+// собствения си обхват, да я подаде БЕЗ нов fetch - никога fetch-ва се сам.
+async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate', mexcLivePrice = null) {
   // т.8 от анализа - увеличена история (от 60/40/60/210/20) за по-стабилно
   // Wilder RSI/ATR "warm-up" (Wilder RMA носи затихваща памет от ЦЯЛАТА
   // подадена история, не само последния period+1 прозорец - колкото повече
@@ -7580,13 +7950,73 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
     if (trackedNewFired.length) {
       if (!state.pendingTagOutcomes) state.pendingTagOutcomes = [];
       const allNewTypes = newFired.map(sig => sig.type);
+      // MM + IMPULSEATR DIRECTIONAL SHADOW (27.12.2026, виж функцията по-горе
+      // за пълния коментар) - изчислено ЕДНОКРАТНО тук (не във всяка
+      // итерация на цикъла по-долу), само ако mm И impulseAtr са ДВАТА
+      // генуинно нови (trackedNewFired) тоя тик - странично закачва новото
+      // поле САМО към техните вече-и-без-друго записвани записи, нулева
+      // промяна за останалите 10 типа в TAG_OUTCOME_TRACKED_TYPES.
+      let mmImpulseAtrShadow = null;
+      if (isMmImpulseAtrDirectionalShadowEnabled(env)) {
+        const mmSig = trackedNewFired.find(sig => sig.type === 'mm');
+        const impulseAtrSig = trackedNewFired.find(sig => sig.type === 'impulseAtr');
+        if (mmSig && impulseAtrSig) {
+          const atr5mAbs = impulseAtrSig.magnitude != null ? (impulseAtrSig.magnitude / 100) * price : null;
+          mmImpulseAtrShadow = buildMmImpulseAtrDirectionalShadow({
+            mmDirection: mmSig.direction, impulseAtrDirection: impulseAtrSig.direction,
+            symbol, at: now, price, atr5mAbs, support, resistance, vpVal: null, vpVah: null,
+            mexcLivePrice,
+          });
+          // ОПАШКА РЕШЕНИЕ - ЕДНОКРАТНО тук (не във всяка итерация на цикъла
+          // по-долу, виж бъга, който това избягва: mmImpulseAtrShadow е
+          // СПОДЕЛЕН обект между mm и impulseAtr записа на СЪЩОТО събитие -
+          // преизчисляване на решението във всяка итерация би могло да
+          // прочете различна state.pendingMmImpulseAtrShadowReverseLong.length
+          // ПРЕДИ/СЛЕД самото push-ване и да препише споделеното поле
+          // непоследователно). Собственик - "максимален допълнителен брой
+          // операции... явен reject, не тихо препълване" - queuedForResolution/
+          // reverseLongQueueDropped се пишат явно на reverseLongCandidate,
+          // ВИНАГИ, дори под-флагът да е изключен или candidate да няма SL/TP.
+          if (mmImpulseAtrShadow.group === 'short_threeway' && mmImpulseAtrShadow.reverseLongCandidate) {
+            const rlc = mmImpulseAtrShadow.reverseLongCandidate;
+            if (rlc.sl == null) {
+              rlc.queuedForResolution = false;
+              rlc.reverseLongQueueDropped = false;
+            } else if (!isMmImpulseAtrShadowReverseLongResolutionEnabled(env)) {
+              rlc.queuedForResolution = false;
+              rlc.reverseLongQueueDropped = false;
+            } else if ((state.pendingMmImpulseAtrShadowReverseLong?.length ?? 0) >= MM_IMPULSEATR_SHADOW_REVERSE_LONG_MAX_QUEUE_SIZE) {
+              rlc.queuedForResolution = false;
+              rlc.reverseLongQueueDropped = true;
+            } else {
+              rlc.queuedForResolution = true;
+              rlc.reverseLongQueueDropped = false;
+            }
+          }
+        }
+      }
       for (const sig of trackedNewFired) {
         const concurrentTypes = allNewTypes.filter(t => t !== sig.type);
         const record = buildTagOutcomeRecord({ symbol, type: sig.type, direction: sig.direction, at: now, price, concurrentTypes, magnitude: sig.magnitude });
+        if (mmImpulseAtrShadow && (sig.type === 'mm' || sig.type === 'impulseAtr')) record.directionalShadow = mmImpulseAtrShadow;
         const tagOutcomeKey = `tagoutcome:${symbol}:${record.at}:${sig.type}`;
         await env.ALERT_STATE.put(tagOutcomeKey, JSON.stringify(record));
         await appendTagOutcomeTypeIndex(env, sig.type, tagOutcomeKey);
         state.pendingTagOutcomes.push({ key: tagOutcomeKey, horizons: buildPendingOutcomeHorizons(record.at), entryPrice: price, direction: sig.direction, entryAt: record.at });
+        // reverseLongCandidate има СОБСТВЕН вход/посока (long, обратна на
+        // SHORT mm/impulseAtr записа) - не може да дели pending записа на
+        // sig по-горе (различна посока/entryPrice би развалила НЕГОВАТА
+        // outcome{N}m сметка). Собствена опашка, пише в directionalShadow.
+        // reverseLongCandidate.outcome{N}m на СЪЩИЯ KV ключ (нулев нов
+        // ключ/namespace), само допълнителен get+put на резолюция - виж
+        // доклада за честно отбелязания разход тук.
+        if (mmImpulseAtrShadow?.group === 'short_threeway' && mmImpulseAtrShadow.reverseLongCandidate?.queuedForResolution === true && sig.type === 'mm') {
+          if (!state.pendingMmImpulseAtrShadowReverseLong) state.pendingMmImpulseAtrShadowReverseLong = [];
+          state.pendingMmImpulseAtrShadowReverseLong.push({
+            key: tagOutcomeKey, horizons: buildMmImpulseAtrShadowPendingHorizons(record.at),
+            entryPrice: mmImpulseAtrShadow.reverseLongCandidate.entryPrice, direction: 'long', entryAt: record.at,
+          });
+        }
       }
     }
   }
@@ -8753,6 +9183,54 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
       if (!allResolved || !allResolvedV2) stillPendingTags.push(p);
     }
     state.pendingTagOutcomes = stillPendingTags;
+  }
+
+  // MM + IMPULSEATR DIRECTIONAL SHADOW - резолюция на reverseLongCandidate
+  // (27.12.2026, виж wiring-а по-горе и buildMmImpulseAtrDirectionalShadow).
+  // СЪЩИЯТ resolvePendingOutcomeHorizons primitив (нулева нова математика),
+  // но СОБСТВЕНА опашка (reverseLongCandidate има собствена посока/entryPrice,
+  // различни от самия SHORT tagoutcome запис) и запис в ВЛОЖЕН път
+  // (directionalShadow.reverseLongCandidate.outcome{N}m) - затова не може да
+  // дели Object.assign(rec, updates) цикъла по-горе непроменен. Само 60/240/
+  // 360м хоризонти (MM_IMPULSEATR_SHADOW_HORIZONS_MIN, собственик - изрично
+  // тия три, не целия OUTCOME_HORIZONS_MIN списък).
+  // KILL-SWITCH GUARD (27.12.2026, собственик - независим преглед на
+  // f9d4056, находка #1): само enqueue-точката по-горе проверяваше
+  // isMmImpulseAtrShadowReverseLongResolutionEnabled(env) - веднъж влезли в
+  // опашката записи продължаваха да карат updateExcursion/
+  // resolvePendingOutcomeHorizons/ALERT_STATE.get+put ВСЕКИ тик дори след
+  // изключване на под-флага. При OFF опашката е ЗАМРАЗЕНА - нито една от
+  // горните операции, записите НЕ се местят/трият/връщат на
+  // stillPendingReverseLong, state.pendingMmImpulseAtrShadowReverseLong си
+  // остава буквално непроменен масив; при следващо включване резолюцията
+  // продължава точно откъдето е спряла (entryAt/lifetime не текат назад).
+  if (state.pendingMmImpulseAtrShadowReverseLong && state.pendingMmImpulseAtrShadowReverseLong.length && env.ALERT_STATE && isMmImpulseAtrShadowReverseLongResolutionEnabled(env)) {
+    const stillPendingReverseLong = [];
+    // СРОК НА СЪХРАНЕНИЕ (собственик - "срок на съхранение", виж
+    // MM_IMPULSEATR_SHADOW_REVERSE_LONG_MAX_LIFETIME_MIN по-горе = 360м
+    // последен хоризонт + 60м буфер за тикова неточност) - запис, по-стар от
+    // това, НЕ резолвиран, отпада от ЖИВАТА опашка без допълнителен KV запис
+    // (вече резолвираните хоризонти до момента на отпадането са already
+    // persisted от предходните Object.assign+put събития по-долу; оставащите
+    // null хоризонти честно си остават null - видимо в диагностиката).
+    const reverseLongMaxLifetimeMs = MM_IMPULSEATR_SHADOW_REVERSE_LONG_MAX_LIFETIME_MIN * 60 * 1000;
+    for (const p of state.pendingMmImpulseAtrShadowReverseLong) {
+      if (now - p.entryAt > reverseLongMaxLifetimeMs) continue;
+      updateExcursion(p, c5Closed);
+      const { updates, allResolved } = resolvePendingOutcomeHorizons(p, price);
+      if (Object.keys(updates).length) {
+        const raw = await env.ALERT_STATE.get(p.key);
+        if (raw) {
+          const rec = JSON.parse(raw);
+          if (rec.directionalShadow?.reverseLongCandidate) {
+            Object.assign(rec.directionalShadow.reverseLongCandidate, updates);
+            await env.ALERT_STATE.put(p.key, JSON.stringify(rec));
+          }
+        }
+      }
+      if (!allResolved) stillPendingReverseLong.push(p);
+    }
+    state.pendingMmImpulseAtrShadowReverseLong = stillPendingReverseLong;
   }
 
   // TREND BALANCE OBSERVATION TRACKER - довършва чакащите наблюдения,
@@ -11366,6 +11844,11 @@ export {
   calcImpulseAtrSignal, calcMMx25Entry,
   buildTagOutcomeTypeSoloBreakdown, buildTagCoFireCounts, buildTagOutcomeSummary,
   TAG_OUTCOME_TYPE_INDEX_MAX, TAG_OUTCOME_TYPE_READ_MAX, tagOutcomeTypeIndexKey, appendTagOutcomeTypeIndex, loadTagOutcomeRecordsByType,
+  isMmImpulseAtrDirectionalShadowEnabled, MM_IMPULSEATR_SHADOW_VERSION, MM_IMPULSEATR_SHADOW_EPISODE_WINDOW_MS,
+  mmImpulseAtrShadowEpisodeKey, MM_IMPULSEATR_SHADOW_HORIZONS_MIN, buildMmImpulseAtrShadowPendingHorizons,
+  buildMmImpulseAtrDirectionalShadow, buildMmImpulseAtrDirectionalShadowSummary,
+  isMmImpulseAtrShadowReverseLongResolutionEnabled, MM_IMPULSEATR_SHADOW_REVERSE_LONG_MAX_QUEUE_SIZE,
+  MM_IMPULSEATR_SHADOW_REVERSE_LONG_MAX_LIFETIME_MIN, MM_IMPULSEATR_SHADOW_REVERSE_LONG_MAX_KV_OPS_PER_ENTRY,
   // TREND BALANCE OBSERVATION TRACKER (Etап 2, observational) - изложени
   // само за unit тестове.
   buildTrendObservationRecord, resolveTargetHits, isValidTrendObservationPayload,
@@ -26893,6 +27376,39 @@ export default {
         count: records.length,
         truncated: listTruncated || records.length > limit,
         summary: buildTagOutcomeSummary(records),
+        records: records.slice(0, limit),
+      });
+    }
+    // MM + IMPULSEATR DIRECTIONAL SHADOW диагностика (27.12.2026, виж
+    // buildMmImpulseAtrDirectionalShadow/buildMmImpulseAtrDirectionalShadowSummary
+    // по-горе) - reuse-ва ТОЧНО същия type-index механизъм/токен проверка
+    // като /tag-outcome-diagnostics по-горе, само за mm+impulseAtr типовете
+    // (единствените два, които някога получават directionalShadow поле).
+    // Самостоятелен endpoint, не променя /tag-outcome-diagnostics.
+    if (path === "/mm-impulseatr-directional-shadow" && request.method === "GET") {
+      const suppliedToken = getSuppliedTelemetryToken(request, url);
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { "Content-Type": "application/json" } });
+      if (!expectedToken || suppliedToken !== expectedToken) return json({ error: "Unauthorized" }, 401);
+      if (!env.ALERT_STATE) return json({ error: "ALERT_STATE not configured" }, 500);
+      const [mmResult, impulseAtrResult] = await Promise.all([
+        loadTagOutcomeRecordsByType(env, 'mm'),
+        loadTagOutcomeRecordsByType(env, 'impulseAtr'),
+      ]);
+      const records = [...mmResult.records, ...impulseAtrResult.records].filter(r => r.directionalShadow);
+      records.sort((a, b) => (b.at || 0) - (a.at || 0));
+      const limit = Math.min(parseInt(url.searchParams.get("limit") || "500", 10) || 500, 2000);
+      const summary = buildMmImpulseAtrDirectionalShadowSummary(records);
+      // Под-флаг състоянието се добавя ТУК (env достъпен само на ендпойнт
+      // ниво, buildMmImpulseAtrDirectionalShadowSummary остава чиста/тествана
+      // без env аргумент) - вижда се дали опашката в момента изобщо приема
+      // нови записи, отделно от чисто observational т.3920-3944 групите.
+      summary.reverseLongResolutionLimits.enabled = isMmImpulseAtrShadowReverseLongResolutionEnabled(env);
+      return json({
+        count: records.length,
+        truncated: mmResult.truncated || impulseAtrResult.truncated,
+        enabled: isMmImpulseAtrDirectionalShadowEnabled(env),
+        summary,
         records: records.slice(0, limit),
       });
     }
