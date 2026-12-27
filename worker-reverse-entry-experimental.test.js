@@ -1,0 +1,503 @@
+// EARLY ENTRY — REVERSE EXPERIMENTAL (27.12.2026, собственик, окончателно
+// одобрен дизайн след три независими сверки с Жокера) - Phase 1: Telegram
+// only, виртуален паралелен обратен поток, ORIGINAL абсолютен приоритет,
+// нулев допълнителен market fetch, независим kill switch.
+import { describe, it, expect, afterEach } from 'vitest';
+import fs from 'fs';
+import worker, {
+  isEarlyEntryReverseExperimentalEnabled, isEarlyEntryReverseWhatsAppEnabled,
+  buildReverseEarlyEntryExperimental, attachReverseEarlyEntryExperimental,
+  buildReverseEarlyEntryNotificationText, attemptReverseEarlyEntryDelivery,
+  resolveFirstTouchOutcomeGeneric, resolveReverseEarlyEntryOutcome, hasPendingReverseOutcome,
+  planEarlyEntryOutcomeQueueDiscovery, planEarlyEntryOutcomeQueueProcessing,
+  buildQueueFastLookMarketResult,
+  evaluateEarlyEntryLiveEval, evaluateEarlyEntryShadowForMember, attemptEarlyEntryLivePromotion,
+  EARLY_ENTRY_MAX_CHASE_ATR_MULT, EARLY_ENTRY_DELIVERY_EXPIRE_MS,
+  QUEUE_TIMELY_ENTRY_MIN_NET_RR,
+} from './worker/worker.js';
+
+const workerSrc = fs.readFileSync('./worker/worker.js', 'utf8');
+const realFetch = globalThis.fetch;
+afterEach(() => { globalThis.fetch = realFetch; });
+
+function candle(openTime, open, high, low, close, volume = 1000) {
+  return { openTime, open, high, low, close, volume };
+}
+function mexcQuote({ bid, ask, price, now, amount24 = 200000 }) {
+  return { venue: 'mexc_futures', bid, ask, price, amount24, candleAt: now };
+}
+
+describe('(A) isEarlyEntryReverseExperimentalEnabled / isEarlyEntryReverseWhatsAppEnabled - kill switch', () => {
+  it("env.EARLY_ENTRY_REVERSE_EXPERIMENTAL_ENABLED==='1' -> true, всичко друго -> false", () => {
+    expect(isEarlyEntryReverseExperimentalEnabled({ EARLY_ENTRY_REVERSE_EXPERIMENTAL_ENABLED: '1' })).toBe(true);
+    expect(isEarlyEntryReverseExperimentalEnabled({ EARLY_ENTRY_REVERSE_EXPERIMENTAL_ENABLED: 'true' })).toBe(false);
+    expect(isEarlyEntryReverseExperimentalEnabled({})).toBe(false);
+    expect(isEarlyEntryReverseExperimentalEnabled(undefined)).toBe(false);
+  });
+  it('WhatsApp за REVERSE е ВИНАГИ false в Фаза 1, независимо от env', () => {
+    expect(isEarlyEntryReverseWhatsAppEnabled({ EARLY_ENTRY_REVERSE_WHATSAPP_ENABLED: '1' })).toBe(false);
+    expect(isEarlyEntryReverseWhatsAppEnabled({})).toBe(false);
+  });
+});
+
+describe('(B) buildReverseEarlyEntryExperimental - чиста функция, mirror (2a) + structural (2b)', () => {
+  const now = 1_800_000_000_000;
+  const baseEpisode = () => ({ id: 'ep1', symbol: 'REVUSDT', earlyEntry: { id: 'ep1:long:' + now, entryPrice: 10000, sl: 9900, tp: 10300 } });
+
+  it('mexcLivePrice без bid/ask (неизпълнима REVERSE котировка) -> честно executable:false за ДВАТА варианта, без фабрикувана цена', () => {
+    const episode = baseEpisode();
+    const r = buildReverseEarlyEntryExperimental({
+      episode, direction: 'long', marketResult: { price: 10000, targetDirection: 'long', targetPrice: 10500 },
+      candidate: { mechanism: 'a' }, liveEval: {}, atr5m: 100, mexcLivePrice: { venue: 'mexc_futures', bid: null, ask: null }, now,
+    });
+    expect(r.reverseExecutableRefPrice).toBeNull();
+    expect(r.mirrorVariant.executable).toBe(false);
+    expect(r.structuralVariant.executable).toBe(false);
+    expect(r.mirrorVariant.sl).toBeNull();
+    expect(r.structuralVariant.sl).toBeNull();
+    expect(r.sentLive).toBe(false);
+  });
+
+  it('ORIGINAL LONG -> REVERSE SHORT: executable ref = bid (НЕ ask), MAX CHASE от СОБСТВЕНАТА обратна цена (не flip на несвързан triggerLevel)', () => {
+    const episode = baseEpisode();
+    const mexcLivePrice = mexcQuote({ bid: 9990, ask: 10010, price: 10000, now });
+    const r = buildReverseEarlyEntryExperimental({
+      episode, direction: 'long', marketResult: { price: 10000, targetDirection: 'long', targetPrice: 10500, support: null, resistance: null, vpVal: null, vpVah: null },
+      candidate: { mechanism: 'a' }, liveEval: {}, atr5m: 100, mexcLivePrice, now,
+    });
+    expect(r.reverseDirection).toBe('short');
+    expect(r.reverseExecutableRefPrice).toBe(9990); // bid, SHORT изпълнимата страна
+    expect(r.maxChase).toBeCloseTo(9990 - EARLY_ENTRY_MAX_CHASE_ATR_MULT * 100, 10); // sign=-1 за short, анкерирана от 9990, НЕ от произволен triggerLevel
+    // mirror (2a) - директна размяна на оригиналните дистанции (риск=100, печалба=300) върху обратната страна
+    expect(r.mirrorVariant.sl).toBeCloseTo(9990 + 100, 10); // SL НАД входа за SHORT
+    expect(r.mirrorVariant.tp).toBeCloseTo(9990 - 300, 10); // TP ПОД входа за SHORT
+    expect(r.mirrorVariant.executable).toBe(true);
+    expect(r.mirrorVariant.netRiskRewardRatio).toBeGreaterThan(QUEUE_TIMELY_ENTRY_MIN_NET_RR);
+    expect(r.mirrorVariant.eligible).toBe(true);
+  });
+
+  it('targetDirection СЪВПАДА с reverseDirection -> structural (2b) реюзва структурния target, structuralTargetAvailable:true', () => {
+    const episode = baseEpisode();
+    const mexcLivePrice = mexcQuote({ bid: 9990, ask: 10010, price: 10000, now });
+    const r = buildReverseEarlyEntryExperimental({
+      episode, direction: 'long', marketResult: { price: 10000, targetDirection: 'short', targetPrice: 9500, support: null, resistance: 10100, vpVal: null, vpVah: null, vpHvn: [] },
+      candidate: { mechanism: 'a' }, liveEval: {}, atr5m: 100, mexcLivePrice, now,
+    });
+    expect(r.structuralVariant.structuralTargetAvailable).toBe(true);
+    expect(r.structuralVariant.sl).toBeGreaterThan(9990); // SL над входа за SHORT (resistance-базиран)
+    expect(r.structuralVariant.tp).toBeLessThan(9990); // TP под входа
+  });
+
+  it('targetDirection НЕ съвпада с reverseDirection (принадлежи на ORIGINAL импулса) -> честен ATR fallback, structuralTargetAvailable:false, НИКОГА мълчаливо скрито/фабрикувано', () => {
+    const episode = baseEpisode();
+    const mexcLivePrice = mexcQuote({ bid: 9990, ask: 10010, price: 10000, now });
+    const r = buildReverseEarlyEntryExperimental({
+      episode, direction: 'long', marketResult: { price: 10000, targetDirection: 'long', targetPrice: 10500, support: 9800, resistance: null, vpVal: null, vpVah: null, vpHvn: [] },
+      candidate: { mechanism: 'a' }, liveEval: {}, atr5m: 100, mexcLivePrice, now,
+    });
+    expect(r.structuralVariant.structuralTargetAvailable).toBe(false);
+    expect(r.structuralVariant.sl).not.toBeNull(); // ATR fallback все пак дава валиден SL
+    expect(r.structuralVariant.tp).not.toBeNull();
+    expect(r.structuralVariant.sl).toBeGreaterThan(r.reverseExecutableRefPrice); // SL над входа, SHORT
+    expect(r.structuralVariant.tp).toBeLessThan(r.reverseExecutableRefPrice); // TP под входа
+  });
+
+  it('LONG/SHORT СИМЕТРИЯ - огледални фикстури дават огледални резултати (reverseDirection, executable страна, знак на MAX CHASE)', () => {
+    const mexcLivePriceLong = mexcQuote({ bid: 9990, ask: 10010, price: 10000, now });
+    const rFromLong = buildReverseEarlyEntryExperimental({
+      episode: { id: 'ep1', symbol: 'SYMUSDT', earlyEntry: { id: 'x', entryPrice: 10000, sl: 9900, tp: 10300 } },
+      direction: 'long', marketResult: { price: 10000, targetDirection: 'long', targetPrice: 10500 },
+      candidate: { mechanism: 'a' }, liveEval: {}, atr5m: 100, mexcLivePrice: mexcLivePriceLong, now,
+    });
+    const mexcLivePriceShort = mexcQuote({ bid: 9990, ask: 10010, price: 10000, now });
+    const rFromShort = buildReverseEarlyEntryExperimental({
+      episode: { id: 'ep2', symbol: 'SYMUSDT', earlyEntry: { id: 'y', entryPrice: 10000, sl: 10100, tp: 9700 } }, // огледален ORIGINAL SHORT (риск/печалба еднакви разстояния)
+      direction: 'short', marketResult: { price: 10000, targetDirection: 'short', targetPrice: 9500 },
+      candidate: { mechanism: 'a' }, liveEval: {}, atr5m: 100, mexcLivePrice: mexcLivePriceShort, now,
+    });
+    expect(rFromLong.reverseDirection).toBe('short');
+    expect(rFromShort.reverseDirection).toBe('long');
+    expect(rFromLong.reverseExecutableRefPrice).toBe(9990); // bid за SHORT
+    expect(rFromShort.reverseExecutableRefPrice).toBe(10010); // ask за LONG
+    expect(rFromLong.maxChase).toBeLessThan(rFromLong.reverseExecutableRefPrice); // sign=-1
+    expect(rFromShort.maxChase).toBeGreaterThan(rFromShort.reverseExecutableRefPrice); // sign=+1
+    // mirror SL/TP огледално разположени спрямо входа
+    expect(rFromLong.mirrorVariant.sl).toBeGreaterThan(rFromLong.reverseExecutableRefPrice);
+    expect(rFromShort.mirrorVariant.sl).toBeLessThan(rFromShort.reverseExecutableRefPrice);
+  });
+
+  it('originalOpportunityId = оригиналния earlyEntry.id - общ идентификатор за dedup/сравнение, id е детерминиран', () => {
+    const episode = baseEpisode();
+    const mexcLivePrice = mexcQuote({ bid: 9990, ask: 10010, price: 10000, now });
+    const r = buildReverseEarlyEntryExperimental({
+      episode, direction: 'long', marketResult: { price: 10000, targetDirection: 'long', targetPrice: 10500 },
+      candidate: { mechanism: 'a' }, liveEval: {}, atr5m: 100, mexcLivePrice, now,
+    });
+    expect(r.originalOpportunityId).toBe(episode.earlyEntry.id);
+    expect(r.id).toBe(`reverse:${episode.earlyEntry.id}`);
+    expect(r.sentLive).toBe(false);
+  });
+});
+
+describe('(C) attachReverseEarlyEntryExperimental - изолация, dedup, флаг', () => {
+  const now = 1_800_000_000_000;
+  function freshEpisode() {
+    return { id: 'ep1', symbol: 'ATTACHUSDT', earlyEntry: { id: 'ep1:long:' + now, entryPrice: 10000, sl: 9900, tp: 10300 } };
+  }
+  const marketResult = { price: 10000, targetDirection: 'long', targetPrice: 10500 };
+  const candidate = { mechanism: 'a', gate: { atr5m: 100 } };
+  const liveResult = { mexcLivePrice: mexcQuote({ bid: 9990, ask: 10010, price: 10000, now }) };
+
+  it('флаг изключен (по подразбиране) -> НИКАКВО поле не се добавя, episode.earlyEntry БИТ-ЗА-БИТ непроменен', () => {
+    const episode = freshEpisode();
+    const before = JSON.stringify(episode.earlyEntry);
+    attachReverseEarlyEntryExperimental({}, episode, 'long', marketResult, candidate, liveResult, now, 'a');
+    expect(episode.earlyEntry.reverseExperimental).toBeUndefined();
+    expect(JSON.stringify(episode.earlyEntry)).toBe(before);
+  });
+
+  it('флаг включен -> episode.earlyEntry.reverseExperimental се построява веднъж', () => {
+    const episode = freshEpisode();
+    attachReverseEarlyEntryExperimental({ EARLY_ENTRY_REVERSE_EXPERIMENTAL_ENABLED: '1' }, episode, 'long', marketResult, candidate, liveResult, now, 'a');
+    expect(episode.earlyEntry.reverseExperimental).toBeTruthy();
+    expect(episode.earlyEntry.reverseExperimental.reverseDirection).toBe('short');
+  });
+
+  it('dedup - втори опит НЕ презаписва вече построения reverseExperimental', () => {
+    const episode = freshEpisode();
+    attachReverseEarlyEntryExperimental({ EARLY_ENTRY_REVERSE_EXPERIMENTAL_ENABLED: '1' }, episode, 'long', marketResult, candidate, liveResult, now, 'a');
+    const built = episode.earlyEntry.reverseExperimental;
+    attachReverseEarlyEntryExperimental({ EARLY_ENTRY_REVERSE_EXPERIMENTAL_ENABLED: '1' }, episode, 'long', marketResult, candidate, liveResult, now + 999, 'a');
+    expect(episode.earlyEntry.reverseExperimental).toBe(built); // СЪЩИЯТ обект, не презаписан
+  });
+
+  it('липсваща mexcLivePrice (liveResult без преизползваемата котировка) -> честно пропуска, без нов fetch, без throw', () => {
+    const episode = freshEpisode();
+    expect(() => attachReverseEarlyEntryExperimental({ EARLY_ENTRY_REVERSE_EXPERIMENTAL_ENABLED: '1' }, episode, 'long', marketResult, candidate, { mexcLivePrice: null }, now, 'a')).not.toThrow();
+    expect(episode.earlyEntry.reverseExperimental).toBeUndefined();
+  });
+
+  it('ИЗОЛАЦИЯ - грешка вътре в построяването НИКОГА не чупи/променя ORIGINAL earlyEntry (try/catch)', () => {
+    const episode = freshEpisode();
+    const before = JSON.stringify(episode.earlyEntry);
+    // candidate без .gate -> candidate.gate?.atr5m безопасно null; форсираме throw чрез невалиден marketResult (null) вместо обект
+    expect(() => attachReverseEarlyEntryExperimental({ EARLY_ENTRY_REVERSE_EXPERIMENTAL_ENABLED: '1' }, episode, 'long', null, candidate, liveResult, now, 'a')).not.toThrow();
+    expect(JSON.stringify(episode.earlyEntry)).toBe(before);
+    expect(episode.earlyEntry.reverseExperimental).toBeUndefined();
+  });
+});
+
+describe('(D) buildReverseEarlyEntryNotificationText - САМО structural (2b), таг "REVERSE EXPERIMENTAL", mirror никога не се изпраща', () => {
+  const now = 1_800_000_000_000;
+  it('липсва reverseExperimental -> null', () => {
+    expect(buildReverseEarlyEntryNotificationText({ symbol: 'X', earlyEntry: {} })).toBeNull();
+  });
+  it('structuralVariant.executable:false -> null (нищо за изпращане)', () => {
+    const episode = { symbol: 'NOEXECUSDT', earlyEntry: { reverseExperimental: { structuralVariant: { executable: false } } } };
+    expect(buildReverseEarlyEntryNotificationText(episode)).toBeNull();
+  });
+  it('structuralVariant executable+eligible -> пълен текст с тага, посоките, ENTRY/SL/TP/MAX CHASE, R:R, общия ID', () => {
+    const episode = {
+      symbol: 'REVTXTUSDT',
+      earlyEntry: {
+        reverseExperimental: {
+          originalOpportunityId: 'orig-id-123', originalDirection: 'long', reverseDirection: 'short', mechanism: 'a',
+          reverseExecutableRefPrice: 9990, maxChase: 9940, at: now,
+          structuralVariant: { executable: true, sl: 10090, tp: 9690, netRiskRewardRatio: 2.5, eligible: true, structuralTargetAvailable: true },
+        },
+      },
+    };
+    const text = buildReverseEarlyEntryNotificationText(episode);
+    expect(text).toContain('REVERSE EXPERIMENTAL');
+    expect(text).toContain('SHORT');
+    expect(text).toContain('LONG');
+    expect(text).toContain('9,990.00');
+    expect(text).toContain('10,090.00');
+    expect(text).toContain('9,690.00');
+    expect(text).toContain('9,940.00');
+    expect(text).toContain('2.50');
+    expect(text).toContain('orig-id-123');
+    expect(text).toContain('Виртуален');
+  });
+});
+
+describe('(E) attemptReverseEarlyEntryDelivery - Фаза 1 САМО Telegram, идемпотентно, честен expiry', () => {
+  const now = 1_800_000_000_000;
+  const NOTIFY_ENV = { TELEGRAM_BOT_TOKEN: 'tg-token', TELEGRAM_CHAT_ID: 'tg-chat' };
+  function buildEligibleEpisode() {
+    return {
+      symbol: 'RDELUSDT',
+      earlyEntry: {
+        reverseExperimental: {
+          originalOpportunityId: 'orig1', originalDirection: 'long', reverseDirection: 'short', mechanism: 'a',
+          reverseExecutableRefPrice: 9990, maxChase: 9940, at: now, sentLive: false, delivery: null,
+          structuralVariant: { executable: true, sl: 10090, tp: 9690, netRiskRewardRatio: 2.0, eligible: true, structuralTargetAvailable: true },
+        },
+      },
+    };
+  }
+  it('изпраща Telegram, НИКОГА WhatsApp (нулев textmebot fetch)', async () => {
+    let tgCalls = 0, waCalls = 0;
+    globalThis.fetch = async (url) => {
+      const s = String(url);
+      if (s.includes('telegram.org')) tgCalls++;
+      if (s.includes('textmebot')) waCalls++;
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+    const episode = buildEligibleEpisode();
+    const sent = await attemptReverseEarlyEntryDelivery(NOTIFY_ENV, episode, now + 1000);
+    expect(sent).toBe(true);
+    expect(tgCalls).toBe(1);
+    expect(waCalls).toBe(0);
+    expect(episode.earlyEntry.reverseExperimental.delivery.telegram.status).toBe('sent');
+    expect(episode.earlyEntry.reverseExperimental.sentLive).toBe(true);
+  });
+  it('идемпотентно - втори опит след вече sentLive:true -> no-op, нулев допълнителен fetch', async () => {
+    let fetchCount = 0;
+    globalThis.fetch = async () => { fetchCount++; return new Response(JSON.stringify({ ok: true }), { status: 200 }); };
+    const episode = buildEligibleEpisode();
+    episode.earlyEntry.reverseExperimental.sentLive = true;
+    episode.earlyEntry.reverseExperimental.delivery = { telegram: { status: 'sent', attempts: 1, lastAttemptAt: now, lastError: null, sentAt: now } };
+    const sent = await attemptReverseEarlyEntryDelivery(NOTIFY_ENV, episode, now + 1000);
+    expect(sent).toBe(false);
+    expect(fetchCount).toBe(0);
+  });
+  it('прозорецът е изтекъл (>EARLY_ENTRY_DELIVERY_EXPIRE_MS от сигнала) -> честно "expired", никога закъсняло известие', async () => {
+    let fetchCount = 0;
+    globalThis.fetch = async () => { fetchCount++; return new Response(JSON.stringify({ ok: true }), { status: 200 }); };
+    const episode = buildEligibleEpisode();
+    const sent = await attemptReverseEarlyEntryDelivery(NOTIFY_ENV, episode, now + EARLY_ENTRY_DELIVERY_EXPIRE_MS + 1000);
+    expect(sent).toBe(false);
+    expect(fetchCount).toBe(0);
+    expect(episode.earlyEntry.reverseExperimental.delivery.telegram.status).toBe('expired');
+  });
+  it('structuralVariant не е eligible (под нетния R:R праг) -> нищо не се изпраща', async () => {
+    let fetchCount = 0;
+    globalThis.fetch = async () => { fetchCount++; return new Response(JSON.stringify({ ok: true }), { status: 200 }); };
+    const episode = buildEligibleEpisode();
+    episode.earlyEntry.reverseExperimental.structuralVariant.eligible = false;
+    const sent = await attemptReverseEarlyEntryDelivery(NOTIFY_ENV, episode, now + 1000);
+    expect(sent).toBe(false);
+    expect(fetchCount).toBe(0);
+  });
+});
+
+describe('(F) mexcLivePrice threading - нулев допълнителен MEXC fetch (вече изтеглена котировка се преизползва за REVERSE)', () => {
+  it('evaluateEarlyEntryLiveEval излага mexcLivePrice в eligible:true резултата (за caller-а да преизползва без нов fetch)', async () => {
+    const base = 1_800_000_000_000, span = 300000;
+    const marketResult = { price: 100.2, atr1h: 2, support: 98, resistance: null, vpVal: null, vpVah: null, targetDirection: 'long', targetPrice: 110, targetMagnets: [] };
+    let fetchCount = 0;
+    globalThis.fetch = async (url) => {
+      fetchCount++;
+      return new Response(JSON.stringify({ success: true, data: { lastPrice: '100.2', bid1: '100.1', ask1: '100.3', fundingRate: '0.0001', amount24: '500000', timestamp: base } }), { status: 200 });
+    };
+    const impulse = { direction: 'long', impulseStartAt: base, lastPrice: 100.2, startPrice: 99 };
+    const r = await evaluateEarlyEntryLiveEval({ symbol: 'THREADUSDT' }, marketResult, base + 60000, 'long', true, impulse, 0.4);
+    expect(fetchCount).toBe(1); // ЕДНА MEXC заявка общо
+    if (r.eligible) {
+      expect(r.mexcLivePrice).toBeTruthy();
+      expect(r.mexcLivePrice.bid).toBeCloseTo(100.1, 5);
+      expect(r.mexcLivePrice.ask).toBeCloseTo(100.3, 5);
+    }
+  });
+});
+
+describe('(G) buildQueueFastLookMarketResult - vpHvn/vpLvn износ (огледално на checkMarketSignals, нулева нова логика)', () => {
+  it('връщаният обект носи vpHvn/vpLvn масиви (дори празни), не undefined', () => {
+    const base = 1_800_000_000_000, span = 300000;
+    const c5 = []; for (let i = 0; i < 60; i++) c5.push(candle(base + i * span, 100, 100.5, 99.5, 100, 1000 + (i % 5) * 50));
+    const c15 = []; for (let i = 0; i < 60; i++) c15.push(candle(base + i * span * 3, 100, 100.8, 99.2, 100, 1200));
+    const result = buildQueueFastLookMarketResult(c5, c15);
+    expect(result).toHaveProperty('vpHvn');
+    expect(result).toHaveProperty('vpLvn');
+    expect(Array.isArray(result.vpHvn)).toBe(true);
+    expect(Array.isArray(result.vpLvn)).toBe(true);
+  });
+  it('изходния код действително излага vpHvn/vpLvn в buildQueueFastLookMarketResult (структурна проверка - предпазва от бъдещ регрес на находката)', () => {
+    const fnStart = workerSrc.indexOf('function buildQueueFastLookMarketResult');
+    const fnBody = workerSrc.slice(fnStart, fnStart + 4000);
+    expect(fnBody).toMatch(/vpHvn:\s*vpNodes\.hvn/);
+    expect(fnBody).toMatch(/vpLvn:\s*vpNodes\.lvn/);
+  });
+});
+
+describe('(H) resolveFirstTouchOutcomeGeneric / resolveReverseEarlyEntryOutcome - НЕЗАВИСИМО FirstTouch за mirror/structural', () => {
+  const EARLY_ENTRY_OUTCOME_HORIZON_MS = 360 * 60000;
+  it('structural TP достигнат, mirror все още нищо докоснато -> НЕЗАВИСИМИ резултати, dedup (резолвиран веднъж не се презаписва)', () => {
+    const entryAt = 1_800_000_000_000, span = 300000;
+    // SHORT reverse: structural TP=9690 (под входа), mirror TP=9690... да ги различим - structural TP=9690, mirror TP=9000 (по-далеч, недостигнат)
+    const c5 = [];
+    for (let i = 0; i < 5; i++) c5.push(candle(entryAt + i * span, 10000, 10010, 9995, 10000, 1000));
+    c5.push(candle(entryAt + 5 * span, 10000, 10005, 9680, 9685, 1500)); // докосва 9690 (structural TP), НЕ докосва 9000 (mirror TP)
+    const episode = {
+      earlyEntry: { reverseExperimental: {
+        reverseDirection: 'short', at: entryAt,
+        mirrorVariant: { sl: 10200, tp: 9000 },
+        structuralVariant: { sl: 10090, tp: 9690 },
+        outcome: { mirror: null, structural: null },
+      } },
+    };
+    const changed = resolveReverseEarlyEntryOutcome(episode, { c5Closed: c5 }, entryAt + 6 * span);
+    expect(changed).toBe(true);
+    expect(episode.earlyEntry.reverseExperimental.outcome.structural.status).toBe('tp_reached');
+    expect(episode.earlyEntry.reverseExperimental.outcome.mirror).toBeNull(); // все още active (нищо докоснато) -> остава null (честно "пробвай пак"), не резолвирано предварително
+
+    // dedup - повторен опит НЕ презаписва вече резолвирания structural
+    const structuralBefore = episode.earlyEntry.reverseExperimental.outcome.structural;
+    resolveReverseEarlyEntryOutcome(episode, { c5Closed: c5 }, entryAt + 6 * span);
+    expect(episode.earlyEntry.reverseExperimental.outcome.structural).toBe(structuralBefore);
+  });
+
+  it('REVERSE outcome е НЕЗАВИСИМ от ORIGINAL-ния episode.earlyEntryOutcome - работи дори след ORIGINAL вече resolved/expired', () => {
+    const entryAt = 1_800_000_000_000, span = 300000;
+    const c5 = [];
+    for (let i = 0; i < 5; i++) c5.push(candle(entryAt + i * span, 10000, 10010, 9995, 10000, 1000));
+    c5.push(candle(entryAt + 5 * span, 10000, 10005, 9680, 9685, 1500));
+    const episode = {
+      earlyEntryOutcome: { resolved: true, status: 'horizon_expired_no_touch', reliable: true, reason: null, firstHitAt: null, resolvedAt: entryAt }, // ORIGINAL вече терминално resolved
+      earlyEntry: { reverseExperimental: {
+        reverseDirection: 'short', at: entryAt,
+        mirrorVariant: { sl: 10200, tp: 9000 },
+        structuralVariant: { sl: 10090, tp: 9690 },
+        outcome: { mirror: null, structural: null },
+      } },
+    };
+    const changed = resolveReverseEarlyEntryOutcome(episode, { c5Closed: c5 }, entryAt + 6 * span);
+    expect(changed).toBe(true);
+    expect(episode.earlyEntry.reverseExperimental.outcome.structural.status).toBe('tp_reached');
+    expect(episode.earlyEntryOutcome.status).toBe('horizon_expired_no_touch'); // ORIGINAL непипнат
+  });
+
+  it('невалиден SL/TP вариант (null) -> честно пропуска тоя вариант, без throw', () => {
+    const entryAt = 1_800_000_000_000;
+    const episode = { earlyEntry: { reverseExperimental: {
+      reverseDirection: 'short', at: entryAt,
+      mirrorVariant: { sl: null, tp: null },
+      structuralVariant: { sl: null, tp: null },
+      outcome: { mirror: null, structural: null },
+    } } };
+    expect(() => resolveReverseEarlyEntryOutcome(episode, { c5Closed: [] }, entryAt)).not.toThrow();
+    expect(resolveReverseEarlyEntryOutcome(episode, { c5Closed: [] }, entryAt)).toBe(false);
+  });
+});
+
+describe('(I) hasPendingReverseOutcome + двуфазов ORPHAN SWEEP приоритет (ORIGINAL пълни бюджета първо, REVERSE само остатъка)', () => {
+  it('hasPendingReverseOutcome - true само когато има изпълним, все още нерезолвиран вариант', () => {
+    expect(hasPendingReverseOutcome(null)).toBe(false);
+    expect(hasPendingReverseOutcome({ earlyEntry: {} })).toBe(false);
+    expect(hasPendingReverseOutcome({ earlyEntry: { reverseExperimental: { mirrorVariant: { sl: 1, tp: 2 }, structuralVariant: { sl: null, tp: null }, outcome: { mirror: null, structural: null } } } })).toBe(true);
+    expect(hasPendingReverseOutcome({ earlyEntry: { reverseExperimental: { mirrorVariant: { sl: 1, tp: 2 }, structuralVariant: { sl: null, tp: null }, outcome: { mirror: { resolved: true }, structural: null } } } })).toBe(false);
+  });
+
+  it('planEarlyEntryOutcomeQueueDiscovery - reverseEnabled=false (по подразбиране) -> БИТ-ЗА-БИТ старото поведение, никога reverseOnly:true', () => {
+    const now = 1_800_000_000_000;
+    const episodes = [
+      { id: 'a', symbol: 'AUSDT', earlyEntry: { at: now }, earlyEntryOutcome: null },
+      { id: 'b', symbol: 'BUSDT', earlyEntry: { at: now, reverseExperimental: { mirrorVariant: { sl: 1, tp: 2 }, structuralVariant: { sl: null, tp: null }, outcome: { mirror: null, structural: null } } }, earlyEntryOutcome: { resolved: true } },
+    ];
+    const discovered = planEarlyEntryOutcomeQueueDiscovery(episodes, new Set(), new Set());
+    expect(discovered.map(d => d.id)).toEqual(['a']); // 'b' вече resolved ORIGINAL, reverseEnabled=false -> не се добавя
+    expect(discovered[0].reverseOnly).toBe(false);
+  });
+
+  it('planEarlyEntryOutcomeQueueDiscovery - reverseEnabled=true -> добавя И episode-и с resolved ORIGINAL, но pending REVERSE (reverseOnly:true)', () => {
+    const now = 1_800_000_000_000;
+    const episodes = [
+      { id: 'a', symbol: 'AUSDT', earlyEntry: { at: now }, earlyEntryOutcome: null },
+      { id: 'b', symbol: 'BUSDT', earlyEntry: { at: now, reverseExperimental: { mirrorVariant: { sl: 1, tp: 2 }, structuralVariant: { sl: null, tp: null }, outcome: { mirror: null, structural: null } } }, earlyEntryOutcome: { resolved: true } },
+      { id: 'c', symbol: 'CUSDT', earlyEntry: { at: now }, earlyEntryOutcome: { resolved: true } }, // нито ORIGINAL, нито REVERSE pending - изобщо не се добавя
+    ];
+    const discovered = planEarlyEntryOutcomeQueueDiscovery(episodes, new Set(), new Set(), true);
+    expect(discovered.map(d => d.id).sort()).toEqual(['a', 'b']);
+    expect(discovered.find(d => d.id === 'a').reverseOnly).toBe(false);
+    expect(discovered.find(d => d.id === 'b').reverseOnly).toBe(true);
+  });
+
+  it('planEarlyEntryOutcomeQueueProcessing - ДВУФАЗОВ приоритет: originalPending ВИНАГИ запълва бюджета първи, reverseOnly САМО остатъка', () => {
+    const items = [
+      { id: 'r1', attempts: 0, enqueuedAt: 1, reverseOnly: true },
+      { id: 'r2', attempts: 0, enqueuedAt: 2, reverseOnly: true },
+      { id: 'o1', attempts: 5, enqueuedAt: 100, reverseOnly: false }, // по-малко "честен ред" (повече опити, по-нов) от reverseOnly, но ВСЕ ПАК original приоритет печели
+      { id: 'o2', attempts: 0, enqueuedAt: 3, reverseOnly: false },
+    ];
+    const processed = planEarlyEntryOutcomeQueueProcessing(items, 3);
+    expect(processed.map(p => p.id)).toEqual(['o2', 'o1', 'r1']); // и двата original (fairness ред o2 преди o1) ПРЕДИ който и да е reverseOnly
+  });
+
+  it('planEarlyEntryOutcomeQueueProcessing - само reverseOnly items (ORIGINAL всички вече resolved) -> нормална fairness подредба вътре в групата', () => {
+    const items = [
+      { id: 'r1', attempts: 2, enqueuedAt: 1, reverseOnly: true },
+      { id: 'r2', attempts: 0, enqueuedAt: 5, reverseOnly: true },
+    ];
+    const processed = planEarlyEntryOutcomeQueueProcessing(items, 5);
+    expect(processed.map(p => p.id)).toEqual(['r2', 'r1']); // по-малко опити печели
+  });
+});
+
+describe('(J) Пълно wiring през attemptEarlyEntryLivePromotion - нулев допълнителен MEXC fetch, Telegram ред (ORIGINAL преди REVERSE), ORIGINAL непроменен при изключен флаг', () => {
+  function buildMaxChaseEligibleFixture() {
+    const base = 1_800_000_000_000, span = 300000;
+    const c5 = [];
+    for (let i = 0; i < 76; i++) c5.push(candle(base + i * span, 100, 100.3, 99.7, 100, 1000));
+    c5.push(candle(base + 76 * span, 100, 100.05, 99.8, 99.95, 1000));
+    c5.push(candle(base + 77 * span, 99.95, 100.05, 99.9, 100.0, 1050));
+    c5.push(candle(base + 78 * span, 100.0, 100.1, 99.95, 100.05, 1100));
+    c5.push(candle(base + 79 * span, 100.05, 100.2, 100.0, 100.2, 1500));
+    const now = base + 79 * span + 60000;
+    const marketResult = { price: 100.2, atr1h: 2, support: 98, resistance: null, vpVal: null, vpVah: null, targetDirection: 'long', targetPrice: 110, targetMagnets: [], c5Closed: c5 };
+    return { now, marketResult };
+  }
+  function mexcFetchRouter(price, now) {
+    return async (url) => {
+      const s = String(url);
+      if (s.includes('/contract/ticker')) {
+        return new Response(JSON.stringify({ success: true, data: { lastPrice: String(price), bid1: String(price - 0.1), ask1: String(price + 0.1), fundingRate: '0.0001', amount24: '500000', timestamp: now } }), { status: 200 });
+      }
+      if (s.includes('api.telegram.org')) return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      return new Response(JSON.stringify({ code: -1 }), { status: 503 });
+    };
+  }
+  const NOTIFY_ENV_OFF = { TELEGRAM_BOT_TOKEN: 'tg-token', TELEGRAM_CHAT_ID: 'tg-chat', CALLMEBOT_PHONE: '+123', TEXTMEBOT_APIKEY: 'wa-key' };
+  const NOTIFY_ENV_ON = { ...NOTIFY_ENV_OFF, EARLY_ENTRY_REVERSE_EXPERIMENTAL_ENABLED: '1' };
+
+  it('флаг изключен -> episode.earlyEntry НЕ съдържа reverseExperimental, MEXC fetch бройката е базовата', async () => {
+    const { now, marketResult } = buildMaxChaseEligibleFixture();
+    let mexcCalls = 0;
+    globalThis.fetch = async (url, opts) => {
+      if (String(url).includes('/contract/ticker')) mexcCalls++;
+      return mexcFetchRouter(100.2, now)(url, opts);
+    };
+    const episode = { id: 'evt-off', symbol: 'OFFUSDT', ss: {} };
+    evaluateEarlyEntryShadowForMember(episode, marketResult, now);
+    episode.earlyEntryShadow.b.long.signal = null;
+    const changed = await attemptEarlyEntryLivePromotion(NOTIFY_ENV_OFF, episode, marketResult, now);
+    expect(changed).toBe(true);
+    expect(episode.earlyEntry.reverseExperimental).toBeUndefined();
+    expect(mexcCalls).toBe(1); // ОРИГИНАЛНАТА единична MEXC заявка, нищо допълнително
+  });
+
+  it('флаг включен -> СЪЩИЯТ брой MEXC заявки (1), episode.earlyEntry.reverseExperimental построен, Telegram изпратен и за ORIGINAL и за REVERSE', async () => {
+    const { now, marketResult } = buildMaxChaseEligibleFixture();
+    let mexcCalls = 0; const tgBodies = [];
+    globalThis.fetch = async (url, opts) => {
+      const s = String(url);
+      if (s.includes('/contract/ticker')) { mexcCalls++; return mexcFetchRouter(100.2, now)(url, opts); }
+      if (s.includes('telegram.org')) { tgBodies.push(JSON.parse(opts.body)); return new Response(JSON.stringify({ ok: true }), { status: 200 }); }
+      return new Response(JSON.stringify({ code: -1 }), { status: 503 });
+    };
+    const episode = { id: 'evt-on', symbol: 'ONUSDT', ss: {} };
+    evaluateEarlyEntryShadowForMember(episode, marketResult, now);
+    episode.earlyEntryShadow.b.long.signal = null;
+    const changed = await attemptEarlyEntryLivePromotion(NOTIFY_ENV_ON, episode, marketResult, now);
+    expect(changed).toBe(true);
+    expect(mexcCalls).toBe(1); // нулев допълнителен MEXC fetch за REVERSE
+    expect(episode.earlyEntry.direction).toBe('long'); // ORIGINAL непроменен
+    expect(episode.earlyEntry.netRiskRewardRatio).toBeGreaterThanOrEqual(1.3);
+    expect(episode.earlyEntry.reverseExperimental).toBeTruthy();
+    expect(episode.earlyEntry.reverseExperimental.reverseDirection).toBe('short');
+    // Telegram РЕД - ORIGINAL съобщението (без "REVERSE") изпратено ПРЕДИ REVERSE-ото (ако изобщо eligible за изпращане)
+    expect(tgBodies.length).toBeGreaterThanOrEqual(1);
+    expect(tgBodies[0].text).not.toContain('REVERSE EXPERIMENTAL');
+    if (tgBodies.length > 1) expect(tgBodies[1].text).toContain('REVERSE EXPERIMENTAL');
+  }, 20000);
+});

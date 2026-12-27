@@ -779,7 +779,7 @@ describe('(G) sweepOrphanedEarlyEntryOutcomes (Жокер одит т.16) - EARL
     const activePoolIds = new Set(['ep2']);
     const existingQueueIds = new Set(['ep5']);
     const discovered = planEarlyEntryOutcomeQueueDiscovery(episodes, activePoolIds, existingQueueIds);
-    expect(discovered).toEqual([{ id: 'ep1', symbol: 'EEUSDT', enqueuedAt: now, attempts: 0 }]);
+    expect(discovered).toEqual([{ id: 'ep1', symbol: 'EEUSDT', enqueuedAt: now, attempts: 0, reverseOnly: false }]);
   });
 
   it('26.12.2026, собственикът одобри ТРАЙНА опашка (не само сортировка) - ЗАПИС, остарял отвъд всеки датиран прозорец (реален BCHUSDT случай, 561+ мин), ОСТАВА откриваем, щом вече е веднъж минал', () => {
@@ -790,7 +790,7 @@ describe('(G) sweepOrphanedEarlyEntryOutcomes (Жокер одит т.16) - EARL
     // НЕ вътре в чистата функция - веднъж видяна, остава в опашката завинаги.
     const veryOldEpisode = { id: 'ancient', symbol: 'ANCIENTUSDT', earlyEntry: { at: now - 800 * 60000 }, earlyEntryOutcome: null };
     const discovered = planEarlyEntryOutcomeQueueDiscovery([veryOldEpisode], new Set(), new Set());
-    expect(discovered).toEqual([{ id: 'ancient', symbol: 'ANCIENTUSDT', enqueuedAt: now - 800 * 60000, attempts: 0 }]);
+    expect(discovered).toEqual([{ id: 'ancient', symbol: 'ANCIENTUSDT', enqueuedAt: now - 800 * 60000, attempts: 0, reverseOnly: false }]);
   });
 
   it('planEarlyEntryOutcomeQueueProcessing - при РАВЕН брой опити подрежда НАЙ-СТАРИТЕ (по enqueuedAt) първо, отрязва до бюджета', () => {
