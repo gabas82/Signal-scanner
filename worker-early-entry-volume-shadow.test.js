@@ -10,12 +10,14 @@ import worker, {
   buildTop5VolumeDiagnostics, formatTop5VolumeDiagnostics, fetchOpenInterestHistWorker,
   evaluateEarlyEntryGateLive, evaluateEarlyEntryShadowForMember, attemptEarlyEntryLivePromotion,
   evaluateTop5CandidateForEpisode, buildQueueImpulseTop5Message, detectFreshImpulseAtr,
-  evaluateQueueImpulseForQueuedMember, resolveOrphanEarlyEntryOutcome,
+  evaluateQueueImpulseForQueuedMember, resolveOrphanEarlyEntryOutcome, processMrPoolMember,
+  isEarlyEntryVolumeShadowEnabled, armEarlyEntryVolumeShadow,
 } from './worker/worker.js';
 
 const realFetch = globalThis.fetch;
 afterEach(() => { globalThis.fetch = realFetch; });
 
+const ON = { EARLY_ENTRY_VOLUME_SHADOW_ENABLED: '1' }; // kill-switch включен; изключеното състояние е в (11)
 const BASE = 1_800_000_000_000, SPAN = 300000;
 const candle = (openTime, open, high, low, close, volume = 1000) => ({ openTime, open, high, low, close, volume });
 
@@ -54,6 +56,7 @@ function mexcRouter(price, now, log = []) {
 const gateCall = (episode, marketResult, now, { fromA = true, fromB = false } = {}) => {
   const impulse = detectFreshImpulseAtr(marketResult.c5Closed, now);
   const gate = evaluateEarlyEntryGateLive({ direction: 'long', impulse, marketResult });
+  armEarlyEntryVolumeShadow(ON, episode);
   recordEarlyEntryVolumeShadowGateCall(episode, { direction: 'long', fromA, fromB, impulse, gate, marketResult, now });
   return { impulse, gate };
 };
@@ -122,6 +125,7 @@ describe('(1) Изолация - непроменен ORIGINAL/REVERSE код', 
         if (broken) Object.defineProperty(episode, 'earlyEntryVolumeShadow', { enumerable: false, get() { throw new Error('boom'); } });
         try {
           evaluateEarlyEntryShadowForMember(episode, marketResult, now);
+          armEarlyEntryVolumeShadow(ON, episode);
           await attemptEarlyEntryLivePromotion({ TELEGRAM_BOT_TOKEN: 't', TELEGRAM_CHAT_ID: 'c', EARLY_ENTRY_REVERSE_EXPERIMENTAL_ENABLED: '1' }, episode, marketResult, now);
         } finally { Date.now = realNow; }
         const { earlyEntryVolumeShadow, ...rest } = broken ? { ...episode } : episode;
@@ -256,7 +260,7 @@ describe('(5) Проследяване и отчет', () => {
     expect(opp.reasons).toEqual({ volume_below_live_threshold: 1 });
     expect(opp.tracks.m0.lock).toBeNull(); expect(opp.tracks.m1.lock).toBeNull();
     for (const k of ['m2x', 'm3x', 'ref']) expect(opp.tracks[k].entry.at).toBe(now);
-    advanceEarlyEntryVolumeShadow(episode, after(marketResult, 10, 5), BASE + 90 * SPAN + 1000);
+    advanceEarlyEntryVolumeShadow(ON, episode, after(marketResult, 10, 5), BASE + 90 * SPAN + 1000);
     const o = opp.tracks.m2x.outcome, en = opp.tracks.m2x.entry;
     expect(o.result).toBe('TP');
     const risk = (en.price - en.sl) / en.price * 100;
@@ -274,9 +278,9 @@ describe('(5) Проследяване и отчет', () => {
     marketResult.volumeShadowInputs.takerHist[0] = { ...marketResult.volumeShadowInputs.takerHist[0], buyVol: 30, sellVol: 70 };
     gateCall(episode, marketResult, now);
     const t = episode.earlyEntryVolumeShadow.opportunities[0].tracks;
-    advanceEarlyEntryVolumeShadow(episode, after(marketResult, 60), BASE + 140 * SPAN);
+    advanceEarlyEntryVolumeShadow(ON, episode, after(marketResult, 60), BASE + 140 * SPAN);
     expect(t.m0.outcome).toBeNull();
-    advanceEarlyEntryVolumeShadow(episode, after(marketResult, 76), BASE + 156 * SPAN + 1000);
+    advanceEarlyEntryVolumeShadow(ON, episode, after(marketResult, 76), BASE + 156 * SPAN + 1000);
     expect(t.m0.outcome.result).toBe('EXPIRED'); expect(t.m0.outcome.netR).toBeLessThan(0);
     const m = buildEarlyEntryVolumeShadowReport([episode], { now: BASE + 157 * SPAN }).groups.a_long.models;
     expect(m.m3x.lost).toMatchObject({ entries: 1, expired: 1 }); expect(m.m3x.asConfirmation.rejected.entries).toBe(1);
@@ -301,7 +305,7 @@ describe('(5) Проследяване и отчет', () => {
     const { now, marketResult, episode } = setup(700);
     gateCall(episode, marketResult, now);
     const store = episode.earlyEntryVolumeShadow;
-    advanceEarlyEntryVolumeShadow(episode, { ...after(marketResult, 10, 5), volumeShadowInputs: { klineSource: 'mexc_futures' } }, BASE + 90 * SPAN);
+    advanceEarlyEntryVolumeShadow(ON, episode, { ...after(marketResult, 10, 5), volumeShadowInputs: { klineSource: 'mexc_futures' } }, BASE + 90 * SPAN);
     expect(store.opportunities[0].tracks.m2x.outcome).toMatchObject({ result: 'UNKNOWN', netR: null });
     const twin = { ...structuredClone(episode), id: 'y' };
     const r = buildEarlyEntryVolumeShadowReport([episode, twin], { now: now + 9 * 3600000 });
@@ -377,11 +381,11 @@ describe('(8) Дефект 1 - SHADOW-only промяна се записва п
   const measuredTick = async (episode, c5, at) => {
     const member = { id: episode.id, symbol: episode.symbol, active: false };
     const probe = kvWith({ ...episode, map: undefined });
-    await evaluateQueueImpulseForQueuedMember({ ALERT_STATE: probe }, member, c5, [], at, 'binance');
+    await evaluateQueueImpulseForQueuedMember({ ...ON, ALERT_STATE: probe }, member, c5, [], at, 'binance');
     const map = JSON.parse(probe.m.get(`mrepisode:${episode.id}`)).map;
     expect(map).toBeTruthy();
     const kv = kvWith({ ...episode, map });
-    await evaluateQueueImpulseForQueuedMember({ ALERT_STATE: kv }, member, c5, [], at, 'binance');
+    await evaluateQueueImpulseForQueuedMember({ ...ON, ALERT_STATE: kv }, member, c5, [], at, 'binance');
     return kv;
   };
 
@@ -400,14 +404,14 @@ describe('(8) Дефект 1 - SHADOW-only промяна се записва п
   });
   it('advance връща true и за запис, направен от гейта в СЪЩИЯ тик, и за препълване; false без промяна', () => {
     const { now, marketResult, episode } = blockedEpisode('evq3');
-    expect(advanceEarlyEntryVolumeShadow(episode, marketResult, now)).toBe(true);
-    expect(advanceEarlyEntryVolumeShadow(episode, marketResult, now)).toBe(false);
-    expect(advanceEarlyEntryVolumeShadow({ ss: {} }, marketResult, now)).toBe(false);
+    expect(advanceEarlyEntryVolumeShadow(ON, episode, marketResult, now)).toBe(true);
+    expect(advanceEarlyEntryVolumeShadow(ON, episode, marketResult, now)).toBe(false);
+    expect(advanceEarlyEntryVolumeShadow(ON, { ss: {} }, marketResult, now)).toBe(false);
     const store = episode.earlyEntryVolumeShadow;
     while (store.opportunities.length < EV_SHADOW_MAX_OPPORTUNITIES) store.opportunities.unshift({ ...structuredClone(store.opportunities[0]), direction: 'short' });
     gateCall(episode, marketResult, now, { fromA: false, fromB: true });
     expect(store.droppedOpportunities).toBe(1);
-    expect(advanceEarlyEntryVolumeShadow(episode, marketResult, now)).toBe(true);
+    expect(advanceEarlyEntryVolumeShadow(ON, episode, marketResult, now)).toBe(true);
   });
   for (const [label, tpAt, puts] of [['SHADOW изход -> 1 запис', 5, 1], ['без промяна -> 0 записа', null, 0]]) {
     it(`orphan резолвър: ORIGINAL остава чакащ, ${label}; върнатият changed описва само ORIGINAL/REVERSE`, async () => {
@@ -416,7 +420,7 @@ describe('(8) Дефект 1 - SHADOW-only промяна се записва п
       const kv = kvWith(episode);
       const raw = [...marketResult.c5Closed, ...later(11, tpAt)].map(c => [c.openTime, `${c.open}`, `${c.high}`, `${c.low}`, `${c.close}`, `${c.volume}`]);
       globalThis.fetch = async () => ({ ok: true, status: 200, text: async () => JSON.stringify(raw), json: async () => raw });
-      const r = await resolveOrphanEarlyEntryOutcome({ ALERT_STATE: kv, RELAY_URL: 'https://relay.test', RELAY_TOKEN: 't' }, episode.id, BASE + 90 * SPAN + 1000);
+      const r = await resolveOrphanEarlyEntryOutcome({ ...ON, ALERT_STATE: kv, RELAY_URL: 'https://relay.test', RELAY_TOKEN: 't' }, episode.id, BASE + 90 * SPAN + 1000);
       expect(r).toEqual({ found: true, changed: false, originalPending: true, reversePending: false });
       expect(kv.puts.length).toBe(puts);
       const saved = JSON.parse(kv.m.get(`mrepisode:${episode.id}`));
@@ -475,11 +479,11 @@ describe('(10) Дефект 3 - изход само от същия извест
     const { now, marketResult } = fixture({ lastVolume: 700 });
     Object.assign(marketResult.volumeShadowInputs, flowInputs(now));
     const episode = prev ?? { id: 's', symbol: 'SUSDT', ss: {} };
-    if (!prev) { gateCall(episode, marketResult, now); advanceEarlyEntryVolumeShadow(episode, marketResult, now); }
+    if (!prev) { gateCall(episode, marketResult, now); advanceEarlyEntryVolumeShadow(ON, episode, marketResult, now); }
     const track = episode.earlyEntryVolumeShadow.opportunities[0].tracks.m2x;
     if (!prev) for (const t of Object.values(episode.earlyEntryVolumeShadow.opportunities[0].tracks)) if (t.entry) t.entry.klineSource = entrySource;
     const c5 = [...marketResult.c5Closed, ...Array.from({ length: 10 }, (_, i) => candle(BASE + (80 + i) * SPAN, 100.2, i === 5 ? 111 : 100.4, 100.0, 100.2, 1000))];
-    const changed = advanceEarlyEntryVolumeShadow(episode, { ...marketResult, c5Closed: c5, volumeShadowInputs: outcomeSource === null ? undefined : { klineSource: outcomeSource } }, BASE + 90 * SPAN + 1000 + tick * SPAN);
+    const changed = advanceEarlyEntryVolumeShadow(ON, episode, { ...marketResult, c5Closed: c5, volumeShadowInputs: outcomeSource === null ? undefined : { klineSource: outcomeSource } }, BASE + 90 * SPAN + 1000 + tick * SPAN);
     return { episode, track, changed };
   };
   it('вход mexc_futures, следващ ред null -> UNKNOWN, не TP; outcomeKlineSource е честно null', () => {
@@ -504,4 +508,89 @@ describe('(10) Дефект 3 - изход само от същия извест
     expect(again.changed).toBe(true); expect(again.track.outcome).toMatchObject({ result: 'TP', outcomeKlineSource: 'mexc_futures' });
     expect(run(null, 'binance', 3, episode).track.outcome.result).toBe('TP'); // потвърден изход не се презаписва
   });
+});
+
+describe('(11) Kill-switch EARLY_ENTRY_VOLUME_SHADOW_ENABLED - изключен по подразбиране', () => {
+  const OFF = {};
+  const later = (n, tpAt = null) => Array.from({ length: n }, (_, i) => candle(BASE + (80 + i) * SPAN, 100.2, i === tpAt ? 111 : 100.4, 100.0, 100.2, 1000));
+  const makeKv = (episode) => {
+    const m = new Map([[`mrepisode:${episode.id}`, JSON.stringify(episode)]]);
+    return { m, puts: [], async get(k) { return m.get(k) ?? null; }, async put(k, v) { this.puts.push(k); m.set(k, v); }, async list() { return { keys: [], list_complete: true }; } };
+  };
+  // Episode с вече отворен SHADOW вход, чийто TP е в по-късните свещи.
+  const withOpenShadow = (id) => {
+    const { now, marketResult } = fixture({ lastVolume: 700 });
+    Object.assign(marketResult.volumeShadowInputs, flowInputs(now));
+    const episode = { id, symbol: 'KSUSDT', ss: {}, mr: {} };
+    gateCall(episode, marketResult, now);
+    expect(episode.earlyEntryVolumeShadow.opportunities[0].tracks.m2x.entry).toBeTruthy();
+    return { now, marketResult, episode };
+  };
+  const toRaw = (cs) => cs.map(c => [c.openTime, `${c.open}`, `${c.high}`, `${c.low}`, `${c.close}`, `${c.volume}`, c.openTime + SPAN - 1, '1000', 10, '500', '500', '0']);
+
+  it("само '1' включва", () => {
+    expect(isEarlyEntryVolumeShadowEnabled(ON)).toBe(true);
+    for (const v of ['true', '0', '', undefined, null]) expect(isEarlyEntryVolumeShadowEnabled({ EARLY_ENTRY_VOLUME_SHADOW_ENABLED: v })).toBe(false);
+    expect(isEarlyEntryVolumeShadowEnabled(undefined)).toBe(false);
+    expect(isEarlyEntryVolumeShadowEnabled({ EARLY_ENTRY_REVERSE_EXPERIMENTAL_ENABLED: '1' })).toBe(false);
+  });
+
+  it('queued, реален гейт отказ: изключен -> SHADOW не се създава; ORIGINAL данните и броят записи са същите като с включен', async () => {
+    const { now, marketResult } = fixture({ lastVolume: 700 });
+    const run = async (env) => {
+      const kv = makeKv({ id: 'k1', symbol: 'KSUSDT', ss: {}, mr: {} });
+      await evaluateQueueImpulseForQueuedMember({ ...env, ALERT_STATE: kv }, { id: 'k1', symbol: 'KSUSDT', active: false }, marketResult.c5Closed, [], now, 'binance');
+      const { earlyEntryVolumeShadow, ...rest } = JSON.parse(kv.m.get('mrepisode:k1'));
+      return { puts: kv.puts, rest, shadow: earlyEntryVolumeShadow };
+    };
+    const off = await run(OFF), on = await run(ON);
+    expect(off.rest.earlyEntryGateMiss?.reason).toMatch(/_below_live_threshold$/); // гейтът реално е извикан и е отказал
+    expect(off.shadow).toBeUndefined(); expect(on.shadow.opportunities.length).toBeGreaterThan(0);
+    expect(off.rest).toEqual(on.rest); expect(off.puts).toEqual(on.puts);
+  });
+
+  it('съществуващи SHADOW данни: гейт запис, advance и orphan не ги променят и не пишат в KV', async () => {
+    const { now, marketResult, episode } = withOpenShadow('k2');
+    episode.earlyEntry = { at: now, direction: 'long', sl: 50, tp: 200 };
+    const before = JSON.stringify(episode), at = BASE + 90 * SPAN + 1000;
+    const c5 = [...marketResult.c5Closed, ...later(11, 5)];
+    expect(advanceEarlyEntryVolumeShadow(OFF, episode, { ...marketResult, c5Closed: c5 }, at)).toBe(false);
+    armEarlyEntryVolumeShadow(OFF, episode); // изключване след предишно включване на същия обект
+    const impulse = detectFreshImpulseAtr(marketResult.c5Closed, BASE + 80 * SPAN + 90000);
+    recordEarlyEntryVolumeShadowGateCall(episode, { direction: 'long', fromA: true, fromB: true, impulse, gate: { eligible: false }, marketResult, now: BASE + 80 * SPAN + 90000 });
+    expect(JSON.stringify(episode)).toBe(before);
+    globalThis.fetch = async () => new Response(JSON.stringify(toRaw(c5)), { status: 200 });
+    for (const [env, puts] of [[OFF, 0], [ON, 1]]) {
+      const kv = makeKv(episode);
+      await resolveOrphanEarlyEntryOutcome({ ...env, ALERT_STATE: kv, RELAY_URL: 'https://relay.test', RELAY_TOKEN: 't' }, 'k2', at);
+      expect(kv.puts.length).toBe(puts);
+      if (!puts) expect(kv.m.get('mrepisode:k2')).toBe(before);
+    }
+  });
+
+  it('активен пул (processMrPoolMember): изключен -> SHADOW непроменен, включен -> изходът се резолвира', async () => {
+    const { marketResult, episode } = withOpenShadow('k3');
+    const at = BASE + 91 * SPAN + 1000;
+    const c5 = toRaw([...marketResult.c5Closed, ...later(12, 5)]);
+    const flat = (interval, limit) => { const ms = { '1m': 60000, '5m': SPAN, '15m': 900000, '1h': 3600000, '4h': 14400000, '1d': 86400000 }[interval] ?? 3600000;
+      return toRaw(Array.from({ length: limit }, (_, i) => candle(Math.floor(at / ms) * ms - (limit - 1 - i) * ms, 100, 101, 99, 100))); };
+    const realNow = Date.now; Date.now = () => at;
+    globalThis.fetch = async (url) => {
+      const u = new URL(String(url));
+      if (u.pathname.includes('/klines')) return new Response(JSON.stringify(u.searchParams.get('interval') === '5m' ? c5 : flat(u.searchParams.get('interval'), Number(u.searchParams.get('limit')) || 100)), { status: 200 });
+      return new Response(JSON.stringify({ code: -1 }), { status: 503 });
+    };
+    try {
+      const shadows = [];
+      for (const env of [OFF, ON]) {
+        const kv = makeKv(episode);
+        await processMrPoolMember({ ...env, ALERT_STATE: kv, RELAY_URL: 'https://relay.mock', RELAY_TOKEN: 's' },
+          { id: 'k3', symbol: 'KSUSDT', priority: 2, kind: 'anomaly', enteredAt: BASE, active: true, weakStreak: 0, setupInvalidatedCount: 0, firstAnalysisPrice: null, nextCheckAt: at }, at);
+        expect(kv.puts).toContain('mrepisode:k3');
+        shadows.push(JSON.parse(kv.m.get('mrepisode:k3')).earlyEntryVolumeShadow);
+      }
+      expect(shadows[0]).toEqual(JSON.parse(JSON.stringify(episode.earlyEntryVolumeShadow)));
+      expect(shadows[1].opportunities[0].tracks.m2x.outcome.result).toBe('TP');
+    } finally { Date.now = realNow; }
+  }, 20000);
 });

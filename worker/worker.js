@@ -11454,6 +11454,7 @@ export {
   // EARLY ENTRY — VOLUME SHADOW (27.12.2026) - изложени само за unit тестове.
   EARLY_ENTRY_VOLUME_SHADOW_VERSION, EV_SHADOW_THRESHOLDS, EV_SHADOW_COHORT_PERCENTILES, EV_SHADOW_MAX_OPPORTUNITIES,
   readMrHandoffMarketCap, buildEarlyEntryVolumeShadowMetrics, evaluateEarlyEntryVolumeShadowModels, evaluateEarlyEntryVolumeShadowPlan,
+  isEarlyEntryVolumeShadowEnabled, armEarlyEntryVolumeShadow,
   recordEarlyEntryVolumeShadowGateCall, advanceEarlyEntryVolumeShadow, resolveEarlyEntryVolumeShadowOutcomes,
   buildEarlyEntryVolumeShadowReport, buildTop5VolumeDiagnostics, formatTop5VolumeDiagnostics,
   evaluateEarlyEntryDirectionCandidate, fetchOpenInterestHistWorker,
@@ -17747,8 +17748,9 @@ async function processMrPoolMember(env, member, now) {
   // симетрично LONG/SHORT, без промяна в самите мех. А/Б/гейт функции.
   if (episode) {
     evaluateEarlyEntryShadowForMember(episode, result, now);
+    armEarlyEntryVolumeShadow(env, episode); // SHADOW kill-switch - важи за гейт записа вътре в promotion-а
     await attemptEarlyEntryLivePromotion(env, episode, result, now);
-    advanceEarlyEntryVolumeShadow(episode, result, now); // SHADOW само; резултатът не е нужен - saveMrEpisode в края тук е безусловен
+    advanceEarlyEntryVolumeShadow(env, episode, result, now); // SHADOW само; резултатът не е нужен - saveMrEpisode в края тук е безусловен
     // TOP 5 ПРЕДВАРИТЕЛНО ПРЕДУПРЕЖДЕНИЕ (задача №68) - СЛЕД shadow/live
     // promotion в СЪЩИЯ тик (established по-горе), за да види НАЙ-ПРЕСНИЯ
     // shadow.lastMiss/earlyEntry резултат тоя цикъл - нулев нов fetch.
@@ -21053,6 +21055,31 @@ function resolveReverseEarlyEntryOutcome(episode, result, now) {
 //   Migration Radar ДНЕС не ги изпраща -> null / 'UNKNOWN'. НИКОГА не се извежда
 //   обратно от oi_mcap (закръглено съотношение), НИКОГА не се замества с FDV
 //   или supply x цена, нула заявки към CoinGecko или друг външен API.
+//
+// КИЛ СУИЧ: env.EARLY_ENTRY_VOLUME_SHADOW_ENABLED==='1', изключен по подразбиране,
+// независим от REVERSE. Проверява се само в трите функции тук; измервателният код
+// под тях няма достъп до env. Изключен = нищо не се създава, променя или записва в
+// episode.earlyEntryVolumeShadow; вече натрупаните данни остават четими.
+function isEarlyEntryVolumeShadowEnabled(env) {
+  return String(env?.EARLY_ENTRY_VOLUME_SHADOW_ENABLED ?? '').trim() === '1';
+}
+// Гейт записът (ВХОДНА ТОЧКА 1) се вика през attemptEarlyEntryLivePromotion /
+// attemptEarlyEntryConflictResolution, чийто текст е замразен със sha256 тест -
+// затова env не се прекарва през тях. Вместо това caller-ът, който има env,
+// маркира конкретния episode обект преди promotion-а. Немаркиран = изключен.
+const evShadowArmed = new WeakSet();
+function armEarlyEntryVolumeShadow(env, episode) {
+  if (isEarlyEntryVolumeShadowEnabled(env)) evShadowArmed.add(episode);
+  else evShadowArmed.delete(episode);
+}
+function advanceEarlyEntryVolumeShadow(env, episode, marketResult, now) {
+  if (!isEarlyEntryVolumeShadowEnabled(env)) return false;
+  return evShadowAdvance(episode, marketResult, now);
+}
+function resolveEarlyEntryVolumeShadowOutcomes(env, episode, c5Closed, klineSource, now) {
+  if (!isEarlyEntryVolumeShadowEnabled(env)) return false;
+  return evShadowResolveOutcomes(episode, c5Closed, klineSource, now);
+}
 const EARLY_ENTRY_VOLUME_SHADOW_VERSION = 'evs-v1';
 // ── ФИКСИРАНИ ПРАГОВЕ ──────────────────────────────────────────────────────
 // Заковани ПРЕДИ каквато и да е оценка върху реални изходи. Експертни
@@ -21357,6 +21384,7 @@ function evShadowObserve(episode, { mechanism, direction, impulse, gate, marketR
 // ВХОДНА ТОЧКА 1 - вика се при ВСЯКО извикване на evaluateEarlyEntryGateLive
 // (единственото място: evaluateEarlyEntryDirectionCandidate). `gate` се чете, не се променя.
 function recordEarlyEntryVolumeShadowGateCall(episode, { direction, fromA, fromB, impulse, gate, marketResult, now }) {
+  if (!evShadowArmed.has(episode)) return; // kill-switch, виж armEarlyEntryVolumeShadow
   try {
     // А и Б са ОТДЕЛНИ възможности, дори при една посока - групите не се смесват.
     if (fromA) evShadowObserve(episode, { mechanism: 'a', direction, impulse, gate, marketResult, now, viaGateCall: true });
@@ -21369,7 +21397,7 @@ function recordEarlyEntryVolumeShadowGateCall(episode, { direction, fromA, fromB
 // модели биха били ощетени), (б) резолвира изходи от вече наличните свещи.
 // Връща true, ако SHADOW данните реално са променени в тоя тик (ВКЛ. от гейт
 // записа във ВХОДНА ТОЧКА 1) - caller-ът го включва в save условието си.
-function advanceEarlyEntryVolumeShadow(episode, marketResult, now) {
+function evShadowAdvance(episode, marketResult, now) {
   const store = episode?.earlyEntryVolumeShadow;
   if (!store) return false;
   try {
@@ -21390,7 +21418,7 @@ function advanceEarlyEntryVolumeShadow(episode, marketResult, now) {
       const gate = evaluateEarlyEntryGateLive({ direction: o.direction, impulse: imp, marketResult });
       evShadowObserve(episode, { mechanism: o.mechanism, direction: o.direction, impulse: imp, gate, marketResult, now, viaGateCall: false, continueOpp: o, allowNewLocks: fresh != null });
     }
-    if (resolveEarlyEntryVolumeShadowOutcomes(episode, marketResult?.c5Closed, marketResult?.volumeShadowInputs?.klineSource ?? null, now)) evShadowDirty.add(store);
+    if (evShadowResolveOutcomes(episode, marketResult?.c5Closed, marketResult?.volumeShadowInputs?.klineSource ?? null, now)) evShadowDirty.add(store);
   } catch (err) { console.error(`EARLY ENTRY VOLUME SHADOW error (${episode?.symbol}): ${err.message}`); }
   return evShadowDirty.delete(store);
 }
@@ -21405,7 +21433,7 @@ function advanceEarlyEntryVolumeShadow(episode, marketResult, now) {
 // 'UNKNOWN' (outcomeKlineSource пази реалния източник, вкл. null). UNKNOWN не е
 // терминален: по-късен тик със съвпадащ източник преизчислява целия път от входа.
 const evShadowSourceKnown = (s) => s != null && s !== 'unknown';
-function resolveEarlyEntryVolumeShadowOutcomes(episode, c5Closed, klineSource, now) {
+function evShadowResolveOutcomes(episode, c5Closed, klineSource, now) {
   const store = episode?.earlyEntryVolumeShadow;
   if (!store || !Array.isArray(c5Closed)) return false;
   let changed = false;
@@ -21837,7 +21865,7 @@ async function resolveOrphanEarlyEntryOutcome(env, episodeId, now) {
   // във връщания `changed` (той описва само ORIGINAL/REVERSE за sweep-а).
   let changedVolumeShadow = false;
   try {
-    changedVolumeShadow = resolveEarlyEntryVolumeShadowOutcomes(episode, result.c5Closed, { binanceAnalyticalOnly: 'binance', mexcFutures: 'mexc_futures', mexcSpot: 'mexc_spot' }[source] ?? null, now);
+    changedVolumeShadow = resolveEarlyEntryVolumeShadowOutcomes(env, episode, result.c5Closed, { binanceAnalyticalOnly: 'binance', mexcFutures: 'mexc_futures', mexcSpot: 'mexc_spot' }[source] ?? null, now);
   } catch (e) { /* SHADOW никога не чупи sweep-а */ }
   const changed = changedOriginal || changedReverse;
   if (changed || changedVolumeShadow) await saveMrEpisode(env, episode);
@@ -22923,9 +22951,10 @@ async function evaluateQueueImpulseForQueuedMember(env, member, c5Candles, c15Ca
   // EARLY ENTRY LIVE (24.12.2026, собственик, ОКОНЧАТЕЛНО РЕШЕНИЕ) - СЛЕД
   // SHADOW оценката, В СЪЩИЯ тик - "незабавен ENTRY при изпълнение на
   // условията", никога отложено за следващ цикъл.
+  armEarlyEntryVolumeShadow(env, episode); // SHADOW kill-switch - важи за гейт записа вътре в promotion-а
   const changedLive = await attemptEarlyEntryLivePromotion(env, episode, marketResult, now);
   // SHADOW само - влиза единствено в save условието по-долу, не в решение.
-  const changedVolumeShadow = advanceEarlyEntryVolumeShadow(episode, marketResult, now);
+  const changedVolumeShadow = advanceEarlyEntryVolumeShadow(env, episode, marketResult, now);
   // TOP 5 ПРЕДВАРИТЕЛНО ПРЕДУПРЕЖДЕНИЕ (задача №68) - СЪЩОТО огледало на
   // active пътя по-горе, за still-queued членове.
   const changedTop5 = evaluateTop5CandidateForEpisode(episode, marketResult, now);
