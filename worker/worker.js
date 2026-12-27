@@ -6758,7 +6758,12 @@ async function fetchOpenInterestHistWorker(env, symbol, period = '5m', limit = 6
     if (!r.ok) return null;
     const data = await r.json();
     if (!Array.isArray(data) || !data.length) return null;
-    return data.map(d => ({ time: d.timestamp, oi: parseFloat(d.sumOpenInterest) })).filter(d => isFinite(d.oi));
+    // oiUsd - вече присъства в СЪЩИЯ отговор (нулева нова заявка); чете се само
+    // от EARLY ENTRY VOLUME SHADOW. Липсва -> null, не 0.
+    return data.map(d => ({
+      time: d.timestamp, oi: parseFloat(d.sumOpenInterest),
+      oiUsd: Number.isFinite(parseFloat(d.sumOpenInterestValue)) ? parseFloat(d.sumOpenInterestValue) : null,
+    })).filter(d => isFinite(d.oi));
   } catch (e) {
     return null;
   }
@@ -8882,6 +8887,9 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate') {
     // видимост навън, нулево ново изчисление/заявка, никой съществуващ
     // caller не го четеше преди.
     priceSource,
+    // EARLY ENTRY VOLUME SHADOW (27.12.2026) - суровите, ВЕЧЕ изтеглени по-горе
+    // серии, само видимост навън. Никоя ENTRY/гейт функция не ги чете.
+    volumeShadowInputs: { klineSource: priceSource, oiHist, takerHist, spotTakerHist: spotKlinesHist, fundingPct: fundingCycle },
     // ADAPTIVE SHORT (13.12.2026, виж calcDailyBtcRegimeSnapshot по-горе) -
     // вече изтеглените BTC 1ч затворени свещи (c1h.slice(0,-1), виж
     // декларацията по-горе) - нулево ново мрежово извикване, само видимост
@@ -11443,6 +11451,13 @@ export {
   buildReverseEarlyEntryExperimental, attachReverseEarlyEntryExperimental,
   buildReverseEarlyEntryNotificationText, attemptReverseEarlyEntryDelivery,
   resolveFirstTouchOutcomeGeneric, resolveReverseEarlyEntryOutcome, hasPendingReverseOutcome,
+  // EARLY ENTRY — VOLUME SHADOW (27.12.2026) - изложени само за unit тестове.
+  EARLY_ENTRY_VOLUME_SHADOW_VERSION, EV_SHADOW_THRESHOLDS, EV_SHADOW_COHORT_PERCENTILES, EV_SHADOW_MAX_OPPORTUNITIES,
+  readMrHandoffMarketCap, buildEarlyEntryVolumeShadowMetrics, evaluateEarlyEntryVolumeShadowModels, evaluateEarlyEntryVolumeShadowPlan,
+  isEarlyEntryVolumeShadowEnabled, armEarlyEntryVolumeShadow,
+  recordEarlyEntryVolumeShadowGateCall, advanceEarlyEntryVolumeShadow, resolveEarlyEntryVolumeShadowOutcomes,
+  buildEarlyEntryVolumeShadowReport, buildTop5VolumeDiagnostics, formatTop5VolumeDiagnostics,
+  evaluateEarlyEntryDirectionCandidate, fetchOpenInterestHistWorker,
   // ФИКСИРАН КОНФЛИКТЕН ПРОЗОРЕЦ + НЕЗАВИСИМА ОЦЕНКА НА А/Б + "НОВА
   // ВЪЗМОЖНОСТ СЛЕД ИЗТИЧАНЕ" (Жокер одит т.12/13/24, 25.12.2026,
   // допълнение от собственика) - изложени само за unit тестове.
@@ -13211,7 +13226,21 @@ function buildMrEpisodeFromEvent(event, binanceSymbol, now) {
     },
     ss: { received: now, first_analysis: null, setup: null, armed: null, entry: null, signal_sent: null, vetoCount: 0, lastVeto: null },
     already_in: null, status: 'queued', exitReason: null, exitedAt: null,
+    // Само когато събитието РЕАЛНО носи валидни mcap_usd+mcap_at - иначе
+    // episode-ът е байт-идентичен на досегашния.
+    ...(readMrHandoffMarketCap(event) ? { mrMarketCap: readMrHandoffMarketCap(event) } : {}),
   };
+}
+// Готов приемник за два БЪДЕЩИ handoff полета (snake_case, като oi_usd/oi_mcap):
+//   mcap_usd - сурова circulating market cap в USD (perpscan "mcap_usd")
+//   mcap_at  - кога реално е обновена ("mcaps_at"): ISO низ или unix секунди
+// Без валиден timestamp стойността се отхвърля - възрастта ѝ е непроверима.
+// Чете САМО тия две имена: oi_mcap и каквото и да е FDV поле се игнорират тук.
+function readMrHandoffMarketCap(event) {
+  const usd = event?.mcap_usd, rawAt = event?.mcap_at;
+  if (typeof usd !== 'number' || !Number.isFinite(usd) || !(usd > 0)) return null;
+  const at = typeof rawAt === 'number' ? rawAt * 1000 : (typeof rawAt === 'string' ? Date.parse(rawAt) : NaN);
+  return Number.isFinite(at) && at > 0 ? { usd, at, source: 'mr_handoff_mcap_usd' } : null;
 }
 async function saveMrEpisode(env, episode) {
   if (!env.ALERT_STATE) return;
@@ -17719,7 +17748,9 @@ async function processMrPoolMember(env, member, now) {
   // симетрично LONG/SHORT, без промяна в самите мех. А/Б/гейт функции.
   if (episode) {
     evaluateEarlyEntryShadowForMember(episode, result, now);
+    armEarlyEntryVolumeShadow(env, episode); // SHADOW kill-switch - важи за гейт записа вътре в promotion-а
     await attemptEarlyEntryLivePromotion(env, episode, result, now);
+    advanceEarlyEntryVolumeShadow(env, episode, result, now); // SHADOW само; резултатът не е нужен - saveMrEpisode в края тук е безусловен
     // TOP 5 ПРЕДВАРИТЕЛНО ПРЕДУПРЕЖДЕНИЕ (задача №68) - СЛЕД shadow/live
     // promotion в СЪЩИЯ тик (established по-горе), за да види НАЙ-ПРЕСНИЯ
     // shadow.lastMiss/earlyEntry резултат тоя цикъл - нулев нов fetch.
@@ -18230,6 +18261,7 @@ function formatTop5BuildingReason(reason) {
   if (reason === 'last_candle_reversed_against_direction') return 'последната свещ обърна срещу посоката';
   // Т.3б - сигналът вече е shadow-eligible (замразен), но LIVE гейтът ОЩЕ
   // отказва промоция тоя тик (episode.earlyEntryGateMiss, established).
+  if (reason === 'volume_below_live_threshold' || reason === 'volume_below_median_threshold') return 'обемът е под прага на гейта';
   if (reason === 'live_gate_pending') return 'чака LIVE гейта да потвърди';
   return reason ?? '?';
 }
@@ -18273,6 +18305,7 @@ function buildQueueImpulseTop5Message({ candidate, rank, mexcLivePrice, mexcExec
     `TOP 5 селекция (firstSeenAt): ${freshMin != null ? freshMin + ' мин преди' : '?'}`,
     '',
     `Причина за селекция (все още НЕ изпълним вход): ${formatTop5BuildingReason(candidate.reason)} · нетно R:R ${candidate.netRiskRewardRatio != null ? candidate.netRiskRewardRatio.toFixed(2) : '—'}`,
+    formatTop5VolumeDiagnostics(candidate.volumeDiagnostics),
     '',
     `Последна реална оценка (${evalAgoMin != null ? evalAgoMin + ' мин преди' : '?'}): ${formatPrice(candidate.evaluatedPrice)}`,
     `Текущи нива (последен оценен опит, НЕ ангажиран план): ${formatPrice(candidate.entryPrice)}`,
@@ -18403,7 +18436,7 @@ async function runQueueImpulseTop5Ranking(env, pool, now) {
       minutesSinceImpulseStart: tc.minutesSinceImpulseStart,
       entryPrice: tc.entryPrice, primarySl: tc.primarySl, primaryTp: tc.primaryTp,
       mapCountMet: episode.map?.countMet ?? null,
-      evaluatedPrice, evaluatedAt: tc.lastEvaluatedAt, episode,
+      evaluatedPrice, evaluatedAt: tc.lastEvaluatedAt, volumeDiagnostics: tc.volumeDiagnostics ?? null, episode,
     });
   }
   const { ranked, top5 } = rankQueueImpulseCandidates(candidates, now);
@@ -19169,7 +19202,7 @@ async function runMrFastLook(env, candidates, now = Date.now(), onCandidateData 
           // (никакво решение все още не е взето на тоя етап), не фабрикация.
           let enrichment = null;
           if (hasData && onCandidateData) {
-            try { enrichment = await onCandidateData(c, c5Candles, c15Candles); } catch (e) { /* никога не чупи FastLook записа - виж ERE прецедента другаде */ }
+            try { enrichment = await onCandidateData(c, c5Candles, c15Candles, fetched.priceSource); } catch (e) { /* никога не чупи FastLook записа - виж ERE прецедента другаде */ }
           }
           archiveItems.push({
             id: c.id, symbol: c.symbol, status: hasData ? 'ok' : 'no_data',
@@ -19623,6 +19656,8 @@ function evaluateTop5CandidateForEpisode(episode, marketResult, now) {
           // gm.at - анкерът ТРЯБВА да е спрямо sig.at (действителния
           // timestamp на източника на импулса), НЕ спрямо now.
           impulseStartAt: sig.minutesSinceImpulseStart != null ? sig.at - sig.minutesSinceImpulseStart * 60000 : null,
+          // Честните числа зад обемния отказ (gm.at===now -> СЪЩИТЕ свещи, които гейтът видя).
+          volumeDiagnostics: buildTop5VolumeDiagnostics({ reason: gm.reason, direction: gm.direction, marketResult, now, mrMarketCap: episode.mrMarketCap ?? null }),
         });
       }
     }
@@ -19727,6 +19762,8 @@ function evaluateTop5CandidateForEpisode(episode, marketResult, now) {
     // minutesSinceImpulseStart - само мех. А (и gate-miss огледалото му) го
     // носи - честно null (UNKNOWN), не фабрикуван, когато липсва.
     minutesSinceImpulseStart: best.minutesSinceImpulseStart,
+    // Само при обемен отказ на гейта - действителен обем/медиана/съотношение/праг.
+    ...(best.volumeDiagnostics ? { volumeDiagnostics: best.volumeDiagnostics } : {}),
   };
   return true;
 }
@@ -20098,6 +20135,9 @@ function evaluateEarlyEntryDirectionCandidate(episode, marketResult, now, direct
   const gate = evaluateEarlyEntryGateLive({ direction, impulse, marketResult });
   const shadowStrictGate = evaluateEarlyEntryGate({ direction, impulse, marketResult });
   const shadowFlexGate = evaluateEarlyEntryGateFlexible({ direction, impulse, marketResult });
+  // VOLUME SHADOW (27.12.2026) - записва ВСЯКО гейт извикване, вкл. блокираните.
+  // Без върната стойност; `gate` само се чете.
+  recordEarlyEntryVolumeShadowGateCall(episode, { direction, fromA, fromB, impulse, gate, marketResult, now });
   if (!gate.eligible) return { eligible: false, mechanism, impulse, gate, shadowStrictGate, shadowFlexGate, reason: gate.reason, criteriaMet: gate.criteriaMet };
   // GATE VERSION (25.12.2026, Жокер одит т.25) - бравата замразява
   // кандидата до 20 мин, но episode-ите живеят в KV ПРЕЗ деплойове -
@@ -20992,6 +21032,676 @@ function resolveReverseEarlyEntryOutcome(episode, result, now) {
   return changed;
 }
 
+// ═══ EARLY ENTRY — VOLUME SHADOW (27.12.2026, собственик, 5-точкова задача) ═
+// ЧИСТО ДИАГНОСТИЧЕН слой: паралелни измервания (т.1), 4 предварително
+// фиксирани модела (т.2) и проследяване на ВСЯКО извикване на
+// evaluateEarlyEntryGateLive, вкл. блокираните (т.4).
+//
+// ИЗОЛАЦИЯ: нито един ред тук не връща стойност към гейт/ENTRY/TOP5-подбор/
+// доставка. Пише САМО в episode.earlyEntryVolumeShadow. Нулев fetch, нулев
+// Telegram/WhatsApp, нулев отделен KV ключ. Данните се персистират заедно с
+// episode-а през СЪЩЕСТВУВАЩИТЕ saveMrEpisode извиквания; SHADOW-only промяна
+// също участва в условието им (advanceEarlyEntryVolumeShadow връща boolean),
+// иначе точно блокираните възможности се губеха. Всички
+// входни точки са в try/catch - грешка тук не може да засегне ORIGINAL/REVERSE.
+//
+// ИЗТОЧНИЦИ (само вече изтеглени данни):
+// - 5м/15м свещи: marketResult.c5Closed/c15Closed.
+// - OI (futures), taker (futures), spot taker, funding: САМО активният път
+//   (scanSymbolSignals). FastLook (queued) пътят тегли само свещи -> там тия
+//   полета са честно UNKNOWN.
+// - CIRCULATING MARKET CAP: ЕДИНСТВЕНО суровите полета mcap_usd + mcap_at от
+//   MR→SS handoff събитието (POST /mr-candidate, виж readMrHandoffMarketCap).
+//   Migration Radar ДНЕС не ги изпраща -> null / 'UNKNOWN'. НИКОГА не се извежда
+//   обратно от oi_mcap (закръглено съотношение), НИКОГА не се замества с FDV
+//   или supply x цена, нула заявки към CoinGecko или друг външен API.
+//
+// КИЛ СУИЧ: env.EARLY_ENTRY_VOLUME_SHADOW_ENABLED==='1', изключен по подразбиране,
+// независим от REVERSE. Проверява се само в трите функции тук; измервателният код
+// под тях няма достъп до env. Изключен = нищо не се създава, променя или записва в
+// episode.earlyEntryVolumeShadow; вече натрупаните данни остават четими.
+function isEarlyEntryVolumeShadowEnabled(env) {
+  return String(env?.EARLY_ENTRY_VOLUME_SHADOW_ENABLED ?? '').trim() === '1';
+}
+// Гейт записът (ВХОДНА ТОЧКА 1) се вика през attemptEarlyEntryLivePromotion /
+// attemptEarlyEntryConflictResolution, чийто текст е замразен със sha256 тест -
+// затова env не се прекарва през тях. Вместо това caller-ът, който има env,
+// маркира конкретния episode обект преди promotion-а. Немаркиран = изключен.
+const evShadowArmed = new WeakSet();
+function armEarlyEntryVolumeShadow(env, episode) {
+  if (isEarlyEntryVolumeShadowEnabled(env)) evShadowArmed.add(episode);
+  else evShadowArmed.delete(episode);
+}
+function advanceEarlyEntryVolumeShadow(env, episode, marketResult, now) {
+  if (!isEarlyEntryVolumeShadowEnabled(env)) return false;
+  return evShadowAdvance(episode, marketResult, now);
+}
+function resolveEarlyEntryVolumeShadowOutcomes(env, episode, c5Closed, klineSource, now) {
+  if (!isEarlyEntryVolumeShadowEnabled(env)) return false;
+  return evShadowResolveOutcomes(episode, c5Closed, klineSource, now);
+}
+const EARLY_ENTRY_VOLUME_SHADOW_VERSION = 'evs-v1';
+// ── ФИКСИРАНИ ПРАГОВЕ ──────────────────────────────────────────────────────
+// Заковани ПРЕДИ каквато и да е оценка върху реални изходи. Експертни
+// a-priori стойности, НЕ изведени от данни и НЕ доказано оптимални. Промяна =
+// нова EARLY_ENTRY_VOLUME_SHADOW_VERSION и нова, непресичаща се извадка.
+//
+// Модел 0 (контрол): обем >= 1.00 x медиана(20) - EARLY_ENTRY_GATE_LIVE_VOLUME_MEDIAN_MULT.
+// Модел 1: R >= 0.60  И  оборот5м/mcap >= P60(група)  И  оборот15м/mcap >= P60(група).
+// Модел 2: Модел 1  И  OI/mcap <= 1.00  И  оборот15м/OI >= 0.02  И  ΔOI15м > -2%.
+// Модел 3: Модел 2  И  futures taker дял (LONG buy>=52% / SHORT buy<=48%)
+//          И  затваряне отвъд impulse.triggerLevel  И  цена/обем/OI != 'конфликт'.
+// R = последна затворена 5м свещ / медиана на предходните 20 (СЪЩАТА формула
+// като гейта). Всеки компонент е PASS/FAIL/UNKNOWN; моделът е FAIL при поне
+// един FAIL, иначе UNKNOWN при поне един UNKNOWN, иначе PASS.
+// Импулс (>=0.50xATR), 15м структура, R:R>=1.3, SL/TP, 20-мин прозорец и MAX
+// CHASE са ЕДНАКВИ за всички модели - варира само обемният критерий.
+// 2x/3x: Модел 2/3 БЕЗ mcap компонентите. Отделни редове в отчета, никога
+// представяни като пълния модел - измеримата част, докато mcap групите не са
+// калибрирани. (1x не съществува: без mcap от Модел 1 остава само по-хлабаво R.)
+const EV_SHADOW_THRESHOLDS = Object.freeze({
+  relVolMin: 0.60, mcapPercentileRank: 60, oiToMcapMax: 1.00,
+  turnover15mToOiMin: 0.02, oiDelta15mMinPct: -OI_DELTA_SIGNIFICANT_PCT, takerDirectionalSharePct: 52,
+});
+// Percentile РАНГЪТ (P60) и групите са фиксирани; СТОЙНОСТИТЕ не могат честно
+// да се запишат, преди да съществува референтна извадка. Празна таблица ->
+// mcap компонентът е UNKNOWN (причина cohort_percentiles_not_calibrated).
+// Процедура: отчетът показва разпределението по групи БЕЗ връзка с изходите;
+// при >= EV_SHADOW_COHORT_MIN_SYMBOLS различни символа в група стойностите се
+// записват тук с НОВА версия и важат само за наблюдения СЛЕД това.
+// Ключ: `${venue}|${bucket}` -> { p60_5m, p60_15m } (оборот/mcap, дроб).
+const EV_SHADOW_COHORT_PERCENTILES = Object.freeze({});
+const EV_SHADOW_COHORT_MIN_SYMBOLS = 30;
+const EV_SHADOW_MCAP_BUCKETS = Object.freeze([['lt50m', 50e6], ['50m_250m', 250e6], ['250m_1b', 1e9], ['1b_10b', 1e10], ['gte10b', Infinity]]);
+const EV_SHADOW_FRESH_MAX_AGE_MS = 15 * 60000; // 3 x 5м период - по-старо е 'stale' и НЕ участва в моделите
+const EV_SHADOW_MCAP_MAX_AGE_MS = 6 * 3600000; // Migration Radar MCAP_EVERY_H=6 - по-старо = пропуснато обновяване
+const EV_SHADOW_MCAP_MAX_CLOCK_SKEW_MS = 5 * 60000; // timestamp "от бъдещето" отвъд това е невалиден
+const EV_SHADOW_TRACKS = Object.freeze(['m0', 'm1', 'm2', 'm3', 'm2x', 'm3x']);
+const EV_SHADOW_MAX_OPPORTUNITIES = 8; // на episode; отказаните се БРОЯТ (droppedOpportunities), не се губят мълчаливо
+const EV_SHADOW_MAX_EVALS = 24;        // компактни тикове на възможност; evalCount брои всички
+const EV_SHADOW_UNRESOLVED_GRACE_MS = 2 * 3600000;
+
+// Всяко поле носи source/at/възраст. Липсваща стойност -> null + 'UNKNOWN', никога 0.
+function evShadowField(value, source, at, now) {
+  if (value == null || !Number.isFinite(value)) return { value: null, source: source ?? 'unknown', at: null, ageMs: null, freshness: 'UNKNOWN' };
+  const ageMs = at != null && Number.isFinite(at) ? Math.max(0, now - at) : null;
+  return { value, source, at: at ?? null, ageMs, freshness: ageMs == null ? 'UNKNOWN' : (ageMs <= EV_SHADOW_FRESH_MAX_AGE_MS ? 'fresh' : 'stale') };
+}
+const evShadowUsable = (f) => (f && f.freshness === 'fresh' ? f.value : null);
+
+// Оборот в quote (USDT) от последните n затворени 5м свещи. klinesToCandles
+// пази само base обема, затова е ОЦЕНКА: обем x типична цена (H+L+C)/3.
+// Дупка в свещите -> null (не сумираме непълен прозорец).
+function evShadowTurnover(c5, n) {
+  if (!Array.isArray(c5) || c5.length < n) return null;
+  const w = c5.slice(-n);
+  if (w[n - 1].openTime - w[0].openTime !== (n - 1) * V2_CANDLE_SPAN_MS) return null;
+  let sum = 0;
+  for (const c of w) {
+    const v = c.volume * (c.high + c.low + c.close) / 3;
+    if (!Number.isFinite(v)) return null;
+    sum += v;
+  }
+  return sum;
+}
+function evShadowMcapBucket(mcap) {
+  return mcap > 0 ? EV_SHADOW_MCAP_BUCKETS.find(([, max]) => mcap < max)[0] : null;
+}
+
+function resolveEvShadowMarketCap(mrMarketCap, now) {
+  const unknown = (reason) => ({ circulatingMarketCapUsd: null, marketCapSource: 'UNKNOWN', unknownReason: reason, marketCapAt: mrMarketCap?.at ?? null, marketCapAgeMin: null, bucket: null, cohort: null });
+  if (!(mrMarketCap?.usd > 0) || !Number.isFinite(mrMarketCap.at)) return unknown('not_in_mr_handoff');
+  const ageMs = now - mrMarketCap.at;
+  if (ageMs < -EV_SHADOW_MCAP_MAX_CLOCK_SKEW_MS) return unknown('timestamp_in_future');
+  if (ageMs > EV_SHADOW_MCAP_MAX_AGE_MS) return { ...unknown('stale'), marketCapAgeMin: Math.round(ageMs / 60000) };
+  const bucket = evShadowMcapBucket(mrMarketCap.usd);
+  return {
+    circulatingMarketCapUsd: mrMarketCap.usd, marketCapSource: mrMarketCap.source, unknownReason: null,
+    marketCapAt: mrMarketCap.at, marketCapAgeMin: Math.max(0, Math.round(ageMs / 60000)), bucket, cohort: `binance_futures|${bucket}`,
+  };
+}
+// Абсолютен минимум за изпълнимост на MEXC - ОТДЕЛНО поле от mcap нормализацията,
+// не участва в никой модел. Без вече изтеглена от ORIGINAL котировка -> UNKNOWN.
+function buildEvShadowMexcExecutability(quote, now) {
+  return {
+    amount24Usdt: quote?.amount24 ?? null, minAmount24Usdt: MR_MEXC_MIN_AMOUNT24_USDT,
+    status: quote ? (calcMexcExecutionConfirmed(quote, now) ? 'confirmed' : 'not_confirmed') : 'UNKNOWN',
+    source: quote?.venue ?? 'unknown', at: quote?.candleAt ?? null,
+  };
+}
+
+function buildEarlyEntryVolumeShadowMetrics({ direction, impulse, marketResult, now, mrMarketCap = null }) {
+  const inputs = marketResult?.volumeShadowInputs ?? {};
+  const klineSource = inputs.klineSource ?? 'unknown';
+  const c5 = Array.isArray(marketResult?.c5Closed) ? marketResult.c5Closed : [];
+  const last = c5.length ? c5[c5.length - 1] : null;
+  const candleAt = last?.openTime != null ? last.openTime + V2_CANDLE_SPAN_MS : null;
+  const f = (value, source, at) => evShadowField(value, source, at, now);
+
+  // (А) - СЪЩАТА конвенция като гейта: calcMedian върху предходните 20, без последната.
+  const enough = c5.length >= EARLY_ENTRY_GATE_VOLUME_LOOKBACK + 1;
+  const medianVol = enough ? calcMedian(c5.slice(-(EARLY_ENTRY_GATE_VOLUME_LOOKBACK + 1), -1).map(c => c.volume)) : null;
+  const lastVolume = Number.isFinite(last?.volume) ? last.volume : null;
+  const relVol = medianVol > 0 && lastVolume != null ? lastVolume / medianVol : null;
+
+  // MEXC futures `vol` е в КОНТРАКТИ (contractSize не се тегли) -> USD оборот UNKNOWN.
+  const turnoverFor = (src) => {
+    const known = klineSource === src;
+    const mk = (n) => f(known ? evShadowTurnover(c5, n) : null, known ? `${src}_klines_volume_x_typical_price_estimate` : 'unknown', candleAt);
+    return { m5: mk(1), m15: mk(3), m60: mk(12) };
+  };
+  const futuresTurnover = turnoverFor('binance');
+  const spotTurnover = turnoverFor('mexc_spot');
+
+  // (Б)/(В) - OI е само Binance futures; mcap е на актива (виж resolveEvShadowMarketCap).
+  const oiHist = Array.isArray(inputs.oiHist) ? inputs.oiHist : [];
+  const oiLast = oiHist.length ? oiHist[oiHist.length - 1] : null;
+  const oiSource = oiLast ? 'binance_futures_openInterestHist' : 'unknown';
+  const oiUsd = f(oiLast?.oiUsd ?? null, oiSource, oiLast?.time);
+  const oiMulti = calcOiMultiDelta(oiHist);
+  const oiDelta = (v) => f(v, oiSource, oiLast?.time);
+  const marketCap = resolveEvShadowMarketCap(mrMarketCap, now);
+  const mcapU = marketCap.circulatingMarketCapUsd, oiU = evShadowUsable(oiUsd);
+  const ratio = (num, den, label) => {
+    const n = evShadowUsable(num);
+    return n != null && den > 0 ? f(n / den, `${num.source} / ${label}`, num.at) : f(null, 'unknown', null);
+  };
+
+  // (Г) - futures и spot taker винаги отделно; последната може да е още отворена.
+  const lastClosedEntry = (hist) => (Array.isArray(hist) ? hist.filter(e => e && e.time != null && e.time + V2_CANDLE_SPAN_MS <= now).pop() : null) ?? null;
+  const takerFut = lastClosedEntry(inputs.takerHist), takerSpot = lastClosedEntry(inputs.spotTakerHist);
+  const futuresTakerBuyPct = f(calcTakerBuyPressure(takerFut), takerFut ? 'binance_futures_takerlongshortRatio' : 'unknown', takerFut ? takerFut.time + V2_CANDLE_SPAN_MS : null);
+  const spotTakerBuyPct = f(calcTakerBuyPressure(takerSpot), takerSpot ? 'binance_spot_klines_taker' : 'unknown', takerSpot ? takerSpot.time + V2_CANDLE_SPAN_MS : null);
+  const atr5m = c5.length ? calcATR(c5, EARLY_ENTRY_GATE_ATR_PERIOD) : null;
+  const sign = direction === 'long' ? 1 : -1;
+  const signedMove = impulse ? sign * (impulse.lastPrice - impulse.startPrice) : null;
+  const structure15m = evaluateEarlyEntry15mStructureConfirmed({ direction, c15Closed: marketResult?.c15Closed });
+  const dOi15 = evShadowUsable(oiDelta(oiMulti.delta15m));
+  const agreement = signedMove == null || relVol == null || dOi15 == null ? 'unknown'
+    : (signedMove <= 0 || relVol < EV_SHADOW_THRESHOLDS.relVolMin || dOi15 < 0 ? 'конфликт' : 'съгласувани');
+
+  return {
+    version: EARLY_ENTRY_VOLUME_SHADOW_VERSION, at: now, klineSource,
+    relativeVolume: { ...f(relVol, `${klineSource}_klines`, candleAt), lastVolume, medianVol },
+    marketCap,
+    futures: {
+      turnoverUsd: futuresTurnover,
+      turnoverToMcap: { m5: ratio(futuresTurnover.m5, mcapU, 'mcap'), m15: ratio(futuresTurnover.m15, mcapU, 'mcap'), m60: ratio(futuresTurnover.m60, mcapU, 'mcap') },
+      openInterestUsd: oiUsd, oiToMcap: ratio(oiUsd, mcapU, 'mcap'),
+      turnoverToOi: { m5: ratio(futuresTurnover.m5, oiU, 'oi'), m15: ratio(futuresTurnover.m15, oiU, 'oi'), m60: ratio(futuresTurnover.m60, oiU, 'oi') },
+      oiDeltaPct: { m5: oiDelta(oiMulti.delta5m), m15: oiDelta(oiMulti.delta15m), m60: oiDelta(oiMulti.delta1h) },
+      takerBuyPct: futuresTakerBuyPct,
+      // Само контекст - НИКОЙ модел не чете funding (виж evaluateEarlyEntryVolumeShadowModels).
+      // fetchFundingWorker не пази борсовия timestamp -> at/възраст са честно UNKNOWN.
+      fundingPct: { ...f(inputs.fundingPct ?? null, inputs.fundingPct != null ? 'binance_futures_fundingRate' : 'unknown', null), contextOnly: true },
+    },
+    spot: {
+      turnoverUsd: spotTurnover, takerBuyPct: spotTakerBuyPct,
+    },
+    direction: {
+      atr5m, moveAtr: signedMove != null && atr5m > 0 ? signedMove / atr5m : null,
+      beyondTrigger: impulse?.triggerLevel != null ? sign * (impulse.lastPrice - impulse.triggerLevel) >= 0 : null,
+      structure15mConfirmed: structure15m.reason === 'insufficient_15m_data' ? null : structure15m.structureConfirmed,
+      priceVolumeOiAgreement: agreement,
+    },
+  };
+}
+
+// Чиста функция: {m0..m3x: 'PASS'|'FAIL'|'UNKNOWN', components}. Funding, spot
+// и MEXC полетата умишлено НЕ се четат тук.
+function evaluateEarlyEntryVolumeShadowModels(metrics, direction, percentiles = EV_SHADOW_COHORT_PERCENTILES) {
+  const T = EV_SHADOW_THRESHOLDS;
+  const tri = (v, ok) => (v == null ? 'UNKNOWN' : (ok(v) ? 'PASS' : 'FAIL'));
+  const all = (parts) => (parts.includes('FAIL') ? 'FAIL' : (parts.includes('UNKNOWN') ? 'UNKNOWN' : 'PASS'));
+  const { lastVolume, medianVol } = metrics.relativeVolume;
+  const fut = metrics.futures;
+  const cohort = metrics.marketCap.cohort ? percentiles[metrics.marketCap.cohort] ?? null : null;
+  const long = direction === 'long';
+  const c = {
+    // точно изразът на гейта (липсващ/нулев обем -> блокиран, както в гейта)
+    control: medianVol != null && medianVol > 0 && lastVolume != null && lastVolume >= EARLY_ENTRY_GATE_LIVE_VOLUME_MEDIAN_MULT * medianVol ? 'PASS' : 'FAIL',
+    relVol: tri(metrics.relativeVolume.value, v => v >= T.relVolMin),
+    mcap5m: cohort?.p60_5m == null ? 'UNKNOWN' : tri(evShadowUsable(fut.turnoverToMcap.m5), v => v >= cohort.p60_5m),
+    mcap15m: cohort?.p60_15m == null ? 'UNKNOWN' : tri(evShadowUsable(fut.turnoverToMcap.m15), v => v >= cohort.p60_15m),
+    oiToMcap: tri(evShadowUsable(fut.oiToMcap), v => v <= T.oiToMcapMax),
+    turnoverToOi: tri(evShadowUsable(fut.turnoverToOi.m15), v => v >= T.turnover15mToOiMin),
+    oiDelta: tri(evShadowUsable(fut.oiDeltaPct.m15), v => v > T.oiDelta15mMinPct),
+    taker: tri(evShadowUsable(fut.takerBuyPct), v => (long ? v >= T.takerDirectionalSharePct : v <= 100 - T.takerDirectionalSharePct)),
+    structure: tri(metrics.direction.beyondTrigger, v => v === true),
+    agreement: metrics.direction.priceVolumeOiAgreement === 'unknown' ? 'UNKNOWN' : (metrics.direction.priceVolumeOiAgreement === 'конфликт' ? 'FAIL' : 'PASS'),
+  };
+  const mcapParts = [c.mcap5m, c.mcap15m];
+  const m2xParts = [c.relVol, c.turnoverToOi, c.oiDelta];
+  const flowParts = [c.taker, c.structure, c.agreement];
+  return {
+    m0: c.control,
+    m1: all([c.relVol, ...mcapParts]),
+    m2: all([...m2xParts, ...mcapParts, c.oiToMcap]),
+    m3: all([...m2xParts, ...mcapParts, c.oiToMcap, ...flowParts]),
+    m2x: all(m2xParts), m3x: all([...m2xParts, ...flowParts]),
+    components: c,
+  };
+}
+
+// Планът е от СЪЩИТЕ функции като LIVE пътя (мех. А с алтернативен вход, мех. Б),
+// но с mexcLivePrice:null за ВСИЧКИ модели - блокиран кандидат няма котировка, а
+// нова заявка е забранена. "Изпълним" = аналитично по Binance/FastLook цена;
+// реалната MEXC изпълнимост остава UNKNOWN.
+function evaluateEarlyEntryVolumeShadowPlan({ mechanism, direction, impulse, atr5m, marketResult, now }) {
+  const minutes = impulse?.impulseStartAt != null ? (now - impulse.impulseStartAt) / 60000 : null;
+  if (minutes == null || minutes < 0 || minutes > QUEUE_TIMELY_ENTRY_WINDOW_MIN) return { ok: false, reason: 'too_late' };
+  let ev;
+  if (mechanism === 'a') {
+    ev = evaluateQueueTimelyEntry({ direction, impulse, marketResult, mexcLivePrice: null, now });
+    if (!ev.eligible) {
+      const alt = findAlternativeQueueEntry({ direction, marketResult, mexcLivePrice: null, now, firstImpulseStartAt: impulse.impulseStartAt, missedReason: ev.reason });
+      if (alt.found) ev = alt;
+    }
+  } else {
+    ev = evaluateMrRegimeQuietReversalEntry({ direction, marketResult, mexcLivePrice: null, now });
+  }
+  if (!ev.eligible) return { ok: false, reason: ev.reason };
+  if (ev.isActionableNow === false) return { ok: false, reason: 'pullback_not_yet_actionable' };
+  if (impulse.triggerLevel == null || !(atr5m > 0)) return { ok: false, reason: 'max_chase_unavailable' };
+  const sign = direction === 'long' ? 1 : -1;
+  if (sign * (ev.entryPrice - (impulse.triggerLevel + sign * EARLY_ENTRY_MAX_CHASE_ATR_MULT * atr5m)) > 0) return { ok: false, reason: 'max_chase_exceeded' };
+  return { ok: true, entryPrice: ev.entryPrice, sl: ev.primarySl, tp: ev.primaryTp, netRR: ev.netRiskRewardRatio, minutesSinceImpulseStart: minutes };
+}
+
+const evShadowLetters = (v) => EV_SHADOW_TRACKS.map(k => v[k][0]).join(''); // напр. 'FUUUPF' в реда на EV_SHADOW_TRACKS
+const evShadowVerdictFromLetters = (letters, track) => letters?.[EV_SHADOW_TRACKS.indexOf(track)] ?? 'U';
+
+// Кои store-ове са променени от последния advance насам. WeakSet, а не връщана
+// стойност, защото записът от гейта (ВХОДНА ТОЧКА 1) минава през ORIGINAL функции,
+// които не трябва да го предават нагоре. Не се персистира.
+const evShadowDirty = new WeakSet();
+
+function evShadowObserve(episode, { mechanism, direction, impulse, gate, marketResult, now, viaGateCall, continueOpp = null, allowNewLocks = true }) {
+  const store = episode.earlyEntryVolumeShadow ??= { version: EARLY_ENTRY_VOLUME_SHADOW_VERSION, opportunities: [], droppedOpportunities: 0, droppedGateCalls: 0 };
+  // Една възможност = мех. + посока + импулс (анкер ±20 мин), не един тик -
+  // иначе същият импулс би се броил многократно.
+  let opp = continueOpp ?? store.opportunities.filter(o => o.mechanism === mechanism && o.direction === direction).pop() ?? null;
+  if (opp && !continueOpp && (opp.version !== EARLY_ENTRY_VOLUME_SHADOW_VERSION || Math.abs(impulse.impulseStartAt - opp.impulseStartAt) >= QUEUE_TIMELY_ENTRY_WINDOW_MIN * 60000)) opp = null;
+  if (!opp) {
+    if (store.opportunities.length >= EV_SHADOW_MAX_OPPORTUNITIES) { store.droppedOpportunities++; store.droppedGateCalls++; evShadowDirty.add(store); return; }
+    opp = {
+      version: EARLY_ENTRY_VOLUME_SHADOW_VERSION, mechanism, direction, impulseStartAt: impulse.impulseStartAt,
+      firstEvalAt: now, lastEvalAt: null, lastImpulseStartAt: impulse.impulseStartAt, gateCalls: 0, evalCount: 0, reasons: {}, evals: [], firstMetrics: null, tracks: {}, liveEntryId: null, mexcExecutability: buildEvShadowMexcExecutability(null, now),
+    };
+    store.opportunities.push(opp);
+  }
+  if (opp.lastEvalAt === now) return;
+  evShadowDirty.add(store);
+  const metrics = buildEarlyEntryVolumeShadowMetrics({ direction, impulse, marketResult, now, mrMarketCap: episode.mrMarketCap ?? null });
+  const verdicts = evaluateEarlyEntryVolumeShadowModels(metrics, direction);
+  const letters = evShadowLetters(verdicts);
+  // Необемните условия - СЪЩИТЕ прагове/функция като evaluateEarlyEntryGateLive
+  // (тя спира при първия провал, затова структурата тук се смята независимо).
+  const atr5m = metrics.direction.atr5m;
+  const sufficient = gate.reason !== 'insufficient_data';
+  const impulseOk = sufficient && atr5m > 0 && Math.abs(impulse.lastPrice - impulse.startPrice) >= EARLY_ENTRY_GATE_LIVE_IMPULSE_ATR_MULT * atr5m;
+  const structureOk = evaluateEarlyEntry15mStructureConfirmed({ direction, c15Closed: marketResult?.c15Closed }).structureConfirmed;
+  const nonVolumeOk = impulseOk && structureOk;
+  opp.lastEvalAt = now; opp.lastImpulseStartAt = impulse.impulseStartAt; opp.evalCount++;
+  if (viaGateCall) {
+    opp.gateCalls++;
+    const reason = gate.eligible ? 'gate_passed' : gate.reason;
+    opp.reasons[reason] = (opp.reasons[reason] ?? 0) + 1;
+  }
+  if (!opp.firstMetrics) opp.firstMetrics = metrics;
+
+  // 'ref' = "само обемът блокира" (контролът FAIL, всичко друго минава) -
+  // базова линия за спасените, НЕ модел.
+  const planCache = new Map();
+  let planReason = null;
+  for (const key of [...EV_SHADOW_TRACKS, 'ref']) {
+    const t = opp.tracks[key] ??= { lock: null, entry: null, outcome: null };
+    if (t.entry) continue;
+    if (!t.lock) {
+      const pass = key === 'ref' ? verdicts.m0 === 'FAIL' && !opp.tracks.m0.lock : verdicts[key] === 'PASS';
+      if (!allowNewLocks || !nonVolumeOk || !pass) continue;
+      // Огледално на earlyEntryCandidateLock: първото минаване замразява импулса.
+      t.lock = { at: now, verdicts: letters, atr5m, impulse: { direction, impulseStartAt: impulse.impulseStartAt, startPrice: impulse.startPrice, lastPrice: impulse.lastPrice, triggerLevel: impulse.triggerLevel, atr: impulse.atr } };
+    }
+    const cacheKey = t.lock.at;
+    if (!planCache.has(cacheKey)) planCache.set(cacheKey, evaluateEarlyEntryVolumeShadowPlan({ mechanism, direction, impulse: t.lock.impulse, atr5m: t.lock.atr5m, marketResult, now }));
+    const plan = planCache.get(cacheKey);
+    if (!plan.ok) { planReason = plan.reason; continue; }
+    t.entry = { at: now, price: plan.entryPrice, sl: plan.sl, tp: plan.tp, netRR: plan.netRR, minutesSinceImpulseStart: plan.minutesSinceImpulseStart, klineSource: metrics.klineSource };
+  }
+  if (opp.evals.length < EV_SHADOW_MAX_EVALS) {
+    const v = (x) => (x == null ? null : Number(x.toPrecision(5)));
+    opp.evals.push({
+      at: now, src: viaGateCall ? 'gate' : 'continuation', reason: gate.eligible ? null : gate.reason,
+      vol: metrics.relativeVolume.lastVolume, med: metrics.relativeVolume.medianVol, relVol: v(metrics.relativeVolume.value),
+      nonVolumeOk, planReason, verdicts: letters,
+      t15Oi: v(evShadowUsable(metrics.futures.turnoverToOi.m15)), dOi15: v(evShadowUsable(metrics.futures.oiDeltaPct.m15)), taker: v(evShadowUsable(metrics.futures.takerBuyPct)),
+      t5Mcap: v(evShadowUsable(metrics.futures.turnoverToMcap.m5)), t15Mcap: v(evShadowUsable(metrics.futures.turnoverToMcap.m15)),
+    });
+  }
+}
+
+// ВХОДНА ТОЧКА 1 - вика се при ВСЯКО извикване на evaluateEarlyEntryGateLive
+// (единственото място: evaluateEarlyEntryDirectionCandidate). `gate` се чете, не се променя.
+function recordEarlyEntryVolumeShadowGateCall(episode, { direction, fromA, fromB, impulse, gate, marketResult, now }) {
+  if (!evShadowArmed.has(episode)) return; // kill-switch, виж armEarlyEntryVolumeShadow
+  try {
+    // А и Б са ОТДЕЛНИ възможности, дори при една посока - групите не се смесват.
+    if (fromA) evShadowObserve(episode, { mechanism: 'a', direction, impulse, gate, marketResult, now, viaGateCall: true });
+    if (fromB) evShadowObserve(episode, { mechanism: 'b', direction, impulse, gate, marketResult, now, viaGateCall: true });
+  } catch (e) { console.error(`EARLY ENTRY VOLUME SHADOW error (${episode?.symbol}): ${e.message}`); }
+}
+
+// ВХОДНА ТОЧКА 2 - край на тика: (а) продължава наблюдението в 20-мин прозорец,
+// когато LIVE вече е заключил/влязъл и гейтът не се вика (иначе по-строгите
+// модели биха били ощетени), (б) резолвира изходи от вече наличните свещи.
+// Връща true, ако SHADOW данните реално са променени в тоя тик (ВКЛ. от гейт
+// записа във ВХОДНА ТОЧКА 1) - caller-ът го включва в save условието си.
+function evShadowAdvance(episode, marketResult, now) {
+  const store = episode?.earlyEntryVolumeShadow;
+  if (!store) return false;
+  try {
+    const e = episode.earlyEntry;
+    const impulse = store.opportunities.some(o => o.lastEvalAt !== now && now - o.lastImpulseStartAt <= QUEUE_TIMELY_ENTRY_WINDOW_MIN * 60000)
+      ? detectFreshImpulseAtr(marketResult?.c5Closed, now) : null;
+    for (const o of store.opportunities) {
+      if (e && e.at === now && e.direction === o.direction && o.lastEvalAt === now && (e.mechanism === o.mechanism || e.mechanism === 'both')) {
+        o.liveEntryId = e.id; evShadowDirty.add(store);
+        // Котировката съществува само ако REVERSE записът вече я е запазил - нулев fetch.
+        o.mexcExecutability = buildEvShadowMexcExecutability(e.reverseExperimental?.mexcLivePriceSnapshot ?? null, now);
+      }
+      if (o.lastEvalAt === now) continue;
+      const locked = Object.values(o.tracks).find(t => t.lock && !t.entry)?.lock ?? null;
+      const fresh = impulse?.direction === o.direction && Math.abs(impulse.impulseStartAt - o.impulseStartAt) < QUEUE_TIMELY_ENTRY_WINDOW_MIN * 60000 ? impulse : null;
+      const imp = fresh ?? locked?.impulse; // без пресен импулс само вече заключените чакат план - нови не се заключват
+      if (!imp || now - imp.impulseStartAt > QUEUE_TIMELY_ENTRY_WINDOW_MIN * 60000) continue;
+      const gate = evaluateEarlyEntryGateLive({ direction: o.direction, impulse: imp, marketResult });
+      evShadowObserve(episode, { mechanism: o.mechanism, direction: o.direction, impulse: imp, gate, marketResult, now, viaGateCall: false, continueOpp: o, allowNewLocks: fresh != null });
+    }
+    if (evShadowResolveOutcomes(episode, marketResult?.c5Closed, marketResult?.volumeShadowInputs?.klineSource ?? null, now)) evShadowDirty.add(store);
+  } catch (err) { console.error(`EARLY ENTRY VOLUME SHADOW error (${episode?.symbol}): ${err.message}`); }
+  return evShadowDirty.delete(store);
+}
+
+// Изход на СЪЩИЯ 360-мин хоризонт през resolveFirstTouchOutcomeGeneric; MFE/MAE
+// и цената при изтичане през resolveHorizonMetricsFromClosedCandles. Разход:
+// ADAPTIVE_SHORT_TOTAL_COST_PCT (2x такса + 0.05% приплъзване), еднакъв за
+// всички модели и симетричен при TP/SL/EXPIRED. Връща true при записан изход.
+//
+// ИЗТОЧНИК НА ИЗХОДА: TP/SL/EXPIRED се приема само ако свещите, върху които се
+// проверява докосването, са от СЪЩИЯ известен източник като входа. Иначе изходът е
+// 'UNKNOWN' (outcomeKlineSource пази реалния източник, вкл. null). UNKNOWN не е
+// терминален: по-късен тик със съвпадащ източник преизчислява целия път от входа.
+const evShadowSourceKnown = (s) => s != null && s !== 'unknown';
+function evShadowResolveOutcomes(episode, c5Closed, klineSource, now) {
+  const store = episode?.earlyEntryVolumeShadow;
+  if (!store || !Array.isArray(c5Closed)) return false;
+  let changed = false;
+  for (const o of store.opportunities) {
+    const byEntry = new Map(); // еднакъв вход при няколко модела -> едно изчисление
+    for (const t of Object.values(o.tracks)) {
+      const en = t.entry;
+      if (!en || (t.outcome && t.outcome.result !== 'UNKNOWN') || now <= en.at) continue;
+      const reason = !evShadowSourceKnown(klineSource) ? 'outcome_kline_source_unknown'
+        : !evShadowSourceKnown(en.klineSource) ? 'entry_kline_source_unknown'
+          : klineSource !== en.klineSource ? 'kline_source_mismatch' : null;
+      if (reason) {
+        // Презапис само при промяна - иначе всеки тик би струвал KV запис.
+        if (t.outcome?.reason === reason && t.outcome.outcomeKlineSource === (klineSource ?? null)) continue;
+        t.outcome = { result: 'UNKNOWN', reason, outcomeKlineSource: klineSource ?? null, firstHitAt: null, resolvedAt: null, netR: null, mfePct: null, maePct: null };
+        changed = true;
+        continue;
+      }
+      const key = `${en.at}|${en.price}|${en.sl}|${en.tp}`;
+      if (!byEntry.has(key)) {
+        const touch = resolveFirstTouchOutcomeGeneric({ direction: o.direction, sl: en.sl, tp: en.tp, entryAt: en.at, c5: c5Closed, horizonMs: EARLY_ENTRY_OUTCOME_HORIZON_MS, now });
+        byEntry.set(key, touch ? buildEarlyEntryVolumeShadowOutcome(o.direction, en, touch, c5Closed, klineSource, now) : null);
+      }
+      const outcome = byEntry.get(key);
+      if (outcome) { t.outcome = outcome; changed = true; }
+    }
+  }
+  return changed;
+}
+
+// ── РЕАЛЕН KV РАЗХОД ────────────────────────────────────────────────────────
+// Вика се непосредствено преди saveMrEpisode, причинен ЕДИНСТВЕНО от SHADOW.
+// Броячът живее в самия episode и се записва със СЪЩИЯ put: нула допълнителни
+// KV операции (отделен KV брояч би удвоил точно разхода, който мери, и би губил
+// бройки при паралелни тикове). Ако put-ът се провали, и бройката не се записва.
+// bytes = дължината на SHADOW JSON-а (само ASCII -> символи = байтове), не на целия episode.
+// Активният път (processMrPoolMember) записва безусловно - там SHADOW не добавя
+// записи и не се брои тук.
+const EV_SHADOW_KV_STATS_HOURS = 12;
+const evShadowHourKey = (ms) => `${new Date(ms).toISOString().slice(0, 13)}:00Z`;
+function noteEvShadowOnlySave(episode, now) {
+  try {
+    const store = episode.earlyEntryVolumeShadow;
+    const bytes = JSON.stringify(store).length;
+    const oldest = evShadowHourKey(now - (EV_SHADOW_KV_STATS_HOURS - 1) * 3600000);
+    const hours = Object.fromEntries(Object.entries(store.kvSaves ?? {}).filter(([h]) => h >= oldest));
+    const h = hours[evShadowHourKey(now)] ??= { saves: 0, bytes: 0, maxBytes: 0 };
+    h.saves++; h.bytes += bytes; h.maxBytes = Math.max(h.maxBytes, bytes);
+    store.kvSaves = hours;
+  } catch (e) { console.error(`EARLY ENTRY VOLUME SHADOW kvSaves error (${episode?.symbol}): ${e.message}`); }
+}
+// Сумира броячите от вече заредените episode записи - нула допълнителни KV четения.
+function buildEvShadowKvImpact(episodes, now) {
+  const oldest = evShadowHourKey(now - (EV_SHADOW_KV_STATS_HOURS - 1) * 3600000);
+  const byHour = {}, total = { saves: 0, bytes: 0, maxBytes: 0 };
+  for (const ep of (episodes || [])) {
+    for (const [hour, x] of Object.entries(ep?.earlyEntryVolumeShadow?.kvSaves ?? {})) {
+      if (hour < oldest) continue;
+      for (const t of [byHour[hour] ??= { saves: 0, bytes: 0, maxBytes: 0 }, total]) {
+        t.saves += x.saves; t.bytes += x.bytes; t.maxBytes = Math.max(t.maxBytes, x.maxBytes);
+      }
+    }
+  }
+  const view = (t) => ({ shadowOnlySaves: t.saves, totalBytes: t.bytes, avgBytes: t.saves ? Math.round(t.bytes / t.saves) : null, maxBytes: t.saves ? t.maxBytes : null });
+  const all = view(total);
+  // РЕАЛЕН STORAGE отпечатък В МОМЕНТА, независимо от кой запис го е причинил - вкл.
+  // SHADOW данни, записани ЗАЕДНО с ORIGINAL/REVERSE при нормален (и без SHADOW неизбежен)
+  // запис. ИЗРИЧНО ОТДЕЛЕН от sampleSizeBytes по-горе: тоя там мери само записите, КОИТО
+  // SHADOW сам е причинил; тук се мери ОБЩИЯТ размер на вече съхранените SHADOW данни -
+  // двете числа НЕ са равни и не трябва да се бъркат (собственик, 27.12.2026).
+  let storeEpisodes = 0, storeBytes = 0, storeMax = 0;
+  for (const ep of (episodes || [])) {
+    if (!ep?.earlyEntryVolumeShadow) continue;
+    const n = JSON.stringify(ep.earlyEntryVolumeShadow).length;
+    storeEpisodes++; storeBytes += n; storeMax = Math.max(storeMax, n);
+  }
+  return {
+    retentionHours: EV_SHADOW_KV_STATS_HOURS,
+    byHour: Object.fromEntries(Object.keys(byHour).sort().map(h => [h, view(byHour[h])])),
+    sampleSizeBytes: { samples: all.shadowOnlySaves, total: all.totalBytes, avg: all.avgBytes, max: all.maxBytes },
+    currentStorageFootprint: {
+      note: 'общ размер на earlyEntryVolumeShadow в момента, вкл. данни записани заедно с ORIGINAL/REVERSE - НЕ е равно на sampleSizeBytes',
+      episodes: storeEpisodes, totalBytes: storeBytes,
+      avgBytes: storeEpisodes ? Math.round(storeBytes / storeEpisodes) : null, maxBytes: storeEpisodes ? storeMax : null,
+    },
+  };
+}
+function buildEarlyEntryVolumeShadowOutcome(direction, en, touch, c5, klineSource, now) {
+  const result = touch.status === 'tp_reached' ? 'TP'
+    : touch.status === 'sl_breached_needs_reassessment' ? 'SL'
+      : touch.status === 'horizon_expired_no_touch' ? 'EXPIRED' : 'UNCONFIRMED';
+  const out = { result, reason: touch.reason ?? null, outcomeKlineSource: klineSource, firstHitAt: touch.firstHitAt, resolvedAt: now, netR: null, mfePct: null, maePct: null };
+  const riskPct = Math.abs(en.price - en.sl) / en.price * 100;
+  if (result === 'UNCONFIRMED' || !(riskPct > 0)) return out;
+  // До края на свещта с докосването (или хоризонта). В самата нея редът на
+  // екстремумите е неизвестен при 5м OHLC.
+  const until = touch.firstHitAt != null ? touch.firstHitAt + V2_CANDLE_SPAN_MS : en.at + EARLY_ENTRY_OUTCOME_HORIZON_MS;
+  const path = resolveHorizonMetricsFromClosedCandles({ direction, entryPrice: en.price, entryAt: en.at, candles: c5, horizonDueAt: until, measuredAt: now });
+  if (!path.unconfirmed) { out.mfePct = path.mfePct; out.maePct = path.maePct; }
+  const grossPct = result === 'TP' ? Math.abs(en.tp - en.price) / en.price * 100 : result === 'SL' ? -riskPct : (path.unconfirmed ? null : path.outcomePct);
+  if (grossPct != null) out.netR = Math.round((grossPct - ADAPTIVE_SHORT_TOTAL_COST_PCT) / riskPct * 1000) / 1000;
+  return out;
+}
+
+// ── ОТЧЕТ ───────────────────────────────────────────────────────────────────
+// `items` - [{ entry, outcome }]. netR само от надеждни изходи; чакащи и
+// непокрити се броят отделно, никога като 0. Всички net* показатели тук са САМО за
+// влезлите сделки с надежден изход (срв. summarizeEarlyEntryVolumeShadowPerOpportunity).
+//
+// Пазарният край на позицията: свещта на докосване при TP/SL, краят на хоризонта
+// при EXPIRED. НЕ outcome.resolvedAt - то е кога резолверът е минал. Изходи в една
+// и съща 5м свещ нямат известен взаимен ред - остават по ред на вход.
+const evShadowExitAt = (it) => it.outcome.firstHitAt ?? it.entry.at + EARLY_ENTRY_OUTCOME_HORIZON_MS;
+function summarizeEarlyEntryVolumeShadowItems(items, now) {
+  const s = { entries: items.length, tp: 0, sl: 0, expired: 0, unconfirmed: 0, unknownSource: 0, pending: 0, noCandleCoverage: 0 };
+  const done = [];
+  for (const it of [...items].sort((a, b) => a.entry.at - b.entry.at)) {
+    const o = it.outcome;
+    if (!o || o.result === 'UNKNOWN') {
+      if (now - it.entry.at <= EARLY_ENTRY_OUTCOME_HORIZON_MS + EV_SHADOW_UNRESOLVED_GRACE_MS) s.pending++;
+      else if (o) s.unknownSource++; else s.noCandleCoverage++;
+      continue;
+    }
+    if (o.result === 'TP') s.tp++; else if (o.result === 'SL') s.sl++; else if (o.result === 'EXPIRED') s.expired++; else s.unconfirmed++;
+    if (o.netR != null) done.push(it);
+  }
+  done.sort((a, b) => evShadowExitAt(a) - evShadowExitAt(b)); // drawdown е по реда на ЗАТВАРЯНЕ
+  const r = summarizeAdaptiveShortRSeries(done.map(it => it.outcome.netR), null);
+  const avg = (k) => { const v = done.map(it => it.outcome[k]).filter(x => x != null); return v.length ? Math.round(v.reduce((a, b) => a + b, 0) / v.length * 1000) / 1000 : null; };
+  return { ...s, nNetR: r.n, netWinRatePct: r.winRatePct, netExpectancyR: r.expectancyR, netProfitFactor: r.profitFactor, netMaxDrawdownR: r.maxDrawdownR, netTotalR: r.totalR, avgMfePct: avg('mfePct'), avgMaePct: avg('maePct') };
+}
+// ВТОРИЯТ, отделен показател: знаменателят са ВСИЧКИ първоначални възможности в
+// групата - и блокираните/без вход, и тия с неизвестен или чакащ изход. Те не добавят
+// R и не са победа, затова се броят поотделно. Ако моделът няма нито един вход и
+// поне един вердикт е UNKNOWN (напр. m1/m2/m3 без калибрация) -> null, не 0%.
+function summarizeEarlyEntryVolumeShadowPerOpportunity(opps, track) {
+  const s = { basis: 'all_initial_opportunities', opportunities: opps.length, reliableResults: 0, wins: 0, noEntry: 0, undeterminedVerdict: 0, entryWithoutReliableResult: 0 };
+  let sumR = 0;
+  for (const o of opps) {
+    const t = o.tracks[track];
+    if (!t?.entry) {
+      if (!t?.lock && o.evals.some(e => e.nonVolumeOk && evShadowVerdictFromLetters(e.verdicts, track) === 'U')) s.undeterminedVerdict++;
+      else s.noEntry++;
+    } else if (t.outcome?.netR == null) s.entryWithoutReliableResult++;
+    else { s.reliableResults++; sumR += t.outcome.netR; if (t.outcome.netR > 0) s.wins++; }
+  }
+  const entries = s.reliableResults + s.entryWithoutReliableResult;
+  const measurable = opps.length > 0 && !(entries === 0 && s.undeterminedVerdict > 0);
+  return {
+    ...s, winRatePct: measurable ? Math.round(s.wins / opps.length * 1000) / 10 : null,
+    expectancyR: measurable ? Math.round(sumR / opps.length * 1000) / 1000 : null,
+  };
+}
+function buildEarlyEntryVolumeShadowReport(episodes, { now = Date.now(), since = null, until = null } = {}) {
+  let duplicates = 0, droppedOpportunities = 0, droppedGateCalls = 0;
+  const all = [];
+  for (const ep of (episodes || [])) {
+    const store = ep?.earlyEntryVolumeShadow;
+    if (!store) continue;
+    droppedOpportunities += store.droppedOpportunities ?? 0; droppedGateCalls += store.droppedGateCalls ?? 0;
+    for (const o of store.opportunities) {
+      if (o.version !== EARLY_ENTRY_VOLUME_SHADOW_VERSION) continue; // версиите не се смесват
+      if ((since != null && o.firstEvalAt < since) || (until != null && o.firstEvalAt > until)) continue;
+      all.push({ ...o, symbol: ep.symbol });
+    }
+  }
+  // Два episode-а за един символ могат да видят СЪЩИЯ импулс - броим първия.
+  all.sort((a, b) => a.firstEvalAt - b.firstEvalAt);
+  const kept = [];
+  const lastAnchor = new Map();
+  for (const o of all) {
+    const key = `${o.symbol}|${o.mechanism}|${o.direction}`;
+    const prev = lastAnchor.get(key);
+    if (prev != null && Math.abs(o.impulseStartAt - prev) < QUEUE_TIMELY_ENTRY_WINDOW_MIN * 60000) { duplicates++; continue; }
+    lastAnchor.set(key, o.impulseStartAt); kept.push(o);
+  }
+  const summarize = (opps, track) => summarizeEarlyEntryVolumeShadowItems(opps.filter(o => o.tracks[track]?.entry).map(o => o.tracks[track]), now);
+  const groups = {};
+  for (const mechanism of ['a', 'b']) for (const direction of ['long', 'short']) {
+    const g = kept.filter(o => o.mechanism === mechanism && o.direction === direction);
+    const gateReasons = {};
+    for (const o of g) for (const [k, n] of Object.entries(o.reasons)) gateReasons[k] = (gateReasons[k] ?? 0) + n;
+    const models = {};
+    for (const k of EV_SHADOW_TRACKS) {
+      const m = { allEntries: summarize(g, k), perInitialOpportunity: summarizeEarlyEntryVolumeShadowPerOpportunity(g, k) };
+      if (k !== 'm0') {
+        const controlEntries = g.filter(o => o.tracks.m0?.entry);
+        const at = (letter) => summarize(controlEntries.filter(o => evShadowVerdictFromLetters(o.tracks.m0.lock.verdicts, k) === letter), 'm0');
+        // (а) допълнително потвърждение върху gate-passed: ЕДИН И СЪЩ (контролен) вход, разделен по вердикта.
+        m.asConfirmation = { confirmed: at('P'), rejected: at('F'), unknown: at('U') };
+        // (б) спасени: контролният гейт никога не минава, моделът влиза. Загубени: контролът
+        // влиза, моделът е FAIL и никога не влиза. UNKNOWN не е нито едното.
+        const saved = g.filter(o => !o.tracks.m0?.lock && o.tracks[k]?.entry);
+        const missed = controlEntries.filter(o => !o.tracks[k]?.entry);
+        const lost = missed.filter(o => evShadowVerdictFromLetters(o.tracks.m0.lock.verdicts, k) === 'F');
+        const both = controlEntries.filter(o => o.tracks[k]?.entry);
+        m.saved = summarize(saved, k); m.lost = summarize(lost, 'm0'); m.undeterminedVsControl = missed.length - lost.length;
+        m.enteredBoth = both.length;
+        m.earlierThanControl = both.filter(o => o.tracks[k].entry.at < o.tracks.m0.entry.at).length;
+      }
+      models[k] = m;
+    }
+    groups[`${mechanism}_${direction}`] = {
+      opportunities: g.length, gateCalls: g.reduce((n, o) => n + o.gateCalls, 0), gateReasons,
+      blockedOnlyByVolumeBaseline: summarize(g.filter(o => !o.tracks.m0?.lock), 'ref'), models,
+    };
+  }
+  // Калибрационна извадка за mcap групите - по ЕДНО (първо) наблюдение на
+  // символ, БЕЗ каквато и да е връзка с изходите.
+  const cohorts = {};
+  const unknownReasons = {};
+  let mcapKnown = 0;
+  const seen = new Set();
+  for (const o of kept) {
+    const mc = o.firstMetrics?.marketCap;
+    if (mc?.circulatingMarketCapUsd == null) { const k = mc?.unknownReason ?? 'unknown'; unknownReasons[k] = (unknownReasons[k] ?? 0) + 1; continue; }
+    mcapKnown++;
+    const key = `${mc.cohort}|${o.symbol}`;
+    const t = o.firstMetrics.futures.turnoverToMcap;
+    if (seen.has(key) || t.m5.value == null || t.m15.value == null) continue;
+    seen.add(key);
+    (cohorts[mc.cohort] ??= []).push([t.m5.value, t.m15.value]);
+  }
+  const p60 = (vals) => { const s = [...vals].sort((a, b) => a - b); return s[Math.ceil(EV_SHADOW_THRESHOLDS.mcapPercentileRank / 100 * s.length) - 1]; };
+  const calibration = Object.fromEntries(Object.entries(cohorts).map(([k, v]) => [k, {
+    symbols: v.length, sufficient: v.length >= EV_SHADOW_COHORT_MIN_SYMBOLS,
+    observedP60_5m: p60(v.map(x => x[0])), observedP60_15m: p60(v.map(x => x[1])), frozen: EV_SHADOW_COHORT_PERCENTILES[k] ?? null,
+  }]));
+  return {
+    version: EARLY_ENTRY_VOLUME_SHADOW_VERSION, thresholds: EV_SHADOW_THRESHOLDS, horizonMin: EARLY_ENTRY_OUTCOME_HORIZON_MS / 60000, totalCostPct: ADAPTIVE_SHORT_TOTAL_COST_PCT,
+    opportunities: kept.length, duplicatesExcluded: duplicates, droppedOpportunities, droppedGateCalls,
+    marketCapCoverage: { known: mcapKnown, unknown: kept.length - mcapKnown, unknownReasons }, cohortCalibration: calibration, groups,
+    caveats: [
+      'SHADOW: не участва в ENTRY, TOP5 подбор или доставка.',
+      'Входовете на всички модели (вкл. контролния) са аналитични, без MEXC котировка - Модел 0 тук НЕ е равен на реалните LIVE входове (liveEntryId ги свързва).',
+      'circulatingMarketCapUsd идва само от MR handoff полетата mcap_usd/mcap_at; без тях или при възраст > 6ч е UNKNOWN.',
+      'm1/m2/m3 никога не са PASS (само UNKNOWN или FAIL), докато липсва свежа mcap и докато mcap групите нямат записани percentiles; m2x/m3x са същите модели БЕЗ mcap компонентите.',
+      'Групите А/Б не се събират - едно пазарно събитие може да присъства и в двете.',
+      'ДВА РАЗЛИЧНИ показателя: allEntries.netWinRatePct/netExpectancyR са само за влезлите сделки с надежден изход; perInitialOpportunity.winRatePct/expectancyR са спрямо ВСИЧКИ първоначални възможности (блокирани, без вход, с UNKNOWN или чакащ изход - без принос към R и победите).',
+      'netMaxDrawdownR е по реда на затваряне: свещта на TP/SL докосването, краят на хоризонта при EXPIRED.',
+      'unknownSource: изходът е UNKNOWN, защото свещите за проверка са от различен или неизвестен източник спрямо входа (outcome.outcomeKlineSource) - не е TP, нито SL.',
+      'noCandleCoverage: монетата е напуснала пула и няма вече изтеглени свещи за изход - не е случайна липса.',
+    ],
+  };
+}
+
+// ТОЧКА 3 - честни числа зад обемния отказ за TOP5. Чиста функция: не решава
+// нищо, само описва вече взетия отказ. null за всяка друга причина.
+function buildTop5VolumeDiagnostics({ reason, direction, marketResult, now, mrMarketCap = null }) {
+  const requiredRatio = reason === 'volume_below_live_threshold' ? EARLY_ENTRY_GATE_LIVE_VOLUME_MEDIAN_MULT
+    : reason === 'volume_below_median_threshold' ? EARLY_ENTRY_GATE_VOLUME_MEDIAN_MULT : null;
+  if (requiredRatio == null) return null;
+  const m = buildEarlyEntryVolumeShadowMetrics({ direction, impulse: null, marketResult, now, mrMarketCap });
+  const { lastVolume, medianVol, value } = m.relativeVolume;
+  return {
+    lastVolume, medianVol, measuredRatio: value, requiredRatio,
+    requiredVolume: medianVol != null ? requiredRatio * medianVol : null,
+    turnoverToMcap5m: m.futures.turnoverToMcap.m5.value, turnoverToMcap15m: m.futures.turnoverToMcap.m15.value,
+    circulatingMarketCapUsd: m.marketCap.circulatingMarketCapUsd, marketCapSource: m.marketCap.marketCapSource, marketCapAt: m.marketCap.marketCapAt, marketCapAgeMin: m.marketCap.marketCapAgeMin, at: now,
+  };
+}
+function formatTop5VolumeDiagnostics(d) {
+  if (!d) return null;
+  const n = (v) => (v == null ? '?' : Number(v.toPrecision(4)).toLocaleString('en-US', { maximumFractionDigits: 8 }));
+  const base = `Обем (последна затворена 5м): ${n(d.lastVolume)} · медиана(20): ${n(d.medianVol)} · ${d.measuredRatio != null ? d.measuredRatio.toFixed(2) : '?'}× при нужни ≥${d.requiredRatio.toFixed(2)}×`;
+  return d.turnoverToMcap5m != null ? `${base} · оборот 5м/капитализация: ${(d.turnoverToMcap5m * 100).toFixed(3)}%` : base;
+}
+
 // ЖОКЕР ОДИТ Т.16 (25.12.2026, допълнение на собственика) - "EARLY ENTRY
 // резултатите се проследяват само докато монетата е в активния MR пул.
 // Излязла монета може да остане без установен TP/SL резултат... Поправка:
@@ -21209,8 +21919,15 @@ async function resolveOrphanEarlyEntryOutcome(env, episodeId, now) {
       if (!reverseResolvedBefore[key] && r.outcome[key]?.resolved) r.outcome[key].candleSource = source;
     }
   }
+  // VOLUME SHADOW - СЪЩИТЕ вече изтеглени свещи. Участва в save условието, но НЕ
+  // във връщания `changed` (той описва само ORIGINAL/REVERSE за sweep-а).
+  let changedVolumeShadow = false;
+  try {
+    changedVolumeShadow = resolveEarlyEntryVolumeShadowOutcomes(env, episode, result.c5Closed, { binanceAnalyticalOnly: 'binance', mexcFutures: 'mexc_futures', mexcSpot: 'mexc_spot' }[source] ?? null, now);
+  } catch (e) { /* SHADOW никога не чупи sweep-а */ }
   const changed = changedOriginal || changedReverse;
-  if (changed) await saveMrEpisode(env, episode);
+  if (changedVolumeShadow && !changed) noteEvShadowOnlySave(episode, now); // записът долу е само заради SHADOW
+  if (changed || changedVolumeShadow) await saveMrEpisode(env, episode);
   const originalPendingAfter = !episode.earlyEntryOutcome?.resolved;
   const reversePendingAfter = reverseEnabled && hasPendingReverseOutcome(episode);
   return { found: true, changed, originalPending: originalPendingAfter, reversePending: reversePendingAfter };
@@ -22256,12 +22973,15 @@ async function attemptEarlyEntryDelivery(env, episode, now) {
   return changed;
 }
 
-async function evaluateQueueImpulseForQueuedMember(env, member, c5Candles, c15Candles, now) {
+async function evaluateQueueImpulseForQueuedMember(env, member, c5Candles, c15Candles, now, klineSource = null) {
   if (member.active) return; // защита - тук очакваме САМО still-queued членове
   const episode = await loadMrEpisode(env, member.id);
   if (!episode) return;
   const marketResult = buildQueueFastLookMarketResult(c5Candles, c15Candles || []);
   if (marketResult.price == null) return;
+  // Само за EARLY ENTRY VOLUME SHADOW. Нарочно НЕ `priceSource` - него го чете
+  // MR картата (условие Г) и попълването му тук би променило поведението ѝ.
+  if (klineSource) marketResult.volumeShadowInputs = { klineSource };
   // MR КАРТА А/Б/В/Г - РАВНИ УСЛОВИЯ queued/active (т.2, 25.12.2026 план) -
   // ДОСЕГА computeMrMapConditions/updateMrMapFlags се викаха САМО от
   // processMrPoolMember (active-only, виж guard-а на тая функция по-горе),
@@ -22290,7 +23010,10 @@ async function evaluateQueueImpulseForQueuedMember(env, member, c5Candles, c15Ca
   // EARLY ENTRY LIVE (24.12.2026, собственик, ОКОНЧАТЕЛНО РЕШЕНИЕ) - СЛЕД
   // SHADOW оценката, В СЪЩИЯ тик - "незабавен ENTRY при изпълнение на
   // условията", никога отложено за следващ цикъл.
+  armEarlyEntryVolumeShadow(env, episode); // SHADOW kill-switch - важи за гейт записа вътре в promotion-а
   const changedLive = await attemptEarlyEntryLivePromotion(env, episode, marketResult, now);
+  // SHADOW само - влиза единствено в save условието по-долу, не в решение.
+  const changedVolumeShadow = advanceEarlyEntryVolumeShadow(env, episode, marketResult, now);
   // TOP 5 ПРЕДВАРИТЕЛНО ПРЕДУПРЕЖДЕНИЕ (задача №68) - СЪЩОТО огледало на
   // active пътя по-горе, за still-queued членове.
   const changedTop5 = evaluateTop5CandidateForEpisode(episode, marketResult, now);
@@ -22299,7 +23022,9 @@ async function evaluateQueueImpulseForQueuedMember(env, member, c5Candles, c15Ca
   // защото still-queued членове продължават да се обхождат от тая функция
   // на всеки следващ тик, дори СЛЕД собствения си EARLY ENTRY.
   const changedDelivery = episode.earlyEntry ? await attemptEarlyEntryDelivery(env, episode, now) : false;
-  if (changedMap || changedC || changedEarly || changedLive || changedTop5 || changedDelivery) await saveMrEpisode(env, episode);
+  const changedOther = changedMap || changedC || changedEarly || changedLive || changedTop5 || changedDelivery;
+  if (changedVolumeShadow && !changedOther) noteEvShadowOnlySave(episode, now); // записът долу е само заради SHADOW
+  if (changedOther || changedVolumeShadow) await saveMrEpisode(env, episode);
   // находка №11а - връщаме ТОЧНО вече актуализирания episode (всички
   // по-горни стъпки за тоя тик вече приключиха) на runMrFastLook-овия
   // onCandidateData caller, за да обогати архивния запис с direction/
@@ -22397,11 +23122,11 @@ async function runMrFastLookBackstopForPool(env, pool, now = Date.now()) {
   // празен - виж writeMrFastLookArchiveHeartbeat за пълната причина.
   await writeMrFastLookArchiveHeartbeat(env, now, needsFastLook.length);
   if (needsFastLook.length) {
-    await runMrFastLook(env, needsFastLook, now, async (c, c5Candles, c15Candles) => {
+    await runMrFastLook(env, needsFastLook, now, async (c, c5Candles, c15Candles, klineSource) => {
       // находка №11а - връщаме стойността нагоре (вместо да я изхвърляме) -
       // runMrFastLook-овия archiveItems.push я ползва за direction/
       // entryDecision/rejectReason, виж buildMrFastLookArchiveDecision.
-      return evaluateQueueImpulseForQueuedMember(env, c, c5Candles, c15Candles, now);
+      return evaluateQueueImpulseForQueuedMember(env, c, c5Candles, c15Candles, now, klineSource);
     });
   }
   return { scanned: unanalyzed.length, attempted: needsFastLook.length };
@@ -23864,6 +24589,35 @@ export default {
         records: records.slice(0, limit),
         summary: buildMrEpisodeSummary(records),
       }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...corsHeaders } });
+    }
+
+    // EARLY ENTRY — VOLUME SHADOW ОТЧЕТ (27.12.2026) - read-only, САМО
+    // TELEMETRY_TOKEN (СЪЩИЯТ пазач като /early-entry-shadow по-долу). Нулев
+    // запис/известие; KV четене само при ръчно извикване.
+    if (path === "/early-entry-volume-shadow" && request.method === "GET") {
+      const headers = { "Content-Type": "application/json", "Cache-Control": "no-store", "Access-Control-Allow-Origin": "*" };
+      const expectedToken = (env.TELEMETRY_TOKEN || "").trim();
+      if (!expectedToken || getSuppliedTelemetryToken(request, url) !== expectedToken) {
+        return new Response(JSON.stringify({ error: "Unauthorized" }), { status: 401, headers });
+      }
+      if (!env.ALERT_STATE) return new Response(JSON.stringify({ error: "ALERT_STATE not configured" }), { status: 500, headers });
+      const numParam = (k) => { const n = Number(url.searchParams.get(k)); return url.searchParams.get(k) && Number.isFinite(n) ? n : null; };
+      const until = numParam("until") ?? Date.now();
+      const since = numParam("since") ?? (until - 7 * 86400000);
+      const symbolFilter = url.searchParams.get("symbol");
+      const limit = Math.min(Math.max(numParam("limit") ?? 50, 0), 200);
+      // Възможност може да възникне до 48ч след приемането на episode-а (MR_POOL_MAX_AGE_MS).
+      const loaded = symbolFilter ? { records: await loadMrEpisodesBySymbol(env, symbolFilter), truncated: false }
+        : await loadMrEpisodesByDayRange(env, since - MR_POOL_MAX_AGE_MS, until);
+      const records = loaded.records.filter(r => r.earlyEntryVolumeShadow?.opportunities?.some(o => o.firstEvalAt >= since && o.firstEvalAt <= until));
+      records.sort((a, b) => b.earlyEntryVolumeShadow.opportunities.at(-1).firstEvalAt - a.earlyEntryVolumeShadow.opportunities.at(-1).firstEvalAt);
+      return new Response(JSON.stringify({
+        since, until, truncated: loaded.truncated, count: records.length,
+        // От ВСИЧКИ заредени episode-и, не само филтрираните по since/until; при truncated:true е долна граница.
+        kvImpact: { enabled: isEarlyEntryVolumeShadowEnabled(env), ...buildEvShadowKvImpact(loaded.records, Date.now()) },
+        report: buildEarlyEntryVolumeShadowReport(records, { since, until }),
+        records: records.slice(0, limit).map(r => ({ id: r.id, symbol: r.symbol, earlyEntryVolumeShadow: r.earlyEntryVolumeShadow })),
+      }), { headers });
     }
 
     // EARLY ENTRY ENGINE SHADOW (24.12.2026, собственик - "защитен read-only
