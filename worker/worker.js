@@ -20314,8 +20314,15 @@ function buildReverseEarlyEntryExperimental({ episode, direction, marketResult, 
     ? ((mexcLivePrice.ask - mexcLivePrice.bid) / mexcLivePrice.price * 100) / 2 : null;
   const reverseTotalCostPct = MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE * 2 + (slippagePctEstimate ?? 0);
 
+  // находка 4б от независимия преглед на 53dbd8d - reverseTotalCostPct
+  // (разходен модел, ЕДНОКРАТНО изчислен по-горе, споделен от двата
+  // варианта) досега се ползваше само ТРАНЗИТНО за netRiskRewardRatio и
+  // после се губеше - честно net-R сравнение по-късно се нуждае да ВИДИ
+  // тая цена, не само резултата от нея. Излагаме я на всеки върнат вариант
+  // (executable или не - разходният модел е еднакъв и за двата случая,
+  // нулево ново изчисление).
   function finalizeVariant(sl, tp, extra = {}) {
-    if (sl == null || tp == null) return { executable: false, reason: extra.reason ?? 'no_valid_reverse_sl_or_tp', sl: null, tp: null, netRiskRewardRatio: null, eligible: false, ...extra, executableTag: undefined };
+    if (sl == null || tp == null) return { executable: false, reason: extra.reason ?? 'no_valid_reverse_sl_or_tp', sl: null, tp: null, netRiskRewardRatio: null, eligible: false, totalCostPct: reverseTotalCostPct, ...extra, executableTag: undefined };
     const rr = calcMrRevaluationRiskReward({
       direction: reverseDirection, currentPrice: marketResult.price ?? reverseExecutableRefPrice,
       primarySl: sl, primaryTp: tp, totalCostPct: reverseTotalCostPct,
@@ -20323,18 +20330,26 @@ function buildReverseEarlyEntryExperimental({ episode, direction, marketResult, 
     });
     const netRiskRewardRatio = rr?.netRiskRewardRatio ?? null;
     const eligible = netRiskRewardRatio != null && netRiskRewardRatio >= QUEUE_TIMELY_ENTRY_MIN_NET_RR;
-    return { executable: true, reason: null, sl, tp, netRiskRewardRatio, eligible, ...extra };
+    return { executable: true, reason: null, sl, tp, netRiskRewardRatio, eligible, totalCostPct: reverseTotalCostPct, ...extra };
   }
 
-  // 2a "mirror" - директна размяна на ОРИГИНАЛНИТЕ SL/TP дистанции (от
-  // e.entryPrice/e.sl/e.tp, вече построени от writeEarlyEntry по-горе) върху
-  // обратната страна, от обратната изпълнима цена - само за сравнение,
-  // НИКОГА не се изпраща живо (виж attemptReverseEarlyEntryDelivery по-долу).
-  const originalRiskDist = Math.abs(e.entryPrice - e.sl);
-  const originalRewardDist = Math.abs(e.tp - e.entryPrice);
-  const slMirror = reverseExecutableRefPrice - signReverse * originalRiskDist;
-  const tpMirror = reverseExecutableRefPrice + signReverse * originalRewardDist;
-  const mirrorVariant = finalizeVariant(slMirror, tpMirror);
+  // 2a "mirror" - буквална размяна на ОРИГИНАЛНИТЕ абсолютни SL/TP нива (от
+  // e.sl/e.tp, вече построени от writeEarlyEntry по-горе), НЕ пре-базиране
+  // на дистанциите от новата обратна цена - "директна размяна на оригиналните
+  // TP/SL" (собственик) значи буквално ORIGINAL TP става REVERSE SL и обратно,
+  // само за сравнение, НИКОГА не се изпраща живо (виж
+  // attemptReverseEarlyEntryDelivery по-долу). Ако разменените нива вече не
+  // са валидни спрямо ТЕКУЩАТА reverseExecutableRefPrice (напр. за SHORT SL
+  // трябва да е НАД, а TP ПОД котировката - СЪЩАТА знакова конвенция като
+  // buildQueueTimelyEntrySlTp по-долу) - честно неизпълним, никога изкуствено
+  // преместване/клампване на нивата.
+  const slMirrorCandidate = e.tp;
+  const tpMirrorCandidate = e.sl;
+  const mirrorLevelsValid = signReverse * (reverseExecutableRefPrice - slMirrorCandidate) > 0
+    && signReverse * (tpMirrorCandidate - reverseExecutableRefPrice) > 0;
+  const mirrorVariant = mirrorLevelsValid
+    ? finalizeVariant(slMirrorCandidate, tpMirrorCandidate)
+    : { executable: false, reason: 'mirror_levels_invalid_at_current_price', sl: null, tp: null, netRiskRewardRatio: null, eligible: false, totalCostPct: reverseTotalCostPct };
 
   // 2b "structural" - buildQueueTimelyEntrySlTp ДИРЕКТНО (заобикаля
   // classifyQueueTimelyEntryPlanType - continuation/pullback логиката там
@@ -20375,8 +20390,18 @@ function attachReverseEarlyEntryExperimental(env, episode, direction, marketResu
   if (episode.earlyEntry?.reverseExperimental) return; // dedup - никога презаписване
   try {
     const atr5m = candidate.gate?.atr5m ?? null;
+    // ПОПРАВКА 3в (27.12.2026, независим преглед на 53dbd8d) - СЪВСЕМ
+    // ЛИПСВАЩА mexcLivePrice (не само "остаряла") вече НЕ пропуска
+    // записа изцяло - calcMexcExecutionConfirmed(null, ...) вътре в
+    // buildReverseEarlyEntryExperimental честно връща false за `null`
+    // (виж guard-а `!quote` там), затова подаването на `null` директно
+    // ТЕЧЕ през СЪЩИЯ установен "без котировка" клон (reverseExecutableRefPrice
+    // == null -> inexecutable, reason: 'mexc_quote_unavailable_or_stale')
+    // вместо да спира ЦЯЛОТО създаване на записа - "2a се записва за ВСЕКИ
+    // оригинален сигнал, дори неизпълним, само за честна сравнителна
+    // статистика" (собственик). Нулев нов fetch - все още само вече
+    // споделената liveResult.mexcLivePrice от тоя тик.
     const mexcLivePrice = liveResult.mexcLivePrice ?? null;
-    if (!mexcLivePrice) return; // честно - нямаме споделената котировка, не правим нов fetch
     episode.earlyEntry.reverseExperimental = buildReverseEarlyEntryExperimental({
       episode, direction, marketResult, candidate, liveEval: liveResult.liveEval, atr5m, mexcLivePrice, now, chosenMechanism,
     });
@@ -20423,9 +20448,17 @@ async function attemptReverseEarlyEntryDelivery(env, episode, now) {
   const r = episode.earlyEntry?.reverseExperimental;
   if (!r || r.structuralVariant?.executable !== true || r.structuralVariant?.eligible !== true) return false;
   if (r.sentLive) return false; // dedup - еднократно
-  // Остарялост - СЪЩАТА 20-мин импулсна валидност като ORIGINAL (от момента
-  // на оригиналния сигнал, REVERSE няма собствен импулс).
-  if ((now - r.at) > EARLY_ENTRY_DELIVERY_EXPIRE_MS) {
+  // Остарялост - СЪЩАТА 20-мин импулсна валидност като ORIGINAL (поправка
+  // 3а от независимия преглед на 53dbd8d) - СТАРАТА проверка сравняваше
+  // срещу EARLY_ENTRY_DELIVERY_EXPIRE_MS (60 мин), а коментарът твърдеше
+  // "СЪЩАТА 20-мин импулсна валидност" - реален бъг, не само остарял
+  // коментар: REVERSE няма собствен импулс, затова честната граница е
+  // ИЗТИЧАНЕТО НА ОРИГИНАЛНИЯ ИМПУЛС (isEarlyEntryImpulseWindowExpired,
+  // established за ORIGINAL retry гейтинга по-долу), не произволен 60-мин
+  // delivery таван. r.at === episode.earlyEntry.at (виж buildReverseEarly-
+  // EntryExperimental по-горе), но minutesSinceImpulseStart живее на
+  // episode.earlyEntry, не на `r` - подаваме episode.earlyEntry директно.
+  if (isEarlyEntryImpulseWindowExpired(episode.earlyEntry, now)) {
     r.delivery = { telegram: { status: 'expired', attempts: 0, lastAttemptAt: null, lastError: 'reverse_signal_window_expired', sentAt: null } };
     return false;
   }
@@ -20436,10 +20469,15 @@ async function attemptReverseEarlyEntryDelivery(env, episode, now) {
   if (tg.status === 'sent') return false;
   tg.attempts += 1; tg.lastAttemptAt = now;
   const result = await sendTelegram(env, text);
+  // поправка 3b - реалният wall-clock момент СЛЕД като await-ът реално
+  // приключи, НЕ логическия тиков `now` (подаден в началото на тика,
+  // еднакъв за целия tick batch) - sentAt трябва да отразява кога
+  // съобщението РЕАЛНО е напуснало, не кога е ЗАПОЧНАЛ тикът.
+  const sentCompletedAt = Date.now();
   const outcome = classifyEarlyEntryDeliveryOutcome(result);
   tg.status = outcome;
   tg.lastError = result?.error ?? (result?.ok ? null : `HTTP ${result?.status ?? '?'}`);
-  if (outcome === 'sent') { tg.sentAt = now; r.sentLive = true; }
+  if (outcome === 'sent') { tg.sentAt = sentCompletedAt; r.sentLive = true; }
   // whatsapp канал за REVERSE умишлено НЕ се инстанцира в Фаза 1
   // (isEarlyEntryReverseWhatsAppEnabled винаги false тук) - видимо
   // отсъстващ в диагностиката, не мълчаливо провален.
@@ -21081,16 +21119,27 @@ async function saveEarlyEntryOutcomeQueue(env, queue) {
   if (!env.ALERT_STATE) return;
   await env.ALERT_STATE.put(EARLY_ENTRY_OUTCOME_QUEUE_KV_KEY, JSON.stringify(queue));
 }
+// ВРЪЩАН ОБЕКТ ВМЕСТО GOLO BOOLEAN (27.12.2026, собственик, поправка 2 от
+// независимия преглед на 53dbd8d) - "found/changed/originalPending/
+// reversePending", ВИНАГИ преизчислени от СЪЩИЯ вече зареден `episode`
+// обект ТУК (нулев допълнителен KV read) - caller-ят (sweepOrphanedEarlyEntryOutcomes
+// по-долу) трябва да знае дали ОЩЕ има нещо pending (original и/или reverse
+// mirror/structural поотделно) СЛЕД тоя опит, за да реши дали да премахне
+// записа от опашката - само `changed` (нещо се е променило) НЕ е достатъчно,
+// защото само ЕДНА от трите (original/mirror/structural) може да се е
+// резолвирала, докато другите остават чакащи. `found` - episode/earlyEntry
+// изобщо съществува (false само когато episode-ът вече не съществува -
+// caller-ят премахва записа без да харчи опит).
 async function resolveOrphanEarlyEntryOutcome(env, episodeId, now) {
   const episode = await loadMrEpisode(env, episodeId);
-  if (!episode?.earlyEntry) return false;
+  if (!episode?.earlyEntry) return { found: false, changed: false, originalPending: false, reversePending: false };
   const originalPending = !episode.earlyEntryOutcome?.resolved;
   const reverseEnabled = isEarlyEntryReverseExperimentalEnabled(env);
   const reversePending = reverseEnabled && hasPendingReverseOutcome(episode);
-  if (!originalPending && !reversePending) return false;
+  if (!originalPending && !reversePending) return { found: true, changed: false, originalPending: false, reversePending: false };
   const { klines: k5, source } = await fetchDeepKlinesForOrphanSweepWithSource(env, episode.symbol);
   const c5 = klinesToCandles(k5);
-  if (!c5.length) return false;
+  if (!c5.length) return { found: true, changed: false, originalPending, reversePending };
   const result = { c5Closed: c5.slice(0, -1) };
   const changedOriginal = originalPending && resolveEarlyEntryOutcome(episode, result, now);
   // Provenance (26.12.2026, собственикът провери преди deploy) - честно
@@ -21100,10 +21149,58 @@ async function resolveOrphanEarlyEntryOutcome(env, episodeId, now) {
   // REVERSE (27.12.2026) - СЪЩИТЕ вече изтеглени свещи от тая ЕДНА заявка -
   // нулев допълнителен fetch, дори когато само REVERSE е бил причината за
   // тоя sweep опит (originalPending==false, reversePending==true).
+  const r = episode.earlyEntry.reverseExperimental;
+  const reverseResolvedBefore = r ? { mirror: !!r.outcome?.mirror?.resolved, structural: !!r.outcome?.structural?.resolved } : null;
   const changedReverse = reversePending && resolveReverseEarlyEntryOutcome(episode, result, now);
+  // СЪЩИЯТ provenance принцип като ORIGINAL по-горе, приложен и към REVERSE
+  // (находка 4а от независимия преглед) - само за вариантите, РЕАЛНО
+  // резолвирани точно в тоя опит (не презаписва вече resolved варианти).
+  if (changedReverse && r) {
+    for (const key of ['mirror', 'structural']) {
+      if (!reverseResolvedBefore[key] && r.outcome[key]?.resolved) r.outcome[key].candleSource = source;
+    }
+  }
   const changed = changedOriginal || changedReverse;
   if (changed) await saveMrEpisode(env, episode);
-  return changed;
+  const originalPendingAfter = !episode.earlyEntryOutcome?.resolved;
+  const reversePendingAfter = reverseEnabled && hasPendingReverseOutcome(episode);
+  return { found: true, changed, originalPending: originalPendingAfter, reversePending: reversePendingAfter };
+}
+// ТЕРМИНАЛНО UNKNOWN ПРИ ИЗЧЕРПАНИ ОПИТИ - ОБЩ ХЕЛПЪР за ORIGINAL И/ИЛИ
+// REVERSE (27.12.2026, поправка 2 от независимия преглед на 53dbd8d) -
+// "честно UNKNOWN, никога мълчаливо" важи еднакво и за REVERSE mirror/
+// structural варианти, все още чакащи, когато опитите на СЪЩИЯ queue item
+// вече са изчерпани - СЪЩАТА форма като resolveFirstTouchOutcomeGeneric
+// произвежда за другите терминални състояния (resolved/status/reliable/
+// reason/firstHitAt/resolvedAt), не нова ad-hoc форма. ORIGINAL пази СВОЯ
+// established reason ('insufficient_candle_history_after_retries') БИТ-ЗА-
+// БИТ същия; REVERSE вариантите получават отделен, честен reason
+// ('original_priority_capacity' - "не конкурираха ORIGINAL на равни начала
+// за последните свободни места", виж коментара над planEarlyEntryOutcomeQueueProcessing).
+function markEarlyEntryTerminalUnknown(episode, { markOriginal, markReverse }, now) {
+  let markedAny = false;
+  if (markOriginal) {
+    episode.earlyEntryOutcome = {
+      resolved: true, status: 'unknown', reliable: false,
+      reason: 'insufficient_candle_history_after_retries', firstHitAt: null, resolvedAt: now,
+    };
+    markedAny = true;
+  }
+  if (markReverse && episode.earlyEntry.reverseExperimental) {
+    const r = episode.earlyEntry.reverseExperimental;
+    for (const key of ['mirror', 'structural']) {
+      const variant = key === 'mirror' ? r.mirrorVariant : r.structuralVariant;
+      const stillPending = variant?.sl != null && variant?.tp != null && !r.outcome?.[key]?.resolved;
+      if (stillPending) {
+        r.outcome[key] = {
+          resolved: true, status: 'unknown', reliable: false,
+          reason: 'original_priority_capacity', firstHitAt: null, resolvedAt: now,
+        };
+        markedAny = true;
+      }
+    }
+  }
+  return markedAny;
 }
 const EARLY_ENTRY_OUTCOME_ORPHAN_SWEEP_STATE_KEY = 'earlyentryoutcomeorphansweep';
 const EARLY_ENTRY_OUTCOME_ORPHAN_SWEEP_INTERVAL_MIN = 20; // СЪЩИЯТ интервал като останалите orphan sweep-ове
@@ -21174,32 +21271,81 @@ async function sweepOrphanedEarlyEntryOutcomes(env, now = Date.now()) {
       // за да стигнем до attempts++ ДОРИ когато fetch-ът хвърли (старата
       // версия просто логваше и пропускаше - заседнал/грешен символ никога
       // не достигаше retry capacity-та си).
-      let resolvedOk = false;
+      let outcomeResult = null;
       try {
-        resolvedOk = await resolveOrphanEarlyEntryOutcome(env, item.id, now);
+        outcomeResult = await resolveOrphanEarlyEntryOutcome(env, item.id, now);
       } catch (e) {
         console.error(`EARLY ENTRY outcome queue sweep error (${item.symbol}): ${e.message}`);
       }
-      if (resolvedOk) { resolvedNow++; queue.items = queue.items.filter(i => i.id !== item.id); continue; }
+      // ПОПРАВКА 2 (27.12.2026, независим преглед на 53dbd8d) -
+      // resolveOrphanEarlyEntryOutcome вече връща originalPending/
+      // reversePending (СЛЕД тоя опит) вместо гол boolean - записът се
+      // премахва от опашката САМО когато ДЕЙСТВИТЕЛНО няма нищо приложимо
+      // ОЩЕ чакащо (нито original, нито reverse mirror/structural), никога
+      // само защото "нещо" се е променило (можеше да е резолвирал само
+      // ЕДИН от трите, докато другите остават pending).
+      if (outcomeResult && !outcomeResult.found) {
+        // episode/earlyEntry вече не съществува - премахваме без да харчим опит.
+        queue.items = queue.items.filter(i => i.id !== item.id);
+        continue;
+      }
+      if (outcomeResult && outcomeResult.found && !outcomeResult.originalPending && !outcomeResult.reversePending) {
+        if (outcomeResult.changed) resolvedNow++;
+        queue.items = queue.items.filter(i => i.id !== item.id);
+        continue;
+      }
+      if (outcomeResult) {
+        // нещо (original И/ИЛИ reverse) остава pending - записът СТОИ в
+        // опашката, брои опит; item.reverseOnly се преизчислява коректно
+        // (напр. original вече resolved в тоя опит, само reverse остава).
+        // item.enqueuedAt (== episode.earlyEntry.at от discovery, никога
+        // презаписван) замества нужда от нов KV read само за възрастта тук.
+        item.attempts = (item.attempts ?? 0) + 1;
+        item.reverseOnly = !outcomeResult.originalPending && outcomeResult.reversePending;
+        const ageMs = now - (item.enqueuedAt ?? now);
+        if (item.attempts >= EARLY_ENTRY_OUTCOME_QUEUE_MAX_ATTEMPTS
+          && ageMs > EARLY_ENTRY_OUTCOME_HORIZON_MS + EARLY_ENTRY_OUTCOME_QUEUE_UNKNOWN_GRACE_MS) {
+          try {
+            const episode = await loadMrEpisode(env, item.id);
+            if (episode?.earlyEntry) {
+              const markedAny = markEarlyEntryTerminalUnknown(episode, {
+                markOriginal: outcomeResult.originalPending && !episode.earlyEntryOutcome?.resolved,
+                markReverse: outcomeResult.reversePending,
+              }, now);
+              if (markedAny) { await saveMrEpisode(env, episode); markedUnknown++; }
+            }
+          } catch (e) {
+            console.error(`EARLY ENTRY outcome queue sweep error (${item.symbol}): ${e.message}`);
+          }
+          queue.items = queue.items.filter(i => i.id !== item.id);
+        }
+        continue;
+      }
+      // EXCEPTION PATH (outcomeResult остава null) - нужен е свеж, евтин
+      // (БЕЗ klines fetch) поглед върху episode-а, за да преценим pending
+      // състоянието, ПРЕДИ да броим опита.
       try {
-        // Или вече резолвиран през нормалния active:true път (евтина KV
-        // проверка, БЕЗ klines fetch), или episode-ът вече не съществува -
-        // премахваме от опашката без да харчим допълнителен опит.
         const episode = await loadMrEpisode(env, item.id);
-        if (!episode?.earlyEntry || episode.earlyEntryOutcome?.resolved) {
+        if (!episode?.earlyEntry) {
+          queue.items = queue.items.filter(i => i.id !== item.id);
+          continue;
+        }
+        const reverseEnabled = isEarlyEntryReverseExperimentalEnabled(env);
+        const stillOriginalPending = !episode.earlyEntryOutcome?.resolved;
+        const stillReversePending = reverseEnabled && hasPendingReverseOutcome(episode);
+        if (!stillOriginalPending && !stillReversePending) {
           queue.items = queue.items.filter(i => i.id !== item.id);
           continue;
         }
         item.attempts = (item.attempts ?? 0) + 1;
+        item.reverseOnly = !stillOriginalPending && stillReversePending;
         const ageMs = now - (episode.earlyEntry.at ?? now);
         if (item.attempts >= EARLY_ENTRY_OUTCOME_QUEUE_MAX_ATTEMPTS
           && ageMs > EARLY_ENTRY_OUTCOME_HORIZON_MS + EARLY_ENTRY_OUTCOME_QUEUE_UNKNOWN_GRACE_MS) {
-          episode.earlyEntryOutcome = {
-            resolved: true, status: 'unknown', reliable: false,
-            reason: 'insufficient_candle_history_after_retries', firstHitAt: null, resolvedAt: now,
-          };
-          await saveMrEpisode(env, episode);
-          markedUnknown++;
+          const markedAny = markEarlyEntryTerminalUnknown(episode, {
+            markOriginal: stillOriginalPending, markReverse: stillReversePending,
+          }, now);
+          if (markedAny) { await saveMrEpisode(env, episode); markedUnknown++; }
           queue.items = queue.items.filter(i => i.id !== item.id);
         }
       } catch (e) {

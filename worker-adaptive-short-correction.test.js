@@ -18,6 +18,7 @@ import worker, {
   fetchDeepKlinesForOrphanSweep, ADAPTIVE_SHORT_ORPHAN_SWEEP_5M_LIMIT, summarizeAdaptiveShortOutcomeClasses,
   planEarlyEntryOutcomeQueueDiscovery, planEarlyEntryOutcomeQueueProcessing, resolveOrphanEarlyEntryOutcome,
   sweepOrphanedEarlyEntryOutcomes, loadEarlyEntryOutcomeQueue, findEntryCandleAmbiguousBreach, resolveEarlyEntryOutcome,
+  hasPendingReverseOutcome,
   classifyEarlyEntryCrossSymbolRelationship, planEarlyEntryCrossSymbolShadow, sweepEarlyEntryCrossSymbolShadow,
   calcPostTouchExcursion, planEarlyEntryExcursionQueueDiscovery, planEarlyEntryExcursionQueueProcessing,
   resolveEarlyEntryExcursion, sweepEarlyEntryExcursionShadow, loadEarlyEntryExcursionQueue,
@@ -841,9 +842,9 @@ describe('(G) sweepOrphanedEarlyEntryOutcomes (Жокер одит т.16) - EARL
         : [];
       return { ok: true, status: 200, text: async () => JSON.stringify(k5) };
     };
-    const changed = await resolveOrphanEarlyEntryOutcome(env, 'ep_ee1', now);
+    const result = await resolveOrphanEarlyEntryOutcome(env, 'ep_ee1', now);
     global.fetch = origFetchLocal;
-    expect(changed).toBe(true);
+    expect(result.changed).toBe(true);
     const updated = JSON.parse(await kv.get('mrepisode:ep_ee1'));
     expect(updated.earlyEntryOutcome.resolved).toBe(true);
     expect(updated.earlyEntryOutcome.status).toBe('tp_reached');
@@ -856,7 +857,8 @@ describe('(G) sweepOrphanedEarlyEntryOutcomes (Жокер одит т.16) - EARL
     global.fetch = async () => { fetchCalled = true; return { ok: true, status: 200, text: async () => '[]' }; };
     const result = await resolveOrphanEarlyEntryOutcome({ ALERT_STATE: kv }, 'ep_none', now);
     global.fetch = origFetchLocal;
-    expect(result).toBe(false);
+    expect(result.changed).toBe(false);
+    expect(result.found).toBe(false);
     expect(fetchCalled).toBe(false);
   });
 
@@ -986,6 +988,103 @@ describe('(G) sweepOrphanedEarlyEntryOutcomes (Жокер одит т.16) - EARL
     });
     const queueAfter = await loadEarlyEntryOutcomeQueue(env);
     expect(queueAfter.items.find(i => i.id === 'ep_stuck_ee')).toBeUndefined();
+  });
+
+  // ПОПРАВКА 2 (27.12.2026, независим преглед на 53dbd8d) - sweep-ът
+  // ПРЕДИ премахваше reverseOnly:true item-и от опашката веднага щом
+  // resolveOrphanEarlyEntryOutcome върнеше "нещо се е променило" ИЛИ щом
+  // episode.earlyEntryOutcome?.resolved беше true - без да провери дали
+  // REVERSE mirror/structural вариантите ОЩЕ чакат. ORIGINAL вече
+  // резолвиран, mirror вариантът вече резолвиран, но structural ОЩЕ не -
+  // item НЕ трябва да изчезва.
+  it('ПОПРАВКА 2 - ORIGINAL вече resolved, reverseOnly:true item с mirror resolved но structural ОЩЕ pending -> ОСТАВА в опашката, НЕ се премахва, attempts се увеличава', async () => {
+    const entryAt = now - 10 * 60000; // скорошен - хоризонтът далеч не е изтекъл
+    const episodeSeed = {
+      id: 'ep_rev_pending', symbol: 'REVPENDUSDT',
+      earlyEntry: {
+        at: entryAt, direction: 'long', sl: 90, tp: 110,
+        reverseExperimental: {
+          mirrorVariant: { sl: 95, tp: 115 }, structuralVariant: { sl: 80, tp: 130 },
+          outcome: {
+            mirror: { resolved: true, status: 'tp_reached', reliable: true, reason: null, firstHitAt: entryAt + 60000, resolvedAt: now },
+            structural: null,
+          },
+        },
+      },
+      earlyEntryOutcome: { resolved: true, status: 'tp_reached', reliable: true, reason: null, firstHitAt: entryAt + 60000, resolvedAt: now },
+    };
+    expect(hasPendingReverseOutcome(episodeSeed)).toBe(true); // контролна проверка на фикстурата
+    const kv = makeKv({
+      'mrepisode:ep_rev_pending': JSON.stringify(episodeSeed),
+      'earlyentryoutcomequeue': JSON.stringify({
+        items: [{ id: 'ep_rev_pending', symbol: 'REVPENDUSDT', enqueuedAt: entryAt, attempts: 0, reverseOnly: true }],
+        lastDiscoveryAt: now, lastFullRescanAt: now, fullRescanCursorDay: null,
+      }),
+    });
+    const env = { ALERT_STATE: kv, RELAY_URL: 'https://relay.test', RELAY_TOKEN: 'tok', EARLY_ENTRY_REVERSE_EXPERIMENTAL_ENABLED: '1' };
+    const origFetchLocal = global.fetch;
+    global.fetch = async () => ({ ok: true, status: 200, text: async () => '[]' }); // без свещи тоя тик - structural не може да резолвира
+    const result = await sweepOrphanedEarlyEntryOutcomes(env, now);
+    global.fetch = origFetchLocal;
+    expect(result.resolvedNow).toBe(0);
+    const queueAfter = await loadEarlyEntryOutcomeQueue(env);
+    const item = queueAfter.items.find(i => i.id === 'ep_rev_pending');
+    expect(item).toBeDefined(); // НЕ премахнат - structural ОЩЕ чака
+    expect(item.attempts).toBe(1);
+    expect(item.reverseOnly).toBe(true);
+    const episodeAfter = JSON.parse(await kv.get('mrepisode:ep_rev_pending'));
+    expect(episodeAfter.earlyEntryOutcome.resolved).toBe(true); // ORIGINAL непроменен
+    expect(episodeAfter.earlyEntry.reverseExperimental.outcome.structural).toBeNull(); // ОЩЕ не резолвиран
+  });
+
+  // ПОПРАВКА 2, продължение - изчерпани опити, докато REVERSE structural
+  // ОЩЕ чака -> СЪЩИЯТ "честно UNKNOWN" принцип като ORIGINAL (reason
+  // 'original_priority_capacity', СЪЩАТА форма като
+  // resolveFirstTouchOutcomeGeneric за другите терминални състояния),
+  // прилага се и за REVERSE варианта, не само за ORIGINAL.
+  it('ПОПРАВКА 2 - изчерпани опити докато REVERSE structural ОЩЕ чака (ORIGINAL вече resolved) -> structural вариантът се маркира терминално UNKNOWN (reason:original_priority_capacity), item се премахва', async () => {
+    const entryAt = now - 500 * 60000; // отвъд хоризонт+грейс ВЕЧЕ при първия тик
+    const episodeSeed = {
+      id: 'ep_rev_exhausted', symbol: 'REVEXUSDT',
+      earlyEntry: {
+        at: entryAt, direction: 'long', sl: 90, tp: 110,
+        reverseExperimental: {
+          mirrorVariant: { sl: 95, tp: 115 }, structuralVariant: { sl: 80, tp: 130 },
+          outcome: {
+            mirror: { resolved: true, status: 'tp_reached', reliable: true, reason: null, firstHitAt: entryAt + 60000, resolvedAt: now },
+            structural: null,
+          },
+        },
+      },
+      earlyEntryOutcome: { resolved: true, status: 'tp_reached', reliable: true, reason: null, firstHitAt: entryAt + 60000, resolvedAt: now },
+    };
+    const kv = makeKv({
+      'mrepisode:ep_rev_exhausted': JSON.stringify(episodeSeed),
+      'earlyentryoutcomequeue': JSON.stringify({
+        items: [{ id: 'ep_rev_exhausted', symbol: 'REVEXUSDT', enqueuedAt: entryAt, attempts: 0, reverseOnly: true }],
+        lastDiscoveryAt: now, lastFullRescanAt: now, fullRescanCursorDay: null,
+      }),
+    });
+    const env = { ALERT_STATE: kv, RELAY_URL: 'https://relay.test', RELAY_TOKEN: 'tok', EARLY_ENTRY_REVERSE_EXPERIMENTAL_ENABLED: '1' };
+    const origFetchLocal = global.fetch;
+    global.fetch = async () => ({ ok: true, status: 200, text: async () => '[]' }); // ВИНАГИ празни свещи - structural никога не резолвира нормално
+    let tick = now;
+    let last;
+    for (let i = 0; i < 15; i++) {
+      last = await sweepOrphanedEarlyEntryOutcomes(env, tick);
+      tick += 21 * 60000;
+    }
+    global.fetch = origFetchLocal;
+    expect(last.markedUnknown).toBe(1);
+    const updated = JSON.parse(await kv.get('mrepisode:ep_rev_exhausted'));
+    expect(updated.earlyEntryOutcome.resolved).toBe(true);
+    expect(updated.earlyEntryOutcome.reason).toBeNull(); // ORIGINAL НЕ е презаписан - вече си беше resolved
+    expect(updated.earlyEntry.reverseExperimental.outcome.structural).toEqual({
+      resolved: true, status: 'unknown', reliable: false,
+      reason: 'original_priority_capacity', firstHitAt: null, resolvedAt: tick - 21 * 60000,
+    });
+    const queueAfter = await loadEarlyEntryOutcomeQueue(env);
+    expect(queueAfter.items.find(i => i.id === 'ep_rev_exhausted')).toBeUndefined();
   });
 
   // "Discovery търси в инкрементален прозорец по дневния индекс и пропуска

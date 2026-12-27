@@ -68,12 +68,17 @@ describe('(B) buildReverseEarlyEntryExperimental - чиста функция, mi
     expect(r.reverseDirection).toBe('short');
     expect(r.reverseExecutableRefPrice).toBe(9990); // bid, SHORT изпълнимата страна
     expect(r.maxChase).toBeCloseTo(9990 - EARLY_ENTRY_MAX_CHASE_ATR_MULT * 100, 10); // sign=-1 за short, анкерирана от 9990, НЕ от произволен triggerLevel
-    // mirror (2a) - директна размяна на оригиналните дистанции (риск=100, печалба=300) върху обратната страна
-    expect(r.mirrorVariant.sl).toBeCloseTo(9990 + 100, 10); // SL НАД входа за SHORT
-    expect(r.mirrorVariant.tp).toBeCloseTo(9990 - 300, 10); // TP ПОД входа за SHORT
+    // mirror (2a) - БУКВАЛНА размяна на ОРИГИНАЛНИТЕ абсолютни нива (sl=9900,
+    // tp=10300) - ORIGINAL TP (10300) става REVERSE SL, ORIGINAL SL (9900)
+    // става REVERSE TP; R:R се смята от РЕАЛНАТА обратна изпълнима цена
+    // (9990) до тия ФИКСИРАНИ нива, НЕ от пре-базирани дистанции.
+    expect(r.mirrorVariant.sl).toBe(10300); // = оригиналния TP, буквално
+    expect(r.mirrorVariant.tp).toBe(9900); // = оригиналния SL, буквално
     expect(r.mirrorVariant.executable).toBe(true);
-    expect(r.mirrorVariant.netRiskRewardRatio).toBeGreaterThan(QUEUE_TIMELY_ENTRY_MIN_NET_RR);
-    expect(r.mirrorVariant.eligible).toBe(true);
+    expect(r.mirrorVariant.netRiskRewardRatio).toBeCloseTo(0.2121946784653615, 10);
+    expect(r.mirrorVariant.netRiskRewardRatio).toBeLessThan(QUEUE_TIMELY_ENTRY_MIN_NET_RR);
+    expect(r.mirrorVariant.eligible).toBe(false);
+    expect(r.mirrorVariant.totalCostPct).toBeCloseTo(0.2, 10);
   });
 
   it('targetDirection СЪВПАДА с reverseDirection -> structural (2b) реюзва структурния target, structuralTargetAvailable:true', () => {
@@ -137,6 +142,72 @@ describe('(B) buildReverseEarlyEntryExperimental - чиста функция, mi
     expect(r.id).toBe(`reverse:${episode.earlyEntry.id}`);
     expect(r.sentLive).toBe(false);
   });
+
+  // ПОПРАВКА 1 (27.12.2026, независим преглед на 53dbd8d) - mirror (2a)
+  // трябва да е БУКВАЛНА размяна на ОРИГИНАЛНИТЕ АБСОЛЮТНИ нива (e.sl/e.tp),
+  // НЕ пре-базиране на дистанциите от новата обратна цена. Точният worked
+  // example на собственика: ORIGINAL LONG entry=100, SL=99, TP=104 ->
+  // REVERSE SHORT, reverseExecutableRefPrice=100 -> SL=104 (буквално
+  // ORIGINAL TP), TP=99 (буквално ORIGINAL SL) -> гросс R:R = reward/risk =
+  // |100-99|/|104-100| = 1/4 = 0.25. СТАРИЯТ (грешен) код даваше SL=101,
+  // TP=96, гросс R:R=4.
+  describe('ПОПРАВКА 1 - mirror (2a) буквална размяна на абсолютните нива, не пре-базирани дистанции', () => {
+    it('owner worked example: ORIGINAL LONG entry=100/SL=99/TP=104 -> REVERSE SHORT mirror SL=104 (=ORIGINAL TP), TP=99 (=ORIGINAL SL), гросс R:R≈0.25', () => {
+      const episode = { id: 'ep-owner', symbol: 'OWNERUSDT', earlyEntry: { id: 'ep-owner:long:' + now, entryPrice: 100, sl: 99, tp: 104 } };
+      const mexcLivePrice = mexcQuote({ bid: 100, ask: 100.2, price: 100.1, now });
+      const r = buildReverseEarlyEntryExperimental({
+        episode, direction: 'long', marketResult: { price: 100.1, targetDirection: 'long', targetPrice: 110 },
+        candidate: { mechanism: 'a' }, liveEval: {}, atr5m: 1, mexcLivePrice, now,
+      });
+      expect(r.reverseDirection).toBe('short');
+      expect(r.reverseExecutableRefPrice).toBe(100); // bid, точно както в owner примера
+      expect(r.mirrorVariant.sl).toBe(104); // буквално ORIGINAL TP, НЕ 101 (старата грешна дистанционна версия)
+      expect(r.mirrorVariant.tp).toBe(99); // буквално ORIGINAL SL, НЕ 96
+      expect(r.mirrorVariant.executable).toBe(true);
+      // гросс R:R (reward/risk, ПРЕДИ разходи) от РЕАЛНАТА обратна цена (100)
+      // до фиксираните 104/99: risk=4, reward=1, гросс R:R=0.25.
+      const riskPct = (r.mirrorVariant.sl - r.reverseExecutableRefPrice) / r.reverseExecutableRefPrice * 100;
+      const rewardPct = (r.reverseExecutableRefPrice - r.mirrorVariant.tp) / r.reverseExecutableRefPrice * 100;
+      expect(rewardPct / riskPct).toBeCloseTo(0.25, 10);
+      expect(r.mirrorVariant.netRiskRewardRatio).toBeCloseTo(0.19050450750457848, 8);
+    });
+
+    it('SHORT/LONG симетрия на owner примера: ORIGINAL SHORT entry=100/SL=101/TP=96 -> REVERSE LONG mirror SL=96 (=ORIGINAL TP), TP=101 (=ORIGINAL SL)', () => {
+      const episode = { id: 'ep-owner2', symbol: 'OWNER2USDT', earlyEntry: { id: 'ep-owner2:short:' + now, entryPrice: 100, sl: 101, tp: 96 } };
+      const mexcLivePrice = mexcQuote({ bid: 99.8, ask: 100, price: 99.9, now });
+      const r = buildReverseEarlyEntryExperimental({
+        episode, direction: 'short', marketResult: { price: 99.9, targetDirection: 'short', targetPrice: 90 },
+        candidate: { mechanism: 'a' }, liveEval: {}, atr5m: 1, mexcLivePrice, now,
+      });
+      expect(r.reverseDirection).toBe('long');
+      expect(r.reverseExecutableRefPrice).toBe(100); // ask, LONG изпълнимата страна
+      expect(r.mirrorVariant.sl).toBe(96); // буквално ORIGINAL TP
+      expect(r.mirrorVariant.tp).toBe(101); // буквално ORIGINAL SL
+      expect(r.mirrorVariant.executable).toBe(true);
+    });
+
+    it('разменените нива НЕВАЛИДНИ спрямо текущата котировка (SL под/TP над входа за SHORT) -> честно неизпълним, НИКОГА изкуствено преместени', () => {
+      // ORIGINAL LONG entry=100/SL=99/TP=104, но REVERSE SHORT изпълнимата
+      // цена (bid) вече е МНОГО над 104 (пазарът изтичал далеч) - буквалните
+      // разменени нива (SL=104, TP=99) вече НЕ са от правилната страна на
+      // ТЕКУЩАТА обратна цена (SL трябва да е НАД bid за SHORT, тук е ПОД).
+      const episode = { id: 'ep-invalid', symbol: 'INVUSDT', earlyEntry: { id: 'ep-invalid:long:' + now, entryPrice: 100, sl: 99, tp: 104 } };
+      const mexcLivePrice = mexcQuote({ bid: 110, ask: 110.2, price: 110.1, now });
+      const r = buildReverseEarlyEntryExperimental({
+        episode, direction: 'long', marketResult: { price: 110.1, targetDirection: 'long', targetPrice: 120 },
+        candidate: { mechanism: 'a' }, liveEval: {}, atr5m: 1, mexcLivePrice, now,
+      });
+      expect(r.reverseExecutableRefPrice).toBe(110);
+      expect(r.mirrorVariant.executable).toBe(false);
+      expect(r.mirrorVariant.reason).toBe('mirror_levels_invalid_at_current_price');
+      expect(r.mirrorVariant.sl).toBeNull(); // НИКОГА изкуствено преместено/клампнато ниво
+      expect(r.mirrorVariant.tp).toBeNull();
+      expect(r.mirrorVariant.eligible).toBe(false);
+      // structuralVariant Е НЕЗАВИСИМ от mirror - честната неизпълнимост на
+      // mirror не трябва да го поврежда.
+      expect(r.structuralVariant).toBeTruthy();
+    });
+  });
 });
 
 describe('(C) attachReverseEarlyEntryExperimental - изолация, dedup, флаг', () => {
@@ -171,10 +242,21 @@ describe('(C) attachReverseEarlyEntryExperimental - изолация, dedup, ф�
     expect(episode.earlyEntry.reverseExperimental).toBe(built); // СЪЩИЯТ обект, не презаписан
   });
 
-  it('липсваща mexcLivePrice (liveResult без преизползваемата котировка) -> честно пропуска, без нов fetch, без throw', () => {
+  // ПОПРАВКА 3в (27.12.2026, независим преглед на 53dbd8d) - съвсем
+  // липсваща mexcLivePrice (не само остаряла) вече СЪЗДАВА честен
+  // неизпълним reverseExperimental запис (СЪЩИЯТ "без котировка" клон като
+  // reverseExecutableRefPrice==null), НЕ пропуска записа изцяло - "2a се
+  // записва за ВСЕКИ оригинален сигнал, дори неизпълним, само за честна
+  // сравнителна статистика" (собственик). Нулев нов fetch - без throw.
+  it('липсваща mexcLivePrice (liveResult без преизползваемата котировка) -> ВСЕ ПАК създава честен неизпълним reverseExperimental запис, нулев нов fetch, без throw', () => {
     const episode = freshEpisode();
     expect(() => attachReverseEarlyEntryExperimental({ EARLY_ENTRY_REVERSE_EXPERIMENTAL_ENABLED: '1' }, episode, 'long', marketResult, candidate, { mexcLivePrice: null }, now, 'a')).not.toThrow();
-    expect(episode.earlyEntry.reverseExperimental).toBeUndefined();
+    expect(episode.earlyEntry.reverseExperimental).toBeTruthy();
+    expect(episode.earlyEntry.reverseExperimental.reverseExecutableRefPrice).toBeNull();
+    expect(episode.earlyEntry.reverseExperimental.mirrorVariant.executable).toBe(false);
+    expect(episode.earlyEntry.reverseExperimental.structuralVariant.executable).toBe(false);
+    expect(episode.earlyEntry.reverseExperimental.mirrorVariant.reason).toBe('mexc_quote_unavailable_or_stale');
+    expect(episode.earlyEntry.reverseExperimental.structuralVariant.reason).toBe('mexc_quote_unavailable_or_stale');
   });
 
   it('ИЗОЛАЦИЯ - грешка вътре в построяването НИКОГА не чупи/променя ORIGINAL earlyEntry (try/catch)', () => {
@@ -224,10 +306,16 @@ describe('(D) buildReverseEarlyEntryNotificationText - САМО structural (2b),
 describe('(E) attemptReverseEarlyEntryDelivery - Фаза 1 САМО Telegram, идемпотентно, честен expiry', () => {
   const now = 1_800_000_000_000;
   const NOTIFY_ENV = { TELEGRAM_BOT_TOKEN: 'tg-token', TELEGRAM_CHAT_ID: 'tg-chat' };
+  // episode.earlyEntry.at/minutesSinceImpulseStart нужни за
+  // isEarlyEntryImpulseWindowExpired (поправка 3а по-долу - REVERSE
+  // delivery вече гейтва на ОРИГИНАЛНИЯ импулсен прозорец, не на отделен
+  // 60-мин delivery таван) - импулсът е започнал ТОЧНО при оригиналния
+  // сигнал (minutesSinceImpulseStart:0), 20-мин прозорецът тръгва от `at`.
   function buildEligibleEpisode() {
     return {
       symbol: 'RDELUSDT',
       earlyEntry: {
+        at: now, minutesSinceImpulseStart: 0,
         reverseExperimental: {
           originalOpportunityId: 'orig1', originalDirection: 'long', reverseDirection: 'short', mechanism: 'a',
           reverseExecutableRefPrice: 9990, maxChase: 9940, at: now, sentLive: false, delivery: null,
@@ -262,14 +350,55 @@ describe('(E) attemptReverseEarlyEntryDelivery - Фаза 1 САМО Telegram, �
     expect(sent).toBe(false);
     expect(fetchCount).toBe(0);
   });
-  it('прозорецът е изтекъл (>EARLY_ENTRY_DELIVERY_EXPIRE_MS от сигнала) -> честно "expired", никога закъсняло известие', async () => {
+  // ПОПРАВКА 3а (27.12.2026, независим преглед на 53dbd8d) - СТАРАТА
+  // проверка сравняваше (now - r.at) срещу EARLY_ENTRY_DELIVERY_EXPIRE_MS
+  // (60 мин), а коментарът твърдеше "СЪЩАТА 20-мин импулсна валидност като
+  // ORIGINAL" - реален бъг: REVERSE нямa собствен импулс, трябва да спре да
+  // се изпраща ТОЧНО когато изтече ОРИГИНАЛНИЯТ 20-мин импулсен прозорец
+  // (QUEUE_TIMELY_ENTRY_WINDOW_MIN), НЕ 60 мин по-късно.
+  it('T+25мин от началото на оригиналния импулс (ОТВЪД 20-мин QUEUE_TIMELY_ENTRY_WINDOW_MIN, но ВСЕ ОЩЕ под старите 60-мин EARLY_ENTRY_DELIVERY_EXPIRE_MS) -> честно "expired", никога закъсняло известие', async () => {
     let fetchCount = 0;
     globalThis.fetch = async () => { fetchCount++; return new Response(JSON.stringify({ ok: true }), { status: 200 }); };
     const episode = buildEligibleEpisode();
-    const sent = await attemptReverseEarlyEntryDelivery(NOTIFY_ENV, episode, now + EARLY_ENTRY_DELIVERY_EXPIRE_MS + 1000);
+    const sent = await attemptReverseEarlyEntryDelivery(NOTIFY_ENV, episode, now + 25 * 60000);
     expect(sent).toBe(false);
     expect(fetchCount).toBe(0);
     expect(episode.earlyEntry.reverseExperimental.delivery.telegram.status).toBe('expired');
+    // честна проверка, че старата (поправена) 60-мин граница НЕ е причината -
+    // 25 мин < EARLY_ENTRY_DELIVERY_EXPIRE_MS (60 мин), значи само новата
+    // impulse-window проверка може да е произвела 'expired' тук.
+    expect(25 * 60000).toBeLessThan(EARLY_ENTRY_DELIVERY_EXPIRE_MS);
+  });
+  it('T+10мин от началото на оригиналния импулс (В РАМКИТЕ на 20-мин прозореца) -> изпраща нормално', async () => {
+    let tgCalls = 0;
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('telegram.org')) tgCalls++;
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+    const episode = buildEligibleEpisode();
+    const sent = await attemptReverseEarlyEntryDelivery(NOTIFY_ENV, episode, now + 10 * 60000);
+    expect(sent).toBe(true);
+    expect(tgCalls).toBe(1);
+    expect(episode.earlyEntry.reverseExperimental.delivery.telegram.status).toBe('sent');
+  });
+  // ПОПРАВКА 3б - sentAt трябва да е РЕАЛНИЯТ Date.now() момент СЛЕД като
+  // sendTelegram реално приключи, НЕ логическия `now`, подаден на тика.
+  it('sentAt отразява РЕАЛНОТО време след sendTelegram await-а, не инжектирания логически `now`', async () => {
+    const realDateNow = Date.now;
+    const fakeCompletionTime = now + 123456; // симулиран реален "сега" В МОМЕНТА, в който await-ът приключва
+    globalThis.fetch = async () => {
+      Date.now = () => fakeCompletionTime; // симулира изминало реално време ПО ВРЕМЕ на мрежовия await
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+    const episode = buildEligibleEpisode();
+    try {
+      const sent = await attemptReverseEarlyEntryDelivery(NOTIFY_ENV, episode, now + 1000); // логическия тиков `now`
+      expect(sent).toBe(true);
+    } finally {
+      Date.now = realDateNow;
+    }
+    expect(episode.earlyEntry.reverseExperimental.delivery.telegram.sentAt).toBe(fakeCompletionTime);
+    expect(episode.earlyEntry.reverseExperimental.delivery.telegram.sentAt).not.toBe(now + 1000);
   });
   it('structuralVariant не е eligible (под нетния R:R праг) -> нищо не се изпраща', async () => {
     let fetchCount = 0;
