@@ -32,6 +32,7 @@ import worker, {
   detectFreshImpulseAtr, evaluateEarlyEntry15mStructureConfirmed, evaluateEarlyEntry15mStructureBreakConfirmed,
   evaluateEarlyEntryFlowContext, resolveEarlyEntryDirectionRegime, EARLY_ENTRY_DIRECTION_REGIME,
   buildEarlyEntryManagementPlan, evaluateEarlyEntryShadowForMember, attemptEarlyEntryLivePromotion,
+  pickImpulseForDirection,
 } from './worker/worker.js';
 
 const realFetch = globalThis.fetch;
@@ -354,5 +355,175 @@ describe('(7) ПЛАН ЗА УПРАВЛЕНИЕ НА ПРОДЪЛЖАВАЩО �
   it('null при липсващ SL/entry (чиста защита, не гейтва ENTRY-то самото)', () => {
     expect(buildEarlyEntryManagementPlan({ direction: 'long', entryPrice: null, sl: 98 })).toBeNull();
     expect(buildEarlyEntryManagementPlan({ direction: 'long', entryPrice: 100, sl: 100 })).toBeNull(); // нулев риск, недефинирано R
+  });
+});
+
+// (8) MR STANDARD ИНТЕГРАЦИЯ (28.12.2026, собственик, т.1 от новата директива
+// след преглед "в принцип одобрено") - СЪЩИЯТ resolveEarlyEntryDirectionRegime/
+// evaluateEarlyEntryFlowContext/detectFreshImpulseAtr, сега вплетен и в
+// processWatchlistSymbol (MEAN REVERSION == мех. Б, TREND CONTINUATION ==
+// мех. А), не само в EARLY ENTRY пътя. MEAN REVERSION/TREND CONTINUATION са
+// НЕЗАВИСИМИ established state machines (SETUP/ARMED/ENTRY, базирани на
+// TARGET/confidence/trap/auction/migration score-ове) - за разлика от EARLY
+// ENTRY, entryResult.direction/trendEntryResult.direction МОЖЕ да е
+// по-слабата (opposite) страна на detectFreshImpulseAtr тоя тик (точно
+// документирания SUI конфликт кейс - виж коментарите в
+// pickImpulseForDirection/processWatchlistSymbol) - затова pickImpulseForDirection
+// (чист адаптер, тествана ПООТДЕЛНО тук) е нужен, за да получи
+// resolveEarlyEntryDirectionRegime impulse.direction===direction, както
+// очаква.
+//
+// ЧЕСТНО ЗА ДАННИТЕ: "SUI-pattern" фикстурата по-долу е ИЗЦЯЛО синтетичен
+// конструкт, вдъхновен от документирания в кода коментар (виж
+// calcTrendContinuationSetupState/trendSetupCanFire по-горе в worker.js -
+// "TARGET SHORT + TREND CONTINUATION LONG едновременно, часове наред") - в
+// тая сесия НЕ бе намерен реален SUI episode с налична сурова candle+OI/
+// taker история (нито чрез код коментари, нито чрез локален достъп до
+// production телеметрия), затова НЕ се представя като реален исторически
+// случай, само като конструкция, доказваща че интеграцията реално хваща
+// точно тоя клас конфликт. MEAN REVERSION тестовете по-долу реюзват
+// ДОСЛОВНО реалните MAGMA OI/funding/taker numbers (виж честната бележка в
+// началото на тоя файл) - приложени тук към HYPOTHETICAL MEAN REVERSION
+// mapping (мех. Б), не защото MAGMA реално е минал през MR STANDARD пътя
+// (той мина през EARLY ENTRY, виж (4) по-горе) - целта тук е да докаже, че
+// СЪЩИТЕ реални числа, приложени през НОВИЯ MR STANDARD wiring, дават СЪЩИЯ
+// честен WAIT резултат.
+describe('(8) pickImpulseForDirection - чист адаптер, нулева нова detection логика', () => {
+  const sui = [...flatBaseline(76),
+    candle(BASE + 76 * SPAN, 100, 100.7, 99.5, 100.0, 1000),
+    candle(BASE + 77 * SPAN, 100.0, 100.3, 99.6, 100.0, 1050),
+    candle(BASE + 78 * SPAN, 100.0, 100.25, 99.65, 100.0, 1100),
+    candle(BASE + 79 * SPAN, 100.0, 100.2, 99.7, 100.0, 1500),
+  ];
+  const now = BASE + 79 * SPAN + 60000;
+  const raw = detectFreshImpulseAtr(sui, now); // winner: short, opposite: long (МАГМА структура, реюзната тук)
+
+  it('direction===rawImpulse.direction -> връща rawImpulse непроменен (passthrough)', () => {
+    expect(pickImpulseForDirection(raw, 'short')).toBe(raw);
+  });
+
+  it('direction===rawImpulse.opposite.direction -> размяна на ролите (opposite става "собствен", rawImpulse става негов opposite)', () => {
+    const swapped = pickImpulseForDirection(raw, 'long');
+    expect(swapped.direction).toBe('long');
+    expect(swapped.breakoutConfirmed).toBe(raw.opposite.breakoutConfirmed);
+    expect(swapped.opposite.direction).toBe('short');
+    expect(swapped.opposite.breakoutConfirmed).toBe(raw.breakoutConfirmed);
+  });
+
+  it('нито rawImpulse, нито opposite съвпадат с direction -> null (честно "няма съответстващ кандидат")', () => {
+    expect(pickImpulseForDirection(raw, 'sideways')).toBeNull();
+  });
+
+  it('rawImpulse:null -> null (защита, не хвърля)', () => {
+    expect(pickImpulseForDirection(null, 'long')).toBeNull();
+  });
+});
+
+describe('(9) MR STANDARD - TREND CONTINUATION (мех. А) през resolveEarlyEntryDirectionRegime', () => {
+  const sui = [...flatBaseline(76),
+    candle(BASE + 76 * SPAN, 100, 100.7, 99.5, 100.0, 1000),
+    candle(BASE + 77 * SPAN, 100.0, 100.3, 99.6, 100.0, 1050),
+    candle(BASE + 78 * SPAN, 100.0, 100.25, 99.65, 100.0, 1100),
+    candle(BASE + 79 * SPAN, 100.0, 100.2, 99.7, 100.0, 1500),
+  ];
+  const now = BASE + 79 * SPAN + 60000;
+
+  it('SUI-pattern (синтетичен) - TREND CONTINUATION LONG (по-слабата/opposite страна тоя тик), докато мечи OI/taker поток потвърждава насрещния SHORT победител -> WAIT', () => {
+    const raw = detectFreshImpulseAtr(sui, now);
+    const marketResult = { c5Closed: sui, c15Closed: [], oiDeltaPct: -2.26, takerDelta5m: -6.42, takerDelta15m: -4.07 };
+    const regime = resolveEarlyEntryDirectionRegime({
+      direction: 'long', mechanism: 'a', impulse: pickImpulseForDirection(raw, 'long'), marketResult,
+    });
+    expect(regime.regime).toBe(EARLY_ENTRY_DIRECTION_REGIME.WAIT);
+    expect(regime.reason).toBe('opposite_continuation_confirmed_by_flow');
+    expect(regime.opposite.direction).toBe('short');
+  });
+
+  it('контролен - TREND CONTINUATION в реално потвърдена (breakoutConfirmed) посока, без противоречащ поток -> firing, не WAIT', () => {
+    const c5 = [...flatBaseline(76),
+      candle(BASE + 76 * SPAN, 100, 100.2, 99.9, 100.0, 1000),
+      candle(BASE + 77 * SPAN, 100.0, 100.3, 99.95, 100.1, 1200),
+      candle(BASE + 78 * SPAN, 100.1, 100.15, 100.0, 100.1, 1100),
+      candle(BASE + 79 * SPAN, 100.1, 100.6, 100.05, 100.5, 2500), // пробив над triggerLevel (100.15)
+    ];
+    const raw = detectFreshImpulseAtr(c5, BASE + 79 * SPAN + 60000);
+    const regime = resolveEarlyEntryDirectionRegime({
+      direction: 'long', mechanism: 'a', impulse: pickImpulseForDirection(raw, 'long'), marketResult: { c5Closed: c5, c15Closed: [] },
+    });
+    expect(regime.regime).toBe(EARLY_ENTRY_DIRECTION_REGIME.LONG_CONTINUATION);
+  });
+});
+
+describe('(10) MR STANDARD - MEAN REVERSION (мех. Б) през resolveEarlyEntryDirectionRegime, с реални MAGMA числа, приложени към новия wiring', () => {
+  const magma = [...flatBaseline(76),
+    candle(BASE + 76 * SPAN, 100, 100.7, 99.5, 100.0, 1000),
+    candle(BASE + 77 * SPAN, 100.0, 100.3, 99.6, 100.0, 1050),
+    candle(BASE + 78 * SPAN, 100.0, 100.25, 99.65, 100.0, 1100),
+    candle(BASE + 79 * SPAN, 100.0, 100.2, 99.7, 100.0, 1500),
+  ];
+  const now = BASE + 79 * SPAN + 60000;
+
+  it('реални MAGMA бичи OI/funding/taker числа срещу MEAN REVERSION SHORT (hypothetical mapping) -> WAIT, насрещен LONG потвърден от потока', () => {
+    const raw = detectFreshImpulseAtr(magma, now);
+    const marketResult = {
+      c5Closed: magma, c15Closed: [],
+      oiDeltaPct: 2.2598789151147667, takerDelta5m: 6.423231100002795, takerDelta15m: 4.072217362665164,
+    };
+    const regime = resolveEarlyEntryDirectionRegime({
+      direction: 'short', mechanism: 'b', impulse: pickImpulseForDirection(raw, 'short'), marketResult,
+    });
+    expect(regime.regime).toBe(EARLY_ENTRY_DIRECTION_REGIME.WAIT);
+    expect(regime.reason).toBe('opposite_continuation_confirmed_by_flow');
+    expect(regime.opposite.direction).toBe('long');
+  });
+
+  it('контролен - без поток данни (честно UNKNOWN) -> не блокира, MEAN REVERSION SHORT продължава нормално', () => {
+    const raw = detectFreshImpulseAtr(magma, now);
+    const regime = resolveEarlyEntryDirectionRegime({
+      direction: 'short', mechanism: 'b', impulse: pickImpulseForDirection(raw, 'short'), marketResult: { c5Closed: magma, c15Closed: [] },
+    });
+    expect(regime.regime).toBe(EARLY_ENTRY_DIRECTION_REGIME.SHORT_REVERSAL);
+  });
+});
+
+describe('(11) wiring в processWatchlistSymbol - гейтът седи ПРЕДИ batch.push/recordSigStat, симетрично MEAN REVERSION/TREND CONTINUATION', () => {
+  const src = readFileSync(new URL('./worker/worker.js', import.meta.url), 'utf8');
+
+  it('MEAN REVERSION - mrDirectionRegime (mechanism:"b") смятан и проверен ПРЕДИ entryLines/batch.push', () => {
+    // lastIndexOf, не indexOf - СЪЩИЯТ литерал се среща и по-рано вътре в
+    // scanSymbolSignals (lifecycle telemetry, ред ~8759) - тук искаме
+    // конкретно processWatchlistSymbol копието (WhatsApp известието).
+    const idx = src.lastIndexOf("if (entryResult.status === 'entry' || entryResult.status === 'missed') {");
+    expect(idx).toBeGreaterThan(-1);
+    const block = src.slice(idx, idx + 11000);
+    const gateIdx = block.indexOf("mechanism: 'b',");
+    const pushIdx = block.indexOf("batch.push(entryLines.join('\\n'));");
+    expect(gateIdx).toBeGreaterThan(-1);
+    expect(pushIdx).toBeGreaterThan(gateIdx);
+    expect(block).toContain('EARLY_ENTRY_DIRECTION_REGIME.WAIT');
+    expect(block).toContain('pickImpulseForDirection(mrStandardImpulseRaw, entryResult.direction)');
+  });
+
+  it('TREND CONTINUATION - trendDirectionRegime (mechanism:"a") смятан и проверен ПРЕДИ entryLines/batch.push', () => {
+    const idx = src.lastIndexOf("trendEntryResult.status === 'entry' || trendEntryResult.status === 'missed'");
+    expect(idx).toBeGreaterThan(-1);
+    const block = src.slice(idx, idx + 7000);
+    const gateIdx = block.indexOf("mechanism: 'a',");
+    const pushIdx = block.indexOf("batch.push(entryLines.join('\\n'));");
+    expect(gateIdx).toBeGreaterThan(-1);
+    expect(pushIdx).toBeGreaterThan(gateIdx);
+    expect(block).toContain('EARLY_ENTRY_DIRECTION_REGIME.WAIT');
+    expect(block).toContain('pickImpulseForDirection(trendImpulseRaw, trendEntryResult.direction)');
+  });
+
+  it('гейтът НЕ пипа state.armed/trendArmed reset-а (вече се е случил вътре в scanSymbolSignals) - само потиска известие+recordSigStat', () => {
+    // Негативна проверка - гейтовият блок не трябва да съдържа presence на
+    // "state.armed = null" или "state.trendArmed = null" (тия мутации
+    // остават изцяло в scanSymbolSignals, извън обхвата на тая задача).
+    const idx = src.indexOf('const mrStandardImpulseRaw = detectFreshImpulseAtr');
+    expect(idx).toBeGreaterThan(-1);
+    const block = src.slice(idx, idx + 1200);
+    expect(block).not.toContain('state.armed = null');
+    expect(block).not.toContain('state.trendArmed = null');
   });
 });

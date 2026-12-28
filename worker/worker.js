@@ -9797,7 +9797,35 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
       if (entryResult.status === 'entry' || entryResult.status === 'missed') {
         const symbolNoUsdt = pos.symbol.replace('USDT', '');
         const dirLabel = entryResult.direction === 'long' ? 'LONG' : 'SHORT';
-        if (entryResult.status === 'entry') {
+        // DIRECTION & EXECUTION ENGINE - MR STANDARD ИНТЕГРАЦИЯ (28.12.2026,
+        // собственик, т.1 от новата директива - "същото правило трябва да
+        // важи за MR STANDARD, не само за EARLY ENTRY") - СЪЩАТА
+        // resolveEarlyEntryDirectionRegime/evaluateEarlyEntryFlowContext/
+        // detectFreshImpulseAtr, нулева дублирана логика. MEAN REVERSION ==
+        // мех. Б (обрат) семантика - detectMrRegimeQuietReversal/
+        // evaluateMrRegimeQuietReversalEntry НЕ участват тук (ТОЕ са
+        // отделни MR мех. Б/queued функции, не тая STANDARD/watchlist
+        // entry машина) - тук само насрещният impulse+поток кръстосан чек
+        // (виж pickImpulseForDirection по-горе - entryResult.direction
+        // МОЖЕ да е по-слабата/opposite страна тоя тик, за разлика от
+        // EARLY ENTRY собствения guard). Нулев нов fetch/KV - ereScanResult.
+        // c5Closed/c15Closed/oiDeltaPct/takerDelta5m/takerDelta15m вече
+        // изтеглени/смятани по-горе за тоя тик.
+        const mrStandardImpulseRaw = detectFreshImpulseAtr(ereScanResult.c5Closed, Date.now());
+        const mrDirectionRegime = resolveEarlyEntryDirectionRegime({
+          direction: entryResult.direction, mechanism: 'b',
+          impulse: pickImpulseForDirection(mrStandardImpulseRaw, entryResult.direction),
+          marketResult: ereScanResult,
+        });
+        if (entryResult.status === 'entry' && mrDirectionRegime.regime === EARLY_ENTRY_DIRECTION_REGIME.WAIT) {
+          // ЕДИНЕН СЛОЙ ЗА ПОСОКА КАЗВА "ИЗЧАКАЙ" (МАГМА/SUI конфликт
+          // кейс, огледално на EARLY ENTRY wiring-а по-горе) - потискаме
+          // САМО известието+статистиката тук (recordSigStat), НЕ самата
+          // established SETUP/ARMED/ENTRY state machine (state.armed=null
+          // вече се е случило вътре в scanSymbolSignals, преди тая функция -
+          // извън обхвата на тая задача, "изпълнението остава непроменено").
+          console.log(`DIRECTION_ENGINE_WAIT mean_reversion ${pos.symbol} ${entryResult.direction} reason=${mrDirectionRegime.reason} oppositeDir=${mrDirectionRegime.opposite?.direction ?? null}`);
+        } else if (entryResult.status === 'entry') {
           // Козметично форматиране (по искане на потребителя) - целта е
           // финалният ENTRY CONFIRMED да се набива на очи сред останалите
           // WhatsApp известия (SETUP/ARMED/PHASE CYCLE и т.н.), защото това е
@@ -9954,7 +9982,21 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
       if (trendEntryResult.status === 'entry' || trendEntryResult.status === 'missed') {
         const symbolNoUsdt = pos.symbol.replace('USDT', '');
         const dirLabel = trendEntryResult.direction === 'long' ? 'LONG' : 'SHORT';
-        if (trendEntryResult.status === 'entry') {
+        // DIRECTION & EXECUTION ENGINE - TREND CONTINUATION огледално на
+        // MEAN REVERSION по-горе (виж коментара там) - mechanism:'a'
+        // (продължение) семантика тук, изисква РЕАЛЕН breakoutConfirmed
+        // (Bug 1, МАГМА) от detectFreshImpulseAtr, не само "confident
+        // мнозинство" от calcTrendContinuationSetupState (established,
+        // непроменена).
+        const trendImpulseRaw = detectFreshImpulseAtr(ereScanResult.c5Closed, Date.now());
+        const trendDirectionRegime = resolveEarlyEntryDirectionRegime({
+          direction: trendEntryResult.direction, mechanism: 'a',
+          impulse: pickImpulseForDirection(trendImpulseRaw, trendEntryResult.direction),
+          marketResult: ereScanResult,
+        });
+        if (trendEntryResult.status === 'entry' && trendDirectionRegime.regime === EARLY_ENTRY_DIRECTION_REGIME.WAIT) {
+          console.log(`DIRECTION_ENGINE_WAIT trend_continuation ${pos.symbol} ${trendEntryResult.direction} reason=${trendDirectionRegime.reason} oppositeDir=${trendDirectionRegime.opposite?.direction ?? null}`);
+        } else if (trendEntryResult.status === 'entry') {
           // Козметично форматиране (виж бележката при mean_reversion ENTRY
           // CONFIRMED по-горе) - огледално, само MODE-редът е различен.
           const entryLiqLine = buildLiqConfirmLine(liqLiveEnabled, liquidationCascade, liquidationHasData, trendEntryResult.direction);
@@ -11950,6 +11992,7 @@ export {
   // DIRECTION & EXECUTION ENGINE (28.12.2026) - изложени само за unit тестове.
   evaluateEarlyEntry15mStructureBreakConfirmed, evaluateEarlyEntryFlowContext,
   resolveEarlyEntryDirectionRegime, EARLY_ENTRY_DIRECTION_REGIME, buildEarlyEntryManagementPlan,
+  pickImpulseForDirection,
   // ДОСТАВКА С RETRY (Жокер одит т.18/19, 25.12.2026) - заменя старото
   // dispatchEarlyEntryNotifications (еднократен дедуп, никога retry).
   attemptEarlyEntryDelivery, buildInitialEarlyEntryDelivery, classifyEarlyEntryDeliveryOutcome, revalidateEarlyEntryBeforeRetry,
@@ -20693,6 +20736,32 @@ const EARLY_ENTRY_DIRECTION_REGIME = {
 // (МАГМА - мех. А намери SHORT от локален откат, докато queueImpulseNoEntry,
 // отделен път, виждаше реалния LONG continuation с бичи OI/taker поток,
 // никога кръстосано проверен срещу SHORT-а, който реално бе изпратен).
+// pickImpulseForDirection (28.12.2026, DIRECTION & EXECUTION ENGINE - MR
+// STANDARD интеграция, т.1 от новата директива) - чист адаптер, НЕ нова
+// detection логика. detectFreshImpulseAtr по-горе връща ЕДИН "победител"
+// (по-силния по moveAtr тоя тик) + .opposite (по-слабия, но СЪЩО
+// структурно валиден - минал СЪЩИТЕ филтри в самата detectFreshImpulseAtr).
+// EARLY ENTRY пътят (evaluateEarlyEntryDirectionCandidate по-горе) работи
+// само когато кандидатската посока Е победителят (иначе честно
+// "no_matching_impulse_this_tick") - затова там resolveEarlyEntryDirectionRegime
+// винаги получава impulse.direction===direction. MR STANDARD (МЕАН
+// REVERSION/TREND CONTINUATION, виж wiring-а в processWatchlistSymbol) е
+// НЕЗАВИСИМ established state machine (SETUP/ARMED/ENTRY, базиран на
+// TARGET/confidence/trap/auction/migration score-ове, НЕ на
+// detectFreshImpulseAtr) - entryResult.direction/trendEntryResult.direction
+// МОЖЕ да Е по-слабата (opposite) страна тоя тик (точно документирания SUI
+// конфликт кейс - виж коментарите по-горе). Тук само РАЗМЕНЯМЕ кои от двата
+// вече смятани кандидата е "собствен" срещу "насрещен" спрямо direction -
+// нулево ново изчисление, нулева промяна в самата detectFreshImpulseAtr.
+function pickImpulseForDirection(rawImpulse, direction) {
+  if (!rawImpulse) return null;
+  if (rawImpulse.direction === direction) return rawImpulse;
+  if (rawImpulse.opposite?.direction === direction) {
+    return { ...rawImpulse.opposite, opposite: { ...rawImpulse } };
+  }
+  return null;
+}
+
 function resolveEarlyEntryDirectionRegime({ direction, mechanism, impulse, marketResult }) {
   const flow = evaluateEarlyEntryFlowContext({ direction, marketResult });
 

@@ -879,8 +879,10 @@ describe('SL/TP в ENTRY NOW CONFIRMED - MEAN REVERSION И TREND CONTINUATION (1
   it('TREND CONTINUATION клон - симетрично на MEAN REVERSION (собствен mexcLivePrice fetch, mode="trend_continuation")', () => {
     const idx = workerSrc.lastIndexOf("trendEntryResult.status === 'entry' || trendEntryResult.status === 'missed'");
     expect(idx).toBeGreaterThan(-1);
-    // 25.12.2026, Жокер одит т.10 - прозорецът леко разширен (2200 -> 2400).
-    const block = workerSrc.slice(idx, idx + 2400);
+    // 28.12.2026, DIRECTION & EXECUTION ENGINE (т.1, MR STANDARD интеграция) -
+    // прозорецът разширен (2400 -> 3700), за да побере новия direction-regime
+    // гейт, вмъкнат ПРЕДИ оригиналното TREND CONTINUATION ENTRY рендиране.
+    const block = workerSrc.slice(idx, idx + 3700);
     // Огледално на mean_reversion fetch-а по-горе.
     expect(block).toContain('const trendMexcLivePrice = trendEntryResult.liqFreedMexcQuote ?? await fetchMexcLivePrice(pos.symbol);');
     expect(block).toContain('const slTpForWhatsapp = buildMrExperimentalSignal({');
@@ -920,8 +922,9 @@ describe('ЛОКАЛЕН ИМПУЛС В ENTRY NOW (12.12.2026, т.3 - "дейс
   it('TREND CONTINUATION клон - симетрично, localImpulse.direction сравнен срещу trendEntryResult.direction', () => {
     const idx = workerSrc.lastIndexOf("trendEntryResult.status === 'entry' || trendEntryResult.status === 'missed'");
     expect(idx).toBeGreaterThan(-1);
-    // 25.12.2026, Жокер одит т.10 - прозорецът леко разширен (2500 -> 2700).
-    const block = workerSrc.slice(idx, idx + 2700);
+    // 28.12.2026, DIRECTION & EXECUTION ENGINE (т.1, MR STANDARD интеграция) -
+    // прозорецът разширен (2700 -> 3900), виж коментара в теста по-горе.
+    const block = workerSrc.slice(idx, idx + 3900);
     expect(block).toContain('const localImpulse = detectLocalImpulseMove(ereScanResult.c5Closed, Date.now());');
     expect(block).toContain('...(localImpulse && localImpulse.direction === trendEntryResult.direction ? [`💥 ЛОКАЛЕН ИМПУЛС:');
   });
