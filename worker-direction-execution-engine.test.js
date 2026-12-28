@@ -222,11 +222,15 @@ describe('(3) evaluateEarlyEntryFlowContext - т.1/2 поправка (28.12.202
 
 describe('(4) МАГМА РЕГРЕСИЯ - пълен тръбопровод (attemptEarlyEntryLivePromotion), реалните заснети OI/taker-flow стойности', () => {
   function magmaPatternFixture() {
+    // Етап I.3 (29.12.2026) - последната затворена свещ вече РЕАЛНО затваря
+    // под диапазона на предходните 6 (99.5) - без тоя реален close-пробив
+    // evaluateMrRegimeStructureBreakConfirmed5m вече честно отказва
+    // мех. Б (виж коментара над resolveEarlyEntryDirectionRegime мех. 'b').
     const c5 = [...flatBaseline(76),
       candle(BASE + 76 * SPAN, 100, 100.7, 99.5, 100.0, 1000),
       candle(BASE + 77 * SPAN, 100.0, 100.3, 99.6, 100.0, 1050),
       candle(BASE + 78 * SPAN, 100.0, 100.25, 99.65, 100.0, 1100),
-      candle(BASE + 79 * SPAN, 100.0, 100.2, 99.7, 100.0, 1500),
+      candle(BASE + 79 * SPAN, 100.0, 100.2, 99.4, 99.45, 1500),
     ];
     const now = BASE + 79 * SPAN + 60000;
     return { now, c5 };
@@ -272,9 +276,13 @@ describe('(4) МАГМА РЕГРЕСИЯ - пълен тръбопровод (a
     evaluateEarlyEntryShadowForMember(episode, marketResult, now);
     await attemptEarlyEntryLivePromotion({}, episode, marketResult, now);
     expect(episode.earlyEntry).toBeFalsy(); // НЕ изпратен SHORT
-    expect(episode.earlyEntryDirectionWait).toBeTruthy();
-    expect(episode.earlyEntryDirectionWait.reason).toBe('opposite_continuation_confirmed_by_flow');
-    expect(episode.earlyEntryDirectionWait.opposite.direction).toBe('long');
+    // Етап I.3 (29.12.2026) - след реалния close-пробив (виж magmaPatternFixture)
+    // LONG вече честно НЕ е shadow-кандидат (swing_level_broken_since - движението
+    // продължи надолу, не отскочи) - единствената останала посока е SHORT, а нея
+    // поддържащият поток (takerBuyPressure:72) контрира - честен единичен WAIT,
+    // не конфликт между две посоки.
+    expect(episode.earlyEntryGateMiss).toBeTruthy();
+    expect(episode.earlyEntryGateMiss.reason).toBe('direction_engine_wait:continuation_contradicted_by_flow');
   });
 
   it('симетрично огледало (конструиран казус - НЕ реален исторически) - LONG като погрешен кандидат, реално доминиращи продавачи (takerBuyPressure) блокират', async () => {
@@ -302,11 +310,14 @@ describe('(4) МАГМА РЕГРЕСИЯ - пълен тръбопровод (a
 
 describe('(5) ТИХ ОБРАТ (мех. Б) под новия двигател - реюз на established buildQuietReversalFixture (worker-early-entry-live-gate.test.js)', () => {
   function quietReversalFixture() {
+    // Етап I.3 (29.12.2026) - последната затворена свещ вече РЕАЛНО затваря
+    // над диапазона на предходните 6 (flatBaseline high=100.3) - виж
+    // evaluateMrRegimeStructureBreakConfirmed5m.
     const c5 = [...flatBaseline(70),
-      candle(BASE + 70 * SPAN, 100, 100.1, 99.5, 99.6, 1200),
+      candle(BASE + 70 * SPAN, 100, 100.1, 99.3, 99.6, 1200),
       candle(BASE + 71 * SPAN, 99.6, 99.75, 99.55, 99.7, 700),
       candle(BASE + 72 * SPAN, 99.7, 99.9, 99.65, 99.85, 1000),
-      candle(BASE + 73 * SPAN, 99.85, 100.05, 99.8, 100.0, 1500),
+      candle(BASE + 73 * SPAN, 99.85, 100.5, 99.8, 100.4, 1500),
     ];
     const now = BASE + 73 * SPAN + 60000;
     return { now, c5 };
@@ -493,23 +504,29 @@ describe('(9) MR STANDARD - TREND CONTINUATION (мех. А) през resolveEarl
 });
 
 describe('(10) MR STANDARD - MEAN REVERSION (мех. Б) през resolveEarlyEntryDirectionRegime, с реални MAGMA числа, приложени към новия wiring', () => {
+  // Етап I.3 (29.12.2026) - последната затворена свещ вече РЕАЛНО затваря
+  // под диапазона на предходните 6 (99.5) - виж evaluateMrRegimeStructureBreakConfirmed5m.
   const magma = [...flatBaseline(76),
     candle(BASE + 76 * SPAN, 100, 100.7, 99.5, 100.0, 1000),
     candle(BASE + 77 * SPAN, 100.0, 100.3, 99.6, 100.0, 1050),
     candle(BASE + 78 * SPAN, 100.0, 100.25, 99.65, 100.0, 1100),
-    candle(BASE + 79 * SPAN, 100.0, 100.2, 99.7, 100.0, 1500),
+    candle(BASE + 79 * SPAN, 100.0, 100.2, 99.4, 99.45, 1500),
   ];
   const now = BASE + 79 * SPAN + 60000;
 
-  it('ИЛЮСТРАТИВЕН (синтетичен takerBuyPressure, какъвто е реално наличен на всеки жив тик) бичи поток срещу MEAN REVERSION SHORT (hypothetical mapping) -> WAIT, насрещен LONG потвърден от потока', () => {
+  it('ИЛЮСТРАТИВЕН (синтетичен takerBuyPressure, какъвто е реално наличен на всеки жив тик) бичи поток срещу MEAN REVERSION SHORT (hypothetical mapping) -> WAIT, поддържащ SHORT поток липсва, насрещен LONG потвърден', () => {
     const raw = detectFreshImpulseAtr(magma, now);
     const marketResult = { c5Closed: magma, c15Closed: [], takerBuyPressure: 68 };
     const regime = resolveEarlyEntryDirectionRegime({
       direction: 'short', mechanism: 'b', impulse: pickImpulseForDirection(raw, 'short'), marketResult,
     });
     expect(regime.regime).toBe(EARLY_ENTRY_DIRECTION_REGIME.WAIT);
-    expect(regime.reason).toBe('opposite_continuation_confirmed_by_flow');
-    expect(regime.opposite.direction).toBe('long');
+    // Етап I.3 (29.12.2026) - след реалния close-пробив (виж magma по-горе)
+    // detectFreshImpulseAtr вече разпознава еднозначен SHORT импулс, без
+    // opposite чифт - честната мех. Б проверка сама отказва SHORT заради
+    // противоречащия поток (takerBuyPressure:68, категорично >50%).
+    expect(regime.reason).toBe('reversal_contradicted_by_flow');
+    expect(regime.flow.contradicts).toBe(true);
   });
 
   it('контролен - без поток данни (честно UNKNOWN) -> не блокира, MEAN REVERSION SHORT продължава нормално', () => {
@@ -578,11 +595,13 @@ describe('(11) wiring в processWatchlistSymbol - гейтът седи ПРЕД
 // предположение за нея.
 describe('(12) QUEUED пул - buildQueueFastLookMarketResult ЧЕСТНО липсва oiDeltaPct/takerDelta5m/takerDelta15m, никога не се третира като потвърждение', () => {
   function magmaPatternCandles() {
+    // Етап I.3 (29.12.2026) - последната затворена свещ вече РЕАЛНО затваря
+    // под диапазона на предходните 6 (99.5) - виж evaluateMrRegimeStructureBreakConfirmed5m.
     return [...flatBaseline(76),
       candle(BASE + 76 * SPAN, 100, 100.7, 99.5, 100.0, 1000),
       candle(BASE + 77 * SPAN, 100.0, 100.3, 99.6, 100.0, 1050),
       candle(BASE + 78 * SPAN, 100.0, 100.25, 99.65, 100.0, 1100),
-      candle(BASE + 79 * SPAN, 100.0, 100.2, 99.7, 100.0, 1500),
+      candle(BASE + 79 * SPAN, 100.0, 100.2, 99.4, 99.45, 1500),
     ];
   }
 
@@ -636,7 +655,11 @@ describe('(12) QUEUED пул - buildQueueFastLookMarketResult ЧЕСТНО ли�
     evaluateEarlyEntryShadowForMember(episode, queuedMarketResult, now);
     await attemptEarlyEntryLivePromotion({}, episode, queuedMarketResult, now);
     expect(episode.earlyEntry).toBeFalsy();
-    expect(episode.earlyEntryDirectionWait.reason).toBe('opposite_continuation_confirmed_by_flow');
+    // Етап I.3 (29.12.2026) - след реалния close-пробив (виж magmaPatternCandles
+    // по-горе) LONG вече честно НЕ е shadow-кандидат (swing_level_broken_since) -
+    // единична посока (SHORT), контрирана от потока, не конфликт между две.
+    expect(episode.earlyEntryGateMiss).toBeTruthy();
+    expect(episode.earlyEntryGateMiss.reason).toBe('direction_engine_wait:reversal_contradicted_by_flow');
   });
 });
 
@@ -795,28 +818,34 @@ describe('(14) т.3 (поправка, НАДМИНАТА от по-строга
   });
 });
 
-describe('(15) т.3 (поправка) - resolveEarlyEntryDirectionRegime мех. Б: impulse:null + непотвърдена 15м структура -> WAIT, не short_reversal/long_reversal по подразбиране', () => {
-  const span15 = 900000;
-  function flatRange15() {
-    const c = [];
-    for (let i = 0; i < 6; i++) c.push(candle(i * span15, 100, 105, 95, 100, 1000));
-    return c;
-  }
-  it('impulse:null, c15Closed плосък (без пробив) -> WAIT, reason=reversal_impulse_not_confirmed (точно бъгът, посочен от собственика)', () => {
-    const marketResult = { c15Closed: flatRange15() }; // без flow данни изобщо - дори UNKNOWN поток не трябва да стигне
+describe('(15) Етап I.3 (29.12.2026) - resolveEarlyEntryDirectionRegime мех. Б: detectMrRegimeQuietReversal.found И evaluateMrRegimeStructureBreakConfirmed5m.brokeInDirection заедно, не самотен impulse/15м diagnostic', () => {
+  it('c5Closed плосък (без swing-отскок И без реален close-пробив) -> WAIT, reason=reversal_structure_not_confirmed (точно случаят, за който мех. Б по-рано разчиташе само на слаб impulse/15м diagnostic)', () => {
+    const c5 = flatBaseline(80);
+    const marketResult = { c5Closed: c5, c15Closed: [] }; // без flow данни изобщо - дори UNKNOWN поток не трябва да стигне
     const r = resolveEarlyEntryDirectionRegime({ direction: 'short', mechanism: 'b', impulse: null, marketResult });
     expect(r.regime).toBe(EARLY_ENTRY_DIRECTION_REGIME.WAIT);
-    expect(r.reason).toBe('reversal_impulse_not_confirmed');
+    expect(r.reason).toBe('reversal_structure_not_confirmed');
   });
-  it('impulse:null, НО реален 15м структурен пробив в посоката -> НЕ WAIT по тая причина (алтернативното позитивно потвърждение реално работи, не мъртъв код)', () => {
-    const c15Closed = [...flatRange15(), candle(6 * span15, 95, 95.5, 89, 90, 1000)]; // пробив ПОД диапазона
-    const r = resolveEarlyEntryDirectionRegime({ direction: 'short', mechanism: 'b', impulse: null, marketResult: { c15Closed } });
-    expect(r.reason).not.toBe('reversal_impulse_not_confirmed');
+  it('c5Closed с реален тих обрат (detectMrRegimeQuietReversal.found) И реален close-пробив (evaluateMrRegimeStructureBreakConfirmed5m) -> SHORT_REVERSAL, impulse:null не пречи (двойната 5м проверка е достатъчна сама)', () => {
+    const c5 = [...flatBaseline(76),
+      candle(BASE + 76 * SPAN, 100, 100.7, 99.5, 100.0, 1000),
+      candle(BASE + 77 * SPAN, 100.0, 100.3, 99.6, 100.0, 1050),
+      candle(BASE + 78 * SPAN, 100.0, 100.25, 99.65, 100.0, 1100),
+      candle(BASE + 79 * SPAN, 100.0, 100.2, 99.4, 99.45, 1500), // реален close под диапазона на предходните 6
+    ];
+    const r = resolveEarlyEntryDirectionRegime({ direction: 'short', mechanism: 'b', impulse: null, marketResult: { c5Closed: c5, c15Closed: [] } });
+    expect(r.reason).not.toBe('reversal_structure_not_confirmed');
     expect(r.regime).toBe(EARLY_ENTRY_DIRECTION_REGIME.SHORT_REVERSAL);
   });
-  it('impulse реален (не null), без 15м данни -> нормално REVERSAL (established поведение, непроменено)', () => {
+  it('огледално LONG - реален тих обрат И реален close-пробив над диапазона -> LONG_REVERSAL (established "impulse реален, не влияе на мех. Б" заменено от собствената 5м двойна проверка)', () => {
+    const c5 = [...flatBaseline(76),
+      candle(BASE + 76 * SPAN, 100, 100.5, 99.3, 99.6, 1200),
+      candle(BASE + 77 * SPAN, 99.6, 99.75, 99.55, 99.7, 700),
+      candle(BASE + 78 * SPAN, 99.7, 99.9, 99.65, 99.85, 1000),
+      candle(BASE + 79 * SPAN, 99.85, 100.7, 99.8, 100.6, 1500), // реален close над диапазона на предходните 6
+    ];
     const impulse = { direction: 'long', breakoutConfirmed: true, opposite: null };
-    const r = resolveEarlyEntryDirectionRegime({ direction: 'long', mechanism: 'b', impulse, marketResult: { c15Closed: [] } });
+    const r = resolveEarlyEntryDirectionRegime({ direction: 'long', mechanism: 'b', impulse, marketResult: { c5Closed: c5, c15Closed: [] } });
     expect(r.regime).toBe(EARLY_ENTRY_DIRECTION_REGIME.LONG_REVERSAL);
   });
 });
@@ -847,13 +876,14 @@ describe('(16) т.2 (поправка) - resolveEarlyEntryAllowedMechanisms: р�
     expect(r.bWait).toBeFalsy();
   });
 
-  it('fromA=true, fromB=true, пробивът НЕ е потвърден (А-специфичен провал) -> мех. А WAIT, мех. Б (не изисква breakoutConfirmed) остава allowed - режимът, не произволен приоритет, решава кой механизъм остава на масата', () => {
+  it('fromA=true, fromB=true, пробивът НЕ е потвърден (А-специфичен провал) -> мех. А WAIT И мех. Б ВЕЧЕ СЪЩО WAIT (Етап I.3, 29.12.2026) - triggerCandle (detectFreshImpulseAtr) е ВИНАГИ част от предходните 6 свещи на evaluateMrRegimeStructureBreakConfirmed5m, затова close>upperBound(6-прозорец) математически предполага close>triggerLevel - "Б спасява непотвърдения А" дупката, заради която тоя тест бе написан, вече е ЗАТВОРЕНА от по-строгата 5м двойна проверка, не само от слаб impulse!=null', () => {
     const r = resolveEarlyEntryAllowedMechanisms({ direction: 'long', marketResult: { c5Closed: notBrokenOut, c15Closed: [] }, now, fromA: true, fromB: true });
     expect(r.a).toBeFalsy();
     expect(r.aWait).toBeTruthy();
     expect(r.aWait.reason).toBe('continuation_breakout_not_confirmed');
-    expect(r.b).toBeTruthy();
-    expect(r.b.regime).toBe(EARLY_ENTRY_DIRECTION_REGIME.LONG_REVERSAL);
+    expect(r.b).toBeFalsy();
+    expect(r.bWait).toBeTruthy();
+    expect(r.bWait.reason).toBe('reversal_structure_not_confirmed');
   });
 
   it('fromA=true, fromB=false -> само мех. А се оценява изобщо, resolveEarlyEntryDirectionRegime НИКОГА не се вика за Б (пести MEXC заявка)', () => {
@@ -863,13 +893,15 @@ describe('(16) т.2 (поправка) - resolveEarlyEntryAllowedMechanisms: р�
     expect(r.bWait).toBeUndefined();
   });
 
-  it('нито един регим валиден (пробивът непотвърден + мечи поток противоречи на LONG) -> {a:undefined, b:undefined}, caller-ът трябва да спре на WAIT, не да продължи към evaluateEarlyEntryIndependentAB', () => {
+  it('нито един регим валиден (пробивът непотвърден, 5м структура също непотвърдена) -> {a:undefined, b:undefined}, caller-ът трябва да спре на WAIT, не да продължи към evaluateEarlyEntryIndependentAB', () => {
     const marketResult = { c5Closed: notBrokenOut, c15Closed: [], takerBuyPressure: 30 };
     const r = resolveEarlyEntryAllowedMechanisms({ direction: 'long', marketResult, now, fromA: true, fromB: true });
     expect(r.a).toBeFalsy();
     expect(r.aWait.reason).toBe('continuation_breakout_not_confirmed');
     expect(r.b).toBeFalsy();
-    expect(r.bWait.reason).toBe('reversal_contradicted_by_flow');
+    // Етап I.3 (29.12.2026) - структурната проверка (reversal_structure_not_confirmed)
+    // вече идва ПРЕДИ flow-проверката вътре в мех. Б - виж теста по-горе.
+    expect(r.bWait.reason).toBe('reversal_structure_not_confirmed');
   });
 
   it('wiring - attemptEarlyEntryConflictResolution/attemptEarlyEntryLivePromotion викат resolveEarlyEntryAllowedMechanisms ПРЕДИ evaluateEarlyEntryIndependentAB/evaluateEarlyEntryLiveEval (структурна проверка - режимът решава допустимостта, не обратно)', () => {

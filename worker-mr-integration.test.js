@@ -1936,9 +1936,9 @@ describe('ДИНАМИЧЕН ПРОЦЕНТЕН ШАБЛОН ЗА ПОТВЪРЖ
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
     const oiIdx = workerSrc.indexOf('episode.oiPriceCrossShadow = { value: result.oiCross, at: now };', idx);
     expect(oiIdx).toBeGreaterThan(idx);
-    const block = workerSrc.slice(oiIdx, oiIdx + 2000);
+    const block = workerSrc.slice(oiIdx, oiIdx + 2800); // 29.12.2026 Етап I.3 structureBreak5m изтласка разстоянието допълнително - margin
     expect(block).toContain('const dcConfirmDirection = result.direction ?? result.setupDirection ?? result.trendSetupDirection ?? null;');
-    expect(block).toContain('episode.directionConfirmationShadow = { ...confirmation, phase, at: now };');
+    expect(block).toContain('episode.directionConfirmationShadow = { ...confirmation, phase, structureBreak5m, at: now };');
   });
 
   it('processMrPoolMember - без определена посока (direction/setupDirection/trendSetupDirection всички null в теста) - полето directionConfirmationShadow СИМЕТРИЧНО не се пише (липсваща посока никога не се фабрикува)', async () => {
@@ -3423,13 +3423,18 @@ describe('ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически пр
       // независим от price) - старата POC-базирана структурна проверка
       // случайно го блокираше (targetDirection излизаше 'short', противно
       // на импулса), новата 15м-диапазон проверка коректно го смята
-      // НЕУТРАЛЕН (lastClose вътре в диапазона на предходните 6 15м свещи) -
-      // гейтът минава -> 1 ЖИВА MEXC проверка (futures->spot fallback
-      // верига, established разход, виж evaluateEarlyEntryLiveEval), МЕХ.
-      // А+Б споделят СЪЩАТА котировка (нулев дублиран fetch заради втория
-      // механизъм). 2 (FastLook 5м+15м) + 2 (MEXC futures+spot fallback) = 4.
-      expect(fetchCallCount).toBe(4);
-      expect(saved.earlyEntryGateMiss.reason).toBe('mexc_execution_not_confirmed'); // мок-ът връща 503 за MEXC - честно НЕ LIVE ENTRY
+      // НЕУТРАЛЕН (lastClose вътре в диапазона на предходните 6 15м свещи).
+      // Етап I.3 (29.12.2026, т.4 follow-up) - мех. Б вече ИЗРИЧНО изисква и
+      // evaluateMrRegimeStructureBreakConfirmed5m.brokeInDirection (реален
+      // close пробив на предходния 5м диапазон), не само detectMrRegimeQuietReversal.
+      // Флетовата серия тук (klinesFlat - close е буквално КОНСТАНТЕН на всяка
+      // свещ) математически НЕ може да произведе такъв пробив -> гейтът вече
+      // честно СПИРА тук (WAIT), преди изобщо да стигне до живата MEXC
+      // проверка - 0 дублиран mrPoolDirectionWait fetch, само 2 (FastLook
+      // 5м+15м), без MEXC повикване.
+      expect(fetchCallCount).toBe(2);
+      expect(saved.earlyEntryGateMiss.reason).toBe('direction_engine_wait:reversal_structure_not_confirmed');
+      expect(saved.earlyEntryGateMiss.mechanism).toBe('b');
     });
 
     // ПОПРАВКА 25.12.2026 (собственик - "FastLook backstop изключва вече
@@ -3869,7 +3874,7 @@ describe('ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически пр
       c5.push({ openTime: base + 70 * IV['5m'], open: 100, high: 100.5, low: 99.9, close: 100.4, volume: 1200 });    // свинг МАКСИМУМ
       c5.push({ openTime: base + 71 * IV['5m'], open: 100.4, high: 100.45, low: 100.25, close: 100.3, volume: 700 });
       c5.push({ openTime: base + 72 * IV['5m'], open: 100.3, high: 100.35, low: 100.1, close: 100.15, volume: 1000 }); // triggerLevel - low=100.1
-      c5.push({ openTime: base + 73 * IV['5m'], open: 100.15, high: 100.2, low: 99.95, close: 100.0, volume: 1500 }); // финал - обемен скок
+      c5.push({ openTime: base + 73 * IV['5m'], open: 100.15, high: 100.2, low: 99.5, close: 99.6, volume: 1500 }); // финал - обемен скок + Етап I.3 реален close пробив под 99.7 (предходния 6-свещов диапазон)
       c5.push({ openTime: base + 74 * IV['5m'], open: 100.0, high: 100.05, low: 99.95, close: 100.0, volume: 10 }); // "отворена" - маха се от buildQueueFastLookMarketResult
       const now = base + 74 * IV['5m'] + 60000;
       const c15 = build15mFlatCandles(88, 100.5, 0.3, now); // 15м флет база близо до свинг МАКСИМУМА -> реален synthetic resistance над входа
@@ -4494,14 +4499,14 @@ describe('(F) processMrPoolMember - sigstate изолация (mrsigstate:, НИ
 
   it('улавя VETO (ss.vetoCount/lastVeto) от entryResult/trendEntryResult, НЕ презаписва episode.status (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 22200); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 23000); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 29.12.2026 Етап I.3 structureBreak5m изтласкаха разстоянието допълнително - margin
     expect(block).toContain("episode.ss.vetoCount = (episode.ss.vetoCount || 0) + 1;");
     expect(block).toContain("episode.ss.lastVeto = {");
   });
 
   it('episode.status никога не регресира от "mature" (GRVT регресия, поправка 29.11 - структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 21200); // 12.12 local impulse detection + 19.12 MR MAP wiring + 20.12 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 22000); // 12.12 local impulse detection + 19.12 MR MAP wiring + 20.12 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 29.12.2026 Етап I.3 structureBreak5m изтласкаха разстоянието допълнително - margin
     expect(block).toContain("if (!episode.ss.setup && ssSetup && episode.status !== 'mature') {");
     expect(block).toContain("if (!episode.ss.armed && ssArmed && episode.status !== 'mature') {");
     const idxShadow = workerSrc.indexOf('async function runMrShadowTracking(');
@@ -5711,7 +5716,10 @@ describe('(G) buildMrExperimentalSignal - Ф3 (SL/TP/invalidation/R:R/validity/c
     });
 
     it("engine БЕЗ matureEntry, confirmation phase='initial_acceleration' (LONG) -> синтезира fast-path вход", () => {
-      const directionConfirmation = { direction: 'long', appliedCount: 4, confirmingCount: 4, coveragePct: 100, phase: 'initial_acceleration' };
+      // Етап I.3 (29.12.2026, т.4 follow-up) - fast-path-ът вече изисква
+      // structureBreak5m.brokeInDirection===true като твърдо условие, не
+      // само coveragePct>=75 - виж коментара над deriveMrMatureEntry.
+      const directionConfirmation = { direction: 'long', appliedCount: 4, confirmingCount: 4, coveragePct: 100, phase: 'initial_acceleration', structureBreak5m: { brokeInDirection: true } };
       const r = deriveMrMatureEntry({ engineMatureEntry: null, directionConfirmation, now: NOW });
       expect(r).toEqual({
         mode: 'mean_reversion', direction: 'long', triggerClose: null, structRef: null,
@@ -5720,7 +5728,7 @@ describe('(G) buildMrExperimentalSignal - Ф3 (SL/TP/invalidation/R:R/validity/c
     });
 
     it('симетрично SHORT', () => {
-      const directionConfirmation = { direction: 'short', appliedCount: 3, confirmingCount: 3, coveragePct: 100, phase: 'initial_acceleration' };
+      const directionConfirmation = { direction: 'short', appliedCount: 3, confirmingCount: 3, coveragePct: 100, phase: 'initial_acceleration', structureBreak5m: { brokeInDirection: true } };
       const r = deriveMrMatureEntry({ engineMatureEntry: null, directionConfirmation, now: NOW });
       expect(r.direction).toBe('short');
       expect(r.entrySource).toBe('confirmation_fast_path');
@@ -5742,10 +5750,19 @@ describe('(G) buildMrExperimentalSignal - Ф3 (SL/TP/invalidation/R:R/validity/c
     });
 
     it('appliedCount=2 (минимумът) -> fast-path сработва, точно на границата', () => {
-      const directionConfirmation = { direction: 'long', appliedCount: 2, confirmingCount: 2, coveragePct: 100, phase: 'initial_acceleration' };
+      const directionConfirmation = { direction: 'long', appliedCount: 2, confirmingCount: 2, coveragePct: 100, phase: 'initial_acceleration', structureBreak5m: { brokeInDirection: true } };
       const r = deriveMrMatureEntry({ engineMatureEntry: null, directionConfirmation, now: NOW });
       expect(r).not.toBeNull();
       expect(r.entrySource).toBe('confirmation_fast_path');
+    });
+
+    it('phase="initial_acceleration" + coveragePct>=75, НО structureBreak5m.brokeInDirection:false -> null (т.4 follow-up - fast-path изисква реален close-пробив, не само structure/liquidity глас)', () => {
+      const directionConfirmation = { direction: 'long', appliedCount: 4, confirmingCount: 4, coveragePct: 100, phase: 'initial_acceleration', structureBreak5m: { brokeInDirection: false } };
+      expect(deriveMrMatureEntry({ engineMatureEntry: null, directionConfirmation, now: NOW })).toBeNull();
+    });
+    it('phase="initial_acceleration" + coveragePct>=75, structureBreak5m изобщо липсва (undefined) -> null (честно UNKNOWN никога не минава за потвърждение)', () => {
+      const directionConfirmation = { direction: 'long', appliedCount: 4, confirmingCount: 4, coveragePct: 100, phase: 'initial_acceleration' };
+      expect(deriveMrMatureEntry({ engineMatureEntry: null, directionConfirmation, now: NOW })).toBeNull();
     });
 
     it('directionConfirmation===null -> null (нищо за работа)', () => {
@@ -7599,7 +7616,7 @@ describe('ENTRY SNAPSHOT wiring (2026-12-06) - пише се еднократн�
 
   it('structural - directionConfirmationShadow блокът (viz. oiPriceCrossShadow съседа) предхожда ENTRY блока в СЪЩАТА processMrPoolMember функция - "вече преизчислен тоя тик" предположението е вярно', () => {
     const fnIdx = workerSrc.indexOf('async function processMrPoolMember(');
-    const shadowIdx = workerSrc.indexOf('episode.directionConfirmationShadow = { ...confirmation, phase, at: now };', fnIdx);
+    const shadowIdx = workerSrc.indexOf('episode.directionConfirmationShadow = { ...confirmation, phase, structureBreak5m, at: now };', fnIdx);
     const entryIdx = workerSrc.indexOf('episode.directionConfirmationAtEntry = episode.directionConfirmationShadow;', fnIdx);
     expect(shadowIdx).toBeGreaterThan(fnIdx);
     expect(entryIdx).toBeGreaterThan(shadowIdx);
@@ -7609,7 +7626,7 @@ describe('ENTRY SNAPSHOT wiring (2026-12-06) - пише се еднократн�
 describe('POC lookback разкриване в известието (2026-12-06, т.3 от директивата) - показваме периода, не измисляме възраст на конкретния bucket', () => {
   it('структурно - TP от vp_poc_target/hvn_magnet носи реда с прозореца (MR_VOLUME_PROFILE_LOOKBACK_DAYS=30)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 34200); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 35000); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + 29.12.2026 Етап I.3 structureBreak5m изтласкаха разстоянието допълнително - margin
     expect(block).toContain("experimental.primaryTpSource === 'vp_poc_target' || experimental.primaryTpSource === 'hvn_magnet'");
     expect(block).toContain('TP база: исторически обемен профил');
     expect(block).toContain('${MR_VOLUME_PROFILE_LOOKBACK_DAYS}');

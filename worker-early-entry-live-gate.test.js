@@ -350,7 +350,10 @@ function buildQuietReversalFixture() {
   c5.push(candle(base + 70 * span, 100, 100.1, 99.5, 99.6, 1200));   // свинг минимум
   c5.push(candle(base + 71 * span, 99.6, 99.75, 99.55, 99.7, 700));
   c5.push(candle(base + 72 * span, 99.7, 99.9, 99.65, 99.85, 1000)); // triggerLevel - предпоследна свещ, high=99.9
-  c5.push(candle(base + 73 * span, 99.85, 100.05, 99.8, 100.0, 1500)); // финал - обемен скок
+  // Етап I.3 (29.12.2026) - финалната свещ вече РЕАЛНО затваря над диапазона
+  // на предходните 6 (upperBound=100.3) - виж evaluateMrRegimeStructureBreakConfirmed5m,
+  // без тоя реален close-пробив мех. Б вече честно отказва (resolveEarlyEntryDirectionRegime).
+  c5.push(candle(base + 73 * span, 99.85, 100.6, 99.8, 100.5, 1500)); // финал - обемен скок + реален пробив
   const now = base + 73 * span + 60000;
   const marketResult = { price: 100.0, atr1h: 2, support: 90, resistance: null, vpVal: null, vpVah: null, targetDirection: 'long', targetPrice: 110, targetMagnets: [], c5Closed: c5 };
   return { now, marketResult };
@@ -1408,6 +1411,13 @@ describe('(H) Жокер одит т.13 - "нова реална възможн�
 describe('(I) Жокер одит т.24 - НЕЗАВИСИМА ОЦЕНКА на мех. А/Б при съвпадение на посоката + точното правило за избор (допълнение на собственика, "без самоволно въвеждане на нова логика")', () => {
   it('(т.2) И двата (А и Б) имат валиден LIVE план -> печели А като временен контролен приоритет; планът на Б се пази в SHADOW (т.3), с честна причина (т.5)', async () => {
     const { now, marketResult } = buildMaxChaseEligibleFixture();
+    // Етап I.3 (29.12.2026) - реален close-пробив над диапазона на
+    // предходните 6 (upperBound=100.3), без да пипа triggerLevel(100.1) -
+    // breakoutConfirmed(А) остава true математически (close>upperBound⟹close>triggerLevel),
+    // а мех. Б вече ИСКА тоя реален пробив, не само слаб impulse!=null.
+    const c5 = marketResult.c5Closed.slice();
+    c5[c5.length - 1] = { ...c5[c5.length - 1], high: 100.5, close: 100.4 };
+    marketResult.c5Closed = c5;
     globalThis.fetch = mexcFetchRouter(100.2, now);
     const episode = { id: 'evt-ab-tie', symbol: 'ABTIEUSDT', ss: {} };
     // Собствената SHADOW детекция и на двата механизма - НЕЗАВИСИМО eligible
@@ -1434,6 +1444,10 @@ describe('(I) Жокер одит т.24 - НЕЗАВИСИМА ОЦЕНКА на
 
   it('(т.4) НЕ избираме по най-високото R:R - дори Б да показва по-добро нетно R:R, А печели само защото е ПЪРВИ по приоритет (не защото R:R-то му е по-добро)', async () => {
     const { now, marketResult } = buildMaxChaseEligibleFixture();
+    // Етап I.3 (29.12.2026) - виж коментара в (т.2) по-горе.
+    const c5 = marketResult.c5Closed.slice();
+    c5[c5.length - 1] = { ...c5[c5.length - 1], high: 100.5, close: 100.4 };
+    marketResult.c5Closed = c5;
     globalThis.fetch = mexcFetchRouter(100.2, now);
     const episode = { id: 'evt-ab-rr', symbol: 'ABRRUSDT', ss: {} };
     evaluateEarlyEntryShadowForMember(episode, marketResult, now);
@@ -1468,7 +1482,11 @@ describe('(I) Жокер одит т.24 - НЕЗАВИСИМА ОЦЕНКА на
   it('мех. А невалиден, мех. Б валиден -> ЦЯЛОСТНО през attemptEarlyEntryLivePromotion (не само директния helper) записва mechanism="b"', async () => {
     const { marketResult: baseMarketResult } = buildMaxChaseEligibleFixture();
     const now = baseMarketResult.c5Closed[baseMarketResult.c5Closed.length - 1].openTime + 60000;
-    const marketResult = { ...baseMarketResult, price: 99.75, support: 50 };
+    // Етап I.3 (29.12.2026) - виж коментара в (т.2) по-горе - мех. Б вече
+    // изисква реален close-пробив, не само наличие на quiet-reversal swing.
+    const c5 = baseMarketResult.c5Closed.slice();
+    c5[c5.length - 1] = { ...c5[c5.length - 1], high: 100.5, close: 100.4 };
+    const marketResult = { ...baseMarketResult, c5Closed: c5, price: 99.75, support: 50 };
     globalThis.fetch = mexcFetchRouter(99.75, now);
     const episode = { id: 'evt-a-invalid-e2e', symbol: 'AINVE2EUSDT', ss: {} };
     evaluateEarlyEntryShadowForMember(episode, marketResult, now);
@@ -1563,7 +1581,9 @@ function buildQuietReversalFixtureShort() {
   c5.push(candle(base + 70 * span, 100, 100.5, 99.9, 100.4, 1200));    // свинг МАКСИМУМ
   c5.push(candle(base + 71 * span, 100.4, 100.45, 100.25, 100.3, 700));
   c5.push(candle(base + 72 * span, 100.3, 100.35, 100.1, 100.15, 1000)); // triggerLevel - предпоследна свещ, low=100.1
-  c5.push(candle(base + 73 * span, 100.15, 100.2, 99.95, 100.0, 1500)); // финал - обемен скок
+  // Етап I.3 (29.12.2026) - огледално на buildQuietReversalFixture по-горе -
+  // финалната свещ вече РЕАЛНО затваря под диапазона на предходните 6 (lowerBound=99.7).
+  c5.push(candle(base + 73 * span, 100.15, 100.2, 99.5, 99.6, 1500)); // финал - обемен скок + реален пробив
   const now = base + 73 * span + 60000;
   const marketResult = { price: 100.0, atr1h: 2, support: null, resistance: 110, vpVal: null, vpVah: null, targetDirection: 'short', targetPrice: 90, targetMagnets: [], c5Closed: c5 };
   return { now, marketResult };

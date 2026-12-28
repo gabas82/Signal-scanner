@@ -11811,7 +11811,7 @@ function buildFlowWarmingSummary(records) {
 
 export {
   calcDCALevels, checkDcaLevels, checkPriceLevels, sendWhatsApp, sendTelegram, scanSymbolSignals, checkMarketSignals, checkMacroSqueeze,
-  calcCycleLongScore, calcCycleShortScore, computeCyclePhase,
+  calcCycleLongScore, calcCycleShortScore, computeCyclePhase, evaluateMrRegimeStructureBreakConfirmed5m,
   // СИГНАЛНО ОБОЗНАЧЕНИЕ (18.12.2026) - изложени за unit тестове.
   buildSignalTagLine, STANDARD_LOGIC_VERSION, MR_STANDARD_LOGIC_VERSION, ADAPTIVE_SHORT_LOGIC_VERSION,
   // TP1-TP5 ОБЩА РЕФЕРЕНТНА СТЪЛБИЦА (актуализирана 13.12.2026) - изложени за unit тестове.
@@ -18439,7 +18439,15 @@ async function processMrPoolMember(env, member, now) {
         targetDirection: result.targetDirection, targetTier: result.targetTier,
       });
       const phase = classifyMrMovePhase({ confirmation, weakStreak: updated.weakStreak, everHadSetup: updated.everHadSetup });
-      episode.directionConfirmationShadow = { ...confirmation, phase, at: now };
+      // structureBreak5m (28.12.2026, собственик, т.4 follow-up) - реален
+      // close пробив на предходния 5м диапазон (established идиом на 15м,
+      // огледален тук - виж evaluateMrRegimeStructureBreakConfirmed5m),
+      // нулево ново изчисление (result.c5Closed вече изтеглени). deriveMrMatureEntry
+      // по-долу го изисква като ТВЪРДО условие за fast-path-а (coveragePct>=75
+      // сам вече НЕ стига - "structure" полето вътре в confirmation може да е
+      // стар ARMED без свеж тригер, виж calcMrDirectionConfirmation).
+      const structureBreak5m = evaluateMrRegimeStructureBreakConfirmed5m({ direction: dcConfirmDirection, c5Closed: result.c5Closed });
+      episode.directionConfirmationShadow = { ...confirmation, phase, structureBreak5m, at: now };
     }
     const { mode: ssMode, setup: ssSetup, armed: ssArmed } = extractMrSetupArmed(sigstate);
     // МОНОТОННОСТ НА СТАТУСА (поправка 29.11, открита при GRVT - "проследяваме
@@ -20618,6 +20626,32 @@ function evaluateEarlyEntry15mStructureBreakConfirmed({ direction, c15Closed }) 
   return { brokeInDirection, lowerBound, upperBound, lastClose: lastClosed15.close };
 }
 
+// ═══ MR РЕЖИМ - 5м СТРУКТУРЕН ПРОБИВ (28.12.2026, собственик, т.4/11
+// follow-up след независимата ревизия) ═══════════════════════════════════
+// Огледален идиом на established evaluateEarlyEntry15mStructureBreakConfirmed
+// по-горе, върху c5Closed вместо c15Closed - СЪЩИЯТ lookback брой свещи
+// (не ново, произволно калибрирано число - "огледален вариант на СЪЩИЯ
+// идиом", дословно от плана). Собственикът посочи конкретно (с line цитати
+// от detectMrRegimeQuietReversal), че "тих bounce" спрямо СОБСТВЕНИЯ нов
+// swing екстремум НЕ е същото като реален пробив на СТАРАТА контра-
+// структура - затова мех. Б по-долу изисква ДВЕТЕ заедно: detectMrRegimeQuietReversal.found
+// (established, непроменена - calmedDown/recoveryAtr/stillMoving спрямо
+// новия extreme) И тая функция (реален close пробив на предходния диапазон,
+// независимо доказателство). Нулева нова заявка - c5Closed вече се тегли
+// навсякъде (scanSymbolSignals/buildQueueFastLookMarketResult).
+const MR_REGIME_5M_STRUCTURE_LOOKBACK = EARLY_ENTRY_15M_STRUCTURE_LOOKBACK;
+function evaluateMrRegimeStructureBreakConfirmed5m({ direction, c5Closed }) {
+  if (!Array.isArray(c5Closed) || c5Closed.length < MR_REGIME_5M_STRUCTURE_LOOKBACK + 1) {
+    return { brokeInDirection: false, reason: 'insufficient_5m_data' };
+  }
+  const lastClosed5 = c5Closed[c5Closed.length - 1];
+  const rangeCandles = c5Closed.slice(-(MR_REGIME_5M_STRUCTURE_LOOKBACK + 1), -1);
+  const lowerBound = Math.min(...rangeCandles.map(c => c.low));
+  const upperBound = Math.max(...rangeCandles.map(c => c.high));
+  const brokeInDirection = direction === 'long' ? lastClosed5.close > upperBound : lastClosed5.close < lowerBound;
+  return { brokeInDirection, lowerBound, upperBound, lastClose: lastClosed5.close };
+}
+
 function evaluateEarlyEntryGateLive({ direction, impulse, marketResult }) {
   const criteriaMet = { impulseAtr: false, volumeRatio: false, structureConfirmed: false };
   const c5 = marketResult?.c5Closed;
@@ -20901,43 +20935,38 @@ function resolveEarlyEntryDirectionRegime({ direction, mechanism, impulse, marke
     return { regime: direction === 'long' ? EARLY_ENTRY_DIRECTION_REGIME.LONG_CONTINUATION : EARLY_ENTRY_DIRECTION_REGIME.SHORT_CONTINUATION, flow };
   }
 
-  // mechanism === 'b' - обрат. detectMrRegimeQuietReversal (established,
-  // непроменена) ВЕЧЕ изисква обективно потвърждение на самата свинг
-  // структура, ПРЕДИ liveEval.eligible изобщо да е true тук:
-  // structurePreserved (никоя свещ след екстремума не го е пробила обратно),
-  // calmedDown, recoveryAtr >= MR_QUIET_REVERSAL_MIN_RECOVERY_ATR_MULT
-  // (кумулативно възстановяване спрямо ATR, не единичен спайк), stillMoving,
-  // обем не пресъхнал - "обективно нарушена предишна структура" (Bug 2,
-  // собственик) вече е вградено изискване ТУК, на 5м таймфрейма, където
-  // самият мех. Б реално работи - не допълнителна бариера.
-  // structureBreak15m (evaluateEarlyEntry15mStructureBreakConfirmed по-горе) -
-  // ЧИСТО диагностично поле на по-грубия 15м таймфрейм, НЕ гейтващо тук:
-  // 15м close по естество изостава зад вече потвърден 5м recovery - твърд
-  // гейт на тоя по-груб таймфрейм би блокирал валидни мех. Б кандидати без
-  // реална полза (established detectMrRegimeQuietReversal остава
-  // единственият структурен gatekeeper за REVERSAL, непроменен).
+  // mechanism === 'b' - обрат. ПОПРАВКА (28.12.2026, собственик, т.4/11
+  // follow-up - "тих bounce спрямо СОБСТВЕНИЯ нов swing екстремум не е
+  // пробив на СТАРАТА контра-структура", с точни line цитати от
+  // detectMrRegimeQuietReversal). Предходната версия тук разчиташе на
+  // impulse (established детектор на мех. А, тривиално ненулев за EARLY
+  // ENTRY пътя по конструкция) ИЛИ structureBreak15m (по-груб таймфрейм,
+  // честно диагностично поле) - нито едното не доказва РЕАЛЕН локален
+  // 5м обрат. Сега изискваме ДВЕТЕ established/нови проверки ЗАЕДНО, на
+  // самия таймфрейм, където мех. Б реално работи:
+  //   (1) detectMrRegimeQuietReversal.found (established, непроменена) -
+  //       structurePreserved/calmedDown/recoveryAtr/stillMoving спрямо
+  //       НОВИЯ swing екстремум - "тих bounce" сам по себе си.
+  //   (2) evaluateMrRegimeStructureBreakConfirmed5m.brokeInDirection (нов,
+  //       огледален на established 15м идиом) - реален close пробив на
+  //       ПРЕДХОДНИЯ диапазон - независимо доказателство за РЕАЛЕН пробив.
+  // "Тих bounce" сам не стига (твърде локален); "пробив" сам не стига
+  // (твърде шумен без recovery проверката) - заедно дават реално
+  // положително структурно потвърждение на затворена 5м свещ. Нулева нова
+  // заявка - c5Closed вече се тегли навсякъде. Еднакво за EARLY ENTRY и
+  // MR STANDARD wiring (и двата минават през тая функция).
+  const quietReversal = detectMrRegimeQuietReversal(marketResult?.c5Closed, direction);
+  const structureBreak5m = evaluateMrRegimeStructureBreakConfirmed5m({ direction, c5Closed: marketResult?.c5Closed });
+  // structureBreak15m - ЧИСТО диагностично поле на по-грубия таймфрейм,
+  // пазено за observability/established тестова съвместимост, НЕ гейтващо.
   const structureBreak15m = evaluateEarlyEntry15mStructureBreakConfirmed({ direction, c15Closed: marketResult?.c15Closed });
-  // ПОПРАВКА (28.12.2026, собственик, независим преглед на PR #314) -
-  // "връща short_reversal дори при impulse:null, неизвестен поток и
-  // непотвърдена структура." Директивата изисква "ПОТВЪРДЕН НОВ НАСРЕЩЕН
-  // ИМПУЛС", не само "липса на противоречие" - преди тая проверка
-  // функцията разчиташе изцяло на !flow.contradicts, което UNKNOWN поток
-  // подвеждащо подминаваше. impulse!=null тук значи detectFreshImpulseAtr
-  // РЕАЛНО вижда движение в тая посока тоя тик (established структурен
-  // сигнал, нулево ново изчисление); structureBreak15m.brokeInDirection е
-  // алтернативно позитивно потвърждение на по-грубия таймфрейм. Без нито
-  // едното от двете - недостатъчна доказателствена база, WAIT, не REVERSAL
-  // по подразбиране (МЕХ. Б в EARLY ENTRY пътя винаги получава impulse!=null
-  // по конструкция, виж evaluateEarlyEntryDirectionCandidate по-горе - тая
-  // проверка е предпазна конкретно за MR STANDARD wiring-а, където
-  // pickImpulseForDirection може честно да върне null).
-  if (!impulse && !structureBreak15m?.brokeInDirection) {
-    return { regime: EARLY_ENTRY_DIRECTION_REGIME.WAIT, reason: 'reversal_impulse_not_confirmed', flow, structureBreak15m };
+  if (!(quietReversal.found && structureBreak5m.brokeInDirection)) {
+    return { regime: EARLY_ENTRY_DIRECTION_REGIME.WAIT, reason: 'reversal_structure_not_confirmed', flow, quietReversal, structureBreak5m, structureBreak15m };
   }
   if (flow.contradicts) {
-    return { regime: EARLY_ENTRY_DIRECTION_REGIME.WAIT, reason: 'reversal_contradicted_by_flow', flow, structureBreak15m };
+    return { regime: EARLY_ENTRY_DIRECTION_REGIME.WAIT, reason: 'reversal_contradicted_by_flow', flow, quietReversal, structureBreak5m, structureBreak15m };
   }
-  return { regime: direction === 'long' ? EARLY_ENTRY_DIRECTION_REGIME.LONG_REVERSAL : EARLY_ENTRY_DIRECTION_REGIME.SHORT_REVERSAL, flow, structureBreak15m };
+  return { regime: direction === 'long' ? EARLY_ENTRY_DIRECTION_REGIME.LONG_REVERSAL : EARLY_ENTRY_DIRECTION_REGIME.SHORT_REVERSAL, flow, quietReversal, structureBreak5m, structureBreak15m };
 }
 
 // РЕЖИМЪТ ОПРЕДЕЛЯ ДОПУСТИМИЯ ПЛАН ПРЕДИ ИЗБОРА ПО ИЗПЪЛНИМОСТ/R:R (28.12.2026,
@@ -24904,11 +24933,18 @@ function updateMrMapFlags(episode, conditionsNow, now) {
 // MR_CONFIRMATION_GATE_MIN_APPLIED (виж коментара над confirmationActivelyAgainst
 // в buildMrExperimentalSignal) - СЪЩАТА минимална статистическа защита тук:
 // appliedCount>=2, не само >0, преди да позволим fast-path вход.
+// structureBreak5m (28.12.2026, собственик, т.4 follow-up) - ТВЪРДО условие,
+// не допълнителен глас сред девет: `structure` полето вътре в confirmation
+// (coveragePct, виж calcMrDirectionConfirmation) чете armedDirection===direction,
+// което може да е стар ARMED без свеж тригер - coveragePct>=75 сам вече НЕ
+// стига за fast-path. Реален close пробив на 5м (evaluateMrRegimeStructureBreakConfirmed5m,
+// вече смятан по-горе, нулево ново изчисление тук) остава допълнителен
+// контекст-бонус в coveragePct, НЕ заместител на тая твърда проверка.
 function deriveMrMatureEntry({ engineMatureEntry, directionConfirmation, now }) {
   if (engineMatureEntry) return { ...engineMatureEntry, entrySource: 'engine' };
   const dc = directionConfirmation;
   const fastPathReady = !!(dc && dc.appliedCount >= MR_CONFIRMATION_GATE_MIN_APPLIED && dc.phase === 'initial_acceleration'
-    && (dc.direction === 'long' || dc.direction === 'short'));
+    && (dc.direction === 'long' || dc.direction === 'short') && dc.structureBreak5m?.brokeInDirection === true);
   if (!fastPathReady) return null;
   return {
     mode: 'mean_reversion', direction: dc.direction,
