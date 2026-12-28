@@ -20760,24 +20760,37 @@ function detectFreshImpulseAtr(candles, now, opts = {}) {
 // обхвата на тая функция; добавянето му тук би изисквало ново KV четене на
 // всеки тик от тоя път - изрично извън обхвата ("без допълнителни KV
 // операции", собственик) - честно пропуснат, не фабрикуван.
+// т.1/2 (28.12.2026, собственик, follow-up след независимата ревизия на
+// 30-те констатации) - OI ИЗМЕРВА УЧАСТИЕ/ФАЗА, НЕ самостоятелна посока
+// ("OI показва участие, не LONG/SHORT; изчерпване на LONG не означава
+// SHORT") - пазен САМО като diagnostic поле (oiParticipation), никога
+// глас в contradicts по-долу. TAKER FLOW - разделяме АБСОЛЮТНО НИВО
+// (established calcTakerBuyPressure, 0-100 скала, вече смятано другаде -
+// marketResult.takerBuyPressure, нулево ново изчисление/заявка тук) от
+// ДЕЛТА (промяна) - "20->30% купувачи все още не е бичи поток, щом
+// продажбите доминират" (собственик, пример 1:1). Единственият истински
+// ГЛАС за contradicts е takerLevel (строго над/под established 50%
+// граница - собственикът изрично отказа произволна 35/65 буферна зона
+// без калибрирани данни за нея). ДЕЛТАТА (takerDelta, ЕДНА обединена
+// стойност от 5m/15m прозорци, не две отделни "гласа" от силно
+// припокриващи се периоди както преди) остава чисто diagnostic поле.
+// ЧЕСТНО СЛЕДСТВИЕ (собственик, т.4 от follow-up - "ако абсолютният поток
+// липсва в историческия запис, остава UNKNOWN, не конструираме стойност
+// за да мине тест") - исторически записи (напр. MAGMA snapshot) без
+// marketResult.takerBuyPressure вече дават available:false тук - самите
+// делти/OI НЕ са достатъчна база за никакво твърдение за посоката на
+// потока, дори когато са налични и сочат категорично в една посока.
 function evaluateEarlyEntryFlowContext({ direction, marketResult }) {
   const sign = direction === 'long' ? 1 : -1;
-  const oiConfirms = marketResult?.oiDeltaPct != null ? sign * marketResult.oiDeltaPct > 0 : null;
-  const taker5mConfirms = marketResult?.takerDelta5m != null ? sign * marketResult.takerDelta5m > 0 : null;
-  const taker15mConfirms = marketResult?.takerDelta15m != null ? sign * marketResult.takerDelta15m > 0 : null;
-  const signals = [oiConfirms, taker5mConfirms, taker15mConfirms].filter(v => v != null);
-  const available = signals.length > 0;
-  // ПОПРАВКА (28.12.2026, собственик, независим преглед на PR #314) -
-  // "само положителен OI блокира SHORT, а отрицателен OI блокира LONG. OI
-  // няма самостоятелна посока." С signals.length===1 (напр. само OI, taker
-  // липсва) stari every(...) върху едноелементен масив тривиално минаваше -
-  // ЕДИН ЕДИНСТВЕН индикатор решаваше "противоречи" сам. "Нито един отделен
-  // индикатор сам по себе си не доказва посоката" (оригиналното становище,
-  // т.2) - затова "противоречи" вече изисква поне ДВА НЕЗАВИСИМИ налични
-  // сигнала, ВСИЧКИ от които да сочат обратно, не само наличните измежду
-  // по-малко от два.
-  const contradicts = signals.length >= 2 && signals.every(v => v === false);
-  return { oiConfirms, taker5mConfirms, taker15mConfirms, available, contradicts };
+  const oiParticipation = marketResult?.oiDeltaPct != null ? (sign * marketResult.oiDeltaPct > 0) : null;
+  const takerDeltaRaw = marketResult?.takerDelta5m ?? marketResult?.takerDelta15m ?? null;
+  const takerDelta = takerDeltaRaw != null ? (sign * takerDeltaRaw > 0) : null;
+  const takerLevel = marketResult?.takerBuyPressure != null
+    ? (direction === 'long' ? marketResult.takerBuyPressure > 50 : marketResult.takerBuyPressure < 50)
+    : null;
+  const available = takerLevel != null;
+  const contradicts = takerLevel === false;
+  return { oiParticipation, takerDelta, takerLevel, available, contradicts };
 }
 
 const EARLY_ENTRY_DIRECTION_REGIME = {

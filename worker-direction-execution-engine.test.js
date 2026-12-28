@@ -176,27 +176,47 @@ describe('(2) evaluateEarlyEntry15mStructureBreakConfirmed - положител�
   });
 });
 
-describe('(3) evaluateEarlyEntryFlowContext - реюз на established "знак на OI/CVD" идиом (Bug 3)', () => {
-  it('contradicts:true САМО когато ВСИЧКИ налични сигнали сочат обратно (т.2 - "нито един отделен индикатор сам по себе си")', () => {
-    const marketResult = { oiDeltaPct: -2.26, takerDelta5m: -6.42, takerDelta15m: -4.07 };
-    const flow = evaluateEarlyEntryFlowContext({ direction: 'long', marketResult });
-    expect(flow.available).toBe(true);
-    expect(flow.contradicts).toBe(true);
-  });
-  it('contradicts:false при смесени сигнали (не всички обратно)', () => {
-    const marketResult = { oiDeltaPct: -2.26, takerDelta5m: 6.42, takerDelta15m: 4.07 };
-    const flow = evaluateEarlyEntryFlowContext({ direction: 'long', marketResult });
+describe('(3) evaluateEarlyEntryFlowContext - т.1/2 поправка (28.12.2026, собственик, follow-up) - OI/дельта са diagnostic, единственият глас е АБСОЛЮТНОТО НИВО на taker buy pressure', () => {
+  it('OI сам (oiParticipation) никога не дава contradicts, дори категорично обратен знак', () => {
+    const flow = evaluateEarlyEntryFlowContext({ direction: 'long', marketResult: { oiDeltaPct: -5 } });
+    expect(flow.oiParticipation).toBe(false);
+    expect(flow.available).toBe(false); // OI не е "available" флоу сигнал - само diagnostic
     expect(flow.contradicts).toBe(false);
   });
-  it('available:false когато няма никакви данни - честно UNKNOWN, никога фабрикувано противоречие', () => {
-    const flow = evaluateEarlyEntryFlowContext({ direction: 'long', marketResult: {} });
+  it('taker делта сама (takerDelta) никога не дава contradicts - "20->30% купувачи все още не е бичи поток, щом продажбите доминират"', () => {
+    // delta +10 (20%->30%) е БИЧИ ПО ЗНАК, но нивото остава категорично под 50% -
+    // тук симулираме точно тоя случай: делта положителна, НО абсолютното ниво (под 50%) казва обратното.
+    const flow = evaluateEarlyEntryFlowContext({ direction: 'long', marketResult: { takerDelta5m: 10, takerBuyPressure: 30 } });
+    expect(flow.takerDelta).toBe(true); // делтата сама би изглеждала "бичи"
+    expect(flow.takerLevel).toBe(false); // но нивото (30% купувачи) категорично НЕ е
+    expect(flow.contradicts).toBe(true); // решава НИВОТО, не делтата
+  });
+  it('takerBuyPressure точно 50% (истинско равенство) - не потвърждава нито посока, available:true, contradicts:true за двете посоки (нулев edge, честно "никой не доминира")', () => {
+    const marketResult = { takerBuyPressure: 50 };
+    expect(evaluateEarlyEntryFlowContext({ direction: 'long', marketResult }).contradicts).toBe(true);
+    expect(evaluateEarlyEntryFlowContext({ direction: 'short', marketResult }).contradicts).toBe(true);
+  });
+  it('available:false когато takerBuyPressure липсва - честно UNKNOWN, дори ако OI/делта са налични и категорични (никога фабрикувано потвърждение/противоречие)', () => {
+    const flow = evaluateEarlyEntryFlowContext({ direction: 'long', marketResult: { oiDeltaPct: -5, takerDelta5m: -5, takerDelta15m: -5 } });
     expect(flow.available).toBe(false);
     expect(flow.contradicts).toBe(false);
   });
-  it('реалните MAGMA стойности потвърждават LONG, противоречат на SHORT', () => {
+  it('contradicts:true когато takerBuyPressure реално доминира обратно (ниво>50% срещу LONG или <50% срещу SHORT)', () => {
+    const marketResult = { takerBuyPressure: 25 };
+    expect(evaluateEarlyEntryFlowContext({ direction: 'long', marketResult }).contradicts).toBe(true);
+    expect(evaluateEarlyEntryFlowContext({ direction: 'short', marketResult }).contradicts).toBe(false);
+  });
+  it('реалните MAGMA делти (oiDeltaPct/takerDelta5m/takerDelta15m, episode ffeb19c0c379f2b6c865) - БЕЗ реално заснет takerBuyPressure в историческия snapshot - available:false И за двете посоки (честно UNKNOWN, не конструирана стойност само за да "потвърди" LONG/"блокира" SHORT)', () => {
     const marketResult = { oiDeltaPct: 2.2598789151147667, takerDelta5m: 6.423231100002795, takerDelta15m: 4.072217362665164 };
-    expect(evaluateEarlyEntryFlowContext({ direction: 'long', marketResult }).contradicts).toBe(false);
-    expect(evaluateEarlyEntryFlowContext({ direction: 'short', marketResult }).contradicts).toBe(true);
+    const flowLong = evaluateEarlyEntryFlowContext({ direction: 'long', marketResult });
+    const flowShort = evaluateEarlyEntryFlowContext({ direction: 'short', marketResult });
+    expect(flowLong.available).toBe(false);
+    expect(flowLong.contradicts).toBe(false);
+    expect(flowShort.available).toBe(false);
+    expect(flowShort.contradicts).toBe(false);
+    // diagnostic полетата остават видими за наблюдение, просто не гласуват
+    expect(flowLong.oiParticipation).toBe(true);
+    expect(flowLong.takerDelta).toBe(true);
   });
 });
 
@@ -224,15 +244,31 @@ describe('(4) МАГМА РЕГРЕСИЯ - пълен тръбопровод (a
     expect(episode.earlyEntry.directionRegime.flow.available).toBe(false);
   });
 
-  it('С реалните MAGMA OI/taker-flow стойности (бичи, противоречащи на SHORT) - SHORT НЕ влиза, системата ЧАКА (МАГМА казус, т.3 от директивата)', async () => {
+  it('ЧЕСТНА ПОПРАВКА (28.12.2026, собственик, follow-up след т.1/2) - само реалните заснети MAGMA делти (БЕЗ takerBuyPressure в историческия snapshot) вече НЕ стигат да блокират SHORT - available:false е честен резултат, не фабрикувано "потвърждение". SHORT влиза СЪЩО като контролния случай. ВАЖНО: това НЕ е регресия в LIVE система - marketResult.takerBuyPressure се смята и пази на всеки реален тик (виж calcTakerFlowDelta/scanSymbolSignals) - само тоя ЗАМРАЗЕН исторически snapshot (captured преди takerBuyPressure да се пази отделно) няма полето. Собственикът изрично поиска точно тая честност вместо стария фабрикуван "contradicts:true" само от делти.', async () => {
     const { now, c5 } = magmaPatternFixture();
     const marketResult = {
       price: 100.0, atr1h: 2, support: null, resistance: 101, vpVal: null, vpVah: null, targetDirection: 'short', targetPrice: 90, targetMagnets: [], c5Closed: c5,
-      // Реални заснети MAGMA стойности (queueImpulseNoEntry.anomalyContext.snapshot, episode ffeb19c0c379f2b6c865).
+      // Реални заснети MAGMA стойности (queueImpulseNoEntry.anomalyContext.snapshot, episode ffeb19c0c379f2b6c865) -
+      // ЧЕСТНО липсва реално заснет takerBuyPressure (абсолютно ниво) в тоя исторически snapshot.
       oiDeltaPct: 2.2598789151147667, takerDelta5m: 6.423231100002795, takerDelta15m: 4.072217362665164,
     };
     globalThis.fetch = mexcRouter('100.0', '99.9', '100.1', now);
     const episode = { id: 'evt-magma-blocked', symbol: 'MAGMABLOCKEDUSDT', ss: {} };
+    evaluateEarlyEntryShadowForMember(episode, marketResult, now);
+    await attemptEarlyEntryLivePromotion({}, episode, marketResult, now);
+    expect(episode.earlyEntry).toBeTruthy(); // честно: делти без ниво не доказват нищо, SHORT влиза
+    expect(episode.earlyEntry.direction).toBe('short');
+    expect(episode.earlyEntry.directionRegime.flow.available).toBe(false);
+  });
+
+  it('ИЛЮСТРАТИВЕН (синтетичен, НЕ реален исторически запис) - когато marketResult.takerBuyPressure Е РЕАЛНО наличен (какъвто е на всеки жив тик) и категорично показва доминиращи купувачи - SHORT НЕ влиза, системата ЧАКА', async () => {
+    const { now, c5 } = magmaPatternFixture();
+    const marketResult = {
+      price: 100.0, atr1h: 2, support: null, resistance: 101, vpVal: null, vpVah: null, targetDirection: 'short', targetPrice: 90, targetMagnets: [], c5Closed: c5,
+      takerBuyPressure: 72, // синтетична, илюстративна стойност - категорично >50%, не реален MAGMA запис
+    };
+    globalThis.fetch = mexcRouter('100.0', '99.9', '100.1', now);
+    const episode = { id: 'evt-magma-blocked-live', symbol: 'MAGMABLOCKEDLIVEUSDT', ss: {} };
     evaluateEarlyEntryShadowForMember(episode, marketResult, now);
     await attemptEarlyEntryLivePromotion({}, episode, marketResult, now);
     expect(episode.earlyEntry).toBeFalsy(); // НЕ изпратен SHORT
@@ -241,7 +277,7 @@ describe('(4) МАГМА РЕГРЕСИЯ - пълен тръбопровод (a
     expect(episode.earlyEntryDirectionWait.opposite.direction).toBe('long');
   });
 
-  it('симетрично огледало на МАГМА (конструиран казус - НЕ реален исторически) - LONG като погрешен кандидат, мечи поток блокира', async () => {
+  it('симетрично огледало (конструиран казус - НЕ реален исторически) - LONG като погрешен кандидат, реално доминиращи продавачи (takerBuyPressure) блокират', async () => {
     const c5 = [...flatBaseline(76),
       candle(BASE + 76 * SPAN, 100, 100.5, 99.3, 100.0, 1000),
       candle(BASE + 77 * SPAN, 100.0, 100.4, 99.7, 100.0, 1050),
@@ -251,7 +287,7 @@ describe('(4) МАГМА РЕГРЕСИЯ - пълен тръбопровод (a
     const now = BASE + 79 * SPAN + 60000;
     const marketResult = {
       price: 100.0, atr1h: 2, support: 99, resistance: null, vpVal: null, vpVah: null, targetDirection: 'long', targetPrice: 110, targetMagnets: [], c5Closed: c5,
-      oiDeltaPct: -2.26, takerDelta5m: -6.42, takerDelta15m: -4.07,
+      takerBuyPressure: 28, // синтетична, илюстративна стойност - категорично <50%, огледало на теста по-горе
     };
     globalThis.fetch = mexcRouter('100.0', '99.9', '100.1', now);
     const episode = { id: 'evt-mirror-blocked', symbol: 'MIRRORBLOCKEDUSDT', ss: {} };
@@ -300,7 +336,7 @@ describe('(5) ТИХ ОБРАТ (мех. Б) под новия двигател 
 
   it('с противоречащ (мечи) поток -> обратът ЧАКА, НЕ влиза', async () => {
     const { now, c5 } = quietReversalFixture();
-    const marketResult = { price: 100.0, atr1h: 2, support: 90, resistance: null, vpVal: null, vpVah: null, targetDirection: 'long', targetPrice: 110, targetMagnets: [], c5Closed: c5, oiDeltaPct: -1.5, takerDelta5m: -2.0, takerDelta15m: -1.0 };
+    const marketResult = { price: 100.0, atr1h: 2, support: 90, resistance: null, vpVal: null, vpVah: null, targetDirection: 'long', targetPrice: 110, targetMagnets: [], c5Closed: c5, takerBuyPressure: 32 };
     globalThis.fetch = mexcRouter('100.0', '99.9', '100.1', now);
     const episode = { id: 'evt-qr-bear', symbol: 'QRBEARUSDT', ss: {} };
     evaluateEarlyEntryShadowForMember(episode, marketResult, now);
@@ -325,14 +361,14 @@ describe('(6) resolveEarlyEntryDirectionRegime - unit контракт', () => {
   });
   it('mechanism "a" с breakoutConfirmed НО противоречащ поток -> WAIT', () => {
     const impulse = { direction: 'short', breakoutConfirmed: true, opposite: null };
-    const marketResult = { oiDeltaPct: 5, takerDelta5m: 5, takerDelta15m: 5 }; // всички бичи, противоречат на short
+    const marketResult = { takerBuyPressure: 70 }; // реално доминиращи купувачи, противоречат на short
     const r = resolveEarlyEntryDirectionRegime({ direction: 'short', mechanism: 'a', impulse, marketResult });
     expect(r.regime).toBe(EARLY_ENTRY_DIRECTION_REGIME.WAIT);
     expect(r.reason).toBe('continuation_contradicted_by_flow');
   });
   it('насрещен структурно валиден кандидат + поддържащ ГО поток, докато избраната посока няма поток -> WAIT (без значение на breakoutConfirmed на избраната - МАГМА)', () => {
     const impulse = { direction: 'short', breakoutConfirmed: true, opposite: { direction: 'long', breakoutConfirmed: false } };
-    const marketResult = { oiDeltaPct: 2, takerDelta5m: 2, takerDelta15m: 2 }; // бичи - потвърждава LONG (opposite), противоречи на SHORT (избраната)
+    const marketResult = { takerBuyPressure: 63 }; // реално доминиращи купувачи - потвърждава LONG (opposite), противоречи на SHORT (избраната)
     const r = resolveEarlyEntryDirectionRegime({ direction: 'short', mechanism: 'a', impulse, marketResult });
     expect(r.regime).toBe(EARLY_ENTRY_DIRECTION_REGIME.WAIT);
     expect(r.reason).toBe('opposite_continuation_confirmed_by_flow');
@@ -430,9 +466,9 @@ describe('(9) MR STANDARD - TREND CONTINUATION (мех. А) през resolveEarl
   ];
   const now = BASE + 79 * SPAN + 60000;
 
-  it('SUI-pattern (синтетичен) - TREND CONTINUATION LONG (по-слабата/opposite страна тоя тик), докато мечи OI/taker поток потвърждава насрещния SHORT победител -> WAIT', () => {
+  it('SUI-pattern (синтетичен) - TREND CONTINUATION LONG (по-слабата/opposite страна тоя тик), докато реално доминиращи продавачи потвърждават насрещния SHORT победител -> WAIT', () => {
     const raw = detectFreshImpulseAtr(sui, now);
-    const marketResult = { c5Closed: sui, c15Closed: [], oiDeltaPct: -2.26, takerDelta5m: -6.42, takerDelta15m: -4.07 };
+    const marketResult = { c5Closed: sui, c15Closed: [], takerBuyPressure: 30 };
     const regime = resolveEarlyEntryDirectionRegime({
       direction: 'long', mechanism: 'a', impulse: pickImpulseForDirection(raw, 'long'), marketResult,
     });
@@ -465,12 +501,9 @@ describe('(10) MR STANDARD - MEAN REVERSION (мех. Б) през resolveEarlyEn
   ];
   const now = BASE + 79 * SPAN + 60000;
 
-  it('реални MAGMA бичи OI/funding/taker числа срещу MEAN REVERSION SHORT (hypothetical mapping) -> WAIT, насрещен LONG потвърден от потока', () => {
+  it('ИЛЮСТРАТИВЕН (синтетичен takerBuyPressure, какъвто е реално наличен на всеки жив тик) бичи поток срещу MEAN REVERSION SHORT (hypothetical mapping) -> WAIT, насрещен LONG потвърден от потока', () => {
     const raw = detectFreshImpulseAtr(magma, now);
-    const marketResult = {
-      c5Closed: magma, c15Closed: [],
-      oiDeltaPct: 2.2598789151147667, takerDelta5m: 6.423231100002795, takerDelta15m: 4.072217362665164,
-    };
+    const marketResult = { c5Closed: magma, c15Closed: [], takerBuyPressure: 68 };
     const regime = resolveEarlyEntryDirectionRegime({
       direction: 'short', mechanism: 'b', impulse: pickImpulseForDirection(raw, 'short'), marketResult,
     });
@@ -591,15 +624,13 @@ describe('(12) QUEUED пул - buildQueueFastLookMarketResult ЧЕСТНО ли�
     expect(episode.earlyEntry.directionRegime.flow.contradicts).toBe(false);
   });
 
-  it('контраст - АКО същите полета БЯХА налични (хипотетично, НЕ днешното поведение) върху СЪЩИЯ QUEUED-style обект, реалните бичи MAGMA числа БИХА блокирали SHORT - доказва, че двигателят би хванал реалния бъг, СТИГА данните да съществуваха (днес честно не съществуват, виж тестовете по-горе)', async () => {
+  it('контраст - АКО takerBuyPressure (абсолютното ниво) БЕШЕ налично (хипотетично, НЕ днешното поведение - QUEUED цикълът честно не го смята) върху СЪЩИЯ QUEUED-style обект и категорично бичи - БИ блокирало SHORT - доказва, че двигателят би хванал реалния бъг, СТИГА данните да съществуваха (днес честно не съществуват, виж тестовете по-горе)', async () => {
     const c5 = magmaPatternCandles();
     const now = BASE + 79 * SPAN + 60000;
     const queuedMarketResult = buildQueueFastLookMarketResult([...c5, candle(BASE + 80 * SPAN, 100, 100.1, 99.9, 100, 500)], []);
     queuedMarketResult.targetDirection = 'short';
     queuedMarketResult.targetPrice = 90;
-    queuedMarketResult.oiDeltaPct = 2.2598789151147667;
-    queuedMarketResult.takerDelta5m = 6.423231100002795;
-    queuedMarketResult.takerDelta15m = 4.072217362665164;
+    queuedMarketResult.takerBuyPressure = 70;
     globalThis.fetch = mexcRouter('100.0', '99.9', '100.1', now);
     const episode = { id: 'evt-queued-hypothetical', symbol: 'QUEUEDHYPOTHETICALUSDT', ss: {} };
     evaluateEarlyEntryShadowForMember(episode, queuedMarketResult, now);
@@ -734,22 +765,32 @@ describe('(13) EULUSDT - реален контролен казус (мех. Б,
 // commit 8b4b1f5) - 4 конкретни точки, виж коментарите на самите поправки
 // по-горе в worker.js. Секции (14)-(17) по-долу покриват точно тия 4 точки.
 
-describe('(14) т.3 (поправка) - evaluateEarlyEntryFlowContext: ЕДИН самостоятелен сигнал никога не е достатъчен за contradicts (OI няма самостоятелна посока)', () => {
-  it('САМО OI (taker полетата null) - contradicts:false, независимо от знака (собственикът: "само положителен OI блокира SHORT, отрицателен - LONG" - бъг, вече поправен)', () => {
+// (14) ИСТОРИЯ (НАДМИНАТО от 28.12.2026 follow-up - виж описание (3) по-горе) -
+// предходната поправка (commit 8b4b1f5) изискваше "поне ДВА независими
+// сигнала, всички обратно" за contradicts, третирайки OI знак и ДВАТА taker
+// делта (5m/15m) като три РАВНОСТОЙНИ "гласа". Собственикът (follow-up след
+// независимата ревизия на 30-те констатации) посочи коренната грешка в тая
+// логика: OI измерва участие/фаза, не посока; 5m/15m делтите идват от ЕДНА
+// силно припокриваща се поредица, не два независими източника; "20->30%
+// купувачи" (положителна делта) все още не е бичи поток, щом продажбите
+// категорично доминират по АБСОЛЮТНО ниво. Новият дизайн (описание (3) по-горе)
+// изцяло замества тая логика - OI/делта остават diagnostic-само полета,
+// contradicts идва ЕДИНСТВЕНО от takerBuyPressure (абсолютно ниво). Пазим
+// тук само симетрията на старите "единичен сигнал не стига" тестове, които
+// остават вярни и под новия дизайн - по различна причина (available:false
+// без ниво, не "под established минимума").
+describe('(14) т.3 (поправка, НАДМИНАТА от по-строгата поправка в (3)) - единичен OI/делта сигнал никога не дава contradicts', () => {
+  it('САМО OI (taker полетата null) - contradicts:false, независимо от знака (под новия дизайн: OI никога не гласува, available:false)', () => {
     expect(evaluateEarlyEntryFlowContext({ direction: 'long', marketResult: { oiDeltaPct: -5 } }).contradicts).toBe(false);
     expect(evaluateEarlyEntryFlowContext({ direction: 'short', marketResult: { oiDeltaPct: 5 } }).contradicts).toBe(false);
   });
-  it('САМО taker5m или САМО taker15m (OI null) - също contradicts:false (симетрично за всеки единствен сигнал, не само OI)', () => {
+  it('САМО taker5m или САМО taker15m делта (без takerBuyPressure) - също contradicts:false (под новия дизайн: делта никога не гласува сама)', () => {
     expect(evaluateEarlyEntryFlowContext({ direction: 'long', marketResult: { takerDelta5m: -5 } }).contradicts).toBe(false);
     expect(evaluateEarlyEntryFlowContext({ direction: 'long', marketResult: { takerDelta15m: -5 } }).contradicts).toBe(false);
   });
-  it('ДВА независими сигнала, и двата обратно - contradicts:true (минимумът остава смислен - "нито ЕДИН" сам, но два стигат)', () => {
+  it('OI+делта заедно, и двете обратно, БЕЗ takerBuyPressure - НОВ, по-строг резултат: contradicts:false (не true както в предходната поправка) - делти без абсолютно ниво честно не доказват нищо', () => {
     const flow = evaluateEarlyEntryFlowContext({ direction: 'long', marketResult: { oiDeltaPct: -5, takerDelta5m: -5 } });
-    expect(flow.available).toBe(true);
-    expect(flow.contradicts).toBe(true);
-  });
-  it('два сигнала, само един обратно (другият потвърждава) - contradicts:false', () => {
-    const flow = evaluateEarlyEntryFlowContext({ direction: 'long', marketResult: { oiDeltaPct: -5, takerDelta5m: 5 } });
+    expect(flow.available).toBe(false);
     expect(flow.contradicts).toBe(false);
   });
 });
@@ -823,7 +864,7 @@ describe('(16) т.2 (поправка) - resolveEarlyEntryAllowedMechanisms: р�
   });
 
   it('нито един регим валиден (пробивът непотвърден + мечи поток противоречи на LONG) -> {a:undefined, b:undefined}, caller-ът трябва да спре на WAIT, не да продължи към evaluateEarlyEntryIndependentAB', () => {
-    const marketResult = { c5Closed: notBrokenOut, c15Closed: [], oiDeltaPct: -5, takerDelta5m: -5, takerDelta15m: -5 };
+    const marketResult = { c5Closed: notBrokenOut, c15Closed: [], takerBuyPressure: 30 };
     const r = resolveEarlyEntryAllowedMechanisms({ direction: 'long', marketResult, now, fromA: true, fromB: true });
     expect(r.a).toBeFalsy();
     expect(r.aWait.reason).toBe('continuation_breakout_not_confirmed');

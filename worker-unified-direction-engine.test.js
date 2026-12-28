@@ -88,7 +88,7 @@ describe('(2) ПРОТИВОРЕЧИЕ МЕЖДУ ПРАВИЛАТА (реалн
   });
 });
 
-describe('(3) MAGMA РЕГРЕСИЯ (реални заснети OI/taker-flow числа, episode ffeb19c0c379f2b6c865) - Правило 1 SHORT candidate среща реален бичи поток -> WAIT', () => {
+describe('(3) MAGMA РЕГРЕСИЯ (28.12.2026, собственик, follow-up след т.1/2 - "ако абсолютният поток липсва в историческия запис, остава UNKNOWN, не конструираме стойност") - episode ffeb19c0c379f2b6c865', () => {
   const REAL_MAGMA_FLOW = { oiDeltaPct: 2.2598789151147667, takerDelta5m: 6.423231100002795, takerDelta15m: 4.072217362665164 };
 
   it('без поточни данни - SHORT candidate (Правило 1) влиза нормално (контролен случай)', () => {
@@ -98,18 +98,33 @@ describe('(3) MAGMA РЕГРЕСИЯ (реални заснети OI/taker-flow 
     expect(r.regime).toBe('short');
   });
 
-  it('с реалните MAGMA бичи числа - SHORT candidate (Правило 1) НЕ влиза, WAIT (contradicted_by_flow)', () => {
+  it('ЧЕСТНО: само реалните заснети MAGMA делти (БЕЗ takerBuyPressure в историческия snapshot) НЕ стигат да блокират SHORT - available:false е честен резултат (т.1/2 follow-up), не фабрикувано "contradicted_by_flow"', () => {
     const r = resolveUnifiedDirectionRegime({
       candidates: [{ rule: RULE.IMPULSE_START, direction: 'short' }], marketResult: REAL_MAGMA_FLOW,
+    });
+    expect(r.regime).toBe('short'); // делти без абсолютно ниво честно не доказват нищо
+    expect(r.flow.available).toBe(false);
+  });
+
+  it('ИЛЮСТРАТИВЕН (синтетичен, НЕ реален исторически запис) - когато takerBuyPressure Е РЕАЛНО наличен (какъвто е на всеки жив тик) и категорично бичи - SHORT candidate (Правило 1) НЕ влиза, WAIT (contradicted_by_flow)', () => {
+    const r = resolveUnifiedDirectionRegime({
+      candidates: [{ rule: RULE.IMPULSE_START, direction: 'short' }], marketResult: { takerBuyPressure: 72 },
     });
     expect(r.regime).toBe(UNIFIED_DIRECTION_REGIME.WAIT);
     expect(r.reason).toBe('contradicted_by_flow');
   });
 
-  it('СИМЕТРИЧЕН НИЗХОДЯЩ СЦЕНАРИЙ (изцяло синтетичен огледален конструкт, НЕ реален исторически случай) - LONG candidate (Правило 1) среща огледално мечи поток -> WAIT', () => {
-    const mirroredBearishFlow = { oiDeltaPct: -2.2598789151147667, takerDelta5m: -6.423231100002795, takerDelta15m: -4.072217362665164 };
+  it('СИМЕТРИЧЕН НИЗХОДЯЩ СЦЕНАРИЙ (изцяло синтетичен огледален конструкт, НЕ реален исторически случай) - LONG candidate (Правило 1) среща огледално реално доминиращи продавачи -> WAIT', () => {
     const r = resolveUnifiedDirectionRegime({
-      candidates: [{ rule: RULE.IMPULSE_START, direction: 'long' }], marketResult: mirroredBearishFlow,
+      candidates: [{ rule: RULE.IMPULSE_START, direction: 'long' }], marketResult: { takerBuyPressure: 28 },
+    });
+    expect(r.regime).toBe(UNIFIED_DIRECTION_REGIME.WAIT);
+    expect(r.reason).toBe('contradicted_by_flow');
+  });
+
+  it('ДЕЙСТВИТЕЛЕН ОБРАТ случай (Правило 2 SHORT) среща реално доминиращи купувачи -> WAIT, идентично третиран на Правило 1 (нулева йерархия)', () => {
+    const r = resolveUnifiedDirectionRegime({
+      candidates: [{ rule: RULE.ACTUAL_REVERSAL, direction: 'short' }], marketResult: { takerBuyPressure: 65 },
     });
     expect(r.regime).toBe(UNIFIED_DIRECTION_REGIME.WAIT);
     expect(r.reason).toBe('contradicted_by_flow');
@@ -138,7 +153,7 @@ describe('(5) ВТОРА ВЪЗМОЖНОСТ В ТРЕНДА (Правило 3,
   it('Правило 3 SHORT среща реално противоречащ поток (реюз на established evaluateEarlyEntryFlowContext, нулева нова логика за Правило 3) -> WAIT', () => {
     const r = resolveUnifiedDirectionRegime({
       candidates: [{ rule: RULE.TREND_SECOND_CHANCE, direction: 'short' }],
-      marketResult: { oiDeltaPct: 3, takerDelta5m: 3, takerDelta15m: 3 },
+      marketResult: { takerBuyPressure: 68 },
     });
     expect(r.regime).toBe(UNIFIED_DIRECTION_REGIME.WAIT);
     expect(r.reason).toBe('contradicted_by_flow');
