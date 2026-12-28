@@ -14,7 +14,7 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import {
   verifyMrSignature, isValidMrEvent, mrBinanceUsdmSymbol, findMrAlreadyActive,
-  computeMrRank, MR_MATURE_RANK_PENALTY, MR_FLUSH_RANK_BONUS, computeMrCheckIntervalMin, shouldMrMemberExit, computeMrPoolUpdate,
+  computeMrRank, MR_MATURE_RANK_PENALTY, MR_FLUSH_RANK_BONUS, MR_QUEUED_GENUINE_SIGNAL_BONUS, MR_QUEUED_GENUINE_SIGNAL_WINDOW_MS, computeMrCheckIntervalMin, shouldMrMemberExit, computeMrPoolUpdate,
   markMrPoolRejectedDuplicates,
   loadMrPool, saveMrPool, buildMrEpisodeFromEvent, processMrCandidateEvent,
   processMrPoolMember, runMrPoolAnalysis, admitMrCandidatesAndAnalyze,
@@ -515,6 +515,101 @@ describe('(C) computeMrPoolUpdate - капацитет/active флаг/locked з
     it('символ, отсъстващ от mrpool - no-op, не хвърля', async () => {
       const kv = makeKv({ mrpool: JSON.stringify([]) });
       await expect(applyMrPoolReaccel({ ALERT_STATE: kv }, 'MISSINGUSDT', 1, now)).resolves.toBeUndefined();
+    });
+
+    // ЕТАП II, т.3 (28.12.2026, собственикът - "ограничен приоритет на
+    // чакащите без анализ монети при действително нов, валиден MR импулс").
+    describe('ОПАШКОВ ПРИОРИТЕТ ПРИ ДЕЙСТВИТЕЛНО НОВ СИГНАЛ (т.3)', () => {
+      it('опашков член (never active, never analyzed), цена реално се е променила >= MR_FASTLOOK_STALE_MOVE_PCT% -> queuedGenuineSignalUntil записан = now + MR_CHECK_INTERVAL_LATE_MIN', async () => {
+        const member = { id: 'q1', symbol: 'QUSDT', priority: 2, enteredAt: now, active: false, firstAnalysisPrice: null, lastPrice: 1.0 };
+        const kv = makeKv({ mrpool: JSON.stringify([member]) });
+        const newPrice = 1.0 * (1 + MR_FASTLOOK_STALE_MOVE_PCT / 100); // точно на прага
+        await applyMrPoolReaccel({ ALERT_STATE: kv }, 'QUSDT', newPrice, now);
+        const updated = JSON.parse(kv.m.get('mrpool')).find(m => m.id === 'q1');
+        expect(updated.queuedGenuineSignalUntil).toBe(now + MR_CHECK_INTERVAL_LATE_MIN * 60000);
+        expect(updated.repeatSignalCount).toBe(1); // observability полето продължава да расте както преди
+      });
+      it('опашков член - "повторно старо известие" (цена практически непроменена, под прага) -> queuedGenuineSignalUntil НЕ се записва', async () => {
+        const member = { id: 'q2', symbol: 'QUSDT2', priority: 2, enteredAt: now, active: false, firstAnalysisPrice: null, lastPrice: 1.0 };
+        const kv = makeKv({ mrpool: JSON.stringify([member]) });
+        const newPrice = 1.0 * (1 + (MR_FASTLOOK_STALE_MOVE_PCT / 100) * 0.5); // под прага
+        await applyMrPoolReaccel({ ALERT_STATE: kv }, 'QUSDT2', newPrice, now);
+        const updated = JSON.parse(kv.m.get('mrpool')).find(m => m.id === 'q2');
+        expect(updated.queuedGenuineSignalUntil).toBeUndefined();
+        expect(updated.repeatSignalCount).toBe(1); // самото повторение все пак се брои, само не дава приоритет
+      });
+      it('ВТОРИ действително нов сигнал сравнява спрямо ПОСЛЕДНИЯ познат (lastRepeatSignalPrice), не спрямо admission цената - предпазва от "сумиране" на малки движения в едно голямо', async () => {
+        const member = {
+          id: 'q3', symbol: 'QUSDT3', priority: 2, enteredAt: now, active: false, firstAnalysisPrice: null,
+          lastPrice: 1.0, lastRepeatSignalPrice: 1.029, // вече 2.9% над admission, под прага
+        };
+        const kv = makeKv({ mrpool: JSON.stringify([member]) });
+        // ново движение само 0.5% над ПОСЛЕДНАТА позната (1.029) - под прага спрямо референтната, макар сборно >3% спрямо admission
+        await applyMrPoolReaccel({ ALERT_STATE: kv }, 'QUSDT3', 1.029 * 1.005, now);
+        const updated = JSON.parse(kv.m.get('mrpool')).find(m => m.id === 'q3');
+        expect(updated.queuedGenuineSignalUntil).toBeUndefined();
+      });
+      it('АКТИВЕН член (вече има слот) - опашковата логика изобщо не се прилага, независимо от движението (активните имат собствен shouldForceMrPoolRecheck по-горе)', async () => {
+        const member = { id: 'a1', symbol: 'AUSDT', priority: 2, enteredAt: now, active: true, firstAnalysisPrice: null, lastPrice: 1.0 };
+        const kv = makeKv({ mrpool: JSON.stringify([member]) });
+        await applyMrPoolReaccel({ ALERT_STATE: kv }, 'AUSDT', 2.0, now); // 100% движение
+        const updated = JSON.parse(kv.m.get('mrpool')).find(m => m.id === 'a1');
+        expect(updated.queuedGenuineSignalUntil).toBeUndefined();
+      });
+      it('ВЕЧЕ анализиран опашков член (firstAnalysisPrice != null) - бонус полето не се записва (вече извън обхвата на т.3, computeMrRank и без друго го гейтва)', async () => {
+        const member = { id: 'q4', symbol: 'QUSDT4', priority: 2, enteredAt: now, active: false, firstAnalysisPrice: 1.0, lastPrice: 1.0 };
+        const kv = makeKv({ mrpool: JSON.stringify([member]) });
+        await applyMrPoolReaccel({ ALERT_STATE: kv }, 'QUSDT4', 2.0, now);
+        const updated = JSON.parse(kv.m.get('mrpool')).find(m => m.id === 'q4');
+        expect(updated.queuedGenuineSignalUntil).toBeUndefined();
+      });
+    });
+  });
+
+  // ЕТАП II, т.3 - computeMrRank поведение на MR_QUEUED_GENUINE_SIGNAL_BONUS
+  // (виж пълния коментар при константата в worker.js). Доказва: (1) реално
+  // влияе на ранга (по-добър/по-нисък номер) само докато прозорецът тече,
+  // (2) изтича автоматично (не изместват постоянно останалите), (3) гейтнат
+  // строго за never-analyzed опашкови членове.
+  describe('computeMrRank - MR_QUEUED_GENUINE_SIGNAL_BONUS (ЕТАП II, т.3)', () => {
+    const base = { priority: 2, enteredAt: now, lastScore: 0, everHadEntry: false, recentFlushShadow: false, firstAnalysisPrice: null };
+    it('активен прозорец (queuedGenuineSignalUntil в бъдещето) -> рангът е точно с MR_QUEUED_GENUINE_SIGNAL_BONUS по-добър (по-нисък) от идентичен член без бонуса', () => {
+      const boosted = { ...base, queuedGenuineSignalUntil: now + 1000 };
+      const plain = { ...base };
+      expect(computeMrRank(plain, now) - computeMrRank(boosted, now)).toBe(MR_QUEUED_GENUINE_SIGNAL_BONUS);
+    });
+    it('прозорецът е ИЗТЕКЪЛ (now > queuedGenuineSignalUntil) -> бонусът вече е 0, рангът се връща към нормалния - останалите кандидати не остават трайно изместени', () => {
+      const expired = { ...base, queuedGenuineSignalUntil: now - 1 };
+      expect(computeMrRank(expired, now)).toBe(computeMrRank(base, now));
+    });
+    it('членът вече е анализиран (firstAnalysisPrice != null) - бонусът НЕ важи, дори queuedGenuineSignalUntil да е в бъдещето (строго само за опашката)', () => {
+      const analyzedWithStaleField = { ...base, firstAnalysisPrice: 1.0, queuedGenuineSignalUntil: now + 1000 };
+      expect(computeMrRank(analyzedWithStaleField, now)).toBe(computeMrRank({ ...base, firstAnalysisPrice: 1.0 }, now));
+    });
+    it('бонусът никога не прескача priority tier-а дори при пълна възраст(720) + флъш(200) едновременно (аналитичната граница от коментара)', () => {
+      const worstCaseBoosted = { priority: 3, enteredAt: now - 720 * 60000, lastScore: 0, everHadEntry: false, recentFlushShadow: true, firstAnalysisPrice: null, queuedGenuineSignalUntil: now + 1000 };
+      const bestCaseLowerTier = { priority: 2, enteredAt: now, lastScore: 0, everHadEntry: false, recentFlushShadow: false, firstAnalysisPrice: null }; // priority 2, без никакви бонуси
+      expect(computeMrRank(worstCaseBoosted, now)).toBeGreaterThan(computeMrRank(bestCaseLowerTier, now)); // priority 3 членът продължава да губи от priority 2
+    });
+  });
+
+  // ЕТАП II, т.3 - end-to-end през computeMrPoolUpdate (РЕАЛНИЯТ ранкинг
+  // call site, не само изолирана computeMrRank проверка).
+  describe('computeMrPoolUpdate - "навременна проверка" за действително нов сигнал, без да стартира глад за останалите (ЕТАП II, т.3)', () => {
+    it('два опашкови кандидата, еднакъв priority/възраст - само единия с действително нов сигнал печели по-добро място в unlockedMembers (следващия слот първи)', () => {
+      const fresh = { id: 'fresh', symbol: 'FRESHUSDT', priority: 2, enteredAt: now, active: false, firstAnalysisPrice: null, lastScore: 0, queuedGenuineSignalUntil: now + 1000 };
+      const stale = { id: 'stale', symbol: 'STALEUSDT', priority: 2, enteredAt: now, active: false, firstAnalysisPrice: null, lastScore: 0 };
+      const { newPool } = computeMrPoolUpdate({ currentPool: [stale, fresh], newCandidates: [], lockedSymbols: new Set(), now, capacity: 1 });
+      // capacity:1, нито едно locked - новата подредба трябва да постави fresh НАПРЕД, значи той получава единствения отворен слот
+      expect(newPool.find(m => m.id === 'fresh').active).toBe(true);
+      expect(newPool.find(m => m.id === 'stale').active).toBe(false);
+    });
+    it('след изтичане на прозореца (следващ тик), без нов сигнал - предимството изчезва, другите кандидати не остават трайно блокирани', () => {
+      const wasFresh = { id: 'wasFresh', symbol: 'FRESHUSDT', priority: 2, enteredAt: now - 5000, active: false, firstAnalysisPrice: null, lastScore: 0, queuedGenuineSignalUntil: now - 1 };
+      const other = { id: 'other', symbol: 'OTHERUSDT', priority: 2, enteredAt: now - 5000, active: false, firstAnalysisPrice: null, lastScore: 0 };
+      const { newPool } = computeMrPoolUpdate({ currentPool: [wasFresh, other], newCandidates: [], lockedSymbols: new Set(), now, capacity: 1 });
+      // еднаква възраст/priority/score, бонусът изтекъл -> computeMrRank еднакъв -> stable sort пази реда на currentPool (wasFresh пръв в масива) - показва, че НЯМА остатъчно/трайно предимство, не произволна гаранция кой печели
+      expect(computeMrRank({ ...wasFresh }, now)).toBe(computeMrRank({ ...other }, now));
     });
   });
 });

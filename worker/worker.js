@@ -12117,7 +12117,7 @@ export {
   planMrPoolRewatchDuplicateCleanup,
   TAG_OUTCOME_FLUSH_SHADOW_LOOKBACK_MS, buildRecentFlushBySymbol, buildRecentFlushShadowSummary,
   verifyMrSignature, isValidMrEvent, mrBinanceUsdmSymbol, findMrAlreadyActive,
-  computeMrRank, MR_MATURE_RANK_PENALTY, MR_FLUSH_RANK_BONUS, computeMrCheckIntervalMin, shouldMrMemberExit, computeMrPoolUpdate,
+  computeMrRank, MR_MATURE_RANK_PENALTY, MR_FLUSH_RANK_BONUS, MR_QUEUED_GENUINE_SIGNAL_BONUS, MR_QUEUED_GENUINE_SIGNAL_WINDOW_MS, computeMrCheckIntervalMin, shouldMrMemberExit, computeMrPoolUpdate,
   markMrPoolRejectedDuplicates,
   MR_REACCEL_ATR_MULT, shouldForceMrPoolRecheck, applyMrPoolReaccel,
   calcMrDirectionConfirmation, classifyMrMovePhase,
@@ -12646,12 +12646,44 @@ const MR_MATURE_RANK_PENALTY = 100000;
 // позволява да изпревари по-силен (по-нисък priority номер) кандидат без
 // флъш - priority си остава доминиращият сигнал.
 const MR_FLUSH_RANK_BONUS = 200;
+// ОПАШКОВ ПРИОРИТЕТ ПРИ ДЕЙСТВИТЕЛНО НОВ СИГНАЛ (Етап II, т.3, 28.12.2026 -
+// собственикът изрично поиска "ограничен приоритет на чакащите без анализ
+// монети при действително нов, валиден MR импулс... реално да влияе върху
+// следващия съществуващ цикъл, без да позволява една монета да монополизира
+// капацитета или да измества постоянно останалите кандидати"). ЗА РАЗЛИКА от
+// rankMrShadowG по-долу (собственика изрично остави в SHADOW - "перспективен,
+// не доказан", ~69% съвпадение с реалните изходи) - тук НЕ промотираме целия
+// G механизъм. Строго по-тесен обхват:
+// (1) САМО за ОПАШКАТА (firstAnalysisPrice==null, никога анализиран член) -
+//     АКТИВНИТЕ членове вече имат собствен реален механизъм (shouldForceMrPoolRecheck/
+//     applyMrPoolReaccel по-долу, ATR-базиран).
+// (2) САМО когато applyMrPoolReaccel долу е потвърдил цената действително
+//     се е променила - "повторно старо известие не е нов импулс", не просто
+//     repeatSignalCount>0.
+// (3) ПЛОСЪК бонус (НЕ скалиран с repeatSignalCount като G) - един-единствен
+//     действително нов сигнал дава ЕДИН и СЪЩ бонус, независимо колко пъти се
+//     повтори - никакво неограничено натрупване от един символ.
+// (4) ВРЕМЕННО ОГРАНИЧЕН (queuedGenuineSignalUntil, MR_QUEUED_GENUINE_SIGNAL_WINDOW_MS
+//     по-долу) - "следващия СЪЩЕСТВУВАЩ цикъл", не постоянно предимство;
+//     изтича автоматично - останалите кандидати не остават трайно изместени.
+// (5) Магнитудът е изведен от вече съществуващите константи, не произволен -
+//     computeMrRank НЕ е lexicographic (виж F->F2 коментара по-долу) -
+//     максималният "late margin" под priority tier-а (1000) при пълна
+//     възраст(720)+флъш(200) е 1000-720-200=80; вземаме ПОЛОВИНАТА (40) като
+//     съзнателен допълнителен буфер - същия предпазлив принцип като
+//     съществуващия коментар за flushBonus margin-а. Никога не може да
+//     прескочи priority tier.
+const MR_QUEUED_GENUINE_SIGNAL_BONUS = 40;
+const MR_QUEUED_GENUINE_SIGNAL_WINDOW_MS = MR_CHECK_INTERVAL_LATE_MIN * 60000;
 function computeMrRank(member, now) {
   const ageMin = Math.min((now - member.enteredAt) / 60000, 720);
   const scoreBonus = (member.lastScore ?? 0) * 5;
   const maturePenalty = member.everHadEntry ? MR_MATURE_RANK_PENALTY : 0;
   const flushBonus = member.recentFlushShadow ? MR_FLUSH_RANK_BONUS : 0;
-  return member.priority * 1000 + ageMin - scoreBonus + maturePenalty - flushBonus;
+  const queuedGenuineSignalBonus = (member.firstAnalysisPrice == null
+    && member.queuedGenuineSignalUntil != null && now <= member.queuedGenuineSignalUntil)
+    ? MR_QUEUED_GENUINE_SIGNAL_BONUS : 0;
+  return member.priority * 1000 + ageMin - scoreBonus + maturePenalty - flushBonus - queuedGenuineSignalBonus;
 }
 
 // SHADOW RANK ВАРИАНТИ (2026-12-05, т.1 от директивата - "Вариант F — само в
@@ -13086,6 +13118,23 @@ async function applyMrPoolReaccel(env, symbol, price, now) {
     };
     if (member.active && shouldForceMrPoolRecheck(member, price ?? null, now)) {
       updatedMember = { ...updatedMember, nextCheckAt: now, forcedRecheckAt: now };
+    }
+    // ОПАШКОВ ПРИОРИТЕТ ПРИ ДЕЙСТВИТЕЛНО НОВ СИГНАЛ (Етап II, т.3 - виж
+    // коментара при MR_QUEUED_GENUINE_SIGNAL_BONUS по-горе за пълния обхват/
+    // мотивацията). САМО за опашката (never active, never analyzed) -
+    // активните вече имат shouldForceMrPoolRecheck по-горе. "Действително
+    // нов" = цената реално се е променила спрямо последната позната цена
+    // (lastRepeatSignalPrice, или admission цената при първия повторен
+    // сигнал) с поне MR_FASTLOOK_STALE_MOVE_PCT% - реюзва ВЕЧЕ установения
+    // праг от FastLook (нулев нов магически процент), не самия
+    // repeatSignalCount>0 - "повторно старо известие не е нов импулс".
+    if (!member.active && member.firstAnalysisPrice == null && price != null) {
+      const referencePrice = member.lastRepeatSignalPrice ?? member.lastPrice;
+      const genuinelyNewSignal = referencePrice != null && referencePrice > 0
+        && (Math.abs(price - referencePrice) / referencePrice) * 100 >= MR_FASTLOOK_STALE_MOVE_PCT;
+      if (genuinelyNewSignal) {
+        updatedMember = { ...updatedMember, queuedGenuineSignalUntil: now + MR_QUEUED_GENUINE_SIGNAL_WINDOW_MS };
+      }
     }
     poolWithReaccel[idx] = updatedMember;
     await saveMrPoolSafely(env, poolBeforeReaccel, poolWithReaccel);
