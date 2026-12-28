@@ -2114,7 +2114,7 @@ function calcTargetDistancePct(price, targetPrice) {
 // целия обем на профила - по-голям дял = по-ясно изразен, по-надежден магнит).
 function calcTargetScore({ price, poc, profileTotalVolume }) {
   if (price == null || !poc || poc.price == null) {
-    return { score: 0, direction: null, distancePct: null, levelStrengthPct: null, targetPrice: null };
+    return { score: 0, direction: null, distancePct: null, levelStrengthPct: null, targetPrice: null, distancePts: 0, strengthPts: 0 };
   }
   const distancePct = calcTargetDistancePct(price, poc.price);
   const absDistance = Math.abs(distancePct);
@@ -2132,7 +2132,73 @@ function calcTargetScore({ price, poc, profileTotalVolume }) {
     else if (levelStrengthPct >= 4) strengthPts = 1;
   }
 
-  return { score: distancePts + strengthPts, direction, distancePct, levelStrengthPct, targetPrice: poc.price };
+  // distancePts/strengthPts (Етап I.4, 29.12.2026, т.3 follow-up) - изложени
+  // ОТДЕЛНО (в допълнение на вече съществуващия сборен score, непроменен) -
+  // нужни на evaluateTargetExhaustionShadow/calcTargetScoreShadow по-долу, за
+  // да НЕ дублират тия прагове. Чисто добавени полета - score/direction/
+  // distancePct/levelStrengthPct/targetPrice остават byte-identical.
+  return { score: distancePts + strengthPts, direction, distancePct, levelStrengthPct, targetPrice: poc.price, distancePts, strengthPts };
+}
+
+// ═══ TARGET/POC SHADOW - НЕЗАВИСИМО ДОКАЗАТЕЛСТВО ЗА ИЗЧЕРПВАНЕ (Етап I.4,
+// 29.12.2026, т.3 от окончателния списък) ═══════════════════════════════════
+// Проблем: distancePts по-горе дава точки САМО защото цената е далеч от POC -
+// чиста дистанция, без никакво доказателство, че ходът, който я е отнесъл
+// там, реално е изчерпан (би могъл точно толкова добре да продължи). Планът
+// изисква дистанцията да стане "контекст/карта", не самостоятелни точки, docато
+// нямаме НЕЗАВИСИМО доказателство за изчерпване: забавящ се ROC ИЛИ отслабващ
+// taker flow В посоката на тренда, довел до тая дистанция (approachDirection -
+// точно ОБРАТНАТА посока на targetDirection, защото targetDirection е посоката
+// на ОЧАКВАНИЯ пул НАЗАД към POC, не посоката на самия приближаващ ход).
+// SHADOW период (одобрен подход, виж критерия за приемане в плана) - тая
+// функция и calcTargetScoreShadow по-долу НЕ пипат calcTargetScore/
+// calcSetupState/targetTier/SETUP решението никъде - чисто observability за
+// бъдеща сравнителна калибрация, докато не се натрупат достатъчно данни.
+//
+// ROC деселерация: established calcPriceChangePct (реюзван, не нова ROC
+// формула) върху последните 3 затворени 5м свещи СПРЯМО трите преди тях -
+// по-слаб % ход в approach посоката в най-скорошния прозорец. Ако предходният
+// прозорец дори не е бил в approach посоката, нямаме честна база за
+// сравнение -> null (UNKNOWN), не произволно true/false.
+//
+// Taker flow отслабване: established takerDelta5m/takerDelta15m
+// (calcTakerFlowDelta, вече смятани навсякъде) - по-слаб delta5m спрямо
+// delta15m В approach посоката. Огледална null-логика при липса на честна база.
+function evaluateTargetExhaustionShadow({ targetDirection, c5Closed, takerDelta5m, takerDelta15m }) {
+  if (!targetDirection) return { exhaustionFound: false, rocDecelerating: null, takerFlowWeakening: null, approachDirection: null };
+  const approachDirection = targetDirection === 'long' ? 'short' : 'long';
+  const sign = approachDirection === 'long' ? 1 : -1;
+
+  let rocDecelerating = null;
+  if (Array.isArray(c5Closed) && c5Closed.length >= 7) {
+    const recentRoc = calcPriceChangePct(c5Closed, 3);
+    const priorRoc = calcPriceChangePct(c5Closed.slice(0, -3), 3);
+    if (recentRoc != null && priorRoc != null && sign * priorRoc > 0) {
+      rocDecelerating = (sign * recentRoc) < (sign * priorRoc);
+    }
+  }
+
+  let takerFlowWeakening = null;
+  if (takerDelta5m != null && takerDelta15m != null && sign * takerDelta15m > 0) {
+    takerFlowWeakening = (sign * takerDelta5m) < (sign * takerDelta15m);
+  }
+
+  const exhaustionFound = rocDecelerating === true || takerFlowWeakening === true;
+  return { exhaustionFound, rocDecelerating, takerFlowWeakening, approachDirection };
+}
+
+// Модулиран SHADOW score - distancePts участва САМО ако exhaustionFound,
+// иначе дистанцията остава 0 точки (чист контекст, не самостоятелен глас);
+// strengthPts (силата на самия POC ниво - отделен, непроменен сигнал)
+// участва винаги, точно както в живия score. Реюзва established getTargetTier
+// за shadowTier - НЕ нова tier логика. liveScore/liveDistancePts са чисто за
+// сравнение в SHADOW телеметрията, не ново изчисление.
+function calcTargetScoreShadow({ targetScore, exhaustionFound }) {
+  if (!targetScore || targetScore.direction == null) return null;
+  const shadowDistancePts = exhaustionFound ? targetScore.distancePts : 0;
+  const shadowScore = shadowDistancePts + targetScore.strengthPts;
+  const shadowTier = getTargetTier(shadowScore, targetScore.distancePct);
+  return { shadowScore, shadowTier, shadowDistancePts, liveScore: targetScore.score, liveDistancePts: targetScore.distancePts };
 }
 
 const TARGET_LABELS = {
@@ -8333,6 +8399,20 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate', mexcLivePri
   const targetFired = targetCanFire(state, targetKey, targetScore.direction);
   if (targetFired) markTargetFired(state, targetKey, targetScore.direction);
   const targetMagnets = findNearestMagnets(price, targetScore.direction, targetScore.targetPrice, vpNodes.hvn);
+  // TARGET/POC SHADOW (Етап I.4, 29.12.2026, т.3 follow-up - виж
+  // evaluateTargetExhaustionShadow/calcTargetScoreShadow по-горе) - реюзва
+  // ВЕЧЕ изтеглените/смятани c5Closed/takerFlow по-горе, нулева нова заявка.
+  // Чисто observability за SHADOW калибрационния период - targetTier/
+  // targetKey/targetFired/setupState по-долу остават НЕПИПНАТИ.
+  const targetExhaustionShadow = evaluateTargetExhaustionShadow({
+    targetDirection: targetScore.direction, c5Closed, takerDelta5m: takerFlow.delta5m, takerDelta15m: takerFlow.delta15m,
+  });
+  // ИЗЛОЖЕНО В result-а, НЕ в `state` (виж коментара над oiCross/
+  // momentumAgreement по-горе - СЪЩИЯТ established идиом за чисто адитивна
+  // observability) - state е persisted sigstate KV blob-ът, тестван за
+  // байт-идентичност при LIQ_LIVE_ENABLED=false регресията
+  // (worker-liquidation-live.test.js) - SHADOW полето тук НЕ бива да го пипа.
+  const targetScoreShadow = { ...calcTargetScoreShadow({ targetScore, exhaustionFound: targetExhaustionShadow.exhaustionFound }), ...targetExhaustionShadow };
 
   // IDEA 03 - "AUCTION QUALITY" (виж calcAuctionQualityScore по-горе) -
   // изцяло отделно известие, огледално на TRAP (ИМА hard factor изискване,
@@ -9341,6 +9421,12 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate', mexcLivePri
     targetFired, targetTier, targetDirection: targetScore.direction, targetScore: targetScore.score,
     targetDistancePct: targetScore.distancePct, targetLevelStrengthPct: targetScore.levelStrengthPct,
     targetPrice: targetScore.targetPrice, targetMagnets,
+    // targetScoreShadow (Етап I.4, 29.12.2026, т.3 follow-up - виж
+    // evaluateTargetExhaustionShadow/calcTargetScoreShadow по-горе) - чисто
+    // адитивно изложена стойност, огледално на oiCross/momentumAgreement -
+    // НЕ се пише в `state` (persisted sigstate), не пипа targetTier/
+    // setupState/никое живо решение.
+    targetScoreShadow,
     auctionFired, auctionTier, auctionDirection, auctionMaxScore,
     auctionWidthPct: auctionScore.widthPct, auctionSkewRatio: auctionScore.skewRatio,
     migrationFired, migrationTier, migrationDirection, migrationMaxScore,
@@ -11812,6 +11898,7 @@ function buildFlowWarmingSummary(records) {
 export {
   calcDCALevels, checkDcaLevels, checkPriceLevels, sendWhatsApp, sendTelegram, scanSymbolSignals, checkMarketSignals, checkMacroSqueeze,
   calcCycleLongScore, calcCycleShortScore, computeCyclePhase, evaluateMrRegimeStructureBreakConfirmed5m,
+  calcTargetScore, getTargetTier, evaluateTargetExhaustionShadow, calcTargetScoreShadow,
   // СИГНАЛНО ОБОЗНАЧЕНИЕ (18.12.2026) - изложени за unit тестове.
   buildSignalTagLine, STANDARD_LOGIC_VERSION, MR_STANDARD_LOGIC_VERSION, ADAPTIVE_SHORT_LOGIC_VERSION,
   // TP1-TP5 ОБЩА РЕФЕРЕНТНА СТЪЛБИЦА (актуализирана 13.12.2026) - изложени за unit тестове.

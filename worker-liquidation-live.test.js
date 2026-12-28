@@ -240,7 +240,13 @@ describe('(E) END-TO-END scanSymbolSignals - LIQ_LIVE_ENABLED', () => {
       // само изложени навън, чисто адитивно (огледално на c5Closed/c1hClosed).
       // плюс volumeShadowInputs - 27.12.2026, EARLY ENTRY VOLUME SHADOW - вече
       // изтеглените OI/taker/funding серии, само изложени навън, чисто адитивно.
-      const { liquidationCascade, liquidationHasData, liqLiveEnabled, flushFired, baseFired, atr1h, oiCross, capitulationExhaustionComposite, momentumAgreement, c5Closed, fundingPct, c1hClosed, newFiredTypes, priceSource, c15Closed, volumeShadowInputs, ...newResultOldShape } = newResult;
+      // плюс targetScoreShadow - 29.12.2026, Етап I.4 (т.3 от окончателния
+      // списък) - evaluateTargetExhaustionShadow/calcTargetScoreShadow, вече
+      // смятан targetScore/takerFlow/c5Closed по-горе, само изложен навън
+      // (огледално на oiCross/momentumAgreement идиома) - НЕ пипа `state`
+      // (sigstate), затова sigstate байт-идентичността на ред 250 по-долу
+      // остава непипната.
+      const { liquidationCascade, liquidationHasData, liqLiveEnabled, flushFired, baseFired, atr1h, oiCross, capitulationExhaustionComposite, momentumAgreement, c5Closed, fundingPct, c1hClosed, newFiredTypes, priceSource, c15Closed, volumeShadowInputs, targetScoreShadow, ...newResultOldShape } = newResult;
       expect(JSON.stringify(newResultOldShape)).toBe(JSON.stringify(oldResult));
       expect(liqLiveEnabled).toBe(false);
       // legacy пътят (CoinGlass, без CG_API_KEY) си остава мъртъв - потвърждение,
