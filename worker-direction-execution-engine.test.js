@@ -32,7 +32,7 @@ import worker, {
   detectFreshImpulseAtr, evaluateEarlyEntry15mStructureConfirmed, evaluateEarlyEntry15mStructureBreakConfirmed,
   evaluateEarlyEntryFlowContext, resolveEarlyEntryDirectionRegime, EARLY_ENTRY_DIRECTION_REGIME,
   buildEarlyEntryManagementPlan, evaluateEarlyEntryShadowForMember, attemptEarlyEntryLivePromotion,
-  pickImpulseForDirection,
+  pickImpulseForDirection, buildQueueFastLookMarketResult,
 } from './worker/worker.js';
 
 const realFetch = globalThis.fetch;
@@ -525,5 +525,84 @@ describe('(11) wiring в processWatchlistSymbol - гейтът седи ПРЕД
     const block = src.slice(idx, idx + 1200);
     expect(block).not.toContain('state.armed = null');
     expect(block).not.toContain('state.trendArmed = null');
+  });
+});
+
+// (12) QUEUED ПУЛ - ЧЕСТНО UNKNOWN (28.12.2026, собственик, т.2 от
+// директивата след преглед - "за QUEUED пула... когато данните липсват,
+// маркирай UNKNOWN. Никога не позволявай UNKNOWN да се представя като
+// положително потвърждение на обрат"). Самостоятелна, независима проверка
+// (grep fetchOpenInterestHistWorker(/calcTakerFlowDelta( в целия worker.js -
+// виж бележката в buildQueueFastLookMarketResult по-горе) потвърди: двете
+// функции се викат ИЗКЛЮЧИТЕЛНО вътре в scanSymbolSignals (активния ENTRY
+// път) - НИКОГА в QUEUED/FastLook цикъла (evaluateQueueImpulseForQueuedMember/
+// buildQueueFastLookMarketResult), нито персистирани в mrsigstate/
+// loadSymbolState за по-късна повторна употреба. Тук реално извикваме
+// buildQueueFastLookMarketResult (не ръчно конструиран обект) - за да
+// докажем ТОЧНО реалната форма, която QUEUED цикълът произвежда, не
+// предположение за нея.
+describe('(12) QUEUED пул - buildQueueFastLookMarketResult ЧЕСТНО липсва oiDeltaPct/takerDelta5m/takerDelta15m, никога не се третира като потвърждение', () => {
+  function magmaPatternCandles() {
+    return [...flatBaseline(76),
+      candle(BASE + 76 * SPAN, 100, 100.7, 99.5, 100.0, 1000),
+      candle(BASE + 77 * SPAN, 100.0, 100.3, 99.6, 100.0, 1050),
+      candle(BASE + 78 * SPAN, 100.0, 100.25, 99.65, 100.0, 1100),
+      candle(BASE + 79 * SPAN, 100.0, 100.2, 99.7, 100.0, 1500),
+    ];
+  }
+
+  it('buildQueueFastLookMarketResult() реално НЕ съдържа oiDeltaPct/takerDelta5m/takerDelta15m полета (не само null - липсват изцяло)', () => {
+    const c5 = magmaPatternCandles();
+    const marketResult = buildQueueFastLookMarketResult([...c5, candle(BASE + 80 * SPAN, 100, 100.1, 99.9, 100, 500)], []);
+    expect('oiDeltaPct' in marketResult).toBe(false);
+    expect('takerDelta5m' in marketResult).toBe(false);
+    expect('takerDelta15m' in marketResult).toBe(false);
+  });
+
+  it('evaluateEarlyEntryFlowContext върху реален QUEUED marketResult -> available:false, contradicts:false (ЧЕСТНО UNKNOWN, не фабрикувано потвърждение)', () => {
+    const c5 = magmaPatternCandles();
+    const marketResult = buildQueueFastLookMarketResult([...c5, candle(BASE + 80 * SPAN, 100, 100.1, 99.9, 100, 500)], []);
+    const flowLong = evaluateEarlyEntryFlowContext({ direction: 'long', marketResult });
+    const flowShort = evaluateEarlyEntryFlowContext({ direction: 'short', marketResult });
+    expect(flowLong.available).toBe(false);
+    expect(flowLong.contradicts).toBe(false);
+    expect(flowShort.available).toBe(false);
+    expect(flowShort.contradicts).toBe(false);
+  });
+
+  it('пълен тръбопровод (attemptEarlyEntryLivePromotion) с реален QUEUED-style marketResult, лишен от flow полета - SHORT ВЛИЗА нормално (липсваща информация никога не блокира законен вход)', async () => {
+    const c5 = magmaPatternCandles();
+    const now = BASE + 79 * SPAN + 60000;
+    const queuedMarketResult = buildQueueFastLookMarketResult([...c5, candle(BASE + 80 * SPAN, 100, 100.1, 99.9, 100, 500)], []);
+    // targetDirection/targetPrice идват от FastLook-овата си собствена
+    // Volume Profile изчисление (established, непроменено тук) - за тоя
+    // тест гарантираме съвпадение с избраната посока (SHORT), огледално на
+    // (4) по-горе, за да изолираме ТОЧНО flow-липсата, не target съвпадението.
+    queuedMarketResult.targetDirection = 'short';
+    queuedMarketResult.targetPrice = 90;
+    globalThis.fetch = mexcRouter('100.0', '99.9', '100.1', now);
+    const episode = { id: 'evt-queued-control', symbol: 'QUEUEDCONTROLUSDT', ss: {} };
+    evaluateEarlyEntryShadowForMember(episode, queuedMarketResult, now);
+    await attemptEarlyEntryLivePromotion({}, episode, queuedMarketResult, now);
+    expect(episode.earlyEntry).toBeTruthy();
+    expect(episode.earlyEntry.directionRegime.flow.available).toBe(false);
+    expect(episode.earlyEntry.directionRegime.flow.contradicts).toBe(false);
+  });
+
+  it('контраст - АКО същите полета БЯХА налични (хипотетично, НЕ днешното поведение) върху СЪЩИЯ QUEUED-style обект, реалните бичи MAGMA числа БИХА блокирали SHORT - доказва, че двигателят би хванал реалния бъг, СТИГА данните да съществуваха (днес честно не съществуват, виж тестовете по-горе)', async () => {
+    const c5 = magmaPatternCandles();
+    const now = BASE + 79 * SPAN + 60000;
+    const queuedMarketResult = buildQueueFastLookMarketResult([...c5, candle(BASE + 80 * SPAN, 100, 100.1, 99.9, 100, 500)], []);
+    queuedMarketResult.targetDirection = 'short';
+    queuedMarketResult.targetPrice = 90;
+    queuedMarketResult.oiDeltaPct = 2.2598789151147667;
+    queuedMarketResult.takerDelta5m = 6.423231100002795;
+    queuedMarketResult.takerDelta15m = 4.072217362665164;
+    globalThis.fetch = mexcRouter('100.0', '99.9', '100.1', now);
+    const episode = { id: 'evt-queued-hypothetical', symbol: 'QUEUEDHYPOTHETICALUSDT', ss: {} };
+    evaluateEarlyEntryShadowForMember(episode, queuedMarketResult, now);
+    await attemptEarlyEntryLivePromotion({}, episode, queuedMarketResult, now);
+    expect(episode.earlyEntry).toBeFalsy();
+    expect(episode.earlyEntryDirectionWait.reason).toBe('opposite_continuation_confirmed_by_flow');
   });
 });

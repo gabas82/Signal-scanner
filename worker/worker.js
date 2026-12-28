@@ -19922,6 +19922,22 @@ function buildQueueFastLookMarketResult(c5Candles, c15Candles) {
     // нулева нова заявка.
     vpHvn: vpNodes.hvn, vpLvn: vpNodes.lvn,
     liqGravityDirection: null, liqGravityClusterPrice: null, liqGravityClusterUsd: null,
+    // oiDeltaPct/takerDelta5m/takerDelta15m - ИЗРИЧНО ОТСЪСТВАТ (28.12.2026,
+    // DIRECTION & EXECUTION ENGINE, т.2 от директивата след преглед,
+    // "за QUEUED пула... никога да не се представя UNKNOWN като
+    // потвърждение на обрат") - собственикът поиска повторна, самостоятелна
+    // проверка (не на доверие) дали "вече наличните от текущия цикъл"
+    // OI/taker данни реално съществуват тук - потвърдено НЕ: fetchOpenInterestHistWorker/
+    // calcTakerFlowDelta се викат ИЗКЛЮЧИТЕЛНО вътре в scanSymbolSignals
+    // (активния ENTRY път, виж calcOiDeltaPct(oiHist)/calcTakerFlowDelta(takerHist)
+    // там) - НИКОГА тук (FastLook/QUEUED цикъла) нито в mrsigstate/
+    // loadSymbolState (не се персистират за по-късна повторна употреба).
+    // Добавянето им тук би изисквало НОВА заявка на всеки FastLook тик - вън
+    // от обхвата ("без увеличение на заявките/бюджета"). Затова полетата
+    // СЪЗНАТЕЛНО липсват от тоя обект (НЕ undefined-чрез-забрава) -
+    // evaluateEarlyEntryFlowContext (виж по-горе) ВЕЧЕ третира отсъствието
+    // им честно като UNKNOWN (available:false, НИКОГА contradicts:true) -
+    // точно поведението, което собственикът поиска, без никаква промяна тук.
     // c15Closed (25.12.2026, Жокер одит т.4/т.8 follow-up, собственик -
     // "FastLook вече тегли 5м и 15м свещи (по 200)... няма причина чакащите
     // да използват 1ч структура, а активните - 15м") - вече изтеглени
