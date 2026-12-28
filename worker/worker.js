@@ -21202,20 +21202,26 @@ function isEarlyEntryManagementActive(episode) {
 // calibrated:false (виж buildEarlyEntryManagementPlan) - изпращане на
 // некалибриран праг би било точно фабрикуване, изрично забранено от
 // собственика ("без произволни прагове").
-function evaluateEarlyEntryManagementNotification({ managementPlan, direction, currentPrice, atr5m, now }) {
+function evaluateEarlyEntryManagementNotification({ managementPlan, direction, currentPrice, atr5m, sl, now }) {
   if (!managementPlan || currentPrice == null) return null;
   const sign = direction === 'long' ? 1 : -1;
   const reached = (level) => level != null && sign * (currentPrice - level) >= 0;
 
   // СОБСТВЕН ЗАЩИТЕН СТОП (28.12.2026, собственик, независима проверка на
-  // d9157c5, т. "Управлението да приключва според собствения защитен стоп") -
-  // ефективният стоп (trailing.currentStop, иначе breakeven.moveStopTo щом
-  // вече е известен, иначе null - ПРЕДИ breakeven оригиналният SL все още е
-  // в сила и вече се следи от episode.earlyEntryOutcome/resolveEarlyEntryOutcome,
-  // нулево дублиране тук). Приоритет ПРЕДИ breakeven/trailing проверките -
-  // щом цената РЕАЛНО Е достигнала обратно тоя по-защитен ниво, управлението
-  // приключва тук, не продължава да твърди "все още отворено".
-  const effectiveStop = managementPlan.trailing.currentStop ?? (managementPlan.breakeven.notifiedAt ? managementPlan.breakeven.moveStopTo : null);
+  // d9157c5 и после a089588 - "след horizon_expired_no_touch първоначалният
+  // SL/TP вече не се следи, а преди беззагубност effectiveStop е null...
+  // неправомерно известие за беззагубност на вече обезсилен план") -
+  // ПОПРАВКА: ефективният стоп вече ПАДА обратно на оригиналния `sl`, НЕ
+  // null, когато нито trailing нито breakeven още не са се задействали.
+  // Предишната версия разчиташе implicitно на episode.earlyEntryOutcome/
+  // resolveEarlyEntryOutcome да следи оригиналния SL - вярно САМО вътре в
+  // 360-мин статистическия прозорец (resolveFirstTouchOutcomeGeneric);
+  // СЛЕД хоризонта тоя резолвер завинаги замръзва на 'horizon_expired_no_touch'
+  // и никога повече не проверява нови свещи - управлението оставаше сляпо
+  // точно когато статистиката спре да гледа. Сега управлението е напълно
+  // самодостатъчно на собствения си защитен стоп от входа до затварянето,
+  // независимо дали статистическият резолвер все още наблюдава.
+  const effectiveStop = managementPlan.trailing.currentStop ?? (managementPlan.breakeven.notifiedAt ? managementPlan.breakeven.moveStopTo : sl);
   if (effectiveStop != null && sign * (currentPrice - effectiveStop) <= 0) {
     return { type: 'management_stop_hit', at: now, stopPrice: effectiveStop };
   }
@@ -21253,7 +21259,10 @@ function advanceEarlyEntryManagementPlan(episode, result, now) {
   const direction = episode.earlyEntry.direction;
   const currentPrice = result?.price ?? null;
   const atr5m = episode.earlyEntry.atr5m ?? null;
-  const notification = evaluateEarlyEntryManagementNotification({ managementPlan: plan, direction, currentPrice, atr5m, now });
+  // sl (28.12.2026, собственик, поправка СЛЕД a089588) - вече ВИНАГИ подаден,
+  // за да effectiveStop по-горе никога не е null преди breakeven.
+  const sl = episode.earlyEntry.sl ?? null;
+  const notification = evaluateEarlyEntryManagementNotification({ managementPlan: plan, direction, currentPrice, atr5m, sl, now });
   if (!notification) return null;
   if (notification.type === 'breakeven') {
     plan.breakeven.notifiedAt = now;

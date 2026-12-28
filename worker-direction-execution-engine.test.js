@@ -1035,4 +1035,49 @@ describe('(19) ЦЕЛЕВА ПОПРАВКА (28.12.2026, собственик, 
     expect(block).toContain('episode.earlyEntryOutcome?.status');
     expect(block).toContain("outcomeStatus !== 'horizon_expired_no_touch'");
   });
+
+  it('ВЪЗПРОИЗВЕДЕН СЛУЧАЙ (собственик, 28.12.2026, след a089588) - LONG 100/SL 95, СЛЕД 360-ата минута (horizon_expired_no_touch) цената пада на 94 (пробива оригиналния SL, който вече никой статистически не следи), после се качва на 106 - НЕ бива да излъчи беззагубност на вече обезсилен план', () => {
+    const episode = {
+      symbol: 'OWNERBUGUSDT',
+      earlyEntry: { direction: 'long', sl: 95, atr5m: 1, managementPlan: plan(100, 95) },
+      earlyEntryOutcome: { resolved: true, status: 'horizon_expired_no_touch', reliable: true },
+    };
+    // 361-вата минута - цената пада на 94, ПОД оригиналния SL=95. Статистическият
+    // резолвер вече е замръзнал на horizon_expired_no_touch и никога повече не
+    // проверява нови свещи - управлението трябва САМО да хване тая инвалидация.
+    const invalidated = advanceEarlyEntryManagementPlan(episode, { price: 94 }, 361 * 60000);
+    expect(invalidated).toBeTruthy();
+    expect(invalidated.type).toBe('management_stop_hit');
+    expect(invalidated.stopPrice).toBe(95);
+    expect(episode.earlyEntry.managementPlan.closedAt).toBe(361 * 60000);
+    expect(episode.earlyEntry.managementPlan.closeReason).toBe('management_stop_hit');
+    // Цената после се качва на 106 (над breakeven.triggerAtPrice=105) - планът
+    // е ВЕЧЕ закрит (closedAt), isEarlyEntryManagementActive връща false -
+    // НЕ бива да последва никакво известие за беззагубност на обезсилен план.
+    const after = advanceEarlyEntryManagementPlan(episode, { price: 106 }, 400 * 60000);
+    expect(after).toBeNull();
+    expect(episode.earlyEntry.managementPlan.breakeven.notifiedAt).toBeNull();
+  });
+
+  it('преди breakeven/trailing, effectiveStop пада обратно на оригиналния sl (НЕ null) - собственият стоп важи от входа, не само след първото известие', () => {
+    const p = plan(100, 95);
+    expect(p.breakeven.notifiedAt).toBeNull();
+    expect(p.trailing.currentStop).toBeNull();
+    const n = evaluateEarlyEntryManagementNotification({ managementPlan: p, direction: 'long', currentPrice: 95, atr5m: 1, sl: 95, now: 5 });
+    expect(n).toEqual({ type: 'management_stop_hit', at: 5, stopPrice: 95 });
+  });
+
+  it('SHORT симетрия на възпроизведения случай (sign=-1) - entry 100/SL 105, цена СЛЕД хоризонта се качва на 106 (пробива), после пада на 94 - не бива да излъчи беззагубност на обезсилен план', () => {
+    const shortPlan = buildEarlyEntryManagementPlan({ direction: 'short', entryPrice: 100, sl: 105, atr5m: 1, totalCostPct: 0.2 });
+    const episode = {
+      symbol: 'OWNERBUGSHORTUSDT',
+      earlyEntry: { direction: 'short', sl: 105, atr5m: 1, managementPlan: shortPlan },
+      earlyEntryOutcome: { resolved: true, status: 'horizon_expired_no_touch', reliable: true },
+    };
+    const invalidated = advanceEarlyEntryManagementPlan(episode, { price: 106 }, 361 * 60000);
+    expect(invalidated.type).toBe('management_stop_hit');
+    expect(invalidated.stopPrice).toBe(105);
+    const after = advanceEarlyEntryManagementPlan(episode, { price: 94 }, 400 * 60000);
+    expect(after).toBeNull();
+  });
 });
