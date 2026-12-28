@@ -19038,16 +19038,15 @@ async function processMrPoolMember(env, member, now) {
 //     WINDOW_MIN=20 (established "обоснован виртуален ENTRY до 15-20 мин"
 //     прозорец, реюзван - не нов избран прозорец).
 // (2) Карта А/Б/В/Г завършеност (episode.map.countMet, "развитие/оставащ
-//     потенциал") - ПРЕДИ нетното R:R (втора независима проверка, 28.12.2026,
-//     собственик - "при еднакъв freshness bucket R:R реално е водещ. Картата
-//     е само tie-break. Свежест, развитие и оставащ потенциал трябва да
-//     имат реална тежест" - възпроизведено: кандидат с 0/4 и R:R 1.29
-//     изпреварваше 3/4 с R:R 1.20). Поправка: по-завършената карта печели
-//     ПРЕДИ R:R сравнението, не след него - "високото R:R само по себе си
-//     не трябва да определя класирането" (т.2 от оригиналната директива).
-// (3) Нетно R:R (остатъчен потенциал, честно ОТ lastMiss, не вече
-//     реализирано движение) - САМО при равна карта. Липсващо R:R НЕ се
-//     третира като 0.
+//     потенциал") - валидна структура.
+// (3) ЕТАП II, т.4 (29.12.2026, собственик - "TOP5: без участие на R:R в
+//     класирането, включително tie-break") - НЕТНОТО R:R Е ИЗЦЯЛО ИЗВАДЕНО
+//     оттук (беше тук, "само при равна карта" - вече никъде в тая функция).
+//     Вместо него: действителна близост до тригера - относителна дистанция
+//     между lastEvaluatedPrice (вече наличен, нулев нов fetch) и entryPrice;
+//     по-малка дистанция печели. Липсваща дистанция (без entryPrice) НЕ се
+//     третира като 0 - губи срещу всяка налична стойност (огледално на
+//     предишния null-aware принцип за R:R).
 // Финален детерминиран tie-break по symbol. БЕЗ нови блокиращи прагове/VETO.
 function compareQueueImpulseCandidates(a, b, now) {
   const bucketMs = QUEUE_TIMELY_ENTRY_WINDOW_MIN * 60000;
@@ -19056,10 +19055,11 @@ function compareQueueImpulseCandidates(a, b, now) {
   if (bucketA !== bucketB) return bucketA - bucketB;
   const mapA = a.mapCountMet ?? -1, mapB = b.mapCountMet ?? -1;
   if (mapA !== mapB) return mapB - mapA;
-  const rrA = a.netRiskRewardRatio, rrB = b.netRiskRewardRatio;
-  if (rrA != null && rrB != null && rrA !== rrB) return rrB - rrA;
-  if (rrA != null && rrB == null) return -1;
-  if (rrA == null && rrB != null) return 1;
+  const distA = (a.entryPrice != null && a.evaluatedPrice != null) ? Math.abs(a.evaluatedPrice - a.entryPrice) / a.entryPrice : null;
+  const distB = (b.entryPrice != null && b.evaluatedPrice != null) ? Math.abs(b.evaluatedPrice - b.entryPrice) / b.entryPrice : null;
+  if (distA != null && distB != null && distA !== distB) return distA - distB;
+  if (distA != null && distB == null) return -1;
+  if (distA == null && distB != null) return 1;
   return a.symbol.localeCompare(b.symbol);
 }
 // Сортира ВСИЧКИ building кандидати (всеки по construction вече е
@@ -20564,14 +20564,26 @@ function evaluateTop5CandidateForEpisode(episode, marketResult, now) {
   }
 
   if (!slots.length) return removed;
-  // Избира НАЙ-ДОБРИЯ измежду наличните тоя тик, по нетно R:R (null-aware,
-  // огледално на established compareQueueImpulseCandidates принципа -
-  // липсващо R:R НЕ е 0, губи срещу всяко налично число).
+  // ЕТАП II, т.4 (29.12.2026) - избираше по нетно R:R; изрично извадено
+  // оттук (виж compareQueueImpulseCandidates по-долу, огледална поправка).
+  // Вместо него, null-aware, по реда от спецификацията: (1) свежест -
+  // по-малко minutesSinceImpulseStart печели (по-близо до действителното
+  // начало на импулса; мех. Б слотовете честно не го носят - null губи
+  // срещу налично, не 0); (2) действителна близост до тригера - по-малка
+  // относителна дистанция между текущата цена (marketResult.price, нулев
+  // нов fetch) и entryPrice печели. Карта А/Б/В/Г е episode-ниво (еднаква
+  // за всички slot-ове тук) - не разграничава в тоя избор, затова не участва.
+  const currentPriceForBest = marketResult?.price ?? null;
   const best = slots.sort((a, b) => {
-    const rrA = a.netRiskRewardRatio, rrB = b.netRiskRewardRatio;
-    if (rrA != null && rrB != null) return rrB - rrA;
-    if (rrA != null) return -1;
-    if (rrB != null) return 1;
+    const freshA = a.minutesSinceImpulseStart, freshB = b.minutesSinceImpulseStart;
+    if (freshA != null && freshB != null && freshA !== freshB) return freshA - freshB;
+    if (freshA != null && freshB == null) return -1;
+    if (freshA == null && freshB != null) return 1;
+    const distA = (currentPriceForBest != null && a.entryPrice != null) ? Math.abs(currentPriceForBest - a.entryPrice) / a.entryPrice : null;
+    const distB = (currentPriceForBest != null && b.entryPrice != null) ? Math.abs(currentPriceForBest - b.entryPrice) / b.entryPrice : null;
+    if (distA != null && distB != null && distA !== distB) return distA - distB;
+    if (distA != null && distB == null) return -1;
+    if (distA == null && distB != null) return 1;
     return 0;
   })[0];
   const prior = episode.top5Candidate;
