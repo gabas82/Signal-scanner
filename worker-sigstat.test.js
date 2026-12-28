@@ -160,7 +160,7 @@ describe('ПЕРМАНЕНТНА СТАТИСТИКА ПО СИГНАЛ (sigstat
       // 28.12.2026, DIRECTION & EXECUTION ENGINE (т.1, MR STANDARD
       // интеграция) - прозорецът разширен (34400 -> 37000), за да побере
       // новия direction-regime гейт, вмъкнат ПРЕДИ MEAN REVERSION ENTRY рендирането.
-      const block = workerSrc.slice(idxWatchlist, idxWatchlist + 37000);
+      const block = workerSrc.slice(idxWatchlist, idxWatchlist + 39000);
       const gateIdx = block.indexOf("if (entryResult.entryQualityTier !== 'D' && !slTpForWhatsapp?.notificationSuppressed) {");
       const pushIdx = block.indexOf("batch.push(entryLines.join('\\n'));", gateIdx);
       const recIdx = block.indexOf('SIGSTAT_STAGE.ENTRY', pushIdx);
@@ -179,7 +179,7 @@ describe('ПЕРМАНЕНТНА СТАТИСТИКА ПО СИГНАЛ (sigstat
       // (42700 -> 45900), виж бележката при MR recBlock по-горе - и двата
       // (MEAN REVERSION + TREND CONTINUATION) direction-regime гейта вече
       // попадат преди ENTRY SIGSTAT_STAGE записа тук.
-      const block = workerSrc.slice(idxWatchlist, idxWatchlist + 45900);
+      const block = workerSrc.slice(idxWatchlist, idxWatchlist + 48000);
       expect(block).toContain("SIGSTAT_STAGE.SETUP, at: Date.now(), mode: 'trend_continuation'");
       expect(block).toContain("SIGSTAT_STAGE.ARMED, at: Date.now(), mode: 'trend_continuation'");
       expect(block).toContain("SIGSTAT_STAGE.ENTRY, at: Date.now(), mode: 'trend_continuation'");
@@ -192,7 +192,7 @@ describe('ПЕРМАНЕНТНА СТАТИСТИКА ПО СИГНАЛ (sigstat
     it('ENTRY mean_reversion и trend_continuation (WhatsApp) - entryLines съдържа buildSignalTagLine STANDARD/ACTIVE ПРЕДИ batch.push', () => {
       // 28.12.2026, DIRECTION & EXECUTION ENGINE (т.1) - прозорецът разширен
       // (42400 -> 45600), виж бележката по-горе.
-      const block = workerSrc.slice(idxWatchlist, idxWatchlist + 45600);
+      const block = workerSrc.slice(idxWatchlist, idxWatchlist + 47500);
       const tagLine = "buildSignalTagLine({ strategy: 'STANDARD', status: 'ACTIVE', version: STANDARD_LOGIC_VERSION, now: Date.now() }),";
       const firstTagIdx = block.indexOf(tagLine);
       const firstPushIdx = block.indexOf("batch.push(entryLines.join('\\n'));", firstTagIdx);
@@ -224,7 +224,7 @@ describe('ПЕРМАНЕНТНА СТАТИСТИКА ПО СИГНАЛ (sigstat
     });
 
     it('ENTRY (Telegram MR experimental) - recordSigStat СЛЕД await sendTelegram(env, text), носи referenceLadder+individualTargets+delivery', () => {
-      const block = workerSrc.slice(idxMrPool, idxMrPool + 43600); // 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия + 29.12.2026 кръг 3 counterStructureBreak5m изтласкаха разстоянието допълнително - margin
+      const block = workerSrc.slice(idxMrPool, idxMrPool + 45600); // 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия + 29.12.2026 кръг 3 counterStructureBreak5m изтласкаха разстоянието допълнително - margin
       const sendIdx = block.indexOf('const mrDeliveryResult = await sendTelegram(env, text);');
       const recIdx = block.indexOf('SIGSTAT_STAGE.ENTRY', sendIdx);
       expect(sendIdx).toBeGreaterThan(-1);

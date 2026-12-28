@@ -51,6 +51,7 @@ import worker, {
   pickImpulseForDirection, buildQueueFastLookMarketResult, detectMrRegimeQuietReversal,
   resolveEarlyEntryAllowedMechanisms, evaluateEarlyEntryManagementNotification, advanceEarlyEntryManagementPlan,
   buildEarlyEntryManagementNotificationText, attemptEarlyEntryConflictResolution, isEarlyEntryManagementActive,
+  resolveUnifiedDirectionRegime, UNIFIED_DIRECTION_RULE,
 } from './worker/worker.js';
 
 const realFetch = globalThis.fetch;
@@ -583,43 +584,64 @@ describe('(10) MR STANDARD - MEAN REVERSION (мех. Б) през resolveEarlyEn
   });
 });
 
-describe('(11) wiring в processWatchlistSymbol - гейтът седи ПРЕДИ batch.push/recordSigStat, симетрично MEAN REVERSION/TREND CONTINUATION', () => {
+describe('(11) wiring в processWatchlistSymbol - ЕДИН споделен unifiedDirectionRegime гейтва MEAN REVERSION/TREND CONTINUATION/RELOAD (29.12.2026, Етап II, т.1 - "три алтернативни сценария (начало/обрат/втора възможност), един валиден стига, реален конфликт -> WAIT")', () => {
   const src = readFileSync(new URL('./worker/worker.js', import.meta.url), 'utf8');
 
-  it('MEAN REVERSION - mrDirectionRegime (mechanism:"b") смятан и проверен ПРЕДИ entryLines/batch.push', () => {
-    // lastIndexOf, не indexOf - СЪЩИЯТ литерал се среща и по-рано вътре в
-    // scanSymbolSignals (lifecycle telemetry, ред ~8759) - тук искаме
-    // конкретно processWatchlistSymbol копието (WhatsApp известието).
-    const idx = src.lastIndexOf("if (entryResult.status === 'entry' || entryResult.status === 'missed') {");
+  it('unifiedCandidates/unifiedDirectionRegime смятани ВЕДНЪЖ, ПРЕДИ И ТРИТЕ блока (mean_reversion ENTRY/trend_continuation ENTRY/RELOAD) - Правило 1 от trendEntryResult, Правило 2 от entryResult, Правило 3 от reloadFired', () => {
+    const idx = src.indexOf('const unifiedCandidates = [];');
     expect(idx).toBeGreaterThan(-1);
-    const block = src.slice(idx, idx + 11000);
-    const gateIdx = block.indexOf("mechanism: 'b',");
-    const pushIdx = block.indexOf("batch.push(entryLines.join('\\n'));");
-    expect(gateIdx).toBeGreaterThan(-1);
-    expect(pushIdx).toBeGreaterThan(gateIdx);
-    expect(block).toContain('EARLY_ENTRY_DIRECTION_REGIME.WAIT');
-    expect(block).toContain('pickImpulseForDirection(mrStandardImpulseRaw, entryResult.direction)');
+    const block = src.slice(idx, idx + 1500);
+    expect(block).toContain('UNIFIED_DIRECTION_RULE.IMPULSE_START, direction: trendEntryResult.direction');
+    expect(block).toContain('UNIFIED_DIRECTION_RULE.ACTUAL_REVERSAL, direction: entryResult.direction');
+    expect(block).toContain('if (reloadFired) {');
+    expect(block).toContain('UNIFIED_DIRECTION_RULE.TREND_SECOND_CHANCE, direction: reloadDirection');
+    const regimeIdx = block.indexOf('const unifiedDirectionRegime = resolveUnifiedDirectionRegime({ candidates: unifiedCandidates, marketResult: ereScanResult });');
+    expect(regimeIdx).toBeGreaterThan(-1);
+    // Правило 1/2 construction, и трите Правила, ПРЕДИ самата resolveUnifiedDirectionRegime поръчка.
+    expect(block.indexOf('UNIFIED_DIRECTION_RULE.IMPULSE_START')).toBeLessThan(regimeIdx);
+    expect(block.indexOf('UNIFIED_DIRECTION_RULE.ACTUAL_REVERSAL')).toBeLessThan(regimeIdx);
+    expect(block.indexOf('UNIFIED_DIRECTION_RULE.TREND_SECOND_CHANCE')).toBeLessThan(regimeIdx);
   });
 
-  it('TREND CONTINUATION - trendDirectionRegime (mechanism:"a") смятан и проверен ПРЕДИ entryLines/batch.push', () => {
-    const idx = src.lastIndexOf("trendEntryResult.status === 'entry' || trendEntryResult.status === 'missed'");
+  it('MEAN REVERSION ENTRY - гейтнат срещу unifiedDirectionRegime.regime (реален конфликт/WAIT суспендира САМО известие+recordSigStat), проверен ПРЕДИ entryLines/batch.push', () => {
+    const idx = src.indexOf('const unifiedDirectionRegime = resolveUnifiedDirectionRegime(');
     expect(idx).toBeGreaterThan(-1);
-    const block = src.slice(idx, idx + 7000);
-    const gateIdx = block.indexOf("mechanism: 'a',");
+    const block = src.slice(idx, idx + 11000);
+    const gateIdx = block.indexOf("unifiedDirectionRegime.regime !== entryResult.direction");
     const pushIdx = block.indexOf("batch.push(entryLines.join('\\n'));");
     expect(gateIdx).toBeGreaterThan(-1);
     expect(pushIdx).toBeGreaterThan(gateIdx);
-    expect(block).toContain('EARLY_ENTRY_DIRECTION_REGIME.WAIT');
-    expect(block).toContain('pickImpulseForDirection(trendImpulseRaw, trendEntryResult.direction)');
+    expect(block).toContain('DIRECTION_ENGINE_WAIT mean_reversion');
+  });
+
+  it('TREND CONTINUATION ENTRY - реюзва СЪЩИЯ unifiedDirectionRegime (не собствен regime повик), гейтнат ПРЕДИ entryLines/batch.push', () => {
+    const idx = src.indexOf('const unifiedDirectionRegime = resolveUnifiedDirectionRegime(');
+    const block = src.slice(idx, idx + 19000);
+    const gateIdx = block.indexOf("unifiedDirectionRegime.regime !== trendEntryResult.direction");
+    const pushIdx = block.indexOf("batch.push(entryLines.join('\\n'));", gateIdx);
+    expect(gateIdx).toBeGreaterThan(-1);
+    expect(pushIdx).toBeGreaterThan(gateIdx);
+    expect(block).toContain('DIRECTION_ENGINE_WAIT trend_continuation');
+    // Огледално на MEAN REVERSION - никакъв собствен resolveEarlyEntryDirectionRegime повик тук вече.
+    expect(block.slice(gateIdx - 400, gateIdx)).not.toContain('resolveEarlyEntryDirectionRegime(');
+  });
+
+  it('RELOAD (Правило 3) - ЗА ПЪРВИ ПЪТ кръстосано проверен срещу unifiedDirectionRegime, преди никога не беше гейтнат', () => {
+    const idx = src.indexOf('if (reloadFired && unifiedDirectionRegime.regime === reloadDirection) {');
+    expect(idx).toBeGreaterThan(-1);
+    const block = src.slice(idx, idx + 900);
+    expect(block).toContain("🔁 RELOAD");
+    expect(block).toContain('} else if (reloadFired) {');
+    expect(block).toContain('DIRECTION_ENGINE_WAIT reload');
   });
 
   it('гейтът НЕ пипа state.armed/trendArmed reset-а (вече се е случил вътре в scanSymbolSignals) - само потиска известие+recordSigStat', () => {
     // Негативна проверка - гейтовият блок не трябва да съдържа presence на
     // "state.armed = null" или "state.trendArmed = null" (тия мутации
     // остават изцяло в scanSymbolSignals, извън обхвата на тая задача).
-    const idx = src.indexOf('const mrStandardImpulseRaw = detectFreshImpulseAtr');
+    const idx = src.indexOf('const unifiedCandidates = [];');
     expect(idx).toBeGreaterThan(-1);
-    const block = src.slice(idx, idx + 1200);
+    const block = src.slice(idx, idx + 1600);
     expect(block).not.toContain('state.armed = null');
     expect(block).not.toContain('state.trendArmed = null');
   });
@@ -965,27 +987,34 @@ describe('(16) т.2 (поправка) - resolveEarlyEntryAllowedMechanisms: р�
   });
 });
 
-describe('(17) т.1 (поправка) - MR STANDARD Telegram (processMrPoolMember): resolveEarlyEntryDirectionRegime гейтва episode.ss.entry записа/изпращането, симетрично на WhatsApp канала', () => {
+describe('(17) т.1 (Етап II - 29.12.2026) - MR STANDARD Telegram (processMrPoolMember): mrPoolUnifiedRegime (resolveUnifiedDirectionRegime, Правило 1/2/3) гейтва episode.ss.entry записа/изпращането, симетрично на WhatsApp канала', () => {
   const src = readFileSync(new URL('./worker/worker.js', import.meta.url), 'utf8');
 
-  it('структурна проверка - mrPoolDirectionRegime (resolveEarlyEntryDirectionRegime) смятан ПРЕДИ "if (matureEntry && episode && !episode.ss.entry...", и WAIT добавя !mrPoolDirectionWait към самото условие (не просто флагира)', () => {
+  it('структурна проверка - mrPoolUnifiedCandidates/mrPoolUnifiedRegime смятани ПРЕДИ "if (matureEntry && episode && !episode.ss.entry...", и WAIT добавя !mrPoolDirectionWait към самото условие (не просто флагира)', () => {
     const idx = src.indexOf('let mrPoolDirectionWait = null;');
     expect(idx).toBeGreaterThan(-1);
-    const block = src.slice(idx, idx + 1000);
-    const regimeIdx = block.indexOf('resolveEarlyEntryDirectionRegime(');
+    const block = src.slice(idx, idx + 2200);
+    const candidatesIdx = block.indexOf('const mrPoolUnifiedCandidates = [];');
+    const regimeIdx = block.indexOf('const mrPoolUnifiedRegime = resolveUnifiedDirectionRegime(');
     const ifIdx = block.indexOf('if (matureEntry && episode && !episode.ss.entry && !mrPoolDirectionWait) {');
-    expect(regimeIdx).toBeGreaterThan(-1);
+    expect(candidatesIdx).toBeGreaterThan(-1);
+    expect(regimeIdx).toBeGreaterThan(candidatesIdx);
     expect(ifIdx).toBeGreaterThan(regimeIdx); // гейтът Е частта от самото условие, не просто проверен след факта
+    // Правило 1 от result.trendEntryResult, Правило 2 от result.entryResult, Правило 3 от result.reloadFired - И ДВАТА established detector-а, не само избрания от deriveMrMatureEntry mode.
+    expect(block).toContain('UNIFIED_DIRECTION_RULE.IMPULSE_START, direction: result.trendEntryResult.direction');
+    expect(block).toContain('UNIFIED_DIRECTION_RULE.ACTUAL_REVERSAL, direction: result.entryResult.direction');
+    expect(block).toContain('UNIFIED_DIRECTION_RULE.TREND_SECOND_CHANCE, direction: result.reloadDirection');
   });
 
-  it('избор на механизъм - mrPoolMechanism е "a" за trend_continuation (deriveMrMatureEntry.mode), "b" за всичко друго (mean_reversion) - симетрично на WhatsApp канала (processWatchlistSymbol)', () => {
-    const idx = src.indexOf("const mrPoolMechanism = matureEntry.mode === 'trend_continuation' ? 'a' : 'b';");
-    expect(idx).toBeGreaterThan(-1);
+  it('избор на механизъм за диагностичния mrPoolDirectionWait - "a" за trend_continuation (matureEntry.mode), "b" за всичко друго (mean_reversion) - симетрично на WhatsApp канала (processWatchlistSymbol)', () => {
+    const idx = src.indexOf('let mrPoolDirectionWait = null;');
+    const block = src.slice(idx, idx + 2200);
+    expect(block).toContain("mechanism: matureEntry.mode === 'trend_continuation' ? 'a' : 'b'");
   });
 
   it('WAIT НЕ заключва бъдещ валиден вход - episode.ss.entry/episode.status НИКОГА не се пипат в тоя клон (честен no-op, episode остава на разположение за следващия тик)', () => {
     const idx = src.indexOf('let mrPoolDirectionWait = null;');
-    const block = src.slice(idx, idx + 1000);
+    const block = src.slice(idx, idx + 2200);
     // WAIT клонът (преди самия if-блок) съдържа САМО диагностичното поле -
     // никакво presence на everHadEntry/ss.entry/status мутация тук.
     const waitBranchEnd = block.indexOf('if (matureEntry && episode && !episode.ss.entry && !mrPoolDirectionWait) {');
@@ -996,11 +1025,17 @@ describe('(17) т.1 (поправка) - MR STANDARD Telegram (processMrPoolMemb
     expect(waitBranch).not.toContain("episode.status = 'mature'");
   });
 
-  it('свежи свещи, не замразеният candidate.impulse - detectFreshImpulseAtr(result.c5Closed, now) се вика наново тук, не чете episode.earlyEntryCandidateLock (запазеният triggerLevel/срок не значат замразена посока)', () => {
+  it('свежи свещи, не замразеният candidate.impulse - detectFreshImpulseAtr(result.c5Closed, now) се вика наново тук (за Правило 1), не чете episode.earlyEntryCandidateLock (запазеният triggerLevel/срок не значат замразена посока)', () => {
     const idx = src.indexOf('let mrPoolDirectionWait = null;');
-    const block = src.slice(idx, idx + 700);
+    const block = src.slice(idx, idx + 2200);
     expect(block).toContain('detectFreshImpulseAtr(result.c5Closed, now)');
     expect(block).not.toContain('earlyEntryCandidateLock');
+  });
+
+  it('IMPULSE RELOAD (Правило 3) участва тук САМО като conflict/потвърждаващ сигнал, НЕ самостоятелен trigger - MR pool episode няма собствена RELOAD цена/известие механика (за разлика от watchlist WhatsApp пътя)', () => {
+    const idx = src.indexOf('let mrPoolDirectionWait = null;');
+    const block = src.slice(idx - 500, idx + 2200);
+    expect(block).toContain('НЕ нов механизъм');
   });
 });
 

@@ -9972,6 +9972,47 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
           symbol: pos.symbol, direction: armedDirection, channel: 'whatsapp', stage: SIGSTAT_STAGE.ARMED, at: Date.now(), mode: 'mean_reversion',
         }));
       }
+      // ═══ UNIFIED DIRECTION ENGINE - ФАЗА 2 wiring (29.12.2026, Етап II,
+      // т.1 от собственика - "Единен Direction Engine за всички основни
+      // ENTRY пътища, включително MR STANDARD, EARLY ENTRY А/Б и IMPULSE
+      // RELOAD... Един валиден сценарий е достатъчен; реален конфликт →
+      // WAIT") ═══════════════════════════════════════════════════════════
+      // ЕДНА обща арбитражна точка, построена ПРЕДИ И ТРИТЕ отделни блока
+      // по-долу (mean_reversion ENTRY/trend_continuation ENTRY/RELOAD
+      // известие) - entryResult/trendEntryResult/reloadFired/reloadDirection
+      // вече са изтеглени по-горе (виж destructure на ereScanResult), нулев
+      // нов fetch/изчисление. ПРЕДИ тая поправка трите проверяваха
+      // кандидата си ПООТДЕЛНО, без да знаят един за друг - точно затова
+      // документираният SUI конфликт кейс (mean_reversion SHORT armed +
+      // trend_continuation LONG armed едновременно) не биваше откриван: all
+      // всяка проверка само гледаше дали ПОТОКЪТ противоречи на СОБСТВЕНИЯ
+      // кандидат, никога дали ДРУГИЯ механизъм тоя тик сочи противоположно.
+      // Правило 1 (начало на импулс) и Правило 2 (действителен обрат) тук
+      // минават СЪЩИТЕ established детектори, каквито resolveEarlyEntryDirectionRegime
+      // ползваше (detectFreshImpulseAtr.breakoutConfirmed / detectMrRegimeQuietReversal
+      // + evaluateMrRegimeStructureBreakConfirmed5m) - нулева промяна в
+      // самите прагове. Правило 3 (IMPULSE RELOAD) участва тук за ПЪРВИ
+      // път - досега гърмеше собствено известие без никаква кръстосана
+      // проверка (виж коментара при reloadFired по-долу).
+      const unifiedCandidates = [];
+      if (trendEntryResult.status === 'entry') {
+        const trendImpulseForUnified = pickImpulseForDirection(detectFreshImpulseAtr(ereScanResult.c5Closed, Date.now()), trendEntryResult.direction);
+        if (trendImpulseForUnified?.breakoutConfirmed) {
+          unifiedCandidates.push({ rule: UNIFIED_DIRECTION_RULE.IMPULSE_START, direction: trendEntryResult.direction });
+        }
+      }
+      const entryResultEnteredForUnified = entryResult.status === 'entry';
+      if (entryResultEnteredForUnified) {
+        const mrQuietReversalForUnified = detectMrRegimeQuietReversal(ereScanResult.c5Closed, entryResult.direction);
+        const mrStructureBreakForUnified = evaluateMrRegimeStructureBreakConfirmed5m({ direction: entryResult.direction, c5Closed: ereScanResult.c5Closed });
+        if (mrQuietReversalForUnified.found && mrStructureBreakForUnified.brokeInDirection) {
+          unifiedCandidates.push({ rule: UNIFIED_DIRECTION_RULE.ACTUAL_REVERSAL, direction: entryResult.direction });
+        }
+      }
+      if (reloadFired) {
+        unifiedCandidates.push({ rule: UNIFIED_DIRECTION_RULE.TREND_SECOND_CHANCE, direction: reloadDirection });
+      }
+      const unifiedDirectionRegime = resolveUnifiedDirectionRegime({ candidates: unifiedCandidates, marketResult: ereScanResult });
       // ENTRY ENGINE - ЕТАП 3: "ENTRY TRIGGER" (виж calcEntryTrigger по-горе) -
       // финалният преход: 🔥 ENTRY CONFIRMED ("ТОВА Е ВХОД") или ⚠️ ENTRY
       // MISSED (посоката е вярна, но цената вече е избягала твърде далеч от
@@ -9979,34 +10020,15 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
       if (entryResult.status === 'entry' || entryResult.status === 'missed') {
         const symbolNoUsdt = pos.symbol.replace('USDT', '');
         const dirLabel = entryResult.direction === 'long' ? 'LONG' : 'SHORT';
-        // DIRECTION & EXECUTION ENGINE - MR STANDARD ИНТЕГРАЦИЯ (28.12.2026,
-        // собственик, т.1 от новата директива - "същото правило трябва да
-        // важи за MR STANDARD, не само за EARLY ENTRY") - СЪЩАТА
-        // resolveEarlyEntryDirectionRegime/evaluateEarlyEntryFlowContext/
-        // detectFreshImpulseAtr, нулева дублирана логика. MEAN REVERSION ==
-        // мех. Б (обрат) семантика - detectMrRegimeQuietReversal/
-        // evaluateMrRegimeQuietReversalEntry НЕ участват тук (ТОЕ са
-        // отделни MR мех. Б/queued функции, не тая STANDARD/watchlist
-        // entry машина) - тук само насрещният impulse+поток кръстосан чек
-        // (виж pickImpulseForDirection по-горе - entryResult.direction
-        // МОЖЕ да е по-слабата/opposite страна тоя тик, за разлика от
-        // EARLY ENTRY собствения guard). Нулев нов fetch/KV - ereScanResult.
-        // c5Closed/c15Closed/oiDeltaPct/takerDelta5m/takerDelta15m вече
-        // изтеглени/смятани по-горе за тоя тик.
-        const mrStandardImpulseRaw = detectFreshImpulseAtr(ereScanResult.c5Closed, Date.now());
-        const mrDirectionRegime = resolveEarlyEntryDirectionRegime({
-          direction: entryResult.direction, mechanism: 'b',
-          impulse: pickImpulseForDirection(mrStandardImpulseRaw, entryResult.direction),
-          marketResult: ereScanResult,
-        });
-        if (entryResult.status === 'entry' && mrDirectionRegime.regime === EARLY_ENTRY_DIRECTION_REGIME.WAIT) {
-          // ЕДИНЕН СЛОЙ ЗА ПОСОКА КАЗВА "ИЗЧАКАЙ" (МАГМА/SUI конфликт
-          // кейс, огледално на EARLY ENTRY wiring-а по-горе) - потискаме
-          // САМО известието+статистиката тук (recordSigStat), НЕ самата
-          // established SETUP/ARMED/ENTRY state machine (state.armed=null
-          // вече се е случило вътре в scanSymbolSignals, преди тая функция -
-          // извън обхвата на тая задача, "изпълнението остава непроменено").
-          console.log(`DIRECTION_ENGINE_WAIT mean_reversion ${pos.symbol} ${entryResult.direction} reason=${mrDirectionRegime.reason} oppositeDir=${mrDirectionRegime.opposite?.direction ?? null}`);
+        if (entryResult.status === 'entry' && unifiedDirectionRegime.regime !== entryResult.direction) {
+          // ЕДИНЕН СЛОЙ ЗА ПОСОКА КАЗВА "ИЗЧАКАЙ" ИЛИ СОЧИ ПРОТИВОПОЛОЖНАТА
+          // ПОСОКА (МАГМА/SUI конфликт кейс, огледално на EARLY ENTRY
+          // wiring-а по-горе) - потискаме САМО известието+статистиката тук
+          // (recordSigStat), НЕ самата established SETUP/ARMED/ENTRY state
+          // machine (state.armed=null вече се е случило вътре в
+          // scanSymbolSignals, преди тая функция - извън обхвата на тая
+          // задача, "изпълнението остава непроменено").
+          console.log(`DIRECTION_ENGINE_WAIT mean_reversion ${pos.symbol} ${entryResult.direction} regime=${unifiedDirectionRegime.regime} reason=${unifiedDirectionRegime.reason}`);
         } else if (entryResult.status === 'entry') {
           // Козметично форматиране (по искане на потребителя) - целта е
           // финалният ENTRY CONFIRMED да се набива на очи сред останалите
@@ -10164,20 +10186,14 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
       if (trendEntryResult.status === 'entry' || trendEntryResult.status === 'missed') {
         const symbolNoUsdt = pos.symbol.replace('USDT', '');
         const dirLabel = trendEntryResult.direction === 'long' ? 'LONG' : 'SHORT';
-        // DIRECTION & EXECUTION ENGINE - TREND CONTINUATION огледално на
-        // MEAN REVERSION по-горе (виж коментара там) - mechanism:'a'
-        // (продължение) семантика тук, изисква РЕАЛЕН breakoutConfirmed
-        // (Bug 1, МАГМА) от detectFreshImpulseAtr, не само "confident
-        // мнозинство" от calcTrendContinuationSetupState (established,
-        // непроменена).
-        const trendImpulseRaw = detectFreshImpulseAtr(ereScanResult.c5Closed, Date.now());
-        const trendDirectionRegime = resolveEarlyEntryDirectionRegime({
-          direction: trendEntryResult.direction, mechanism: 'a',
-          impulse: pickImpulseForDirection(trendImpulseRaw, trendEntryResult.direction),
-          marketResult: ereScanResult,
-        });
-        if (trendEntryResult.status === 'entry' && trendDirectionRegime.regime === EARLY_ENTRY_DIRECTION_REGIME.WAIT) {
-          console.log(`DIRECTION_ENGINE_WAIT trend_continuation ${pos.symbol} ${trendEntryResult.direction} reason=${trendDirectionRegime.reason} oppositeDir=${trendDirectionRegime.opposite?.direction ?? null}`);
+        // DIRECTION & EXECUTION ENGINE - ЕДИН СПОДЕЛЕН unifiedDirectionRegime
+        // (виж построяването му над mean_reversion ENTRY блока по-горе,
+        // огледално на тая логика) - вместо собствен resolveEarlyEntryDirectionRegime
+        // извиквание, реюзва ТОЧНО същия арбитраж между Правило 1/2/3,
+        // построен веднъж за цeлия тик - точно затова конфликт с
+        // mean_reversion (или RELOAD) СЪЩИЯ символ/тик вече Е видим тук.
+        if (trendEntryResult.status === 'entry' && unifiedDirectionRegime.regime !== trendEntryResult.direction) {
+          console.log(`DIRECTION_ENGINE_WAIT trend_continuation ${pos.symbol} ${trendEntryResult.direction} regime=${unifiedDirectionRegime.regime} reason=${unifiedDirectionRegime.reason}`);
         } else if (trendEntryResult.status === 'entry') {
           // Козметично форматиране (виж бележката при mean_reversion ENTRY
           // CONFIRMED по-горе) - огледално, само MODE-редът е различен.
@@ -10363,12 +10379,17 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
         ];
         batch.push(trapLines.join('\n'));
       }
-      // RELOAD (IDEA 06, виж calcSecondImpulseTrigger по-горе) - изцяло
-      // отделно известие. За разлика от SPARK/FLOW WARMING/TRAP, това е
-      // реален, независим сигнал за ВТОРИ вход (не DCA, не просто watch) -
-      // IMPULSE MEMORY (state.reloadWindow) вече е потвърдила контролиран
-      // pullback + reclaim + обем + CVD преди да гръмне.
-      if (reloadFired) {
+      // RELOAD (IDEA 06, виж calcSecondImpulseTrigger по-горе) - реален,
+      // независим сигнал за ВТОРИ вход (не DCA, не просто watch) - IMPULSE
+      // MEMORY (state.reloadWindow) вече е потвърдила контролиран pullback +
+      // reclaim + обем + CVD преди да гръмне. ЕДИНЕН DIRECTION ENGINE (виж
+      // unifiedDirectionRegime по-горе, Етап II т.1) - RELOAD вече Е
+      // candidate (Правило 3) В СЪЩИЯ арбитраж, който mean_reversion/
+      // trend_continuation ENTRY-то по-горе ползват - ако СЪЩИЯ тик/символ
+      // има реален конфликт с противоположен mean_reversion/trend_continuation
+      // кандидат, печели WAIT и тук, не само известието гърми сляпо (ПРЕДИ
+      // тая поправка RELOAD никога не беше кръстосано проверяван).
+      if (reloadFired && unifiedDirectionRegime.regime === reloadDirection) {
         const symbolNoUsdt = pos.symbol.replace('USDT', '');
         const reloadLines = [
           `🔁 RELOAD ${symbolNoUsdt} ${reloadDirection === 'long' ? '▲ LONG' : '▼ SHORT'}`,
@@ -10377,6 +10398,8 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
         if (price != null) reloadLines.push(`Цена: ${formatPrice(price)} USD`);
         reloadLines.push(`⚠️ Провери графиката преди вход - независим сигнал, не DCA`);
         batch.push(reloadLines.join('\n'));
+      } else if (reloadFired) {
+        console.log(`DIRECTION_ENGINE_WAIT reload ${pos.symbol} ${reloadDirection} regime=${unifiedDirectionRegime.regime} reason=${unifiedDirectionRegime.reason}`);
       }
     } catch (e) { console.error(`Signal scan error for ${pos.symbol}: ${e.message}`); }
   return btcFlowContext;
@@ -18689,19 +18712,44 @@ async function processMrPoolMember(env, member, now) {
   // по-горе вътре в scanSymbolSignals, независимо от тая проверка) и НЕ
   // записва episode.ss.entry - следваща зряла възможност за тоя символ на
   // бъдещ тик стартира напълно свободно, нищо не остава трайно заключено.
-  // Пресен импулс (result.c5Closed вече изтеглен по-горе от scanSymbolSignals,
-  // нулев нов fetch), reuse на pickImpulseForDirection (виж MR STANDARD
-  // wiring-а в processWatchlistSymbol, СЪЩИЯТ идиом тук).
+  //
+  // ЕДИНЕН DIRECTION ENGINE (29.12.2026, Етап II, т.1) - вместо
+  // resolveEarlyEntryDirectionRegime САМО за избрания от deriveMrMatureEntry
+  // mode (което мълчаливо игнорираше ВЪЗМОЖЕН едновременен противоположен
+  // кандидат от ДРУГИЯ mode - СЪЩИЯТ клас пропуск, огледален на документирания
+  // SUI конфликт кейс), построяваме candidates от И ДВАТА established
+  // detector-а (result.trendEntryResult/result.entryResult, независимо кой
+  // deriveMrMatureEntry е избрал за engineMatureEntry), ПЛЮС Правило 3
+  // (IMPULSE RELOAD, result.reloadFired/reloadDirection - вече връщани от
+  // СЪЩИЯ scanSymbolSignals повик по-горе, нулев нов fetch, никога преди не
+  // кръстосано проверявани тук). RELOAD участва тук САМО като conflict/
+  // потвърждаващ сигнал (матура сделка все пак изисква engineMatureEntry -
+  // "съществуващите детектори подават информация към общия Direction Engine,
+  // НЕ нов механизъм" - MR pool episode няма собствена RELOAD entry/price
+  // механика, затова не ставa самостоятелен trigger тук, само за watchlist
+  // WhatsApp пътя, където RELOAD вече има пълна собствена цена/известие).
   let mrPoolDirectionWait = null;
   if (matureEntry && episode && !episode.ss.entry) {
-    const mrPoolImpulseRaw = detectFreshImpulseAtr(result.c5Closed, now);
-    const mrPoolMechanism = matureEntry.mode === 'trend_continuation' ? 'a' : 'b';
-    const mrPoolDirectionRegime = resolveEarlyEntryDirectionRegime({
-      direction: matureEntry.direction, mechanism: mrPoolMechanism,
-      impulse: pickImpulseForDirection(mrPoolImpulseRaw, matureEntry.direction), marketResult: result,
-    });
-    if (mrPoolDirectionRegime.regime === EARLY_ENTRY_DIRECTION_REGIME.WAIT) {
-      mrPoolDirectionWait = { at: now, direction: matureEntry.direction, mechanism: mrPoolMechanism, ...mrPoolDirectionRegime };
+    const mrPoolUnifiedCandidates = [];
+    if (result.trendEntryResult?.status === 'entry') {
+      const trendImpulseForUnified = pickImpulseForDirection(detectFreshImpulseAtr(result.c5Closed, now), result.trendEntryResult.direction);
+      if (trendImpulseForUnified?.breakoutConfirmed) {
+        mrPoolUnifiedCandidates.push({ rule: UNIFIED_DIRECTION_RULE.IMPULSE_START, direction: result.trendEntryResult.direction });
+      }
+    }
+    if (result.entryResult?.status === 'entry') {
+      const mrQuietReversalForUnified = detectMrRegimeQuietReversal(result.c5Closed, result.entryResult.direction);
+      const mrStructureBreakForUnified = evaluateMrRegimeStructureBreakConfirmed5m({ direction: result.entryResult.direction, c5Closed: result.c5Closed });
+      if (mrQuietReversalForUnified.found && mrStructureBreakForUnified.brokeInDirection) {
+        mrPoolUnifiedCandidates.push({ rule: UNIFIED_DIRECTION_RULE.ACTUAL_REVERSAL, direction: result.entryResult.direction });
+      }
+    }
+    if (result.reloadFired) {
+      mrPoolUnifiedCandidates.push({ rule: UNIFIED_DIRECTION_RULE.TREND_SECOND_CHANCE, direction: result.reloadDirection });
+    }
+    const mrPoolUnifiedRegime = resolveUnifiedDirectionRegime({ candidates: mrPoolUnifiedCandidates, marketResult: result });
+    if (mrPoolUnifiedRegime.regime !== matureEntry.direction) {
+      mrPoolDirectionWait = { at: now, direction: matureEntry.direction, mechanism: matureEntry.mode === 'trend_continuation' ? 'a' : 'b', ...mrPoolUnifiedRegime };
       episode.mrStandardDirectionWait = mrPoolDirectionWait; // чисто диагностично поле - честно разкрива защо НЕ е записан тоя тик
     }
   }
@@ -22177,6 +22225,16 @@ async function attemptEarlyEntryLivePromotion(env, episode, marketResult, now) {
   if (shadow.a.signal) directions.add(shadow.a.signal.direction);
   if (shadow.b.long.signal) directions.add('long');
   if (shadow.b.short.signal) directions.add('short');
+  // ЕДИНЕН DIRECTION ENGINE (29.12.2026, Етап II, т.1) - IMPULSE RELOAD
+  // (Правило 3, marketResult.reloadFired/reloadDirection - вече връщани от
+  // СЪЩИЯ scanSymbolSignals повик по-горе, нулев нов fetch) участва тук
+  // САМО като conflict сигнал срещу вече съществуващ shadow.a/b кандидат -
+  // RELOAD няма собствена EARLY ENTRY цена/eligibility механика, затова не
+  // става самостоятелен trigger, ако directions е все още празен ("НЕ нов
+  // механизъм", само "съществуващите детектори подават информация към
+  // общия Direction Engine"). Реален противоположен RELOAD тук е точно
+  // толкова реален конфликт, колкото противоположен shadow.a/b сигнал.
+  if (directions.size > 0 && marketResult.reloadFired) directions.add(marketResult.reloadDirection);
   if (directions.size === 0) return false;
   if (directions.size > 1) {
     return attemptEarlyEntryConflictResolution(env, episode, shadow, marketResult, now, [...directions]);

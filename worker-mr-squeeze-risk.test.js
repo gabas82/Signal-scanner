@@ -138,7 +138,7 @@ describe('(D) wiring - структурна проверка (разположе
 
   it('squeezeRisk НЕ влияе на notificationSuppressed (reused непроменено, винаги изчислено от buildMrExperimentalSignal)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 31500); // 20.12.2026 QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 33500); // 20.12.2026 QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително - margin
     expect(block).toContain('const notificationSuppressed = !!(experimental && experimental.notificationSuppressed);');
     // squeezeRisk никъде не присъства в самата notificationSuppressed логика
     const nsIdx = block.indexOf('const notificationSuppressed = !!(experimental && experimental.notificationSuppressed);');
