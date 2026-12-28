@@ -70,18 +70,29 @@ const metricsFor = (opts, extra = {}) => {
 describe('(1) Изолация - непроменен ORIGINAL/REVERSE код', () => {
   // sha256 (първите 16) на изходния текст на всяка функция, взети от main@12dbe2e,
   // ПРЕДИ volume shadow. Съзнателна бъдеща промяна на функцията изисква нов хеш.
+  //
+  // DIRECTION & EXECUTION ENGINE (28.12.2026, собственик, изрично одобрение
+  // след МАГМА казус - "Очаквам... реализация на работен branch") - ЕДИНСТВЕНОТО
+  // изрично одобрено изключение от тая изолация откакто бе създадена: 4-те
+  // функции по-долу (detectFreshImpulseAtr/writeEarlyEntry/
+  // attemptEarlyEntryConflictResolution/attemptEarlyEntryLivePromotion) вече
+  // СЪЗНАТЕЛНО пипнати от resolveEarlyEntryDirectionRegime wiring-а (виж
+  // коментарите там) - хешовете тук обновени към ТАЗИ нова, одобрена версия,
+  // не към старата main@12dbe2e. Всички останали 19 функции в тоя списък
+  // остават НЕПРОМЕНЕНИ/байт-идентични - продължават да доказват, че
+  // VOLUME SHADOW/REVERSE EXPERIMENTAL изолацията е незасегната.
   const FROZEN = {
     calcMedian: '784dcacaf4691a35',
     evaluateEarlyEntryGate: '8f6c02c8a95bfd0a',
     evaluateEarlyEntryGateFlexible: '47a1ee3bb9193492',
     evaluateEarlyEntryGateLive: 'fc53db47700a0cc0',
     evaluateEarlyEntry15mStructureConfirmed: 'e6637e3b2b2ed807',
-    detectFreshImpulseAtr: 'f18d00f8d2fd4e44',
+    detectFreshImpulseAtr: '229f10242f383c3a', // DIRECTION & EXECUTION ENGINE, 28.12.2026 - breakoutConfirmed+opposite
     evaluateEarlyEntryLiveEval: '22b2fb79bc1292a9',
-    writeEarlyEntry: '7a3cd76c8b04e50d',
+    writeEarlyEntry: 'f1f6e9a5a40b2f8f', // DIRECTION & EXECUTION ENGINE, 28.12.2026 - directionRegime+managementPlan
     evaluateEarlyEntryIndependentAB: '221efd036d65f971',
-    attemptEarlyEntryConflictResolution: 'a17b1e7e4cf80c28',
-    attemptEarlyEntryLivePromotion: 'ff4182977215882f',
+    attemptEarlyEntryConflictResolution: '2d567a3507446143', // DIRECTION & EXECUTION ENGINE, 28.12.2026 - режимът определя допустимия механизъм ПРЕДИ изпълнимост/R:R (т.2 от независимия преглед на PR #314)
+    attemptEarlyEntryLivePromotion: '2fdd16a79b1471bb', // DIRECTION & EXECUTION ENGINE, 28.12.2026 - режимът определя допустимия механизъм ПРЕДИ изпълнимост/R:R (т.2 от независимия преглед на PR #314)
     attemptEarlyEntryDelivery: '4c81141b3f8add2a',
     buildEarlyEntryNotificationText: 'b0582ca4a72f886e',
     isEarlyEntryReverseExperimentalEnabled: '305d686f4679e180',

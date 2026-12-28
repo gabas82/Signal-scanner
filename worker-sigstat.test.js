@@ -157,9 +157,10 @@ describe('ПЕРМАНЕНТНА СТАТИСТИКА ПО СИГНАЛ (sigstat
     });
 
     it('ENTRY mean_reversion (WhatsApp) - recordSigStat носи entryPrice/sl/individualTargets/referenceLadder, СЛЕД batch.push(entryLines...), зад СЪЩИЯ D-tier/suppressed гейт', () => {
-      // 25.12.2026, Жокер одит т.10 - прозорецът е леко разширен (34000 ->
-      // 34400), за да побере новия ?? реюз коментар по-горе в MR branch-а.
-      const block = workerSrc.slice(idxWatchlist, idxWatchlist + 34400);
+      // 28.12.2026, DIRECTION & EXECUTION ENGINE (т.1, MR STANDARD
+      // интеграция) - прозорецът разширен (34400 -> 37000), за да побере
+      // новия direction-regime гейт, вмъкнат ПРЕДИ MEAN REVERSION ENTRY рендирането.
+      const block = workerSrc.slice(idxWatchlist, idxWatchlist + 37000);
       const gateIdx = block.indexOf("if (entryResult.entryQualityTier !== 'D' && !slTpForWhatsapp?.notificationSuppressed) {");
       const pushIdx = block.indexOf("batch.push(entryLines.join('\\n'));", gateIdx);
       const recIdx = block.indexOf('SIGSTAT_STAGE.ENTRY', pushIdx);
@@ -174,9 +175,11 @@ describe('ПЕРМАНЕНТНА СТАТИСТИКА ПО СИГНАЛ (sigstat
     });
 
     it('SETUP/ARMED/ENTRY trend_continuation (WhatsApp) - и трите имат собствен recordSigStat с mode trend_continuation', () => {
-      // 25.12.2026, Жокер одит т.10 - прозорецът леко разширен (виж бележката
-      // при MR recBlock по-горе).
-      const block = workerSrc.slice(idxWatchlist, idxWatchlist + 42700);
+      // 28.12.2026, DIRECTION & EXECUTION ENGINE (т.1) - прозорецът разширен
+      // (42700 -> 45900), виж бележката при MR recBlock по-горе - и двата
+      // (MEAN REVERSION + TREND CONTINUATION) direction-regime гейта вече
+      // попадат преди ENTRY SIGSTAT_STAGE записа тук.
+      const block = workerSrc.slice(idxWatchlist, idxWatchlist + 45900);
       expect(block).toContain("SIGSTAT_STAGE.SETUP, at: Date.now(), mode: 'trend_continuation'");
       expect(block).toContain("SIGSTAT_STAGE.ARMED, at: Date.now(), mode: 'trend_continuation'");
       expect(block).toContain("SIGSTAT_STAGE.ENTRY, at: Date.now(), mode: 'trend_continuation'");
@@ -187,7 +190,9 @@ describe('ПЕРМАНЕНТНА СТАТИСТИКА ПО СИГНАЛ (sigstat
     // STANDARD/ACTIVE ПРЕДИ batch.push, така че и двата винаги носят версия
     // + генериращ час, отделни от самия Cloudflare deploy номер.
     it('ENTRY mean_reversion и trend_continuation (WhatsApp) - entryLines съдържа buildSignalTagLine STANDARD/ACTIVE ПРЕДИ batch.push', () => {
-      const block = workerSrc.slice(idxWatchlist, idxWatchlist + 42400);
+      // 28.12.2026, DIRECTION & EXECUTION ENGINE (т.1) - прозорецът разширен
+      // (42400 -> 45600), виж бележката по-горе.
+      const block = workerSrc.slice(idxWatchlist, idxWatchlist + 45600);
       const tagLine = "buildSignalTagLine({ strategy: 'STANDARD', status: 'ACTIVE', version: STANDARD_LOGIC_VERSION, now: Date.now() }),";
       const firstTagIdx = block.indexOf(tagLine);
       const firstPushIdx = block.indexOf("batch.push(entryLines.join('\\n'));", firstTagIdx);
@@ -219,7 +224,7 @@ describe('ПЕРМАНЕНТНА СТАТИСТИКА ПО СИГНАЛ (sigstat
     });
 
     it('ENTRY (Telegram MR experimental) - recordSigStat СЛЕД await sendTelegram(env, text), носи referenceLadder+individualTargets+delivery', () => {
-      const block = workerSrc.slice(idxMrPool, idxMrPool + 38700);
+      const block = workerSrc.slice(idxMrPool, idxMrPool + 42600); // 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително - margin
       const sendIdx = block.indexOf('const mrDeliveryResult = await sendTelegram(env, text);');
       const recIdx = block.indexOf('SIGSTAT_STAGE.ENTRY', sendIdx);
       expect(sendIdx).toBeGreaterThan(-1);

@@ -9797,7 +9797,35 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
       if (entryResult.status === 'entry' || entryResult.status === 'missed') {
         const symbolNoUsdt = pos.symbol.replace('USDT', '');
         const dirLabel = entryResult.direction === 'long' ? 'LONG' : 'SHORT';
-        if (entryResult.status === 'entry') {
+        // DIRECTION & EXECUTION ENGINE - MR STANDARD ИНТЕГРАЦИЯ (28.12.2026,
+        // собственик, т.1 от новата директива - "същото правило трябва да
+        // важи за MR STANDARD, не само за EARLY ENTRY") - СЪЩАТА
+        // resolveEarlyEntryDirectionRegime/evaluateEarlyEntryFlowContext/
+        // detectFreshImpulseAtr, нулева дублирана логика. MEAN REVERSION ==
+        // мех. Б (обрат) семантика - detectMrRegimeQuietReversal/
+        // evaluateMrRegimeQuietReversalEntry НЕ участват тук (ТОЕ са
+        // отделни MR мех. Б/queued функции, не тая STANDARD/watchlist
+        // entry машина) - тук само насрещният impulse+поток кръстосан чек
+        // (виж pickImpulseForDirection по-горе - entryResult.direction
+        // МОЖЕ да е по-слабата/opposite страна тоя тик, за разлика от
+        // EARLY ENTRY собствения guard). Нулев нов fetch/KV - ereScanResult.
+        // c5Closed/c15Closed/oiDeltaPct/takerDelta5m/takerDelta15m вече
+        // изтеглени/смятани по-горе за тоя тик.
+        const mrStandardImpulseRaw = detectFreshImpulseAtr(ereScanResult.c5Closed, Date.now());
+        const mrDirectionRegime = resolveEarlyEntryDirectionRegime({
+          direction: entryResult.direction, mechanism: 'b',
+          impulse: pickImpulseForDirection(mrStandardImpulseRaw, entryResult.direction),
+          marketResult: ereScanResult,
+        });
+        if (entryResult.status === 'entry' && mrDirectionRegime.regime === EARLY_ENTRY_DIRECTION_REGIME.WAIT) {
+          // ЕДИНЕН СЛОЙ ЗА ПОСОКА КАЗВА "ИЗЧАКАЙ" (МАГМА/SUI конфликт
+          // кейс, огледално на EARLY ENTRY wiring-а по-горе) - потискаме
+          // САМО известието+статистиката тук (recordSigStat), НЕ самата
+          // established SETUP/ARMED/ENTRY state machine (state.armed=null
+          // вече се е случило вътре в scanSymbolSignals, преди тая функция -
+          // извън обхвата на тая задача, "изпълнението остава непроменено").
+          console.log(`DIRECTION_ENGINE_WAIT mean_reversion ${pos.symbol} ${entryResult.direction} reason=${mrDirectionRegime.reason} oppositeDir=${mrDirectionRegime.opposite?.direction ?? null}`);
+        } else if (entryResult.status === 'entry') {
           // Козметично форматиране (по искане на потребителя) - целта е
           // финалният ENTRY CONFIRMED да се набива на очи сред останалите
           // WhatsApp известия (SETUP/ARMED/PHASE CYCLE и т.н.), защото това е
@@ -9954,7 +9982,21 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
       if (trendEntryResult.status === 'entry' || trendEntryResult.status === 'missed') {
         const symbolNoUsdt = pos.symbol.replace('USDT', '');
         const dirLabel = trendEntryResult.direction === 'long' ? 'LONG' : 'SHORT';
-        if (trendEntryResult.status === 'entry') {
+        // DIRECTION & EXECUTION ENGINE - TREND CONTINUATION огледално на
+        // MEAN REVERSION по-горе (виж коментара там) - mechanism:'a'
+        // (продължение) семантика тук, изисква РЕАЛЕН breakoutConfirmed
+        // (Bug 1, МАГМА) от detectFreshImpulseAtr, не само "confident
+        // мнозинство" от calcTrendContinuationSetupState (established,
+        // непроменена).
+        const trendImpulseRaw = detectFreshImpulseAtr(ereScanResult.c5Closed, Date.now());
+        const trendDirectionRegime = resolveEarlyEntryDirectionRegime({
+          direction: trendEntryResult.direction, mechanism: 'a',
+          impulse: pickImpulseForDirection(trendImpulseRaw, trendEntryResult.direction),
+          marketResult: ereScanResult,
+        });
+        if (trendEntryResult.status === 'entry' && trendDirectionRegime.regime === EARLY_ENTRY_DIRECTION_REGIME.WAIT) {
+          console.log(`DIRECTION_ENGINE_WAIT trend_continuation ${pos.symbol} ${trendEntryResult.direction} reason=${trendDirectionRegime.reason} oppositeDir=${trendDirectionRegime.opposite?.direction ?? null}`);
+        } else if (trendEntryResult.status === 'entry') {
           // Козметично форматиране (виж бележката при mean_reversion ENTRY
           // CONFIRMED по-горе) - огледално, само MODE-редът е различен.
           const entryLiqLine = buildLiqConfirmLine(liqLiveEnabled, liquidationCascade, liquidationHasData, trendEntryResult.direction);
@@ -11947,6 +11989,12 @@ export {
   earlyEntryConflictWindowAnchor, earlyEntryConflictWindowOpen,
   evaluateEarlyEntryIndependentAB, maybeResetExpiredEarlyEntryOpportunity,
   attemptEarlyEntryConflictResolution,
+  // DIRECTION & EXECUTION ENGINE (28.12.2026) - изложени само за unit тестове.
+  evaluateEarlyEntry15mStructureBreakConfirmed, evaluateEarlyEntryFlowContext,
+  resolveEarlyEntryDirectionRegime, EARLY_ENTRY_DIRECTION_REGIME, buildEarlyEntryManagementPlan,
+  pickImpulseForDirection, resolveEarlyEntryAllowedMechanisms,
+  evaluateEarlyEntryManagementNotification, advanceEarlyEntryManagementPlan, buildEarlyEntryManagementNotificationText,
+  isEarlyEntryManagementActive,
   // ДОСТАВКА С RETRY (Жокер одит т.18/19, 25.12.2026) - заменя старото
   // dispatchEarlyEntryNotifications (еднократен дедуп, никога retry).
   attemptEarlyEntryDelivery, buildInitialEarlyEntryDelivery, classifyEarlyEntryDeliveryOutcome, revalidateEarlyEntryBeforeRetry,
@@ -18215,6 +18263,23 @@ async function processMrPoolMember(env, member, now) {
     // episode direct, персистирано от СЪЩИЯ saveMrEpisode в края на тая
     // функция - нулево допълнително условие нужно тук.
     await attemptEarlyEntryDelivery(env, episode, now);
+    // УПРАВЛЕНИЕ НА ПОЗИЦИЯТА - ПРАКТИЧЕСКА ДОСТАВКА (28.12.2026, т.4 от
+    // независимия преглед на PR #314; ЦЕЛЕВА ПОПРАВКА, 28.12.2026, собственик,
+    // независима проверка на d9157c5 - "управлението реално спира на
+    // статистическия хоризонт") - виж isEarlyEntryManagementActive/
+    // advanceEarlyEntryManagementPlan/evaluateEarlyEntryManagementNotification
+    // по-горе. СЪЩИЯТ вече изтеглен `result` - нулев нов fetch. Гейтът вече
+    // ЖИВЕЕ ВЪТРЕ в advanceEarlyEntryManagementPlan (isEarlyEntryManagementActive) -
+    // управлението спира само на ГЕНУИННО докосване на SL/TP или на СОБСТВЕНИЯ
+    // си защитен стоп, никога на статистическия 360-мин хоризонт на
+    // FirstTouch резолвера (horizon_expired_no_touch - "runner"-ът реално
+    // остава отворен).
+    {
+      const managementNotification = advanceEarlyEntryManagementPlan(episode, result, now);
+      if (managementNotification) {
+        await sendTelegram(env, buildEarlyEntryManagementNotificationText(episode, managementNotification));
+      }
+    }
   }
   // EARLY ENTRY ПОКРИТИЕ НА АКТИВНИЯ ПУЛ (Жокер одит, т.1, 25.12.2026 -
   // "attemptEarlyEntryLivePromotion/evaluateEarlyEntryShadowForMember се
@@ -18401,7 +18466,35 @@ async function processMrPoolMember(env, member, now) {
   // пресметнат по-горе В ТОЯ СЪЩ тик (виж блока непосредствено след
   // oiPriceCrossShadow), нулево ново изчисление.
   const matureEntry = deriveMrMatureEntry({ engineMatureEntry, directionConfirmation: episode?.directionConfirmationShadow ?? null, now });
+  // DIRECTION & EXECUTION ENGINE - TELEGRAM ПЪТ (28.12.2026, собственик,
+  // независим преглед на PR #314, т.1) - processWatchlistSymbol (WhatsApp)
+  // вече минава през resolveEarlyEntryDirectionRegime (виж wiring-а там),
+  // но тоя ОТДЕЛЕН Telegram път (processMrPoolMember, активния MR pool)
+  // пишеше episode.ss.entry и пращаше известие БЕЗ тая проверка - пропуснат
+  // канал, установен от собственика при прегледа. Гейтнато ПРЕДИ
+  // episode.ss.entry/episode.status='mature' изобщо да се запишат (не само
+  // преди самото известие) - "без да заключваш следващ валиден вход": WAIT
+  // тук НЕ пипа state machine-а (SETUP/ARMED/ENTRY решението вече е взето
+  // по-горе вътре в scanSymbolSignals, независимо от тая проверка) и НЕ
+  // записва episode.ss.entry - следваща зряла възможност за тоя символ на
+  // бъдещ тик стартира напълно свободно, нищо не остава трайно заключено.
+  // Пресен импулс (result.c5Closed вече изтеглен по-горе от scanSymbolSignals,
+  // нулев нов fetch), reuse на pickImpulseForDirection (виж MR STANDARD
+  // wiring-а в processWatchlistSymbol, СЪЩИЯТ идиом тук).
+  let mrPoolDirectionWait = null;
   if (matureEntry && episode && !episode.ss.entry) {
+    const mrPoolImpulseRaw = detectFreshImpulseAtr(result.c5Closed, now);
+    const mrPoolMechanism = matureEntry.mode === 'trend_continuation' ? 'a' : 'b';
+    const mrPoolDirectionRegime = resolveEarlyEntryDirectionRegime({
+      direction: matureEntry.direction, mechanism: mrPoolMechanism,
+      impulse: pickImpulseForDirection(mrPoolImpulseRaw, matureEntry.direction), marketResult: result,
+    });
+    if (mrPoolDirectionRegime.regime === EARLY_ENTRY_DIRECTION_REGIME.WAIT) {
+      mrPoolDirectionWait = { at: now, direction: matureEntry.direction, mechanism: mrPoolMechanism, ...mrPoolDirectionRegime };
+      episode.mrStandardDirectionWait = mrPoolDirectionWait; // чисто диагностично поле - честно разкрива защо НЕ е записан тоя тик
+    }
+  }
+  if (matureEntry && episode && !episode.ss.entry && !mrPoolDirectionWait) {
     updated.everHadEntry = true;
     // ANALYTICAL RUNNER SHADOW (2026-12-04, т.3-5) - виж buildMatureRunnerShadowSummary по-горе. Чисто observability.
     updated.matureRunnerShadow = { wouldHaveReleasedAt: now };
@@ -19876,6 +19969,22 @@ function buildQueueFastLookMarketResult(c5Candles, c15Candles) {
     // нулева нова заявка.
     vpHvn: vpNodes.hvn, vpLvn: vpNodes.lvn,
     liqGravityDirection: null, liqGravityClusterPrice: null, liqGravityClusterUsd: null,
+    // oiDeltaPct/takerDelta5m/takerDelta15m - ИЗРИЧНО ОТСЪСТВАТ (28.12.2026,
+    // DIRECTION & EXECUTION ENGINE, т.2 от директивата след преглед,
+    // "за QUEUED пула... никога да не се представя UNKNOWN като
+    // потвърждение на обрат") - собственикът поиска повторна, самостоятелна
+    // проверка (не на доверие) дали "вече наличните от текущия цикъл"
+    // OI/taker данни реално съществуват тук - потвърдено НЕ: fetchOpenInterestHistWorker/
+    // calcTakerFlowDelta се викат ИЗКЛЮЧИТЕЛНО вътре в scanSymbolSignals
+    // (активния ENTRY път, виж calcOiDeltaPct(oiHist)/calcTakerFlowDelta(takerHist)
+    // там) - НИКОГА тук (FastLook/QUEUED цикъла) нито в mrsigstate/
+    // loadSymbolState (не се персистират за по-късна повторна употреба).
+    // Добавянето им тук би изисквало НОВА заявка на всеки FastLook тик - вън
+    // от обхвата ("без увеличение на заявките/бюджета"). Затова полетата
+    // СЪЗНАТЕЛНО липсват от тоя обект (НЕ undefined-чрез-забрава) -
+    // evaluateEarlyEntryFlowContext (виж по-горе) ВЕЧЕ третира отсъствието
+    // им честно като UNKNOWN (available:false, НИКОГА contradicts:true) -
+    // точно поведението, което собственикът поиска, без никаква промяна тук.
     // c15Closed (25.12.2026, Жокер одит т.4/т.8 follow-up, собственик -
     // "FastLook вече тегли 5м и 15м свещи (по 200)... няма причина чакащите
     // да използват 1ч структура, а активните - 15м") - вече изтеглени
@@ -20454,6 +20563,31 @@ function evaluateEarlyEntry15mStructureConfirmed({ direction, c15Closed }) {
   return { structureConfirmed, lowerBound, upperBound, lastClose: lastClosed15.close };
 }
 
+// ═══ EARLY ENTRY - 15м СТРУКТУРЕН ПРОБИВ, ПОЛОЖИТЕЛНО ПОТВЪРЖДЕНИЕ
+// (28.12.2026, DIRECTION & EXECUTION ENGINE, собственик - "обективно
+// доказателство за обрат, не просто липса на противоречие"). ЗАМЕСТВА
+// НИЩО - evaluateEarlyEntry15mStructureConfirmed по-горе остава
+// байт-идентична/непроменена, продължава да служи на живия гейт
+// (evaluateEarlyEntryGateLive, "неутрална структура е допустима за
+// продължение"). Тук - ОБРАТНОТО условие, нужно само за REVERSAL
+// класификацията в resolveEarlyEntryDirectionRegime по-долу: не стига
+// "няма обратен пробив", трябва РЕАЛЕН пробив В ПОСОКАТА на кандидата
+// извън диапазона на последните 6 затворени 15м свещи. Недостатъчна
+// история -> false (честно "не е положително потвърдено", НЕ true както
+// при лекия гейт - обратната логика тук е умишлена: за REVERSAL
+// изискваме доказателство, не отсъствие на противоречие).
+function evaluateEarlyEntry15mStructureBreakConfirmed({ direction, c15Closed }) {
+  if (!Array.isArray(c15Closed) || c15Closed.length < EARLY_ENTRY_15M_STRUCTURE_LOOKBACK + 1) {
+    return { brokeInDirection: false, reason: 'insufficient_15m_data' };
+  }
+  const lastClosed15 = c15Closed[c15Closed.length - 1];
+  const rangeCandles = c15Closed.slice(-(EARLY_ENTRY_15M_STRUCTURE_LOOKBACK + 1), -1);
+  const lowerBound = Math.min(...rangeCandles.map(c => c.low));
+  const upperBound = Math.max(...rangeCandles.map(c => c.high));
+  const brokeInDirection = direction === 'long' ? lastClosed15.close > upperBound : lastClosed15.close < lowerBound;
+  return { brokeInDirection, lowerBound, upperBound, lastClose: lastClosed15.close };
+}
+
 function evaluateEarlyEntryGateLive({ direction, impulse, marketResult }) {
   const criteriaMet = { impulseAtr: false, volumeRatio: false, structureConfirmed: false };
   const c5 = marketResult?.c5Closed;
@@ -20560,14 +20694,237 @@ function detectFreshImpulseAtr(candles, now, opts = {}) {
     // пробила, за да потвърди продължаването точно СЕГА.
     const triggerCandle = window.length >= 2 ? window[window.length - 2] : extremeCandle;
     const triggerLevel = direction === 'long' ? triggerCandle.high : triggerCandle.low;
+    // breakoutConfirmed (28.12.2026, DIRECTION & EXECUTION ENGINE, собственик -
+    // "triggerLevel е конкретното ЛОКАЛНО ниво, чието пресичане потвърждава
+    // пробива" (виж коментара по-горе), но досега НИКОГА не се проверяваше
+    // срещу lastClose вътре в тая функция - само преизползван по-долу
+    // (evaluateEarlyEntryLiveEval) за MAX CHASE разстояние, никога като
+    // доказателство за самия пробив. Чисто ДОПЪЛНИТЕЛНО, НЕ-гейтващо поле
+    // тук (candidates.push продължава да приема кандидата дори при false -
+    // нулева промяна в съществуващата eligibility/SHADOW съпоставимост на
+    // detectFreshImpulseAtr самата) - positive confirmation, консумирана
+    // САМО от новия resolveEarlyEntryDirectionRegime по-долу, за да реши
+    // дали кандидатът представлява РЕАЛНО потвърден пробив, не просто
+    // "движение в правилната посока" (movedRightWay по-горе е спрямо
+    // по-далечния swing екстремум, triggerLevel е по-близката, конкретна
+    // референция - "последната свещ ТОКУ-ЩО е пробила").
+    const breakoutConfirmed = direction === 'long' ? lastClose > triggerLevel : lastClose < triggerLevel;
     candidates.push({
       direction, moveAtr, atr, impulseStartAt: extremeCandle.openTime, startPrice: extremeVal,
-      triggerLevel, detectedAt: now, lastPrice: lastClose,
+      triggerLevel, breakoutConfirmed, detectedAt: now, lastPrice: lastClose,
     });
   }
   if (!candidates.length) return null;
   candidates.sort((a, b) => b.moveAtr - a.moveAtr);
-  return candidates[0];
+  // opposite (28.12.2026, DIRECTION & EXECUTION ENGINE, МАГМА казус) - тук
+  // ВЕЧЕ се смятат И ДВЕТЕ посоки (цикълът по-горе), но досега само
+  // по-силната (по moveAtr) се връщаше - обратната посока се изхвърляше
+  // тихо, дори когато е СЪЩО структурно валидна. Нулево ново изчисление -
+  // само изложена, вместо изхвърлена, 2-ра позиция. Консумирана САМО от
+  // resolveEarlyEntryDirectionRegime по-долу за кръстосаната проверка
+  // "насрещен потвърден кандидат с поддържащ поток блокира избраната
+  // посока" - не променя кой е "основният" кандидат никъде другаде.
+  const winner = { ...candidates[0], opposite: candidates.length > 1 ? candidates[1] : null };
+  return winner;
+}
+
+// ═══ DIRECTION & EXECUTION ENGINE - ЕДИНЕН СЛОЙ ЗА ОПРЕДЕЛЯНЕ НА ПОСОКАТА
+// (28.12.2026, собственик, след МАГМА казус - "Очаквам конкретен проект за
+// реализация на единен слой за определяне на посоката и разрешаване на
+// противоречията между механизмите... резолюция на противоречащи си
+// тълкувания ПРЕДИ изпращане на ENTRY") ═════════════════════════════════
+// Седи НАД съществуващия избор мех. А/Б (evaluateEarlyEntryIndependentAB,
+// непроменена) - не заменя А/Б, само добавя втора, независима проверка
+// ПРЕДИ самия writeEarlyEntry: "действително ли представлява избраният
+// кандидат продължение/обрат, потвърдени обективно, а не просто липса на
+// противоречие", и "насрещна, по-добре поддържана от потока посока ли
+// съществува тоя тик". И двете проверки ползват ИЗКЛЮЧИТЕЛНО вече
+// изтеглени/изчислени данни (marketResult.c5Closed/c15Closed/oiDeltaPct/
+// takerDelta5m/takerDelta15m, impulse.triggerLevel/opposite от
+// detectFreshImpulseAtr по-горе) - нулева нова мрежова заявка, нулево ново
+// KV четене, нулево ново изфабрикувано постоянно число.
+//
+// OI/funding/поток КАТО КОНТЕКСТ, НЕ самостоятелен сигнал (т.1 от
+// директивата) - реюз на established "знак на OI/CVD спрямо посоката"
+// идиом (oiConfirmLong/oiConfirmShort в calcAuctionQualityScore/
+// calcValueMigrationScore/calcLiquidationGravityScore, cvdConfirm в
+// calcSecondImpulseTrigger, другаде в тоя файл) - НЕ нов изфабрикуван
+// магнитуден праг, само СЪЩОТО вече одобрено "знак напред/назад" сравнение,
+// приложено тук за посочна преценка. "Категорично противоречи" изисква
+// ВСИЧКИ налични сигнали (не само един) да сочат обратно - "нито един
+// отделен индикатор сам по себе си не доказва посоката" (т.2). Funding НЕ
+// участва тук - mexcVenue?.funding идва от отделно KV четене
+// (mrevent:${member.id}, виж evaluateQueueImpulseForMember по-горе) извън
+// обхвата на тая функция; добавянето му тук би изисквало ново KV четене на
+// всеки тик от тоя път - изрично извън обхвата ("без допълнителни KV
+// операции", собственик) - честно пропуснат, не фабрикуван.
+function evaluateEarlyEntryFlowContext({ direction, marketResult }) {
+  const sign = direction === 'long' ? 1 : -1;
+  const oiConfirms = marketResult?.oiDeltaPct != null ? sign * marketResult.oiDeltaPct > 0 : null;
+  const taker5mConfirms = marketResult?.takerDelta5m != null ? sign * marketResult.takerDelta5m > 0 : null;
+  const taker15mConfirms = marketResult?.takerDelta15m != null ? sign * marketResult.takerDelta15m > 0 : null;
+  const signals = [oiConfirms, taker5mConfirms, taker15mConfirms].filter(v => v != null);
+  const available = signals.length > 0;
+  // ПОПРАВКА (28.12.2026, собственик, независим преглед на PR #314) -
+  // "само положителен OI блокира SHORT, а отрицателен OI блокира LONG. OI
+  // няма самостоятелна посока." С signals.length===1 (напр. само OI, taker
+  // липсва) stari every(...) върху едноелементен масив тривиално минаваше -
+  // ЕДИН ЕДИНСТВЕН индикатор решаваше "противоречи" сам. "Нито един отделен
+  // индикатор сам по себе си не доказва посоката" (оригиналното становище,
+  // т.2) - затова "противоречи" вече изисква поне ДВА НЕЗАВИСИМИ налични
+  // сигнала, ВСИЧКИ от които да сочат обратно, не само наличните измежду
+  // по-малко от два.
+  const contradicts = signals.length >= 2 && signals.every(v => v === false);
+  return { oiConfirms, taker5mConfirms, taker15mConfirms, available, contradicts };
+}
+
+const EARLY_ENTRY_DIRECTION_REGIME = {
+  LONG_CONTINUATION: 'long_continuation', SHORT_CONTINUATION: 'short_continuation',
+  LONG_REVERSAL: 'long_reversal', SHORT_REVERSAL: 'short_reversal', WAIT: 'wait',
+};
+
+// mechanism 'a' = продължение (detectFreshImpulseAtr - "пресен импулс" в
+// посоката на вече движещата се цена), mechanism 'b' = обрат
+// (detectMrRegimeQuietReversal/evaluateMrRegimeQuietReversalEntry -
+// "успокоение след swing екстремум, после ново движение в обратна посока").
+// Тая смислова съпоставка вече съществува имплицитно в самите имена/
+// предназначение на двата механизма (established, непроменени) - тук само
+// се ползва ИЗРИЧНО за класификация, не се въвежда нов механизъм.
+//
+// РЕЗОЛЮЦИЯ НА КОНФЛИКТА (МАГМА казус, т.3 от директивата) -
+// detectFreshImpulseAtr смята И ДВЕТЕ посоки на всеки тик, но пазеше само
+// по-силната (impulse.opposite по-горе разкрива вече отхвърлената). opposite
+// вече е минал СЪЩИТЕ структурни филтри като избрания кандидат вътре в
+// detectFreshImpulseAtr (structurePreserved/movedRightWay/stillMoving - виж
+// по-горе) - "реален структурен кандидат", не шум. (triggerLevel-пробивът,
+// breakoutConfirmed, е МЕХАНИЧНО изключващ се между двете посоки, защото и
+// двете мерят срещу ЕДНА И СЪЩА triggerCandle - виж коментара в
+// detectFreshImpulseAtr - затова тук НЕ го изискваме за opposite, само
+// структурната валидност + поток). Ако насрещната посока има поддържащ
+// поток, докато ИЗБРАНАТА посока няма (или е насрещно противоречена) -
+// WAIT, не firing. Точно правилото на собственика, обобщено симетрично за
+// LONG/SHORT: "правилно ориентиран насрещен кандидат... никога не е
+// основание да разрешим обратна посока... системата трябва да ИЗЧАКА"
+// (МАГМА - мех. А намери SHORT от локален откат, докато queueImpulseNoEntry,
+// отделен път, виждаше реалния LONG continuation с бичи OI/taker поток,
+// никога кръстосано проверен срещу SHORT-а, който реално бе изпратен).
+// pickImpulseForDirection (28.12.2026, DIRECTION & EXECUTION ENGINE - MR
+// STANDARD интеграция, т.1 от новата директива) - чист адаптер, НЕ нова
+// detection логика. detectFreshImpulseAtr по-горе връща ЕДИН "победител"
+// (по-силния по moveAtr тоя тик) + .opposite (по-слабия, но СЪЩО
+// структурно валиден - минал СЪЩИТЕ филтри в самата detectFreshImpulseAtr).
+// EARLY ENTRY пътят (evaluateEarlyEntryDirectionCandidate по-горе) работи
+// само когато кандидатската посока Е победителят (иначе честно
+// "no_matching_impulse_this_tick") - затова там resolveEarlyEntryDirectionRegime
+// винаги получава impulse.direction===direction. MR STANDARD (МЕАН
+// REVERSION/TREND CONTINUATION, виж wiring-а в processWatchlistSymbol) е
+// НЕЗАВИСИМ established state machine (SETUP/ARMED/ENTRY, базиран на
+// TARGET/confidence/trap/auction/migration score-ове, НЕ на
+// detectFreshImpulseAtr) - entryResult.direction/trendEntryResult.direction
+// МОЖЕ да Е по-слабата (opposite) страна тоя тик (точно документирания SUI
+// конфликт кейс - виж коментарите по-горе). Тук само РАЗМЕНЯМЕ кои от двата
+// вече смятани кандидата е "собствен" срещу "насрещен" спрямо direction -
+// нулево ново изчисление, нулева промяна в самата detectFreshImpulseAtr.
+function pickImpulseForDirection(rawImpulse, direction) {
+  if (!rawImpulse) return null;
+  if (rawImpulse.direction === direction) return rawImpulse;
+  if (rawImpulse.opposite?.direction === direction) {
+    return { ...rawImpulse.opposite, opposite: { ...rawImpulse } };
+  }
+  return null;
+}
+
+function resolveEarlyEntryDirectionRegime({ direction, mechanism, impulse, marketResult }) {
+  const flow = evaluateEarlyEntryFlowContext({ direction, marketResult });
+
+  const opposite = impulse?.opposite ?? null;
+  if (opposite) {
+    const oppositeFlow = evaluateEarlyEntryFlowContext({ direction: opposite.direction, marketResult });
+    if (oppositeFlow.available && !oppositeFlow.contradicts && (flow.contradicts || !flow.available)) {
+      return { regime: EARLY_ENTRY_DIRECTION_REGIME.WAIT, reason: 'opposite_continuation_confirmed_by_flow', flow, opposite, oppositeFlow };
+    }
+  }
+
+  if (mechanism === 'a') {
+    // Продължение - изисква РЕАЛЕН потвърден пробив на triggerLevel (Bug 1,
+    // виж detectFreshImpulseAtr по-горе), не само "движение в правилата
+    // посока спрямо далечния swing екстремум".
+    if (!impulse?.breakoutConfirmed) {
+      return { regime: EARLY_ENTRY_DIRECTION_REGIME.WAIT, reason: 'continuation_breakout_not_confirmed', flow };
+    }
+    if (flow.contradicts) {
+      return { regime: EARLY_ENTRY_DIRECTION_REGIME.WAIT, reason: 'continuation_contradicted_by_flow', flow };
+    }
+    return { regime: direction === 'long' ? EARLY_ENTRY_DIRECTION_REGIME.LONG_CONTINUATION : EARLY_ENTRY_DIRECTION_REGIME.SHORT_CONTINUATION, flow };
+  }
+
+  // mechanism === 'b' - обрат. detectMrRegimeQuietReversal (established,
+  // непроменена) ВЕЧЕ изисква обективно потвърждение на самата свинг
+  // структура, ПРЕДИ liveEval.eligible изобщо да е true тук:
+  // structurePreserved (никоя свещ след екстремума не го е пробила обратно),
+  // calmedDown, recoveryAtr >= MR_QUIET_REVERSAL_MIN_RECOVERY_ATR_MULT
+  // (кумулативно възстановяване спрямо ATR, не единичен спайк), stillMoving,
+  // обем не пресъхнал - "обективно нарушена предишна структура" (Bug 2,
+  // собственик) вече е вградено изискване ТУК, на 5м таймфрейма, където
+  // самият мех. Б реално работи - не допълнителна бариера.
+  // structureBreak15m (evaluateEarlyEntry15mStructureBreakConfirmed по-горе) -
+  // ЧИСТО диагностично поле на по-грубия 15м таймфрейм, НЕ гейтващо тук:
+  // 15м close по естество изостава зад вече потвърден 5м recovery - твърд
+  // гейт на тоя по-груб таймфрейм би блокирал валидни мех. Б кандидати без
+  // реална полза (established detectMrRegimeQuietReversal остава
+  // единственият структурен gatekeeper за REVERSAL, непроменен).
+  const structureBreak15m = evaluateEarlyEntry15mStructureBreakConfirmed({ direction, c15Closed: marketResult?.c15Closed });
+  // ПОПРАВКА (28.12.2026, собственик, независим преглед на PR #314) -
+  // "връща short_reversal дори при impulse:null, неизвестен поток и
+  // непотвърдена структура." Директивата изисква "ПОТВЪРДЕН НОВ НАСРЕЩЕН
+  // ИМПУЛС", не само "липса на противоречие" - преди тая проверка
+  // функцията разчиташе изцяло на !flow.contradicts, което UNKNOWN поток
+  // подвеждащо подминаваше. impulse!=null тук значи detectFreshImpulseAtr
+  // РЕАЛНО вижда движение в тая посока тоя тик (established структурен
+  // сигнал, нулево ново изчисление); structureBreak15m.brokeInDirection е
+  // алтернативно позитивно потвърждение на по-грубия таймфрейм. Без нито
+  // едното от двете - недостатъчна доказателствена база, WAIT, не REVERSAL
+  // по подразбиране (МЕХ. Б в EARLY ENTRY пътя винаги получава impulse!=null
+  // по конструкция, виж evaluateEarlyEntryDirectionCandidate по-горе - тая
+  // проверка е предпазна конкретно за MR STANDARD wiring-а, където
+  // pickImpulseForDirection може честно да върне null).
+  if (!impulse && !structureBreak15m?.brokeInDirection) {
+    return { regime: EARLY_ENTRY_DIRECTION_REGIME.WAIT, reason: 'reversal_impulse_not_confirmed', flow, structureBreak15m };
+  }
+  if (flow.contradicts) {
+    return { regime: EARLY_ENTRY_DIRECTION_REGIME.WAIT, reason: 'reversal_contradicted_by_flow', flow, structureBreak15m };
+  }
+  return { regime: direction === 'long' ? EARLY_ENTRY_DIRECTION_REGIME.LONG_REVERSAL : EARLY_ENTRY_DIRECTION_REGIME.SHORT_REVERSAL, flow, structureBreak15m };
+}
+
+// РЕЖИМЪТ ОПРЕДЕЛЯ ДОПУСТИМИЯ ПЛАН ПРЕДИ ИЗБОРА ПО ИЗПЪЛНИМОСТ/R:R (28.12.2026,
+// собственик, независим преглед на PR #314, т.2) - evaluateEarlyEntryIndependentAB
+// (по-долу) досега се викаше ПРЕДИ каквато и да е режимна проверка - самата
+// проверка на посоката се случваше чак СЛЕД като А/Б вече бяха избрали
+// победител по изпълнимост. "Режимът трябва да определя допустимия план
+// ПРЕДИ избора по изпълнимост/R:R." Тук - ЕДИН пресен detectFreshImpulseAtr
+// (marketResult.c5Closed вече наличен, нулев нов fetch) вместо замразения
+// candidate.impulse (established earlyEntryCandidateLock пази СРОКА/
+// triggerLevel непроменени - "запазените triggerLevel и срок не означават
+// замразена посока: преоцени я с наличните текущи свещи" - само ПОСОЧНАТА
+// преоценка на режима е прясна, не самата брава/прозорец). Връща кои от
+// заявените механизми (fromA/fromB) реално минават режима тоя тик - ако
+// НИТО един, няма смисъл изобщо да се пробва evaluateEarlyEntryLiveEval
+// (спестява и ненужен MEXC live fetch при WAIT, допълнителна полза към
+// "без увеличение на бюджета").
+function resolveEarlyEntryAllowedMechanisms({ direction, marketResult, now, fromA, fromB }) {
+  const freshImpulseRaw = detectFreshImpulseAtr(marketResult.c5Closed, now);
+  const freshImpulse = pickImpulseForDirection(freshImpulseRaw, direction);
+  const result = {};
+  if (fromA) {
+    const regimeA = resolveEarlyEntryDirectionRegime({ direction, mechanism: 'a', impulse: freshImpulse, marketResult });
+    if (regimeA.regime !== EARLY_ENTRY_DIRECTION_REGIME.WAIT) result.a = regimeA; else result.aWait = regimeA;
+  }
+  if (fromB) {
+    const regimeB = resolveEarlyEntryDirectionRegime({ direction, mechanism: 'b', impulse: freshImpulse, marketResult });
+    if (regimeB.regime !== EARLY_ENTRY_DIRECTION_REGIME.WAIT) result.b = regimeB; else result.bWait = regimeB;
+  }
+  return result;
 }
 
 // ═══ EARLY ENTRY ENGINE - LIVE ПРОМОЦИЯ (25.12.2026, собственик,
@@ -20747,7 +21104,218 @@ async function evaluateEarlyEntryLiveEval(episode, marketResult, now, direction,
   return { eligible: true, liveEval, minutesSinceImpulseStart, maxChase, executableRefPrice, mexcLivePrice };
 }
 
-function writeEarlyEntry(episode, now, direction, candidate, liveResult, fromA, marketResult, chosenMechanism, chosenReason, shadowOtherPlan) {
+// ═══ ПЛАН ЗА УПРАВЛЕНИЕ НА ПРОДЪЛЖАВАЩО ДВИЖЕНИЕ (28.12.2026, DIRECTION &
+// EXECUTION ENGINE, собственик, т.5 - "запазваме оригиналния защитен SL...
+// план за управление СЛЕД ENTRY (само известия, без автоматична промяна на
+// позицията)... breakeven на ниво нетна безубитъчност при +1R, после
+// защитен ATR/структурен trailing stop само в благоприятна посока") ═════
+// ЧИСТО известителен (notificationOnly:true) - НЕ сменя liveEval.primarySl/
+// primaryTp, НЕ автоматизира никаква промяна на позицията, само персистира
+// план ЗА БЪДЕЩИ известия (бъдеща, отделно одобрена доставка). riskPerUnit/
+// totalCostPct/atr5m са ВЕЧЕ изчислени за самия ENTRY по-горе - нулево ново
+// изчисление/заявка. partialExit СЪЗНАТЕЛНО НЕ е калибриран тук - реално
+// ниво/процент за частично затваряне изисква действителното MFE/R
+// разпределение от вече събраните /early-entry-shadow данни, не
+// изфабрикуван праг ("без предположения", собственик) - честно оставено
+// като открит въпрос за отделна калибровка с реални данни.
+function buildEarlyEntryManagementPlan({ direction, entryPrice, sl, atr5m, totalCostPct }) {
+  if (entryPrice == null || sl == null) return null;
+  const sign = direction === 'long' ? 1 : -1;
+  const riskPerUnit = Math.abs(entryPrice - sl);
+  if (!(riskPerUnit > 0)) return null;
+  const costFraction = (totalCostPct ?? 0) / 100;
+  return {
+    version: 'deeng-v1', notificationOnly: true,
+    breakeven: {
+      triggerRMultiple: 1, triggerAtPrice: entryPrice + sign * riskPerUnit,
+      // Нетно безубитъчно ниво СЛЕД разходи, не бруто вход (established
+      // totalCostPct - собственик, 13.12.2026, "брутен vs нетен резултат").
+      moveStopTo: entryPrice * (1 + sign * costFraction),
+      // notifiedAt (28.12.2026, т.4 от независимия преглед на PR #314) -
+      // виж advanceEarlyEntryManagementPlan по-долу - кога РЕАЛНО е пратено
+      // известието, не само кога е ИЗЧИСЛЕНО нивото (тук).
+      notifiedAt: null,
+    },
+    trailing: {
+      startsAfterRMultiple: 1, method: 'atr_structure',
+      // EARLY_ENTRY_MAX_CHASE_ATR_MULT - established константа, реюз, не
+      // нов изфабрикуван множител.
+      atrMultiple: (atr5m > 0) ? EARLY_ENTRY_MAX_CHASE_ATR_MULT : null,
+      rule: 'only_moves_favorably',
+      // currentStop/lastNotifiedAt (28.12.2026, т.4) - виж
+      // advanceEarlyEntryManagementPlan по-долу.
+      currentStop: null, lastNotifiedAt: null,
+    },
+    // ПОПРАВКА (28.12.2026, собственик, независима проверка на d9157c5) -
+    // "Отдели състоянието на управлението от фиксирания статистически
+    // резултат... Управлението да приключва според собствения защитен
+    // стоп/обезсилване." closedAt/closeReason - СОБСТВЕНОТО състояние на
+    // управлението (виж isEarlyEntryManagementActive по-долу), НЕЗАВИСИМО от
+    // episode.earlyEntryOutcome.resolved (статистическия FirstTouch резолвер,
+    // ограничен до 360-мин хоризонт - виж resolveFirstTouchOutcomeGeneric).
+    closedAt: null, closeReason: null,
+    // partialExit - ЯВНО implemented:false (не само calibrated:false) -
+    // собственикът поиска недвусмислено "нереализиран, не готова функция":
+    // нито едно ниво/процент за частично затваряне НЕ съществува никъде в
+    // тая функция - честно открит въпрос, не функция в очакване на калибровка.
+    partialExit: { implemented: false, calibrated: false, reason: 'not_yet_implemented_requires_real_mfe_r_distribution' },
+  };
+}
+
+// УПРАВЛЕНИЕТО Е ОТДЕЛНО СЪСТОЯНИЕ ОТ ФИКСИРАНИЯ СТАТИСТИЧЕСКИ РЕЗУЛТАТ
+// (28.12.2026, собственик, независима проверка на d9157c5 - "resolveFirstTouchOutcomeGeneric
+// връща resolved:true и status:'horizon_expired_no_touch' след 360 минути...
+// управлението реално спира на статистическия хоризонт"). episode.earlyEntryOutcome
+// обслужва СТАТИСТИКАТА (FirstTouch за permanent stats) - 'horizon_expired_no_touch'
+// там значи "360-мин прозорецът за СТАТИСТИЧЕСКО измерване изтече БЕЗ
+// докосване", НЕ "позицията е приключена" - цената реално никога не е
+// напускала SL/TP коридора, runner-ът остава отворен. Управлението спира
+// САМО на ГЕНУИННО докосване (tp_reached/sl_breached_needs_reassessment/
+// unconfirmed_sequence - вкл. двусмислената последователност, честно
+// третирана като вероятно приключена, не като "сигурно отворена") ИЛИ на
+// собствения си защитен стоп (closedAt, виж evaluateEarlyEntryManagementNotification/
+// advanceEarlyEntryManagementPlan по-долу). Няма планиран многоцелеви
+// ladder/runner отвъд единствения primaryTp в тая версия на EARLY ENTRY -
+// затова tp_reached легитимно приключва управлението (100% от позицията),
+// без да се фабрикува несъществуваща "остава ли runner" логика.
+function isEarlyEntryManagementActive(episode) {
+  const plan = episode?.earlyEntry?.managementPlan;
+  if (!plan || plan.notificationOnly !== true) return false;
+  if (plan.closedAt != null) return false;
+  const outcomeStatus = episode.earlyEntryOutcome?.status ?? null;
+  if (outcomeStatus != null && outcomeStatus !== 'horizon_expired_no_touch') return false;
+  return true;
+}
+
+// ПРАКТИЧЕСКА ДОСТАВКА НА УПРАВЛЕНСКИЯ ПЛАН (28.12.2026, собственик,
+// независим преглед на PR #314, т.4 - "Представи ясно как ще работят
+// практическите известия... Не представяй записа като вече работещо
+// управление.") buildEarlyEntryManagementPlan по-горе само СМЯТА
+// нивата - сама по себе си НЕ доставя нищо. Тук е РЕАЛНАТА проверка всеки
+// тик (СЪЩИЯТ вече изтеглен result.price/c5Closed от processMrPoolMember,
+// виж wiring-а там - нулев нов fetch) дали текущата цена Е достигнала
+// следващия праг на плана - само ИЗВЕСТИЕ (Telegram), НИКОГА автоматична
+// промяна на позицията или SL в самия exchange. Монотонно - веднъж
+// достигнат праг, никога не се връща назад (trailing само се "движи в
+// полза", breakeven.notifiedAt веднъж записан никога не се нулира) - никое
+// известие не се дублира. partialExit СЪЗНАТЕЛНО извън тая функция -
+// calibrated:false (виж buildEarlyEntryManagementPlan) - изпращане на
+// некалибриран праг би било точно фабрикуване, изрично забранено от
+// собственика ("без произволни прагове").
+function evaluateEarlyEntryManagementNotification({ managementPlan, direction, currentPrice, atr5m, sl, now }) {
+  if (!managementPlan || currentPrice == null) return null;
+  const sign = direction === 'long' ? 1 : -1;
+  const reached = (level) => level != null && sign * (currentPrice - level) >= 0;
+
+  // СОБСТВЕН ЗАЩИТЕН СТОП (28.12.2026, собственик, независима проверка на
+  // d9157c5 и после a089588 - "след horizon_expired_no_touch първоначалният
+  // SL/TP вече не се следи, а преди беззагубност effectiveStop е null...
+  // неправомерно известие за беззагубност на вече обезсилен план") -
+  // ПОПРАВКА: ефективният стоп вече ПАДА обратно на оригиналния `sl`, НЕ
+  // null, когато нито trailing нито breakeven още не са се задействали.
+  // Предишната версия разчиташе implicitно на episode.earlyEntryOutcome/
+  // resolveEarlyEntryOutcome да следи оригиналния SL - вярно САМО вътре в
+  // 360-мин статистическия прозорец (resolveFirstTouchOutcomeGeneric);
+  // СЛЕД хоризонта тоя резолвер завинаги замръзва на 'horizon_expired_no_touch'
+  // и никога повече не проверява нови свещи - управлението оставаше сляпо
+  // точно когато статистиката спре да гледа. Сега управлението е напълно
+  // самодостатъчно на собствения си защитен стоп от входа до затварянето,
+  // независимо дали статистическият резолвер все още наблюдава.
+  const effectiveStop = managementPlan.trailing.currentStop ?? (managementPlan.breakeven.notifiedAt ? managementPlan.breakeven.moveStopTo : sl);
+  if (effectiveStop != null && sign * (currentPrice - effectiveStop) <= 0) {
+    return { type: 'management_stop_hit', at: now, stopPrice: effectiveStop };
+  }
+
+  if (!managementPlan.breakeven.notifiedAt && reached(managementPlan.breakeven.triggerAtPrice)) {
+    return { type: 'breakeven', at: now, moveStopTo: managementPlan.breakeven.moveStopTo };
+  }
+  // Trailing само СЛЕД като breakeven вече е известен (established
+  // "startsAfterRMultiple:1" ред, buildEarlyEntryManagementPlan по-горе) -
+  // atrMultiple null (atr5m недостъпен при ENTRY) значи честно пропускаме
+  // trailing стъпката изцяло, не фабрикуваме множител.
+  if (managementPlan.breakeven.notifiedAt && managementPlan.trailing.atrMultiple > 0 && atr5m > 0) {
+    const candidateStop = currentPrice - sign * managementPlan.trailing.atrMultiple * atr5m;
+    const lastStop = managementPlan.trailing.currentStop ?? managementPlan.breakeven.moveStopTo;
+    // "само се движи в полза" (established правило, buildEarlyEntryManagementPlan
+    // по-горе) - известяваме само ако НОВОТО ниво Е по-защитено от lastStop,
+    // никога назад.
+    if (sign * (candidateStop - lastStop) > 0) {
+      return { type: 'trailing_update', at: now, newStop: candidateStop, previousStop: lastStop };
+    }
+  }
+  return null;
+}
+
+// Мутира episode.earlyEntry.managementPlan (notifiedAt/currentStop/closedAt) -
+// извиква се от processMrPoolMember СЛЕД saveMrEpisode веригата там, виж
+// wiring-а. Връща известието (или null) - caller-ът праща самото Telegram
+// съобщение, тая функция само решава/маркира. isEarlyEntryManagementActive
+// (28.12.2026, собственик, независима проверка на d9157c5) - ЕДИНСТВЕНИЯТ
+// гейт, вече ЖИВЕЕ ТУК (не в processMrPoolMember caller-а) - отделя
+// управлението от статистическия episode.earlyEntryOutcome.resolved флаг.
+function advanceEarlyEntryManagementPlan(episode, result, now) {
+  if (!isEarlyEntryManagementActive(episode)) return null;
+  const plan = episode.earlyEntry.managementPlan;
+  const direction = episode.earlyEntry.direction;
+  const currentPrice = result?.price ?? null;
+  const atr5m = episode.earlyEntry.atr5m ?? null;
+  // sl (28.12.2026, собственик, поправка СЛЕД a089588) - вече ВИНАГИ подаден,
+  // за да effectiveStop по-горе никога не е null преди breakeven.
+  const sl = episode.earlyEntry.sl ?? null;
+  const notification = evaluateEarlyEntryManagementNotification({ managementPlan: plan, direction, currentPrice, atr5m, sl, now });
+  if (!notification) return null;
+  if (notification.type === 'breakeven') {
+    plan.breakeven.notifiedAt = now;
+    plan.trailing.currentStop = notification.moveStopTo;
+  } else if (notification.type === 'trailing_update') {
+    plan.trailing.currentStop = notification.newStop;
+    plan.trailing.lastNotifiedAt = now;
+  } else if (notification.type === 'management_stop_hit') {
+    // ТЕРМИНАЛНО - собственият защитен стоп е достигнат, управлението
+    // приключва (closedAt), независимо от статистическия FirstTouch статус.
+    plan.closedAt = now;
+    plan.closeReason = 'management_stop_hit';
+  }
+  return notification;
+}
+
+// Текст на известието - реюз на established формат (символ/посока/ниво),
+// НЕ ново известие-семейство. Изрично "известие", не "изпълнена команда" -
+// собственикът настоя "без автоматични сделки".
+function buildEarlyEntryManagementNotificationText(episode, notification) {
+  const symbol = episode.symbol;
+  const dirIcon = episode.earlyEntry.direction === 'long' ? '🟢 LONG' : '🔴 SHORT';
+  const lines = [`📐 УПРАВЛЕНИЕ НА ПОЗИЦИЯТА - ${symbol} ${dirIcon}`, ''];
+  if (notification.type === 'breakeven') {
+    lines.push('Достигнато +1R - преместете стопа на ниво, безубиточно СЛЕД разходите (само известие, не автоматична промяна):');
+    lines.push(`Нов стоп: ${notification.moveStopTo}`);
+  } else if (notification.type === 'trailing_update') {
+    lines.push('Защитен (ATR/структурен) trailing stop - само в полза на позицията (само известие, не автоматична промяна):');
+    lines.push(`${notification.previousStop} → ${notification.newStop}`);
+  } else {
+    // management_stop_hit (28.12.2026, собственик, независима проверка на
+    // d9157c5) - управлението приключва тук, по собствения си защитен стоп -
+    // не твърди, че сделката Е затворена на тая цена (без потвърдена MEXC
+    // котировка, виж предупреждението по-долу) - само че защитното ниво е
+    // достигнато.
+    lines.push('Собственият защитен стоп на управлението е достигнат - управлението приключва тук (само известие, не автоматична промяна):');
+    lines.push(`Ниво: ${notification.stopPrice}`);
+  }
+  lines.push('');
+  // MEXC НАДЕЖДНОСТ (28.12.2026, собственик, независима проверка на d9157c5,
+  // т. "При липса на надеждна MEXC Futures цена известието не трябва да
+  // твърди потвърдено изпълнение") - управлението ползва СЪЩАТА вече
+  // изтеглена result.price (established, нулев нов fetch - "без нови
+  // заявки"), НЕ жива потвърдена MEXC фючърсна котировка (за разлика от
+  // самия ENTRY момент, виж calcMexcExecutionConfirmed/mexcLivePrice по-горе) -
+  // известието изрично никога не твърди потвърдено изпълнение на тая цена.
+  lines.push('⚠️ Ниво спрямо референтна цена - без потвърдена MEXC фючърсна котировка, не твърди потвърдено изпълнение.');
+  lines.push('');
+  lines.push(buildSignalTagLine({ strategy: 'EARLY ENTRY', status: 'MANAGEMENT', version: EARLY_ENTRY_LOGIC_VERSION, now: notification.at }));
+  return lines.join('\n');
+}
+
+function writeEarlyEntry(episode, now, direction, candidate, liveResult, fromA, marketResult, chosenMechanism, chosenReason, shadowOtherPlan, directionRegime) {
   const liveEval = liveResult.liveEval;
   episode.earlyEntry = {
     // Уникален идентификатор НА САМИЯ ENTRY (Жокер одит т.19, поправка т.1 -
@@ -20793,6 +21361,16 @@ function writeEarlyEntry(episode, now, direction, candidate, liveResult, fromA, 
     // същия момент, цена, риск и разходи" - ЗАГУБИЛИЯТ (невлязъл) план,
     // чисто observability, никога не участва в решението.
     shadowAlternateMechanismPlan: shadowOtherPlan ?? null,
+    // directionRegime (28.12.2026, DIRECTION & EXECUTION ENGINE) - потвърденият
+    // режим (LONG/SHORT_CONTINUATION/REVERSAL), на базата на който тоя ENTRY
+    // реално е допуснат да мине - виж resolveEarlyEntryDirectionRegime по-горе.
+    directionRegime: directionRegime ?? null,
+    // managementPlan (т.5 от директивата) - виж buildEarlyEntryManagementPlan
+    // по-горе за пълния коментар. Нулево влияние върху самия ENTRY SL/TP.
+    managementPlan: buildEarlyEntryManagementPlan({
+      direction, entryPrice: liveEval.entryPrice, sl: liveEval.primarySl,
+      atr5m: candidate.gate?.atr5m ?? null, totalCostPct: liveEval.totalCostPct ?? null,
+    }),
   };
 }
 
@@ -21189,30 +21767,58 @@ async function attemptEarlyEntryConflictResolution(env, episode, shadow, marketR
   }
 
   let winner = null;
+  let lastRegimeWait = null;
   for (const direction of stillOpen) {
     const fromA = shadow.a.signal?.direction === direction;
     const fromB = shadow.b[direction]?.signal != null;
     const candidate = evaluateEarlyEntryDirectionCandidate(episode, marketResult, now, direction, fromA, fromB);
     if (!candidate.eligible) continue;
-    let liveResult, chosenMechanism = candidate.mechanism, chosenReason = null, shadowOtherPlan = null;
-    if (fromA && fromB) {
+    // DIRECTION & EXECUTION ENGINE (28.12.2026, собственик, независим преглед
+    // на PR #314, т.2) - режимът (виж resolveEarlyEntryAllowedMechanisms
+    // по-горе, ПРЕСЕН импулс, не замразения candidate.impulse) решава КОЙ
+    // механизъм изобщо е допустим ПРЕДИ evaluateEarlyEntryLiveEval/
+    // evaluateEarlyEntryIndependentAB - тоя CONFLICT път (противоположни
+    // посоки за СЪЩИЯ episode/тик) е ТОЧНО МАГМА сценарият, заради който тая
+    // проверка съществува. Ако НИТО един от заявените механизми мине
+    // режима - ЧАКАМЕ тая посока, пробваме следващата отворена в stillOpen.
+    const allowed = resolveEarlyEntryAllowedMechanisms({ direction, marketResult, now, fromA, fromB });
+    if (!allowed.a && !allowed.b) {
+      lastRegimeWait = { direction, mechanism: candidate.mechanism, ...(allowed.aWait ?? allowed.bWait) };
+      continue;
+    }
+    let liveResult, chosenMechanism, chosenReason = null, shadowOtherPlan = null, directionRegime;
+    if (allowed.a && allowed.b) {
+      // И двата механизма независимо режимно потвърдени за тая посока -
+      // established правило 2 (25.12.2026, Жокер одит т.24, допълнение на
+      // собственика) остава в сила ТОЧНО за тоя остатъчен случай, когато
+      // режимът сам не може да разграничи - виж коментара над
+      // evaluateEarlyEntryIndependentAB.
       const ab = await evaluateEarlyEntryIndependentAB(episode, marketResult, now, direction, candidate);
       if (!ab.winner) continue;
       liveResult = ab.winner; chosenMechanism = ab.chosenMechanism; chosenReason = ab.chosenReason; shadowOtherPlan = ab.shadowOtherPlan;
+      directionRegime = chosenMechanism === 'a' ? allowed.a : allowed.b;
     } else {
-      liveResult = await evaluateEarlyEntryLiveEval(episode, marketResult, now, direction, fromA, candidate.impulse, candidate.gate.atr5m);
+      const onlyFromA = !!allowed.a;
+      liveResult = await evaluateEarlyEntryLiveEval(episode, marketResult, now, direction, onlyFromA, candidate.impulse, candidate.gate.atr5m);
       if (!liveResult.eligible) continue;
+      chosenMechanism = onlyFromA ? 'a' : 'b';
+      directionRegime = onlyFromA ? allowed.a : allowed.b;
     }
-    winner = { direction, fromA, candidate, liveResult, chosenMechanism, chosenReason, shadowOtherPlan };
+    winner = { direction, fromA, candidate, liveResult, chosenMechanism, chosenReason, shadowOtherPlan, directionRegime };
     break; // ЕДНА посока стига - detectLocalImpulseMove вече избра по-силната тоя тик, няма как двете да минат едновременно
   }
 
   if (!winner) {
     episode.earlyEntryConflict = { at: episode.earlyEntryConflict?.at ?? now, directions: sortedDirections, expired: false };
+    // earlyEntryDirectionWait (28.12.2026) - ЧИСТО диагностично поле, честно
+    // разкрива ЗАЩО конфликтът остава неразрешен тоя тик, когато причината е
+    // новата проверка (не старите гейтове) - следващ тик пробва пак, без
+    // изкуствено подновяване на прозорците.
+    if (lastRegimeWait) episode.earlyEntryDirectionWait = { at: now, ...lastRegimeWait };
     return true;
   }
 
-  writeEarlyEntry(episode, now, winner.direction, winner.candidate, winner.liveResult, winner.fromA, marketResult, winner.chosenMechanism, winner.chosenReason, winner.shadowOtherPlan);
+  writeEarlyEntry(episode, now, winner.direction, winner.candidate, winner.liveResult, winner.fromA, marketResult, winner.chosenMechanism, winner.chosenReason, winner.shadowOtherPlan, winner.directionRegime);
   episode.earlyEntryConflict = { at: episode.earlyEntryConflict?.at ?? now, directions: sortedDirections, expired: false, resolvedDirection: winner.direction, resolvedAt: now };
   // REVERSE EXPERIMENTAL (27.12.2026) - СЛЕД episode.earlyEntry вече напълно
   // построен, ПРЕДИ save - try/catch вътре гарантира нулево влияние върху
@@ -21273,8 +21879,29 @@ async function attemptEarlyEntryLivePromotion(env, episode, marketResult, now) {
     return true;
   }
 
-  let liveResult, chosenMechanism = candidate.mechanism, chosenReason = null, shadowOtherPlan = null;
-  if (fromA && fromB) {
+  // DIRECTION & EXECUTION ENGINE (28.12.2026, собственик, независим преглед
+  // на PR #314, т.2) - виж resolveEarlyEntryAllowedMechanisms по-горе
+  // (ПРЕСЕН импулс, насрещната impulse.opposite все още се проверява вътре
+  // в самата resolveEarlyEntryDirectionRegime - МАГМА казусът показа
+  // насрещния валиден кандидат да живее ИЗВЪН shadow.a/b, detectFreshImpulseAtr-
+  // овото opposite поле е единственият нулево-разходен източник, който го
+  // вижда и тук). Режимът решава кой механизъм е допустим ПРЕДИ
+  // изпълнимост/R:R - ако НИТО един, WAIT веднага, без да хабим MEXC fetch.
+  const allowed = resolveEarlyEntryAllowedMechanisms({ direction, marketResult, now, fromA, fromB });
+  if (!allowed.a && !allowed.b) {
+    const wait = allowed.aWait ?? allowed.bWait;
+    episode.earlyEntryGateMiss = {
+      at: now, direction, mechanism: candidate.mechanism, reason: `direction_engine_wait:${wait.reason}`,
+      directionRegime: wait,
+    };
+    return true;
+  }
+
+  let liveResult, chosenMechanism, chosenReason = null, shadowOtherPlan = null, directionRegime;
+  if (allowed.a && allowed.b) {
+    // И двата механизма независимо режимно потвърдени - established
+    // правило 2 (25.12.2026, Жокер одит т.24) остава в сила точно за тоя
+    // остатъчен случай - виж коментара над evaluateEarlyEntryIndependentAB.
     const ab = await evaluateEarlyEntryIndependentAB(episode, marketResult, now, direction, candidate);
     if (!ab.winner) {
       episode.earlyEntryGateMiss = {
@@ -21289,8 +21916,10 @@ async function attemptEarlyEntryLivePromotion(env, episode, marketResult, now) {
       return true;
     }
     liveResult = ab.winner; chosenMechanism = ab.chosenMechanism; chosenReason = ab.chosenReason; shadowOtherPlan = ab.shadowOtherPlan;
+    directionRegime = chosenMechanism === 'a' ? allowed.a : allowed.b;
   } else {
-    liveResult = await evaluateEarlyEntryLiveEval(episode, marketResult, now, direction, fromA, candidate.impulse, candidate.gate.atr5m);
+    const onlyFromA = !!allowed.a;
+    liveResult = await evaluateEarlyEntryLiveEval(episode, marketResult, now, direction, onlyFromA, candidate.impulse, candidate.gate.atr5m);
     if (!liveResult.eligible) {
       episode.earlyEntryGateMiss = {
         at: now, direction, mechanism: candidate.mechanism, reason: liveResult.reason,
@@ -21300,9 +21929,11 @@ async function attemptEarlyEntryLivePromotion(env, episode, marketResult, now) {
       };
       return true;
     }
+    chosenMechanism = onlyFromA ? 'a' : 'b';
+    directionRegime = onlyFromA ? allowed.a : allowed.b;
   }
 
-  writeEarlyEntry(episode, now, direction, candidate, liveResult, fromA, marketResult, chosenMechanism, chosenReason, shadowOtherPlan);
+  writeEarlyEntry(episode, now, direction, candidate, liveResult, fromA, marketResult, chosenMechanism, chosenReason, shadowOtherPlan, directionRegime);
   // REVERSE EXPERIMENTAL (27.12.2026) - виж коментара в
   // attemptEarlyEntryConflictResolution по-горе.
   attachReverseEarlyEntryExperimental(env, episode, direction, marketResult, candidate, liveResult, now, chosenMechanism);
