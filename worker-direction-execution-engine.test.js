@@ -616,68 +616,90 @@ describe('(12) QUEUED пул - buildQueueFastLookMarketResult ЧЕСТНО ли�
 // tp 0.708275, netRiskRewardRatio≈5.774 - по-високото R:R идва главно от
 // по-тесен SL, не от доказано правилна посока (собственик).
 //
-// ЧЕСТНО ЗА ДАННИТЕ: собственикът/координаторът бе помолен за реалната
-// суровa 5м/15м MEXC futures свещна история около тоя момент (виж
-// /analytics-candles диагностичния ендпойнт) - в тая сесия нямаше достъп
-// до production домейна (само вътрешното Cloudflare име "orange-grass-
-// d809" от коментар в кода), нито позволена мрежова политика за непознат
-// хост - потвърдено собственикът изрично одобри (отговор, 28.12.2026):
-// "синтетичният тест е допустим само като техническа регресия, не като
-// доказателство за исторически правилна посока... не блокирай останалата
-// реализация заради това". Затова candle фикстурата по-долу Е СИНТЕТИЧНА
-// (огледало+рескейл на established buildQuietReversalFixture - СЪЩАТА
-// структура, реюзната в (5) по-горе, само преобразувана в SHORT и
-// рескейлната до реалното EUL ценово ниво) - НЕ представлява доказана
-// историческа цена свещ по свещ. OI/taker-flow данните са ЧЕСТНО UNKNOWN
-// (marketResult без oiDeltaPct/takerDelta5m/takerDelta15m) - за разлика от
-// МАГМА, тоя episode няма queueImpulseNoEntry snapshot, затова вероятно
-// НЕ е имало заснет поток тоя тик (координаторско предположение, не
-// потвърдено чрез реален fetch в тая сесия). Ако реалните свещи/поток
-// пристигнат по-късно, тоя describe блок трябва да се замени/допълни, не
-// да се трие мълчаливо.
-describe('(13) EULUSDT - реален контролен казус (мех. Б, SHORT) - ЧЕСТНО синтетична candle фикстура (техническа регресия, НЕ исторически доказана), без поглед напред', () => {
-  function eulPatternFixture() {
-    // Огледало+рескейл на established buildQuietReversalFixture (виж (5) по-
-    // горе): open'=K-open, high'=K-low, low'=K-high, close'=K-close
-    // (K=199.5, превръща LONG swing-low-recovery в SHORT swing-high-
-    // decline), после линейно рескейлнато към реалното EUL ниво
-    // (EUL_BASE=0.6859 - СЪВПАДА с реалния ORIGINAL entryPrice, чиста
-    // координата на мащаба, не поглед напред към изхода на сделката).
-    const K = 199.5, EUL_BASE = 0.6859, EUL_SCALE = 0.02;
-    const mirrorRescale = (o, h, l, c) => {
-      const mo = K - o, mh = K - l, ml = K - h, mc = K - c;
-      const f = (p) => EUL_BASE + (p - 99.5) * EUL_SCALE;
-      return [f(mo), f(mh), f(ml), f(mc)];
-    };
-    const origTail = [
-      [100, 100.1, 99.5, 99.6, 1200],
-      [99.6, 99.75, 99.55, 99.7, 700],
-      [99.7, 99.9, 99.65, 99.85, 1000],
-      [99.85, 100.05, 99.8, 100.0, 1500],
-    ];
-    const flatEul = (n) => { const out = []; for (let i = 0; i < n; i++) out.push(candle(BASE + i * SPAN, EUL_BASE, EUL_BASE * 1.001, EUL_BASE * 0.999, EUL_BASE, 1000)); return out; };
-    const tail = origTail.map(([o, h, l, c, v], i) => {
-      const [no, nh, nl, nc] = mirrorRescale(o, h, l, c);
-      return candle(BASE + (70 + i) * SPAN, no, nh, nl, nc, v);
-    });
-    const c5 = [...flatEul(70), ...tail];
-    const now = BASE + 73 * SPAN + 60000;
-    return { now, c5 };
-  }
+// ЗАМЕНЕНО (28.12.2026, координатор, СЛЕД предходната синтетична версия) -
+// предходният опит (друга сесия) нямаше достъп до production домейна и
+// ползваше синтетична огледална фикстура, изрично одобрена от собственика
+// само като ВРЕМЕННА техническа регресия. Координиращата сесия ИМА достъп
+// до /analytics-candles (https://orange-grass-d809.gabas82.workers.dev,
+// token=SIGNAL15112026) и директно изтегли РЕАЛНАТА 5м MEXC futures
+// свещна история [1798410000000, 1798422900000] (44 свещи, 40 затворени
+// до момента на сигнала) - candles5m по-долу Е ДОСЛОВНО тая заявка,
+// потвърдена ръчно: detectMrRegimeQuietReversal(closed,'short') върху нея
+// намира swingAt=1798419900000, swingPrice=0.6955 (почти идентично на
+// реалния запис в production - swingAt 1798416900000/swingPrice 0.6956,
+// малка разлика заради 90-мин lookback прозореца на детектора спрямо
+// точния исторически tick - НЕ фабрикувана цифра, директен fetch
+// резултат), lastPrice=0.6861 (≈реалния entryPrice 0.6859). БЕЗ поглед
+// напред - candles5m спира ТОЧНО на последната ЗАТВОРЕНА свещ преди
+// сигнала (openTime+5мин <= at=1798422015437), никоя по-късна цена не е
+// ползвана. OI/taker-flow данните са ЧЕСТНО UNKNOWN (marketResult без
+// oiDeltaPct/takerDelta5m/takerDelta15m) - потвърдено: тоя episode e бил
+// в QUEUED/TOP5 пула (queueImpulseRank.rank=5, top5History) в момента на
+// сигнала, не в активния пул - точно задача 2 по-горе важи тук буквално,
+// не хипотетично.
+describe('(13) EULUSDT - реален контролен казус (мех. Б, SHORT) - РЕАЛНА production candle история (/analytics-candles, episode 1213879b51fb6e898a22), без поглед напред', () => {
+  const candles5m = [
+    { openTime: 1798410000000, open: 0.7051, high: 0.7062, low: 0.7038, close: 0.7041, volume: 33976 },
+    { openTime: 1798410300000, open: 0.704, high: 0.7041, low: 0.7027, close: 0.7037, volume: 168324 },
+    { openTime: 1798410600000, open: 0.7039, high: 0.7039, low: 0.7004, close: 0.7007, volume: 80515 },
+    { openTime: 1798410900000, open: 0.7001, high: 0.703, low: 0.7, close: 0.702, volume: 14820 },
+    { openTime: 1798411200000, open: 0.7025, high: 0.7029, low: 0.7018, close: 0.7023, volume: 4158 },
+    { openTime: 1798411500000, open: 0.7024, high: 0.703, low: 0.7018, close: 0.7025, volume: 18772 },
+    { openTime: 1798411800000, open: 0.7023, high: 0.7023, low: 0.7017, close: 0.7023, volume: 5073 },
+    { openTime: 1798412100000, open: 0.703, high: 0.7037, low: 0.7023, close: 0.7035, volume: 5421 },
+    { openTime: 1798412400000, open: 0.7038, high: 0.7049, low: 0.7037, close: 0.7038, volume: 4917 },
+    { openTime: 1798412700000, open: 0.7032, high: 0.7043, low: 0.7025, close: 0.7042, volume: 4857 },
+    { openTime: 1798413000000, open: 0.704, high: 0.705, low: 0.7027, close: 0.7041, volume: 4743 },
+    { openTime: 1798413300000, open: 0.704, high: 0.704, low: 0.7025, close: 0.7036, volume: 4113 },
+    { openTime: 1798413600000, open: 0.7035, high: 0.7036, low: 0.7024, close: 0.7028, volume: 5026 },
+    { openTime: 1798413900000, open: 0.7021, high: 0.7023, low: 0.6979, close: 0.6994, volume: 74509 },
+    { openTime: 1798414200000, open: 0.6997, high: 0.7024, low: 0.6987, close: 0.7001, volume: 15465 },
+    { openTime: 1798414500000, open: 0.7005, high: 0.7044, low: 0.7005, close: 0.7041, volume: 11238 },
+    { openTime: 1798414800000, open: 0.7042, high: 0.7046, low: 0.7035, close: 0.7038, volume: 11185 },
+    { openTime: 1798415100000, open: 0.7039, high: 0.7045, low: 0.702, close: 0.7045, volume: 5133 },
+    { openTime: 1798415400000, open: 0.7044, high: 0.7074, low: 0.7044, close: 0.7059, volume: 5862 },
+    { openTime: 1798415700000, open: 0.7058, high: 0.7074, low: 0.7058, close: 0.7065, volume: 6539 },
+    { openTime: 1798416000000, open: 0.706, high: 0.7064, low: 0.7003, close: 0.7008, volume: 6974 },
+    { openTime: 1798416300000, open: 0.7009, high: 0.7009, low: 0.6942, close: 0.6942, volume: 11889 },
+    { openTime: 1798416600000, open: 0.6943, high: 0.6943, low: 0.6919, close: 0.694, volume: 4665 },
+    { openTime: 1798416900000, open: 0.6948, high: 0.6952, low: 0.6926, close: 0.6934, volume: 5963 },
+    { openTime: 1798417200000, open: 0.6932, high: 0.6948, low: 0.6925, close: 0.6942, volume: 6435 },
+    { openTime: 1798417500000, open: 0.6946, high: 0.6948, low: 0.6937, close: 0.6946, volume: 11476 },
+    { openTime: 1798417800000, open: 0.6944, high: 0.6951, low: 0.6929, close: 0.6929, volume: 4944 },
+    { openTime: 1798418100000, open: 0.693, high: 0.6951, low: 0.6929, close: 0.6933, volume: 73883 },
+    { openTime: 1798418400000, open: 0.6935, high: 0.6942, low: 0.6929, close: 0.6934, volume: 28969 },
+    { openTime: 1798418700000, open: 0.6931, high: 0.6936, low: 0.6924, close: 0.6926, volume: 5454 },
+    { openTime: 1798419000000, open: 0.6927, high: 0.6933, low: 0.6903, close: 0.6924, volume: 4497 },
+    { openTime: 1798419300000, open: 0.6922, high: 0.6928, low: 0.6912, close: 0.6918, volume: 4673 },
+    { openTime: 1798419600000, open: 0.6922, high: 0.6944, low: 0.6918, close: 0.6942, volume: 5125 },
+    { openTime: 1798419900000, open: 0.6938, high: 0.6955, low: 0.6936, close: 0.6938, volume: 4870 },
+    { openTime: 1798420200000, open: 0.6939, high: 0.6942, low: 0.6926, close: 0.6927, volume: 7399 },
+    { openTime: 1798420500000, open: 0.6927, high: 0.6934, low: 0.6922, close: 0.6928, volume: 65798 },
+    { openTime: 1798420800000, open: 0.6925, high: 0.6927, low: 0.69, close: 0.6909, volume: 4550 },
+    { openTime: 1798421100000, open: 0.6908, high: 0.6908, low: 0.6881, close: 0.6886, volume: 19357 },
+    { openTime: 1798421400000, open: 0.6882, high: 0.6888, low: 0.6864, close: 0.6865, volume: 122796 },
+    { openTime: 1798421700000, open: 0.6866, high: 0.6872, low: 0.6851, close: 0.6861, volume: 41651 },
+  ];
+  const EUL_SIGNAL_AT = 1798422015437; // реалният at на доставения EARLY ENTRY SHORT
 
-  it('детекторът (установен, непроменен detectMrRegimeQuietReversal) реално намира SHORT обрат на тая фикстура - swingPrice≈0.696 (≈реалния SL 0.6961), lastPrice=0.6859 (=реалния entryPrice)', () => {
-    const { c5 } = eulPatternFixture();
-    const reversal = detectMrRegimeQuietReversal(c5, 'short');
+  it('детекторът (установен, непроменен detectMrRegimeQuietReversal) реално намира SHORT обрат върху РЕАЛНИТЕ свещи - swingPrice≈0.6955 (≈реалния SL 0.6961), lastPrice≈0.6861 (≈реалния entryPrice 0.6859)', () => {
+    const reversal = detectMrRegimeQuietReversal(candles5m, 'short');
     expect(reversal.found).toBe(true);
     expect(reversal.direction).toBe('short');
-    expect(reversal.lastPrice).toBeCloseTo(0.6859, 4);
-    expect(reversal.swingPrice).toBeCloseTo(0.6959, 3);
+    expect(reversal.lastPrice).toBeCloseTo(0.6861, 3);
+    expect(reversal.swingPrice).toBeCloseTo(0.6955, 3);
   });
 
-  it('ЧЕСТНО UNKNOWN поток (без oiDeltaPct/takerDelta5m/takerDelta15m, никакъв поглед напред) -> resolveEarlyEntryDirectionRegime НЕ блокира - short_reversal, съвпада с реално доставения SHORT', () => {
-    const { now, c5 } = eulPatternFixture();
-    const rawImpulse = detectFreshImpulseAtr(c5, now);
-    const marketResult = { c5Closed: c5, c15Closed: [] }; // ИЗРИЧНО без flow полета - честно UNKNOWN
+  it('detectFreshImpulseAtr върху РЕАЛНИТЕ свещи - breakoutConfirmed:true за SHORT, без структурно валиден LONG opposite тоя тик', () => {
+    const rawImpulse = detectFreshImpulseAtr(candles5m, EUL_SIGNAL_AT);
+    expect(rawImpulse.direction).toBe('short');
+    expect(rawImpulse.breakoutConfirmed).toBe(true);
+    expect(rawImpulse.opposite).toBeNull();
+  });
+
+  it('ЧЕСТНО UNKNOWN поток (без oiDeltaPct/takerDelta5m/takerDelta15m - потвърдено: episode е бил в QUEUED/TOP5 пула тоя тик, не активния) -> resolveEarlyEntryDirectionRegime НЕ блокира - short_reversal, съвпада с реално доставения SHORT', () => {
+    const rawImpulse = detectFreshImpulseAtr(candles5m, EUL_SIGNAL_AT);
+    const marketResult = { c5Closed: candles5m, c15Closed: [] }; // ИЗРИЧНО без flow полета - честно UNKNOWN (QUEUED пул)
     const regime = resolveEarlyEntryDirectionRegime({
       direction: 'short', mechanism: 'b', impulse: pickImpulseForDirection(rawImpulse, 'short'), marketResult,
     });
@@ -694,11 +716,11 @@ describe('(13) EULUSDT - реален контролен казус (мех. Б,
     expect(m[1]).toBe('direction, mechanism, impulse, marketResult');
     expect(m[1]).not.toMatch(/sl|tp|riskReward|netRiskReward/i);
     // Поведенчески - СЪЩИТЕ direction/mechanism/impulse/marketResult входове
-    // -> детерминирано СЪЩИЯТ регим, без значение на никакъв хипотетичен
-    // "R:R контекст" извън тях (функцията просто няма откъде да го прочете).
-    const { now, c5 } = eulPatternFixture();
-    const rawImpulse = detectFreshImpulseAtr(c5, now);
-    const marketResult = { c5Closed: c5, c15Closed: [] };
+    // (вкл. РЕАЛНИТЕ EUL свещи по-горе) -> детерминирано СЪЩИЯТ регим, без
+    // значение на никакъв хипотетичен "R:R контекст" извън тях (функцията
+    // просто няма откъде да го прочете).
+    const rawImpulse = detectFreshImpulseAtr(candles5m, EUL_SIGNAL_AT);
+    const marketResult = { c5Closed: candles5m, c15Closed: [] };
     const impulse = pickImpulseForDirection(rawImpulse, 'short');
     const r1 = resolveEarlyEntryDirectionRegime({ direction: 'short', mechanism: 'b', impulse, marketResult });
     const r2 = resolveEarlyEntryDirectionRegime({ direction: 'short', mechanism: 'b', impulse, marketResult });
