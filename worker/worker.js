@@ -11899,6 +11899,7 @@ export {
   calcDCALevels, checkDcaLevels, checkPriceLevels, sendWhatsApp, sendTelegram, scanSymbolSignals, checkMarketSignals, checkMacroSqueeze,
   calcCycleLongScore, calcCycleShortScore, computeCyclePhase, evaluateMrRegimeStructureBreakConfirmed5m,
   calcTargetScore, getTargetTier, evaluateTargetExhaustionShadow, calcTargetScoreShadow,
+  calcVolAcceleration, SPARK_VOL_RATIO_THRESHOLD, RELOAD_VOL_CONFIRM_RATIO,
   // СИГНАЛНО ОБОЗНАЧЕНИЕ (18.12.2026) - изложени за unit тестове.
   buildSignalTagLine, STANDARD_LOGIC_VERSION, MR_STANDARD_LOGIC_VERSION, ADAPTIVE_SHORT_LOGIC_VERSION,
   // TP1-TP5 ОБЩА РЕФЕРЕНТНА СТЪЛБИЦА (актуализирана 13.12.2026) - изложени за unit тестове.
