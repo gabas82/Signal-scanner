@@ -33,6 +33,8 @@ import worker, {
   evaluateEarlyEntryFlowContext, resolveEarlyEntryDirectionRegime, EARLY_ENTRY_DIRECTION_REGIME,
   buildEarlyEntryManagementPlan, evaluateEarlyEntryShadowForMember, attemptEarlyEntryLivePromotion,
   pickImpulseForDirection, buildQueueFastLookMarketResult, detectMrRegimeQuietReversal,
+  resolveEarlyEntryAllowedMechanisms, evaluateEarlyEntryManagementNotification, advanceEarlyEntryManagementPlan,
+  buildEarlyEntryManagementNotificationText, attemptEarlyEntryConflictResolution,
 } from './worker/worker.js';
 
 const realFetch = globalThis.fetch;
@@ -725,5 +727,237 @@ describe('(13) EULUSDT - реален контролен казус (мех. Б,
     const r1 = resolveEarlyEntryDirectionRegime({ direction: 'short', mechanism: 'b', impulse, marketResult });
     const r2 = resolveEarlyEntryDirectionRegime({ direction: 'short', mechanism: 'b', impulse, marketResult });
     expect(r1.regime).toBe(r2.regime);
+  });
+});
+
+// ПОПРАВКИ СЛЕД НЕЗАВИСИМИЯ ПРЕГЛЕД НА СОБСТВЕНИКА (28.12.2026, PR #314,
+// commit 8b4b1f5) - 4 конкретни точки, виж коментарите на самите поправки
+// по-горе в worker.js. Секции (14)-(17) по-долу покриват точно тия 4 точки.
+
+describe('(14) т.3 (поправка) - evaluateEarlyEntryFlowContext: ЕДИН самостоятелен сигнал никога не е достатъчен за contradicts (OI няма самостоятелна посока)', () => {
+  it('САМО OI (taker полетата null) - contradicts:false, независимо от знака (собственикът: "само положителен OI блокира SHORT, отрицателен - LONG" - бъг, вече поправен)', () => {
+    expect(evaluateEarlyEntryFlowContext({ direction: 'long', marketResult: { oiDeltaPct: -5 } }).contradicts).toBe(false);
+    expect(evaluateEarlyEntryFlowContext({ direction: 'short', marketResult: { oiDeltaPct: 5 } }).contradicts).toBe(false);
+  });
+  it('САМО taker5m или САМО taker15m (OI null) - също contradicts:false (симетрично за всеки единствен сигнал, не само OI)', () => {
+    expect(evaluateEarlyEntryFlowContext({ direction: 'long', marketResult: { takerDelta5m: -5 } }).contradicts).toBe(false);
+    expect(evaluateEarlyEntryFlowContext({ direction: 'long', marketResult: { takerDelta15m: -5 } }).contradicts).toBe(false);
+  });
+  it('ДВА независими сигнала, и двата обратно - contradicts:true (минимумът остава смислен - "нито ЕДИН" сам, но два стигат)', () => {
+    const flow = evaluateEarlyEntryFlowContext({ direction: 'long', marketResult: { oiDeltaPct: -5, takerDelta5m: -5 } });
+    expect(flow.available).toBe(true);
+    expect(flow.contradicts).toBe(true);
+  });
+  it('два сигнала, само един обратно (другият потвърждава) - contradicts:false', () => {
+    const flow = evaluateEarlyEntryFlowContext({ direction: 'long', marketResult: { oiDeltaPct: -5, takerDelta5m: 5 } });
+    expect(flow.contradicts).toBe(false);
+  });
+});
+
+describe('(15) т.3 (поправка) - resolveEarlyEntryDirectionRegime мех. Б: impulse:null + непотвърдена 15м структура -> WAIT, не short_reversal/long_reversal по подразбиране', () => {
+  const span15 = 900000;
+  function flatRange15() {
+    const c = [];
+    for (let i = 0; i < 6; i++) c.push(candle(i * span15, 100, 105, 95, 100, 1000));
+    return c;
+  }
+  it('impulse:null, c15Closed плосък (без пробив) -> WAIT, reason=reversal_impulse_not_confirmed (точно бъгът, посочен от собственика)', () => {
+    const marketResult = { c15Closed: flatRange15() }; // без flow данни изобщо - дори UNKNOWN поток не трябва да стигне
+    const r = resolveEarlyEntryDirectionRegime({ direction: 'short', mechanism: 'b', impulse: null, marketResult });
+    expect(r.regime).toBe(EARLY_ENTRY_DIRECTION_REGIME.WAIT);
+    expect(r.reason).toBe('reversal_impulse_not_confirmed');
+  });
+  it('impulse:null, НО реален 15м структурен пробив в посоката -> НЕ WAIT по тая причина (алтернативното позитивно потвърждение реално работи, не мъртъв код)', () => {
+    const c15Closed = [...flatRange15(), candle(6 * span15, 95, 95.5, 89, 90, 1000)]; // пробив ПОД диапазона
+    const r = resolveEarlyEntryDirectionRegime({ direction: 'short', mechanism: 'b', impulse: null, marketResult: { c15Closed } });
+    expect(r.reason).not.toBe('reversal_impulse_not_confirmed');
+    expect(r.regime).toBe(EARLY_ENTRY_DIRECTION_REGIME.SHORT_REVERSAL);
+  });
+  it('impulse реален (не null), без 15м данни -> нормално REVERSAL (established поведение, непроменено)', () => {
+    const impulse = { direction: 'long', breakoutConfirmed: true, opposite: null };
+    const r = resolveEarlyEntryDirectionRegime({ direction: 'long', mechanism: 'b', impulse, marketResult: { c15Closed: [] } });
+    expect(r.regime).toBe(EARLY_ENTRY_DIRECTION_REGIME.LONG_REVERSAL);
+  });
+});
+
+describe('(16) т.2 (поправка) - resolveEarlyEntryAllowedMechanisms: режимът определя допустимия механизъм ПРЕДИ изпълнимост/R:R', () => {
+  const impulseLong = [...flatBaseline(76),
+    candle(BASE + 76 * SPAN, 100, 100.2, 99.9, 100.0, 1000),
+    candle(BASE + 77 * SPAN, 100.0, 100.3, 99.95, 100.1, 1200),
+    candle(BASE + 78 * SPAN, 100.1, 100.15, 100.0, 100.1, 1100),
+    candle(BASE + 79 * SPAN, 100.1, 100.6, 100.05, 100.5, 2500), // реален пробив над triggerLevel
+  ];
+  const now = BASE + 79 * SPAN + 60000;
+  // "movedRightWay, но НЕ пробил triggerLevel" (точно фикстурата от секция (1),
+  // тест 2) - breakoutConfirmed:false (А-специфичен провал), но impulse!=null
+  // (Б не изисква breakoutConfirmed, само impulse!=null или 15м structure break).
+  const notBrokenOut = [...flatBaseline(76),
+    candle(BASE + 76 * SPAN, 100, 100.2, 99.9, 100.0, 1000),
+    candle(BASE + 77 * SPAN, 100.0, 100.3, 99.95, 100.1, 1200),
+    candle(BASE + 78 * SPAN, 100.1, 100.6, 100.0, 100.1, 1100),
+    candle(BASE + 79 * SPAN, 100.1, 100.35, 100.05, 100.3, 2500),
+  ];
+
+  it('fromA=true, fromB=true, поток потвърждава -> И двата механизма allowed (генуинно амбивалентен случай - "temporary priority to A" остава валидна за тоя остатъчен случай)', () => {
+    const r = resolveEarlyEntryAllowedMechanisms({ direction: 'long', marketResult: { c5Closed: impulseLong, c15Closed: [] }, now, fromA: true, fromB: true });
+    expect(r.a).toBeTruthy();
+    expect(r.b).toBeTruthy();
+    expect(r.aWait).toBeFalsy();
+    expect(r.bWait).toBeFalsy();
+  });
+
+  it('fromA=true, fromB=true, пробивът НЕ е потвърден (А-специфичен провал) -> мех. А WAIT, мех. Б (не изисква breakoutConfirmed) остава allowed - режимът, не произволен приоритет, решава кой механизъм остава на масата', () => {
+    const r = resolveEarlyEntryAllowedMechanisms({ direction: 'long', marketResult: { c5Closed: notBrokenOut, c15Closed: [] }, now, fromA: true, fromB: true });
+    expect(r.a).toBeFalsy();
+    expect(r.aWait).toBeTruthy();
+    expect(r.aWait.reason).toBe('continuation_breakout_not_confirmed');
+    expect(r.b).toBeTruthy();
+    expect(r.b.regime).toBe(EARLY_ENTRY_DIRECTION_REGIME.LONG_REVERSAL);
+  });
+
+  it('fromA=true, fromB=false -> само мех. А се оценява изобщо, resolveEarlyEntryDirectionRegime НИКОГА не се вика за Б (пести MEXC заявка)', () => {
+    const r = resolveEarlyEntryAllowedMechanisms({ direction: 'long', marketResult: { c5Closed: impulseLong, c15Closed: [] }, now, fromA: true, fromB: false });
+    expect(r.a).toBeTruthy();
+    expect(r.b).toBeUndefined();
+    expect(r.bWait).toBeUndefined();
+  });
+
+  it('нито един регим валиден (пробивът непотвърден + мечи поток противоречи на LONG) -> {a:undefined, b:undefined}, caller-ът трябва да спре на WAIT, не да продължи към evaluateEarlyEntryIndependentAB', () => {
+    const marketResult = { c5Closed: notBrokenOut, c15Closed: [], oiDeltaPct: -5, takerDelta5m: -5, takerDelta15m: -5 };
+    const r = resolveEarlyEntryAllowedMechanisms({ direction: 'long', marketResult, now, fromA: true, fromB: true });
+    expect(r.a).toBeFalsy();
+    expect(r.aWait.reason).toBe('continuation_breakout_not_confirmed');
+    expect(r.b).toBeFalsy();
+    expect(r.bWait.reason).toBe('reversal_contradicted_by_flow');
+  });
+
+  it('wiring - attemptEarlyEntryConflictResolution/attemptEarlyEntryLivePromotion викат resolveEarlyEntryAllowedMechanisms ПРЕДИ evaluateEarlyEntryIndependentAB/evaluateEarlyEntryLiveEval (структурна проверка - режимът решава допустимостта, не обратно)', () => {
+    const src = readFileSync(new URL('./worker/worker.js', import.meta.url), 'utf8');
+    for (const fnName of ['attemptEarlyEntryConflictResolution', 'attemptEarlyEntryLivePromotion']) {
+      const idx = src.indexOf(`function ${fnName}(`);
+      expect(idx, `${fnName} not found`).toBeGreaterThan(-1);
+      const block = src.slice(idx, idx + 6000);
+      const allowedIdx = block.indexOf('resolveEarlyEntryAllowedMechanisms(');
+      const abIdx = block.indexOf('evaluateEarlyEntryIndependentAB(');
+      const liveEvalIdx = block.indexOf('evaluateEarlyEntryLiveEval(');
+      expect(allowedIdx, `${fnName}: resolveEarlyEntryAllowedMechanisms not found`).toBeGreaterThan(-1);
+      expect(abIdx).toBeGreaterThan(allowedIdx);
+      expect(liveEvalIdx).toBeGreaterThan(allowedIdx);
+    }
+  });
+});
+
+describe('(17) т.1 (поправка) - MR STANDARD Telegram (processMrPoolMember): resolveEarlyEntryDirectionRegime гейтва episode.ss.entry записа/изпращането, симетрично на WhatsApp канала', () => {
+  const src = readFileSync(new URL('./worker/worker.js', import.meta.url), 'utf8');
+
+  it('структурна проверка - mrPoolDirectionRegime (resolveEarlyEntryDirectionRegime) смятан ПРЕДИ "if (matureEntry && episode && !episode.ss.entry...", и WAIT добавя !mrPoolDirectionWait към самото условие (не просто флагира)', () => {
+    const idx = src.indexOf('let mrPoolDirectionWait = null;');
+    expect(idx).toBeGreaterThan(-1);
+    const block = src.slice(idx, idx + 1000);
+    const regimeIdx = block.indexOf('resolveEarlyEntryDirectionRegime(');
+    const ifIdx = block.indexOf('if (matureEntry && episode && !episode.ss.entry && !mrPoolDirectionWait) {');
+    expect(regimeIdx).toBeGreaterThan(-1);
+    expect(ifIdx).toBeGreaterThan(regimeIdx); // гейтът Е частта от самото условие, не просто проверен след факта
+  });
+
+  it('избор на механизъм - mrPoolMechanism е "a" за trend_continuation (deriveMrMatureEntry.mode), "b" за всичко друго (mean_reversion) - симетрично на WhatsApp канала (processWatchlistSymbol)', () => {
+    const idx = src.indexOf("const mrPoolMechanism = matureEntry.mode === 'trend_continuation' ? 'a' : 'b';");
+    expect(idx).toBeGreaterThan(-1);
+  });
+
+  it('WAIT НЕ заключва бъдещ валиден вход - episode.ss.entry/episode.status НИКОГА не се пипат в тоя клон (честен no-op, episode остава на разположение за следващия тик)', () => {
+    const idx = src.indexOf('let mrPoolDirectionWait = null;');
+    const block = src.slice(idx, idx + 1000);
+    // WAIT клонът (преди самия if-блок) съдържа САМО диагностичното поле -
+    // никакво presence на everHadEntry/ss.entry/status мутация тук.
+    const waitBranchEnd = block.indexOf('if (matureEntry && episode && !episode.ss.entry && !mrPoolDirectionWait) {');
+    const waitBranch = block.slice(0, waitBranchEnd);
+    expect(waitBranch).toContain('episode.mrStandardDirectionWait = mrPoolDirectionWait;');
+    expect(waitBranch).not.toContain('everHadEntry');
+    expect(waitBranch).not.toContain('episode.ss.entry =');
+    expect(waitBranch).not.toContain("episode.status = 'mature'");
+  });
+
+  it('свежи свещи, не замразеният candidate.impulse - detectFreshImpulseAtr(result.c5Closed, now) се вика наново тук, не чете episode.earlyEntryCandidateLock (запазеният triggerLevel/срок не значат замразена посока)', () => {
+    const idx = src.indexOf('let mrPoolDirectionWait = null;');
+    const block = src.slice(idx, idx + 700);
+    expect(block).toContain('detectFreshImpulseAtr(result.c5Closed, now)');
+    expect(block).not.toContain('earlyEntryCandidateLock');
+  });
+});
+
+describe('(18) т.4 (поправка) - практическа доставка на управленския план: evaluateEarlyEntryManagementNotification/advanceEarlyEntryManagementPlan', () => {
+  const src = readFileSync(new URL('./worker/worker.js', import.meta.url), 'utf8');
+  function plan(entryPrice, sl, atr5m = 1) {
+    return buildEarlyEntryManagementPlan({ direction: 'long', entryPrice, sl, atr5m, totalCostPct: 0.2 });
+  }
+
+  it('breakeven известие се задейства САМО при реално достигнат +1R праг, не по-рано', () => {
+    const p = plan(100, 98); // риск=2, triggerAtPrice=102
+    expect(evaluateEarlyEntryManagementNotification({ managementPlan: p, direction: 'long', currentPrice: 101.9, atr5m: 1, now: 1 })).toBeNull();
+    const n = evaluateEarlyEntryManagementNotification({ managementPlan: p, direction: 'long', currentPrice: 102, atr5m: 1, now: 1 });
+    expect(n.type).toBe('breakeven');
+    expect(n.moveStopTo).toBe(p.breakeven.moveStopTo);
+  });
+
+  it('SHORT (sign=-1) - breakeven симетрично при цена ПОД triggerAtPrice', () => {
+    const p = buildEarlyEntryManagementPlan({ direction: 'short', entryPrice: 100, sl: 102, atr5m: 1, totalCostPct: 0.2 }); // triggerAtPrice=98
+    expect(evaluateEarlyEntryManagementNotification({ managementPlan: p, direction: 'short', currentPrice: 98.1, atr5m: 1, now: 1 })).toBeNull();
+    const n = evaluateEarlyEntryManagementNotification({ managementPlan: p, direction: 'short', currentPrice: 98, atr5m: 1, now: 1 });
+    expect(n.type).toBe('breakeven');
+  });
+
+  it('trailing известие НЕ се произвежда преди breakeven вече известен (startsAfterRMultiple:1, established правило)', () => {
+    const p = plan(100, 98);
+    const n = evaluateEarlyEntryManagementNotification({ managementPlan: p, direction: 'long', currentPrice: 110, atr5m: 1, now: 1 }); // далеч след breakeven прага, но все още не "notifiedAt"
+    expect(n.type).toBe('breakeven'); // breakeven печели първо, trailing изчаква следващия тик
+  });
+
+  it('trailing известие СЛЕД breakeven - само когато новото ниво Е по-защитено (никога назад)', () => {
+    const p = plan(100, 98);
+    p.breakeven.notifiedAt = 1; // вече известено
+    p.trailing.currentStop = p.breakeven.moveStopTo;
+    const favorable = evaluateEarlyEntryManagementNotification({ managementPlan: p, direction: 'long', currentPrice: 106, atr5m: 1, now: 2 }); // candidateStop=106-0.5*1=105.5 > moveStopTo(100.2)
+    expect(favorable.type).toBe('trailing_update');
+    expect(favorable.newStop).toBeGreaterThan(p.trailing.currentStop);
+    const unfavorable = evaluateEarlyEntryManagementNotification({ managementPlan: p, direction: 'long', currentPrice: 100.5, atr5m: 1, now: 3 }); // candidateStop=100.0 < moveStopTo(100.2) - НЕ по-защитено
+    expect(unfavorable).toBeNull();
+  });
+
+  it('partialExit НИКОГА не произвежда известие - calibrated:false остава уважено (без произволни прагове, собственикът изрично забрани)', () => {
+    const p = plan(100, 98);
+    expect(p.partialExit.calibrated).toBe(false);
+    // Нито едно от типовете известия, произведени от евалуатора, не е 'partial_exit' - изчерпателна проверка на целия тип enum.
+    for (const price of [99, 101.9, 102, 110, 200]) {
+      const n = evaluateEarlyEntryManagementNotification({ managementPlan: p, direction: 'long', currentPrice: price, atr5m: 1, now: 1 });
+      if (n) expect(n.type).not.toBe('partial_exit');
+    }
+  });
+
+  it('advanceEarlyEntryManagementPlan персистира notifiedAt/currentStop в episode.earlyEntry.managementPlan - идемпотентно, никога дублирано известие за СЪЩОТО ниво', () => {
+    const episode = { symbol: 'MGMTUSDT', earlyEntry: { direction: 'long', atr5m: 1, managementPlan: plan(100, 98) } };
+    const first = advanceEarlyEntryManagementPlan(episode, { price: 102 }, 10);
+    expect(first.type).toBe('breakeven');
+    expect(episode.earlyEntry.managementPlan.breakeven.notifiedAt).toBe(10);
+    const second = advanceEarlyEntryManagementPlan(episode, { price: 102 }, 20); // СЪЩАТА цена, trailing подобрение спрямо breakeven нивото - легитимно, НЕ дублиране на breakeven-а
+    expect(second.type).toBe('trailing_update');
+    const third = advanceEarlyEntryManagementPlan(episode, { price: 102 }, 30); // пак СЪЩАТА цена, трети тик - вече няма по-добро ниво за предложи
+    expect(third).toBeNull(); // не се дублира
+  });
+
+  it('wiring - processMrPoolMember извиква advanceEarlyEntryManagementPlan ВЪТРЕ в if(episode && episode.earlyEntry) блока, зад "!episode.earlyEntryOutcome?.resolved" guard (спира след TP/SL резолюция - без управление на вече приключила позиция)', () => {
+    const idx = src.indexOf("УПРАВЛЕНИЕ НА ПОЗИЦИЯТА - ПРАКТИЧЕСКА ДОСТАВКА");
+    expect(idx).toBeGreaterThan(-1);
+    const block = src.slice(idx, idx + 700);
+    expect(block).toContain('!episode.earlyEntryOutcome?.resolved');
+    expect(block).toContain('advanceEarlyEntryManagementPlan(episode, result, now)');
+    expect(block).toContain('await sendTelegram(env, buildEarlyEntryManagementNotificationText');
+  });
+
+  it('известието е ЧИСТО уведомително, не изпраща/извиква никаква поръчка/trade API - текстът изрично казва "само известие, не автоматична промяна"', () => {
+    const episode = { symbol: 'MGMTUSDT', earlyEntry: { direction: 'long', atr5m: 1, managementPlan: plan(100, 98) } };
+    const n = advanceEarlyEntryManagementPlan(episode, { price: 102 }, 10);
+    const text = buildEarlyEntryManagementNotificationText(episode, n);
+    expect(text).toContain('само известие, не автоматична промяна');
   });
 });

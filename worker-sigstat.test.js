@@ -224,7 +224,7 @@ describe('ПЕРМАНЕНТНА СТАТИСТИКА ПО СИГНАЛ (sigstat
     });
 
     it('ENTRY (Telegram MR experimental) - recordSigStat СЛЕД await sendTelegram(env, text), носи referenceLadder+individualTargets+delivery', () => {
-      const block = workerSrc.slice(idxMrPool, idxMrPool + 38700);
+      const block = workerSrc.slice(idxMrPool, idxMrPool + 42600); // 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително - margin
       const sendIdx = block.indexOf('const mrDeliveryResult = await sendTelegram(env, text);');
       const recIdx = block.indexOf('SIGSTAT_STAGE.ENTRY', sendIdx);
       expect(sendIdx).toBeGreaterThan(-1);

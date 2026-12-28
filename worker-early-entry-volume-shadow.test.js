@@ -91,8 +91,8 @@ describe('(1) Изолация - непроменен ORIGINAL/REVERSE код', 
     evaluateEarlyEntryLiveEval: '22b2fb79bc1292a9',
     writeEarlyEntry: 'f1f6e9a5a40b2f8f', // DIRECTION & EXECUTION ENGINE, 28.12.2026 - directionRegime+managementPlan
     evaluateEarlyEntryIndependentAB: '221efd036d65f971',
-    attemptEarlyEntryConflictResolution: '8d47480e8dc0b7c8', // DIRECTION & EXECUTION ENGINE, 28.12.2026 - regime WAIT check
-    attemptEarlyEntryLivePromotion: 'e747386d29c9b42a', // DIRECTION & EXECUTION ENGINE, 28.12.2026 - regime WAIT check
+    attemptEarlyEntryConflictResolution: '2d567a3507446143', // DIRECTION & EXECUTION ENGINE, 28.12.2026 - режимът определя допустимия механизъм ПРЕДИ изпълнимост/R:R (т.2 от независимия преглед на PR #314)
+    attemptEarlyEntryLivePromotion: '2fdd16a79b1471bb', // DIRECTION & EXECUTION ENGINE, 28.12.2026 - режимът определя допустимия механизъм ПРЕДИ изпълнимост/R:R (т.2 от независимия преглед на PR #314)
     attemptEarlyEntryDelivery: '4c81141b3f8add2a',
     buildEarlyEntryNotificationText: 'b0582ca4a72f886e',
     isEarlyEntryReverseExperimentalEnabled: '305d686f4679e180',
