@@ -11966,7 +11966,7 @@ function buildFlowWarmingSummary(records) {
 
 export {
   calcDCALevels, checkDcaLevels, checkPriceLevels, sendWhatsApp, sendTelegram, scanSymbolSignals, checkMarketSignals, checkMacroSqueeze,
-  calcCycleLongScore, calcCycleShortScore, computeCyclePhase, evaluateMrRegimeStructureBreakConfirmed5m,
+  calcCycleLongScore, calcCycleShortScore, computeCyclePhase, evaluateMrRegimeStructureBreakConfirmed5m, MR_REGIME_5M_STRUCTURE_LOOKBACK,
   calcTargetScore, getTargetTier, evaluateTargetExhaustionShadow, calcTargetScoreShadow,
   calcVolAcceleration, SPARK_VOL_RATIO_THRESHOLD, RELOAD_VOL_CONFIRM_RATIO,
   // СИГНАЛНО ОБОЗНАЧЕНИЕ (18.12.2026) - изложени за unit тестове.
@@ -18601,7 +18601,6 @@ async function processMrPoolMember(env, member, now) {
         liqGravityDirection: result.liqGravityDirection, liqGravityTier: result.liqGravityTier,
         targetDirection: result.targetDirection, targetTier: result.targetTier,
       });
-      const phase = classifyMrMovePhase({ confirmation, weakStreak: updated.weakStreak, everHadSetup: updated.everHadSetup });
       // structureBreak5m (28.12.2026, собственик, т.4 follow-up) - реален
       // close пробив на предходния 5м диапазон (established идиом на 15м,
       // огледален тук - виж evaluateMrRegimeStructureBreakConfirmed5m),
@@ -18610,7 +18609,18 @@ async function processMrPoolMember(env, member, now) {
       // сам вече НЕ стига - "structure" полето вътре в confirmation може да е
       // стар ARMED без свеж тригер, виж calcMrDirectionConfirmation).
       const structureBreak5m = evaluateMrRegimeStructureBreakConfirmed5m({ direction: dcConfirmDirection, c5Closed: result.c5Closed });
-      episode.directionConfirmationShadow = { ...confirmation, phase, structureBreak5m, at: now };
+      // counterStructureBreak5m (29.12.2026 кръг 3, собственик) - СЪЩАТА
+      // established функция, но в ОБРАТНАТА посока - единственото честно
+      // доказателство за 'reversal' в classifyMrMovePhase по-горе (виж
+      // коментара там). Липса на данни/неутрален резултат -> brokeInDirection:false,
+      // третирано от classifyMrMovePhase като 'contested', никога 'reversal'.
+      const counterDcConfirmDirection = dcConfirmDirection === 'long' ? 'short' : 'long';
+      const counterStructureBreak5m = evaluateMrRegimeStructureBreakConfirmed5m({ direction: counterDcConfirmDirection, c5Closed: result.c5Closed });
+      const phase = classifyMrMovePhase({
+        confirmation, weakStreak: updated.weakStreak, everHadSetup: updated.everHadSetup,
+        counterStructureBreakConfirmed: counterStructureBreak5m.brokeInDirection === true,
+      });
+      episode.directionConfirmationShadow = { ...confirmation, phase, structureBreak5m, counterStructureBreak5m, at: now };
     }
     const { mode: ssMode, setup: ssSetup, armed: ssArmed } = extractMrSetupArmed(sigstate);
     // МОНОТОННОСТ НА СТАТУСА (поправка 29.11, открита при GRVT - "проследяваме
@@ -24916,22 +24926,27 @@ function calcMrDirectionConfirmation({
 // pre-setup, точно къде е нужно "ранно разпознаване" (AT/BULLA/EVAA/BABY
 // стил случаи). Първа, непретендираща за прецизност версия (виж calibrated
 // флага по-горе) - предстои уточняване след натрупване на сравнителни данни.
-// ПОПРАВКА (29.12.2026 кръг 2, собственик, независим преглед на commit
-// d724d24) - "местенето на прага от 50% на 25% не решава логическата
-// грешка - дори 0% съгласие не доказва обрат". Самата coveragePct, колкото
-// и ниска, е само ЛИПСА НА СЪГЛАСИЕ между SOFT сигнали (momentum/volume/
-// setup/...) - не е позитивно доказателство за насрещна посока. 'reversal'
-// сега изисква РЕАЛНО структурно доказателство: signals.structure===false
-// (armedDirection/armedStructureLossDown/armedStructureReclaimUp КОНКРЕТНО
-// против тая посока, не просто липсваща/неутрална структура). Без това
-// доказателство, недостатъчно съгласие остава честно 'contested' - нито
-// продължение, нито обрат. Виж и confirmationActivelyAgainst по-долу
-// (16838) - вече не блокира валиден вход само заради липса на съгласие.
-function classifyMrMovePhase({ confirmation, weakStreak, everHadSetup }) {
+// ПОПРАВКА (29.12.2026 кръг 3, собственик, независим преглед на commit
+// e0dd1d2) - кръг 2 (signals.structure===false) остана ПОГРЕШНО: това поле
+// означава само ЛИПСА НА СОБСТВЕНО структурно потвърждение (armedDirection/
+// armedStructureLossDown/armedStructureReclaimUp не сочат ТАЯ посока), НЕ
+// положително доказателство за НАСРЕЩЕН обрат - при напълно неутрални
+// armedStructureLossDown:false/armedStructureReclaimUp:false signals.structure
+// излизаше false И за LONG, И за SHORT едновременно, давайки 'reversal' за
+// двете посоки без никакъв реален контра-пробив. Поправка - отделна,
+// НАСОЧЕНА проверка на СВЕЖ насрещен структурен пробив (параметър
+// counterStructureBreakConfirmed, подаван от caller-а чрез established
+// evaluateMrRegimeStructureBreakConfirmed5m В ОБРАТНАТА посока - вече
+// наличните затворени 5м свещи, нула нови прагове/заявки): LONG изисква
+// реален close пробив НАДОЛУ на предходния диапазон; SHORT - реален пробив
+// НАГОРЕ. Липсващи данни ИЛИ неутрален (без пробив) резултат -> 'contested'
+// (честно UNKNOWN/недостатъчно съгласие), НИКОГА 'reversal'. Виж и
+// confirmationActivelyAgainst по-долу - вече не блокира валиден вход само
+// заради липса на съгласие (изисква РЕАЛНО доказан обрат).
+function classifyMrMovePhase({ confirmation, weakStreak, everHadSetup, counterStructureBreakConfirmed }) {
   if (!confirmation || confirmation.coveragePct == null) return 'unknown';
   const pct = confirmation.coveragePct;
-  const structuralCounterEvidence = confirmation.signals != null && confirmation.signals.structure === false;
-  if (pct < 50) return structuralCounterEvidence ? 'reversal' : 'contested';
+  if (pct < 50) return counterStructureBreakConfirmed === true ? 'reversal' : 'contested';
   if (weakStreak != null && weakStreak > 0) return everHadSetup ? 'pullback' : 'exhaustion';
   return pct >= 75 ? 'initial_acceleration' : 'continuation';
 }
