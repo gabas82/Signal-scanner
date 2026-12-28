@@ -1657,7 +1657,7 @@ describe('OI/PRICE CROSS SHADOW (2026-12-04, т.2 от директивата - 
 
   it('structural - полето се пише ВЪТРЕ в if (episode) блока, ПРЕДИ ARMED/SETUP guard-а, от result.oiCross', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 17200); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 18000); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine управленски известия (ЦЕЛЕВА поправка) изтласкаха разстоянието допълнително - margin
     expect(block).toContain("if (result.oiCross != null) {");
     expect(block).toContain("episode.oiPriceCrossShadow = { value: result.oiCross, at: now };");
   });

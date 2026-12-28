@@ -11994,6 +11994,7 @@ export {
   resolveEarlyEntryDirectionRegime, EARLY_ENTRY_DIRECTION_REGIME, buildEarlyEntryManagementPlan,
   pickImpulseForDirection, resolveEarlyEntryAllowedMechanisms,
   evaluateEarlyEntryManagementNotification, advanceEarlyEntryManagementPlan, buildEarlyEntryManagementNotificationText,
+  isEarlyEntryManagementActive,
   // ДОСТАВКА С RETRY (Жокер одит т.18/19, 25.12.2026) - заменя старото
   // dispatchEarlyEntryNotifications (еднократен дедуп, никога retry).
   attemptEarlyEntryDelivery, buildInitialEarlyEntryDelivery, classifyEarlyEntryDeliveryOutcome, revalidateEarlyEntryBeforeRetry,
@@ -18263,12 +18264,17 @@ async function processMrPoolMember(env, member, now) {
     // функция - нулево допълнително условие нужно тук.
     await attemptEarlyEntryDelivery(env, episode, now);
     // УПРАВЛЕНИЕ НА ПОЗИЦИЯТА - ПРАКТИЧЕСКА ДОСТАВКА (28.12.2026, т.4 от
-    // независимия преглед на PR #314) - виж advanceEarlyEntryManagementPlan/
-    // evaluateEarlyEntryManagementNotification по-горе. СЪЩИЯТ вече изтеглен
-    // `result` - нулев нов fetch. Пропуска се, щом outcome вече резолвиран
-    // (TP/SL вече докоснат по-горе тоя тик или преди) - управлението вече
-    // няма предмет, "без автоматични сделки" остава в сила - само известие.
-    if (!episode.earlyEntryOutcome?.resolved) {
+    // независимия преглед на PR #314; ЦЕЛЕВА ПОПРАВКА, 28.12.2026, собственик,
+    // независима проверка на d9157c5 - "управлението реално спира на
+    // статистическия хоризонт") - виж isEarlyEntryManagementActive/
+    // advanceEarlyEntryManagementPlan/evaluateEarlyEntryManagementNotification
+    // по-горе. СЪЩИЯТ вече изтеглен `result` - нулев нов fetch. Гейтът вече
+    // ЖИВЕЕ ВЪТРЕ в advanceEarlyEntryManagementPlan (isEarlyEntryManagementActive) -
+    // управлението спира само на ГЕНУИННО докосване на SL/TP или на СОБСТВЕНИЯ
+    // си защитен стоп, никога на статистическия 360-мин хоризонт на
+    // FirstTouch резолвера (horizon_expired_no_touch - "runner"-ът реално
+    // остава отворен).
+    {
       const managementNotification = advanceEarlyEntryManagementPlan(episode, result, now);
       if (managementNotification) {
         await sendTelegram(env, buildEarlyEntryManagementNotificationText(episode, managementNotification));
@@ -21140,8 +21146,45 @@ function buildEarlyEntryManagementPlan({ direction, entryPrice, sl, atr5m, total
       // advanceEarlyEntryManagementPlan по-долу.
       currentStop: null, lastNotifiedAt: null,
     },
-    partialExit: { calibrated: false, reason: 'requires_real_mfe_r_distribution_not_yet_aggregated' },
+    // ПОПРАВКА (28.12.2026, собственик, независима проверка на d9157c5) -
+    // "Отдели състоянието на управлението от фиксирания статистически
+    // резултат... Управлението да приключва според собствения защитен
+    // стоп/обезсилване." closedAt/closeReason - СОБСТВЕНОТО състояние на
+    // управлението (виж isEarlyEntryManagementActive по-долу), НЕЗАВИСИМО от
+    // episode.earlyEntryOutcome.resolved (статистическия FirstTouch резолвер,
+    // ограничен до 360-мин хоризонт - виж resolveFirstTouchOutcomeGeneric).
+    closedAt: null, closeReason: null,
+    // partialExit - ЯВНО implemented:false (не само calibrated:false) -
+    // собственикът поиска недвусмислено "нереализиран, не готова функция":
+    // нито едно ниво/процент за частично затваряне НЕ съществува никъде в
+    // тая функция - честно открит въпрос, не функция в очакване на калибровка.
+    partialExit: { implemented: false, calibrated: false, reason: 'not_yet_implemented_requires_real_mfe_r_distribution' },
   };
+}
+
+// УПРАВЛЕНИЕТО Е ОТДЕЛНО СЪСТОЯНИЕ ОТ ФИКСИРАНИЯ СТАТИСТИЧЕСКИ РЕЗУЛТАТ
+// (28.12.2026, собственик, независима проверка на d9157c5 - "resolveFirstTouchOutcomeGeneric
+// връща resolved:true и status:'horizon_expired_no_touch' след 360 минути...
+// управлението реално спира на статистическия хоризонт"). episode.earlyEntryOutcome
+// обслужва СТАТИСТИКАТА (FirstTouch за permanent stats) - 'horizon_expired_no_touch'
+// там значи "360-мин прозорецът за СТАТИСТИЧЕСКО измерване изтече БЕЗ
+// докосване", НЕ "позицията е приключена" - цената реално никога не е
+// напускала SL/TP коридора, runner-ът остава отворен. Управлението спира
+// САМО на ГЕНУИННО докосване (tp_reached/sl_breached_needs_reassessment/
+// unconfirmed_sequence - вкл. двусмислената последователност, честно
+// третирана като вероятно приключена, не като "сигурно отворена") ИЛИ на
+// собствения си защитен стоп (closedAt, виж evaluateEarlyEntryManagementNotification/
+// advanceEarlyEntryManagementPlan по-долу). Няма планиран многоцелеви
+// ladder/runner отвъд единствения primaryTp в тая версия на EARLY ENTRY -
+// затова tp_reached легитимно приключва управлението (100% от позицията),
+// без да се фабрикува несъществуваща "остава ли runner" логика.
+function isEarlyEntryManagementActive(episode) {
+  const plan = episode?.earlyEntry?.managementPlan;
+  if (!plan || plan.notificationOnly !== true) return false;
+  if (plan.closedAt != null) return false;
+  const outcomeStatus = episode.earlyEntryOutcome?.status ?? null;
+  if (outcomeStatus != null && outcomeStatus !== 'horizon_expired_no_touch') return false;
+  return true;
 }
 
 // ПРАКТИЧЕСКА ДОСТАВКА НА УПРАВЛЕНСКИЯ ПЛАН (28.12.2026, собственик,
@@ -21164,6 +21207,19 @@ function evaluateEarlyEntryManagementNotification({ managementPlan, direction, c
   const sign = direction === 'long' ? 1 : -1;
   const reached = (level) => level != null && sign * (currentPrice - level) >= 0;
 
+  // СОБСТВЕН ЗАЩИТЕН СТОП (28.12.2026, собственик, независима проверка на
+  // d9157c5, т. "Управлението да приключва според собствения защитен стоп") -
+  // ефективният стоп (trailing.currentStop, иначе breakeven.moveStopTo щом
+  // вече е известен, иначе null - ПРЕДИ breakeven оригиналният SL все още е
+  // в сила и вече се следи от episode.earlyEntryOutcome/resolveEarlyEntryOutcome,
+  // нулево дублиране тук). Приоритет ПРЕДИ breakeven/trailing проверките -
+  // щом цената РЕАЛНО Е достигнала обратно тоя по-защитен ниво, управлението
+  // приключва тук, не продължава да твърди "все още отворено".
+  const effectiveStop = managementPlan.trailing.currentStop ?? (managementPlan.breakeven.notifiedAt ? managementPlan.breakeven.moveStopTo : null);
+  if (effectiveStop != null && sign * (currentPrice - effectiveStop) <= 0) {
+    return { type: 'management_stop_hit', at: now, stopPrice: effectiveStop };
+  }
+
   if (!managementPlan.breakeven.notifiedAt && reached(managementPlan.breakeven.triggerAtPrice)) {
     return { type: 'breakeven', at: now, moveStopTo: managementPlan.breakeven.moveStopTo };
   }
@@ -21184,13 +21240,16 @@ function evaluateEarlyEntryManagementNotification({ managementPlan, direction, c
   return null;
 }
 
-// Мутира episode.earlyEntry.managementPlan (notifiedAt/currentStop) -
+// Мутира episode.earlyEntry.managementPlan (notifiedAt/currentStop/closedAt) -
 // извиква се от processMrPoolMember СЛЕД saveMrEpisode веригата там, виж
 // wiring-а. Връща известието (или null) - caller-ът праща самото Telegram
-// съобщение, тая функция само решава/маркира.
+// съобщение, тая функция само решава/маркира. isEarlyEntryManagementActive
+// (28.12.2026, собственик, независима проверка на d9157c5) - ЕДИНСТВЕНИЯТ
+// гейт, вече ЖИВЕЕ ТУК (не в processMrPoolMember caller-а) - отделя
+// управлението от статистическия episode.earlyEntryOutcome.resolved флаг.
 function advanceEarlyEntryManagementPlan(episode, result, now) {
-  const plan = episode?.earlyEntry?.managementPlan;
-  if (!plan || plan.notificationOnly !== true) return null;
+  if (!isEarlyEntryManagementActive(episode)) return null;
+  const plan = episode.earlyEntry.managementPlan;
   const direction = episode.earlyEntry.direction;
   const currentPrice = result?.price ?? null;
   const atr5m = episode.earlyEntry.atr5m ?? null;
@@ -21202,6 +21261,11 @@ function advanceEarlyEntryManagementPlan(episode, result, now) {
   } else if (notification.type === 'trailing_update') {
     plan.trailing.currentStop = notification.newStop;
     plan.trailing.lastNotifiedAt = now;
+  } else if (notification.type === 'management_stop_hit') {
+    // ТЕРМИНАЛНО - собственият защитен стоп е достигнат, управлението
+    // приключва (closedAt), независимо от статистическия FirstTouch статус.
+    plan.closedAt = now;
+    plan.closeReason = 'management_stop_hit';
   }
   return notification;
 }
@@ -21216,10 +21280,27 @@ function buildEarlyEntryManagementNotificationText(episode, notification) {
   if (notification.type === 'breakeven') {
     lines.push('Достигнато +1R - преместете стопа на ниво, безубиточно СЛЕД разходите (само известие, не автоматична промяна):');
     lines.push(`Нов стоп: ${notification.moveStopTo}`);
-  } else {
+  } else if (notification.type === 'trailing_update') {
     lines.push('Защитен (ATR/структурен) trailing stop - само в полза на позицията (само известие, не автоматична промяна):');
     lines.push(`${notification.previousStop} → ${notification.newStop}`);
+  } else {
+    // management_stop_hit (28.12.2026, собственик, независима проверка на
+    // d9157c5) - управлението приключва тук, по собствения си защитен стоп -
+    // не твърди, че сделката Е затворена на тая цена (без потвърдена MEXC
+    // котировка, виж предупреждението по-долу) - само че защитното ниво е
+    // достигнато.
+    lines.push('Собственият защитен стоп на управлението е достигнат - управлението приключва тук (само известие, не автоматична промяна):');
+    lines.push(`Ниво: ${notification.stopPrice}`);
   }
+  lines.push('');
+  // MEXC НАДЕЖДНОСТ (28.12.2026, собственик, независима проверка на d9157c5,
+  // т. "При липса на надеждна MEXC Futures цена известието не трябва да
+  // твърди потвърдено изпълнение") - управлението ползва СЪЩАТА вече
+  // изтеглена result.price (established, нулев нов fetch - "без нови
+  // заявки"), НЕ жива потвърдена MEXC фючърсна котировка (за разлика от
+  // самия ENTRY момент, виж calcMexcExecutionConfirmed/mexcLivePrice по-горе) -
+  // известието изрично никога не твърди потвърдено изпълнение на тая цена.
+  lines.push('⚠️ Ниво спрямо референтна цена - без потвърдена MEXC фючърсна котировка, не твърди потвърдено изпълнение.');
   lines.push('');
   lines.push(buildSignalTagLine({ strategy: 'EARLY ENTRY', status: 'MANAGEMENT', version: EARLY_ENTRY_LOGIC_VERSION, now: notification.at }));
   return lines.join('\n');

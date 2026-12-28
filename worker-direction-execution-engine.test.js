@@ -34,7 +34,7 @@ import worker, {
   buildEarlyEntryManagementPlan, evaluateEarlyEntryShadowForMember, attemptEarlyEntryLivePromotion,
   pickImpulseForDirection, buildQueueFastLookMarketResult, detectMrRegimeQuietReversal,
   resolveEarlyEntryAllowedMechanisms, evaluateEarlyEntryManagementNotification, advanceEarlyEntryManagementPlan,
-  buildEarlyEntryManagementNotificationText, attemptEarlyEntryConflictResolution,
+  buildEarlyEntryManagementNotificationText, attemptEarlyEntryConflictResolution, isEarlyEntryManagementActive,
 } from './worker/worker.js';
 
 const realFetch = globalThis.fetch;
@@ -924,8 +924,9 @@ describe('(18) т.4 (поправка) - практическа доставка
     expect(unfavorable).toBeNull();
   });
 
-  it('partialExit НИКОГА не произвежда известие - calibrated:false остава уважено (без произволни прагове, собственикът изрично забрани)', () => {
+  it('partialExit НИКОГА не произвежда известие - implemented:false/calibrated:false остава уважено (без произволни прагове, собственикът изрично забрани; ЦЕЛЕВА ПОПРАВКА 28.12.2026 - "нереализиран, не готова функция")', () => {
     const p = plan(100, 98);
+    expect(p.partialExit.implemented).toBe(false);
     expect(p.partialExit.calibrated).toBe(false);
     // Нито едно от типовете известия, произведени от евалуатора, не е 'partial_exit' - изчерпателна проверка на целия тип enum.
     for (const price of [99, 101.9, 102, 110, 200]) {
@@ -945,11 +946,11 @@ describe('(18) т.4 (поправка) - практическа доставка
     expect(third).toBeNull(); // не се дублира
   });
 
-  it('wiring - processMrPoolMember извиква advanceEarlyEntryManagementPlan ВЪТРЕ в if(episode && episode.earlyEntry) блока, зад "!episode.earlyEntryOutcome?.resolved" guard (спира след TP/SL резолюция - без управление на вече приключила позиция)', () => {
+  it('wiring - processMrPoolMember извиква advanceEarlyEntryManagementPlan безусловно ВЪТРЕ в if(episode && episode.earlyEntry) блока - гейтът вече живее ВЪТРЕ в самата функция (isEarlyEntryManagementActive), не в caller-а (ЦЕЛЕВА ПОПРАВКА 28.12.2026)', () => {
     const idx = src.indexOf("УПРАВЛЕНИЕ НА ПОЗИЦИЯТА - ПРАКТИЧЕСКА ДОСТАВКА");
     expect(idx).toBeGreaterThan(-1);
-    const block = src.slice(idx, idx + 700);
-    expect(block).toContain('!episode.earlyEntryOutcome?.resolved');
+    const block = src.slice(idx, idx + 1100);
+    expect(block).not.toContain('!episode.earlyEntryOutcome?.resolved'); // старият, твърде широк гейт - вече премахнат оттук
     expect(block).toContain('advanceEarlyEntryManagementPlan(episode, result, now)');
     expect(block).toContain('await sendTelegram(env, buildEarlyEntryManagementNotificationText');
   });
@@ -959,5 +960,79 @@ describe('(18) т.4 (поправка) - практическа доставка
     const n = advanceEarlyEntryManagementPlan(episode, { price: 102 }, 10);
     const text = buildEarlyEntryManagementNotificationText(episode, n);
     expect(text).toContain('само известие, не автоматична промяна');
+  });
+
+  it('известието никога не твърди потвърдено изпълнение - изрично предупреждение за липса на потвърдена MEXC котировка (ЦЕЛЕВА ПОПРАВКА 28.12.2026, собственик)', () => {
+    const episode = { symbol: 'MGMTUSDT', earlyEntry: { direction: 'long', atr5m: 1, managementPlan: plan(100, 98) } };
+    const n = advanceEarlyEntryManagementPlan(episode, { price: 102 }, 10);
+    const text = buildEarlyEntryManagementNotificationText(episode, n);
+    expect(text).toContain('без потвърдена MEXC фючърсна котировка');
+    expect(text).toContain('не твърди потвърдено изпълнение');
+  });
+});
+
+describe('(19) ЦЕЛЕВА ПОПРАВКА (28.12.2026, собственик, независима проверка на d9157c5) - управлението е отделно от статистическия 360-мин хоризонт на FirstTouch резолвера', () => {
+  const src = readFileSync(new URL('./worker/worker.js', import.meta.url), 'utf8');
+  function plan(entryPrice, sl, atr5m = 1) {
+    return buildEarlyEntryManagementPlan({ direction: 'long', entryPrice, sl, atr5m, totalCostPct: 0.2 });
+  }
+
+  it('isEarlyEntryManagementActive(true) когато episode.earlyEntryOutcome е null (още нищо резолвирано)', () => {
+    const episode = { earlyEntry: { managementPlan: plan(100, 98) } };
+    expect(isEarlyEntryManagementActive(episode)).toBe(true);
+  });
+
+  it('isEarlyEntryManagementActive(true) при status:"horizon_expired_no_touch" - 360-мин СТАТИСТИЧЕСКИЯТ хоризонт изтече БЕЗ докосване, но цената реално никога не е напускала SL/TP коридора - "runner"-ът остава отворен, управлението ПРОДЪЛЖАВА (точно бъгът, посочен от собственика)', () => {
+    const episode = { earlyEntry: { managementPlan: plan(100, 98) }, earlyEntryOutcome: { resolved: true, status: 'horizon_expired_no_touch', reliable: true } };
+    expect(isEarlyEntryManagementActive(episode)).toBe(true);
+  });
+
+  it('РЕГРЕСИОНЕН ТЕСТ СЛЕД 360-ата минута (без нови заявки/разходи - СЪЩИЯТ синтетичен { price } обект) - advanceEarlyEntryManagementPlan продължава да произвежда известия дори след horizon_expired_no_touch', () => {
+    const episode = { symbol: 'RUNNERUSDT', earlyEntry: { direction: 'long', atr5m: 1, managementPlan: plan(100, 98) }, earlyEntryOutcome: { resolved: true, status: 'horizon_expired_no_touch', reliable: true, resolvedAt: 360 * 60000 } };
+    // 361-вата минута (СЛЕД статистическия хоризонт) - breakeven все още НЕ е известен в тоя синтетичен случай, цената точно сега достига +1R.
+    const n = advanceEarlyEntryManagementPlan(episode, { price: 102 }, 361 * 60000);
+    expect(n).toBeTruthy();
+    expect(n.type).toBe('breakeven');
+    expect(episode.earlyEntry.managementPlan.breakeven.notifiedAt).toBe(361 * 60000);
+  });
+
+  it('isEarlyEntryManagementActive(false) при ГЕНУИННО докосване (tp_reached/sl_breached_needs_reassessment/unconfirmed_sequence) - управлението спира, позицията реално е приключена', () => {
+    for (const status of ['tp_reached', 'sl_breached_needs_reassessment', 'unconfirmed_sequence']) {
+      const episode = { earlyEntry: { managementPlan: plan(100, 98) }, earlyEntryOutcome: { resolved: true, status } };
+      expect(isEarlyEntryManagementActive(episode)).toBe(false);
+    }
+  });
+
+  it('собственият защитен стоп (trailing/breakeven) достигнат обратно -> management_stop_hit, closedAt се записва, управлението спира ТЕРМИНАЛНО след това - независимо от статистическия статус', () => {
+    const episode = { symbol: 'STOPUSDT', earlyEntry: { direction: 'long', atr5m: 1, managementPlan: plan(100, 98) } };
+    const breakeven = advanceEarlyEntryManagementPlan(episode, { price: 102 }, 10);
+    expect(breakeven.type).toBe('breakeven'); // стопът е на 100.2
+    const stopHit = advanceEarlyEntryManagementPlan(episode, { price: 100.1 }, 20); // цената пада обратно ПОД breakeven нивото
+    expect(stopHit.type).toBe('management_stop_hit');
+    expect(episode.earlyEntry.managementPlan.closedAt).toBe(20);
+    expect(episode.earlyEntry.managementPlan.closeReason).toBe('management_stop_hit');
+    // Терминално - дори при нова благоприятна цена, управлението вече НЕ произвежда известия.
+    const after = advanceEarlyEntryManagementPlan(episode, { price: 110 }, 30);
+    expect(after).toBeNull();
+  });
+
+  it('собственият защитен стоп ПРОДЪЛЖАВА да важи дори СЛЕД 360-мин хоризонта (horizon_expired_no_touch) - управлението не е освободено от собствената си дисциплина само защото статистиката е изтекла', () => {
+    const episode = {
+      symbol: 'RUNNERSTOPUSDT', earlyEntry: { direction: 'long', atr5m: 1, managementPlan: plan(100, 98) },
+      earlyEntryOutcome: { resolved: true, status: 'horizon_expired_no_touch', reliable: true },
+    };
+    const breakeven = advanceEarlyEntryManagementPlan(episode, { price: 102 }, 361 * 60000);
+    expect(breakeven.type).toBe('breakeven');
+    const stopHit = advanceEarlyEntryManagementPlan(episode, { price: 100.1 }, 362 * 60000);
+    expect(stopHit.type).toBe('management_stop_hit');
+    expect(isEarlyEntryManagementActive(episode)).toBe(false);
+  });
+
+  it('wiring - isEarlyEntryManagementActive чете episode.earlyEntryOutcome.status (НЕ .resolved) - симетрично LONG/SHORT, без individual per-coin tuning (структурна проверка)', () => {
+    const fnIdx = src.indexOf('function isEarlyEntryManagementActive(');
+    expect(fnIdx).toBeGreaterThan(-1);
+    const block = src.slice(fnIdx, fnIdx + 500);
+    expect(block).toContain('episode.earlyEntryOutcome?.status');
+    expect(block).toContain("outcomeStatus !== 'horizon_expired_no_touch'");
   });
 });
