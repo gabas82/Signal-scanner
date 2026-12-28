@@ -614,6 +614,37 @@ describe('(C) computeMrPoolUpdate - капацитет/active флаг/locked з
   });
 });
 
+// ЕТАП II, т.3, клауза (б) - "своевременна ревалидация на заключените
+// слотове" (28.12.2026). Код: runMrPoolAnalysis (виж коментара "const
+// lockedSymbols = new Set(); for (const member of pool) {...}" вътре в
+// самата функция) пресмята lockedSymbols НАНОВО, от ЖИВИЯ mrsigstate:{symbol}
+// KV запис, на ВСЕКИ тик - не кешира/носи locked статус от предходен тик.
+// Нулева промяна нужна - вече "своевременно" по конструкция (същия 5-мин
+// такт като останалата MR pool обработка). Тестът доказва точно тая
+// свежест: член, заключен (жив setup) на тик 1, оставащ над weak_streak
+// лимита, НЕ излиза; веднага щом setup-ът изчезне от mrsigstate (реален
+// живот между тиковете, без промяна на тестовия код), следващият тик
+// веднага прилага exit-а - без изчакване на допълнителен "due" цикъл.
+describe('ЕТАП II, т.3, клауза (б) - своевременна ревалидация на заключените слотове (runMrPoolAnalysis)', () => {
+  it('runMrPoolAnalysis пресмята lockedSymbols НАНОВО от живия mrsigstate на всеки тик - член над weak_streak лимита излиза веднага щом setup-ът вече не е жив', async () => {
+    const enteredAt = 1796400000000;
+    const kv = makeKv({
+      mrpool: JSON.stringify([
+        { id: 'w1', symbol: 'WEAKUSDT', active: true, enteredAt, nextCheckAt: enteredAt + 10 * 60000, weakStreak: MR_WEAK_STREAK_LIMIT, lastScore: 0 },
+      ]),
+      'mrsigstate:WEAKUSDT': JSON.stringify({ setup: { at: enteredAt } }), // locked на тик 1
+    });
+    await runMrPoolAnalysis({ ALERT_STATE: kv }, enteredAt + 1);
+    let pool = JSON.parse(kv.m.get('mrpool'));
+    expect(pool.find(m => m.id === 'w1')).toBeDefined(); // locked -> weak_streak НЕ важи
+    // setup-ът вече не е жив (реалният MR sigstate се е променил между тиковете)
+    await kv.put('mrsigstate:WEAKUSDT', JSON.stringify({}));
+    await runMrPoolAnalysis({ ALERT_STATE: kv }, enteredAt + 2);
+    pool = JSON.parse(kv.m.get('mrpool'));
+    expect(pool.find(m => m.id === 'w1')).toBeUndefined(); // веднага НЕ locked -> weak_streak exit прилага на СЛЕДВАЩИЯ тик, не чака due цикъл
+  });
+});
+
 describe('(C2) LOCKED WEAK_STREAK SHADOW (2026-12-04, т.1 от директивата - "олекотено предварително наблюдение") - чисто observability, НЕ променя shouldMrMemberExit', () => {
   const now = 1795900000000;
   it('applyLockedWeakStreakShadow - locked+score:0+weakStreak под всички прагове -> без промяна', () => {
