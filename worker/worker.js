@@ -1870,28 +1870,40 @@ async function fetchSpotKlinesWorker(env, symbol, interval = '5m', limit = 13) {
 // да е събрала достатъчно "меки" точки, за да мине SPARK прага. Byte-identical
 // копие на функциите от signal-logic.js.
 const FLOW_WARMING_TAKER_DELTA_THRESHOLD = 3; // пунктове (% buy pressure delta за 15м)
-function calcFlowWarmingScore({ symbol, oiDelta15m, takerDelta15m, volAccel, chg1h }) {
+// ПОПРАВКА (29.12.2026 кръг 2, собственик - "FLOW WARMING не е извън
+// обхвата... участва чрез calcFlowVeto/calcFlowBoost в реалните MR и TREND
+// CONTINUATION входове") - оригиналът изискваше OI ДА ускорява В СЪЩАТА
+// посока като сделката (oiAccelUp за LONG/oiAccelDown за SHORT), но
+// нарастващ OI показва растящо участие на пазара изобщо, не КОЯ страна
+// отваря позиции ("OI е участие, не посока"). OI ускорението вече се
+// проверява БЕЗ посока (участие); посоката идва изцяло от потока -
+// АБСОЛЮТНОТО ниво (takerBuyPressure), а не суровата делта - делтата
+// остава изискване за РЕАЛНО ускорение В тая вече потвърдена от нивото
+// посока ("делтата е промяна", не самостоятелен глас). Структурата (ДВОЙНО
+// условие OI+flow, max score 4) остава непроменена спрямо SPARK.
+function calcFlowWarmingScore({ symbol, oiDelta15m, takerDelta15m, takerBuyPressure, volAccel, chg1h }) {
   const tier = getSparkCoinTier(symbol);
   const oiThreshold = SPARK_OI_THRESHOLD[tier];
   const volThreshold = SPARK_VOL_RATIO_THRESHOLD[tier];
-  const oiAccelUp = oiDelta15m != null && oiDelta15m >= oiThreshold;
-  const oiAccelDown = oiDelta15m != null && oiDelta15m <= -oiThreshold;
-  const takerAccelUp = takerDelta15m != null && takerDelta15m >= FLOW_WARMING_TAKER_DELTA_THRESHOLD;
-  const takerAccelDown = takerDelta15m != null && takerDelta15m <= -FLOW_WARMING_TAKER_DELTA_THRESHOLD;
+  const oiAccelerating = oiDelta15m != null && Math.abs(oiDelta15m) >= oiThreshold;
+  const takerConfirmLong = takerBuyPressure != null && takerBuyPressure > 50;
+  const takerConfirmShort = takerBuyPressure != null && takerBuyPressure < 50;
+  const takerAccelUp = takerConfirmLong && takerDelta15m != null && takerDelta15m >= FLOW_WARMING_TAKER_DELTA_THRESHOLD;
+  const takerAccelDown = takerConfirmShort && takerDelta15m != null && takerDelta15m <= -FLOW_WARMING_TAKER_DELTA_THRESHOLD;
   const volAccelOK = volAccel != null && volAccel.ratio != null && volAccel.ratio >= volThreshold;
   const priceCompressed = chg1h != null && Math.abs(chg1h) <= 4;
 
   let longScore = 0, shortScore = 0;
-  if (oiAccelUp && takerAccelUp) longScore += 2;
-  if (oiAccelDown && takerAccelDown) shortScore += 2;
+  if (oiAccelerating && takerAccelUp) longScore += 2;
+  if (oiAccelerating && takerAccelDown) shortScore += 2;
   if (volAccelOK) { longScore++; shortScore++; }
   if (priceCompressed) { longScore++; shortScore++; }
 
   // Твърд фактор тук е ДВОЙНО условие (за разлика от SPARK-овия hasHardFactor,
-  // който е "ИЛИ") - изисква OI И CVD едновременно да ускоряват в СЪЩАТА
-  // посока, не поотделно. Именно тази комбинация е новото спрямо SPARK.
-  const hasHardFactorLong = oiAccelUp && takerAccelUp;
-  const hasHardFactorShort = oiAccelDown && takerAccelDown;
+  // който е "ИЛИ") - изисква OI участие И потвърден/ускоряващ се flow в
+  // посоката, не поотделно.
+  const hasHardFactorLong = oiAccelerating && takerAccelUp;
+  const hasHardFactorShort = oiAccelerating && takerAccelDown;
   return { longScore, shortScore, hasHardFactorLong, hasHardFactorShort };
 }
 const FLOW_WARMING_LABELS = {
@@ -1928,12 +1940,16 @@ function calcLiquiditySweep(candles, opts = {}) {
   return { bullish, bearish, lowestLow, highestHigh };
 }
 
-const TRAP_TAKER_DELTA_THRESHOLD = 2;
-function calcTrapScore({ symbol, sweepBullish, sweepBearish, takerBuyPressure, takerDelta5m, oiDeltaPct, volAccel }) {
+function calcTrapScore({ symbol, sweepBullish, sweepBearish, takerBuyPressure, oiDeltaPct, volAccel }) {
   const tier = getSparkCoinTier(symbol);
   const volThreshold = SPARK_VOL_RATIO_THRESHOLD[tier];
-  const bullishAbsorbed = sweepBullish && ((takerBuyPressure != null && takerBuyPressure >= 50) || (takerDelta5m != null && takerDelta5m >= TRAP_TAKER_DELTA_THRESHOLD));
-  const bearishAbsorbed = sweepBearish && ((takerBuyPressure != null && takerBuyPressure <= 50) || (takerDelta5m != null && takerDelta5m <= -TRAP_TAKER_DELTA_THRESHOLD));
+  // Независим преглед (29.12.2026, т.1/2/26/29/30) - суровата делта ПРЕМАХНАТА
+  // от гласуването (можеше да потвърди посока дори при абсолютно ниво,
+  // категорично против нея - "OR" логика). Само абсолютното ниво гласува,
+  // стриктни неравенства - точно 50% вече честно не потвърждава НИТО едната
+  // посока (преди >=50/<=50 го броеше за потвърждение и на двете едновременно).
+  const bullishAbsorbed = sweepBullish && takerBuyPressure != null && takerBuyPressure > 50;
+  const bearishAbsorbed = sweepBearish && takerBuyPressure != null && takerBuyPressure < 50;
   const oiHeld = oiDeltaPct != null && oiDeltaPct >= 0;
   const volAccelOK = volAccel != null && volAccel.ratio != null && volAccel.ratio >= volThreshold;
 
@@ -2114,7 +2130,7 @@ function calcTargetDistancePct(price, targetPrice) {
 // целия обем на профила - по-голям дял = по-ясно изразен, по-надежден магнит).
 function calcTargetScore({ price, poc, profileTotalVolume }) {
   if (price == null || !poc || poc.price == null) {
-    return { score: 0, direction: null, distancePct: null, levelStrengthPct: null, targetPrice: null };
+    return { score: 0, direction: null, distancePct: null, levelStrengthPct: null, targetPrice: null, distancePts: 0, strengthPts: 0 };
   }
   const distancePct = calcTargetDistancePct(price, poc.price);
   const absDistance = Math.abs(distancePct);
@@ -2132,7 +2148,98 @@ function calcTargetScore({ price, poc, profileTotalVolume }) {
     else if (levelStrengthPct >= 4) strengthPts = 1;
   }
 
-  return { score: distancePts + strengthPts, direction, distancePct, levelStrengthPct, targetPrice: poc.price };
+  // distancePts/strengthPts (Етап I.4, 29.12.2026, т.3 follow-up) - изложени
+  // ОТДЕЛНО (в допълнение на вече съществуващия сборен score, непроменен) -
+  // нужни на evaluateTargetExhaustionShadow/calcTargetScoreShadow по-долу, за
+  // да НЕ дублират тия прагове. Чисто добавени полета - score/direction/
+  // distancePct/levelStrengthPct/targetPrice остават byte-identical.
+  return { score: distancePts + strengthPts, direction, distancePct, levelStrengthPct, targetPrice: poc.price, distancePts, strengthPts };
+}
+
+// ═══ TARGET/POC - НЕЗАВИСИМО ДОКАЗАТЕЛСТВО ЗА ИЗЧЕРПВАНЕ (Етап I.4,
+// 29.12.2026, т.3 от окончателния списък) ═══════════════════════════════════
+// Проблем: distancePts по-горе дава точки САМО защото цената е далеч от POC -
+// чиста дистанция, без никакво доказателство, че ходът, който я е отнесъл
+// там, реално е изчерпан (би могъл точно толкова добре да продължи). Планът
+// изисква дистанцията да стане "контекст/карта", не самостоятелни точки, docато
+// нямаме НЕЗАВИСИМО доказателство за изчерпване: забавящ се ROC ИЛИ отслабващ
+// taker flow В посоката на тренда, довел до тая дистанция (approachDirection -
+// точно ОБРАТНАТА посока на targetDirection, защото targetDirection е посоката
+// на ОЧАКВАНИЯ пул НАЗАД към POC, не посоката на самия приближаващ ход).
+// ПОПРАВКА (29.12.2026, собственик, независим преглед на commit 9b4a884) -
+// първата версия тук БЕШЕ чист SHADOW (observability, без да пипа
+// targetTier/SETUP решението) - собственикът изрично поиска РЕАЛНАТА
+// промяна, не само диагностика. Сега тая функция и calcTargetScoreShadow
+// по-долу ДЕЙСТВИТЕЛНО ГЕЙТВАТ targetTier/targetKey/targetFired/
+// setupState (виж wiring-а в scanSymbolSignals) - distancePts участва в
+// РЕШЕНИЕТО само при независимо доказано изчерпване. calcTargetScore.score
+// (суровия, негейтнат сбор) остава непроменен само като контекст/карта в
+// result-а (targetDistancePct/targetLevelStrengthPct), не вход за решението.
+//
+// ROC деселерация: established calcPriceChangePct (реюзван, не нова ROC
+// формула) върху последните 3 затворени 5м свещи СПРЯМО трите преди тях -
+// по-слаб % ход в approach посоката в най-скорошния прозорец. Ако предходният
+// прозорец дори не е бил в approach посоката, нямаме честна база за
+// сравнение -> null (UNKNOWN), не произволно true/false.
+//
+// Taker flow отслабване: established takerDelta5m/takerDelta15m
+// (calcTakerFlowDelta, вече смятани навсякъде) - по-слаб delta5m спрямо
+// delta15m В approach посоката. Огледална null-логика при липса на честна база.
+function evaluateTargetExhaustionShadow({ targetDirection, c5Closed, takerDelta5m, takerDelta15m }) {
+  if (!targetDirection) return { exhaustionFound: false, rocDecelerating: null, takerFlowWeakening: null, approachDirection: null };
+  const approachDirection = targetDirection === 'long' ? 'short' : 'long';
+  const sign = approachDirection === 'long' ? 1 : -1;
+
+  let rocDecelerating = null;
+  if (Array.isArray(c5Closed) && c5Closed.length >= 7) {
+    const recentRoc = calcPriceChangePct(c5Closed, 3);
+    const priorRoc = calcPriceChangePct(c5Closed.slice(0, -3), 3);
+    if (recentRoc != null && priorRoc != null && sign * priorRoc > 0) {
+      rocDecelerating = (sign * recentRoc) < (sign * priorRoc);
+    }
+  }
+
+  // ПОПРАВКА (29.12.2026 кръг 2, собственик) - delta5m/delta15m НЕ са
+  // съпоставими по голата си величина: delta15m покрива 3х по-дълъг,
+  // ПРИПОКРИВАЩ delta5m прозорец (и двата завършват "сега"), затова по-
+  // голяма делта15m е структурно очаквана, не доказателство за ускорение.
+  // Честно сравнение - темп (% на минута) върху НЕприпокриващи се
+  // прозорци: последните 5м (recentRate=delta5m/5) срещу предходните 10м
+  // (от "преди 15м" до "преди 5м" - priorRate=(delta15m-delta5m)/10),
+  // огледално на established ROC проверката по-горе (последни 3 свещи
+  // срещу трите преди тях).
+  let takerFlowWeakening = null;
+  if (takerDelta5m != null && takerDelta15m != null) {
+    const recentRate = takerDelta5m / 5;
+    const priorRate = (takerDelta15m - takerDelta5m) / 10;
+    if (sign * priorRate > 0) {
+      takerFlowWeakening = (sign * recentRate) < (sign * priorRate);
+    }
+  }
+
+  const exhaustionFound = rocDecelerating === true || takerFlowWeakening === true;
+  return { exhaustionFound, rocDecelerating, takerFlowWeakening, approachDirection };
+}
+
+// Гейтнат score - distancePts участва САМО ако exhaustionFound, иначе
+// дистанцията остава 0 точки (чист контекст, не самостоятелен глас);
+// strengthPts (силата на самия POC ниво - отделен, непроменен сигнал)
+// участва винаги. Реюзва established getTargetTier - НЕ нова tier логика.
+// ПОПРАВКА (29.12.2026, собственик) - shadowScore/shadowTier вече СА
+// действителните стойности, използвани за targetTier/targetKey/targetFired
+// (виж wiring-а в scanSymbolSignals) - имената "shadow*" остават само за
+// съвместимост с established тестове/result полета, вече НЕ означават
+// "непренесена в живия път диагностика". legacyScore/legacyDistancePts
+// (преди: "liveScore/liveDistancePts", преименувани за честност - това вече
+// НЕ е живата стойност) пазят СТАРОТО (негейтнато) поведение само за
+// ретроспективно сравнение колко често поправката реално суспендира
+// targetTier спрямо преди.
+function calcTargetScoreShadow({ targetScore, exhaustionFound }) {
+  if (!targetScore || targetScore.direction == null) return null;
+  const shadowDistancePts = exhaustionFound ? targetScore.distancePts : 0;
+  const shadowScore = shadowDistancePts + targetScore.strengthPts;
+  const shadowTier = getTargetTier(shadowScore, targetScore.distancePct);
+  return { shadowScore, shadowTier, shadowDistancePts, legacyScore: targetScore.score, legacyDistancePts: targetScore.distancePts };
 }
 
 const TARGET_LABELS = {
@@ -2262,7 +2369,7 @@ const AUCTION_NARROW_WIDTH_PCT = 6; // Value Area под 6% от POC ценат�
 const AUCTION_SKEW_THRESHOLD = 0.15; // |skewRatio| >= 0.15 (от -0.5..+0.5 обхват) = достатъчно скосена от центъра
 
 // skewRatio: -0.5 (POC точно на VAL) .. 0 (POC точно по средата, симетрично) .. +0.5 (POC точно на VAH).
-function calcAuctionQualityScore({ poc, vah, val, oiDeltaPct, takerDelta, volAccel }) {
+function calcAuctionQualityScore({ poc, vah, val, oiDeltaPct, takerBuyPressure, volAccel }) {
   if (!poc || poc.price == null || vah == null || val == null || !(vah > val) || !(poc.price > 0)) {
     return { longScore: 0, shortScore: 0, hasHardFactorLong: false, hasHardFactorShort: false, widthPct: null, skewRatio: null };
   }
@@ -2272,14 +2379,16 @@ function calcAuctionQualityScore({ poc, vah, val, oiDeltaPct, takerDelta, volAcc
   const isSkewedLong = skewRatio >= AUCTION_SKEW_THRESHOLD; // POC изместен към VAH - купувачите защитават високите нива
   const isSkewedShort = skewRatio <= -AUCTION_SKEW_THRESHOLD; // POC изместен към VAL - продавачите защитават ниските нива
 
-  const oiConfirmLong = oiDeltaPct != null && oiDeltaPct > 0;
-  const oiConfirmShort = oiDeltaPct != null && oiDeltaPct < 0;
-  const cvdConfirmLong = takerDelta != null && takerDelta > 0;
-  const cvdConfirmShort = takerDelta != null && takerDelta < 0;
+  // Независим преглед (29.12.2026, т.1/2/26/29/30) - OI е участие, НЕ посочен
+  // глас (oiDeltaPct вече не участва в hard-factor решението). Потокът
+  // гласува по АБСОЛЮТНОТО ниво (takerBuyPressure), не по суровата делта -
+  // точно 50% е честно неутрално, не потвърждение за никоя посока.
+  const flowConfirmLong = takerBuyPressure != null && takerBuyPressure > 50;
+  const flowConfirmShort = takerBuyPressure != null && takerBuyPressure < 50;
   const volOK = volAccel != null && volAccel.tier !== 'none';
 
-  const hasHardFactorLong = isNarrow && isSkewedLong && (oiConfirmLong || cvdConfirmLong);
-  const hasHardFactorShort = isNarrow && isSkewedShort && (oiConfirmShort || cvdConfirmShort);
+  const hasHardFactorLong = isNarrow && isSkewedLong && flowConfirmLong;
+  const hasHardFactorShort = isNarrow && isSkewedShort && flowConfirmShort;
 
   let longScore = 0, shortScore = 0;
   if (isNarrow) { longScore++; shortScore++; }
@@ -5799,7 +5908,7 @@ function getTodayYesterdayCandles(candles) {
 
 // Score 0-4: hard factor (OI/CVD потвърждение на посоката) гейтва tier-а изцяло
 // (виж getValueMigrationTier) - огледално на TRAP/AUCTION.
-function calcValueMigrationScore({ todayCandles, yesterdayCandles, oiDeltaPct, takerDelta, volAccel }) {
+function calcValueMigrationScore({ todayCandles, yesterdayCandles, oiDeltaPct, takerBuyPressure, volAccel }) {
   if (!Array.isArray(todayCandles) || todayCandles.length < MIGRATION_MIN_CANDLES ||
       !Array.isArray(yesterdayCandles) || yesterdayCandles.length === 0) {
     return { longScore: 0, shortScore: 0, hasHardFactorLong: false, hasHardFactorShort: false, migrationPct: null, todayPoc: null, yesterdayPoc: null };
@@ -5814,14 +5923,14 @@ function calcValueMigrationScore({ todayCandles, yesterdayCandles, oiDeltaPct, t
   const migratingUp = migrationPct >= MIGRATION_MIN_PCT;
   const migratingDown = migrationPct <= -MIGRATION_MIN_PCT;
 
-  const oiConfirmLong = oiDeltaPct != null && oiDeltaPct > 0;
-  const oiConfirmShort = oiDeltaPct != null && oiDeltaPct < 0;
-  const cvdConfirmLong = takerDelta != null && takerDelta > 0;
-  const cvdConfirmShort = takerDelta != null && takerDelta < 0;
+  // OI е участие, НЕ посочен глас; поток гласува по абсолютно ниво, не по
+  // делта (виж коментара в calcAuctionQualityScore по-горе).
+  const flowConfirmLong = takerBuyPressure != null && takerBuyPressure > 50;
+  const flowConfirmShort = takerBuyPressure != null && takerBuyPressure < 50;
   const volOK = volAccel != null && volAccel.tier !== 'none';
 
-  const hasHardFactorLong = migratingUp && (oiConfirmLong || cvdConfirmLong);
-  const hasHardFactorShort = migratingDown && (oiConfirmShort || cvdConfirmShort);
+  const hasHardFactorLong = migratingUp && flowConfirmLong;
+  const hasHardFactorShort = migratingDown && flowConfirmShort;
 
   let longScore = 0, shortScore = 0;
   if (migratingUp) longScore += 2;
@@ -5921,7 +6030,7 @@ function findNearestLiquidationCluster(state, price, opts = {}) {
 
 // Score 0-4: hard factor (OI/CVD потвърждение на посоката) гейтва tier-а
 // изцяло (виж getLiquidationGravityTier) - огледално на TRAP/AUCTION/MIGRATION.
-function calcLiquidationGravityScore({ price, cluster, oiDeltaPct, takerDelta, volAccel }) {
+function calcLiquidationGravityScore({ price, cluster, oiDeltaPct, takerBuyPressure, volAccel }) {
   if (price == null || !(price > 0) || !cluster) {
     return { longScore: 0, shortScore: 0, hasHardFactorLong: false, hasHardFactorShort: false, distancePct: null, clusterPrice: null, clusterUsd: null };
   }
@@ -5930,14 +6039,14 @@ function calcLiquidationGravityScore({ price, cluster, oiDeltaPct, takerDelta, v
   const isNear = absDistance <= LIQ_GRAVITY_PROXIMITY_PCT;
   const direction = distancePct > 0 ? 'long' : 'short'; // клъстер НАД цената -> цената приближава го отдолу (LONG посока на движение натам)
 
-  const oiConfirmLong = oiDeltaPct != null && oiDeltaPct > 0;
-  const oiConfirmShort = oiDeltaPct != null && oiDeltaPct < 0;
-  const cvdConfirmLong = takerDelta != null && takerDelta > 0;
-  const cvdConfirmShort = takerDelta != null && takerDelta < 0;
+  // OI е участие, НЕ посочен глас; поток гласува по абсолютно ниво, не по
+  // делта (виж коментара в calcAuctionQualityScore по-горе).
+  const flowConfirmLong = takerBuyPressure != null && takerBuyPressure > 50;
+  const flowConfirmShort = takerBuyPressure != null && takerBuyPressure < 50;
   const volOK = volAccel != null && volAccel.tier !== 'none';
 
-  const hasHardFactorLong = isNear && direction === 'long' && (oiConfirmLong || cvdConfirmLong);
-  const hasHardFactorShort = isNear && direction === 'short' && (oiConfirmShort || cvdConfirmShort);
+  const hasHardFactorLong = isNear && direction === 'long' && flowConfirmLong;
+  const hasHardFactorShort = isNear && direction === 'short' && flowConfirmShort;
 
   let longScore = 0, shortScore = 0;
   if (isNear && direction === 'long') longScore += 2;
@@ -6883,7 +6992,7 @@ function emptyLiqDiagState() {
 // accumulateLiquidationGravity, findNearestLiquidationCluster,
 // calcLiquidationGravityScore, getLiquidationGravityTier), така че показва
 // точно какво БИ направил production при реални данни - но само го записва.
-function applyLiqShadowStep(prevDiag, fetchResult, { price = null, oiDeltaPct = null, takerDelta = null, volAccel = null, legacyBuyUsd = 0, legacySellUsd = 0 } = {}) {
+function applyLiqShadowStep(prevDiag, fetchResult, { price = null, oiDeltaPct = null, takerBuyPressure = null, volAccel = null, legacyBuyUsd = 0, legacySellUsd = 0 } = {}) {
   const d = prevDiag && prevDiag.v === 1 ? JSON.parse(JSON.stringify(prevDiag)) : emptyLiqDiagState();
   const now = fetchResult.at ?? Date.now();
   if (!d.createdAt) d.createdAt = now;
@@ -6930,7 +7039,7 @@ function applyLiqShadowStep(prevDiag, fetchResult, { price = null, oiDeltaPct = 
   if (usable) accumulateLiquidationGravity(shadowWrap, orders);
   d.shadowGravity = shadowWrap.liqGravity;
   const cluster = findNearestLiquidationCluster(shadowWrap, price);
-  const gScore = calcLiquidationGravityScore({ price, cluster, oiDeltaPct, takerDelta, volAccel });
+  const gScore = calcLiquidationGravityScore({ price, cluster, oiDeltaPct, takerBuyPressure, volAccel });
   const gDir = gScore.longScore >= gScore.shortScore ? 'long' : 'short';
   const gMax = Math.max(gScore.longScore, gScore.shortScore);
   const gHard = gDir === 'long' ? gScore.hasHardFactorLong : gScore.hasHardFactorShort;
@@ -7179,13 +7288,19 @@ async function fetch24hChangeWorker(env, symbol) {
 // PRICE↑+OI↑ = продължение; PRICE↑+OI↓ = възможно изчерпване (затваряния);
 // PRICE↓+OI↑ = SHORT продължение; PRICE↓+OI↓ = flush/exhaustion (ликвидации).
 const OI_DELTA_SIGNIFICANT_PCT = 2; // праг под който Δ се смята за шум, не реална промяна
-function interpretOiPriceCross(priceUp, oiDeltaPct) {
-  if (oiDeltaPct == null) return 'unknown';
+// Независим преглед (29.12.2026, т.1/2/26/29/30) - приема ТРИстепенна
+// посока на цената директно ('up'/'down'/'flat'/null), не boolean. Преди
+// caller-ът подаваше `warming.direction === 'up'`, което колабираше ФЛАТ
+// цена (warming.direction==='flat') до false - третирана СЪЩО като "цена
+// надолу". FLAT цена сега честно връща 'flat', не се бърка с DOWN.
+function interpretOiPriceCross(priceDirection, oiDeltaPct) {
+  if (oiDeltaPct == null || priceDirection == null) return 'unknown';
   if (Math.abs(oiDeltaPct) < OI_DELTA_SIGNIFICANT_PCT) return 'flat';
+  if (priceDirection !== 'up' && priceDirection !== 'down') return 'flat';
   const oiUp = oiDeltaPct > 0;
-  if (priceUp && oiUp) return 'long_continuation';
-  if (priceUp && !oiUp) return 'long_exhaustion_risk';
-  if (!priceUp && oiUp) return 'short_continuation';
+  if (priceDirection === 'up' && oiUp) return 'long_continuation';
+  if (priceDirection === 'up' && !oiUp) return 'long_exhaustion_risk';
+  if (priceDirection === 'down' && oiUp) return 'short_continuation';
   return 'long_flush_or_exhaustion';
 }
 
@@ -7281,7 +7396,14 @@ function calcMACDCrossover(candles, opts = {}) {
 // (0-2=NEUTRAL, 3=WATCH, 4=SETUP, 5+=STRONG) - абсолютните прагове не са
 // преизчислени за новия максимум от 9 (вместо 7), умишлено: по-лесно
 // достигане на STRONG с допълнителните фактори е приемливо, не грешка.
-function calcCycleLongScore({ warmDirectionUp, earlyLong, buildUpConfirmLong, preImpulseLong, bigVol4hUp, oiCross, fundingOK, wallBiasLong, macdBullishCross, liquidationCascadeBullish }) {
+// structuralLongConfirm (28.12.2026, собственик, т.30 follow-up) - LONG
+// аналог на established structuralShortConfirm (`shiftDown || confirmed.short`,
+// виж по-долу) - СЪЩИЯТ идиом, огледално: `shift` (1ч EMA20/50 бичи
+// кръстосване + RSI>45, established `calcShiftSignal`) ИЛИ `confirmed.long`
+// (established `calcConfirmedSignal`, 15м pullback потвърждение спрямо 1ч
+// HTF режим). И двата вече се смятат на всеки тик (виж `shift`/`confirmed`
+// по-долу в checkMarketSignals) - нулева нова заявка/логика, само реюз.
+function calcCycleLongScore({ warmDirectionUp, earlyLong, buildUpConfirmLong, preImpulseLong, bigVol4hUp, oiCross, fundingOK, wallBiasLong, macdBullishCross, liquidationCascadeBullish, structuralLongConfirm }) {
   let score = 0;
   if (warmDirectionUp) score++;
   if (earlyLong) score++;
@@ -7292,6 +7414,7 @@ function calcCycleLongScore({ warmDirectionUp, earlyLong, buildUpConfirmLong, pr
   if (fundingOK && wallBiasLong) score++;
   if (macdBullishCross) score++;
   if (liquidationCascadeBullish) score++;
+  if (structuralLongConfirm) score++;
   return score;
 }
 // SHORT_SCORE (Секция B "EXHAUSTION/TOP HUNTER") - оценява се САМО когато
@@ -7331,15 +7454,32 @@ const PHASE_LABELS = {
   BREAKDOWN: '💥 BREAKDOWN',
   NEUTRAL: '⚪ NEUTRAL / NO TRADE',
 };
-function computeCyclePhase({ longScore, shortScore, overheated, topWatch, warmTierActive, breakdownConfirmed }) {
+// т.30 (28.12.2026, собственик) - structuralShortConfirm/structuralLongConfirm
+// вдигнати от "1 от 9 гласа" (вътре в calcCycleShortScore/calcCycleLongScore
+// по-горе) до ЗАДЪЛЖИТЕЛНО условие за STRONG_SHORT/SHORT_SETUP (огледално за
+// STRONG_LONG/LONG_SETUP) - не само за BREAKDOWN, както беше досега. Преди
+// тая поправка score>=5 от ЧИСТО производни фактори (deathCross/dmaBear/
+// oiReversal/sellWallDominant/longOverloaded/MACD/ликвидационна каскада -
+// БЕЗ нито един реален структурен пробив) грешно излизаше като STRONG_SHORT -
+// етикет, подразбиращ структурно потвърждение, каквото реално няма.
+// ЧЕСТНА ПОСЛЕДИЦА: тъй като breakdownConfirmed Е structuralShortConfirm
+// (идентична стойност, виж извикването по-долу) STRONG_SHORT вече само се
+// връща в случаите, в които BREAKDOWN проверката по-горе НЕ Е хванала първа -
+// което на практика е НИКОГА при score>=5 (BREAKDOWN изисква точно същото
+// условие при същия праг). STRONG_SHORT/STRONG_LONG като ОТДЕЛНИ, разграничими
+// от BREAKDOWN фази стават практически непостижими резултат от тая поправка,
+// докато не съществува отделен, по-строг критерий за самия BREAKDOWN -
+// съзнателно НЕ добавям такъв тук (извън одобрения обхват на т.30) - разкрито
+// изрично пред собственика, не мълчаливо пропуснато.
+function computeCyclePhase({ longScore, shortScore, overheated, topWatch, warmTierActive, breakdownConfirmed, structuralShortConfirm, structuralLongConfirm }) {
   if (topWatch && shortScore >= 5 && breakdownConfirmed) return 'BREAKDOWN';
-  if (topWatch && shortScore >= 5) return 'STRONG_SHORT';
-  if (topWatch && shortScore >= 4) return 'SHORT_SETUP';
+  if (topWatch && shortScore >= 5 && structuralShortConfirm) return 'STRONG_SHORT';
+  if (topWatch && shortScore >= 4 && structuralShortConfirm) return 'SHORT_SETUP';
   if (topWatch && shortScore >= 3) return 'SHORT_WATCH';
   if (topWatch) return 'TOP_WATCH';
   if (overheated) return 'OVERHEATED_NO_CHASE';
-  if (longScore >= 5) return 'STRONG_LONG';
-  if (longScore >= 4) return 'LONG_SETUP';
+  if (longScore >= 5 && structuralLongConfirm) return 'STRONG_LONG';
+  if (longScore >= 4 && structuralLongConfirm) return 'LONG_SETUP';
   if (longScore >= 3) return 'LONG_WATCH';
   if (warmTierActive) return 'WARMING';
   return 'NEUTRAL';
@@ -8058,7 +8198,7 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate', mexcLivePri
   // липсата на данни като потвърждение.
   const liquidationHasData = liquidationFetch.hasData;
   const oiDeltaPct = calcOiDeltaPct(oiHist);
-  const oiCross = interpretOiPriceCross(warming.direction === 'up', oiDeltaPct);
+  const oiCross = interpretOiPriceCross(warming.direction, oiDeltaPct);
   const wallBiasLong = !!wallsRaw && wallsRaw.buyWallUsd > wallsRaw.sellWallUsd;
   const sellWallDominant = !!wallsRaw && wallsRaw.sellWallUsd >= wallsRaw.buyWallUsd * WALL_DOMINANCE_RATIO;
   const chg7d = calcChg7dPct(c1dClosed);
@@ -8067,12 +8207,19 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate', mexcLivePri
   const overheated = calcOverheated(chg24h, chg7d, price, ema50d);
   const cycleLongPct = longShortCycle ? parseFloat(longShortCycle.longPct) : null;
   const topWatch = isTopWatch(overheated, fundingCycle, cycleLongPct);
-  const fundingOK = fundingCycle == null || fundingCycle < TOP_WATCH_FUNDING_MIN;
+  // Независим преглед (29.12.2026, т.1/2/26/29/30) - липсващ funding вече
+  // НЕ брои за потвърждение (null никога не гласува "за").
+  const fundingOK = fundingCycle != null && fundingCycle < TOP_WATCH_FUNDING_MIN;
   const deathCross = c1dClosed.length ? calcDeathCross(c1dClosed) : false;
   const dmaBear = calcEmaTrendFilter(c1dClosed).bear;
   const bearishStructureActive = (warmTier !== 'none' && warming.direction === 'down') || buildUpConfirmShort || preImpulseShort;
   const structuralShortConfirm = shiftDown || confirmed.short;
-  const oiReversal = oiCross === 'short_continuation' || oiCross === 'long_exhaustion_risk';
+  const structuralLongConfirm = shift || confirmed.long;
+  // Независим преглед (29.12.2026, т.1/2/26/29/30) - 'long_exhaustion_risk'
+  // (изчерпване на LONG - цена нагоре, OI надолу) вече НЕ гласува за SHORT:
+  // изчерпване не означава автоматичен обрат. Само 'short_continuation'
+  // (цена+OI реално потвърждават SHORT заедно) гласува.
+  const oiReversal = oiCross === 'short_continuation';
   const macdCross = c1dClosed.length ? calcMACDCrossover(c1dClosed) : { bullish: false, bearish: false };
   const liquidationCascade = calcLiquidationCascade(liquidationOrders);
 
@@ -8084,6 +8231,7 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate', mexcLivePri
     oiCross, fundingOK, wallBiasLong,
     macdBullishCross: macdCross.bullish,
     liquidationCascadeBullish: liquidationCascade.bullish,
+    structuralLongConfirm,
   });
   // SHORT_SCORE се смята САМО ако вече сме в TOP WATCH (секция B от
   // предложението - SHORT CONFIRMATION идва СЛЕД TOP WATCH gate-а, не преди).
@@ -8096,7 +8244,7 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate', mexcLivePri
   const cyclePhase = computeCyclePhase({
     longScore: cycleLongScore, shortScore: cycleShortScore, overheated, topWatch,
     warmTierActive: warmTier !== 'none',
-    breakdownConfirmed: structuralShortConfirm,
+    breakdownConfirmed: structuralShortConfirm, structuralShortConfirm, structuralLongConfirm,
   });
   const cyclePhaseChanged = cyclePhaseCanFire(state, cyclePhase);
   if (cyclePhaseChanged) markCyclePhase(state, cyclePhase);
@@ -8178,7 +8326,7 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate', mexcLivePri
   // мрежови заявки), собствено, независимо известие/cooldown от SPARK.
   const flowWarmingScore = calcFlowWarmingScore({
     symbol: symbolNoUsdt, oiDelta15m: oiMulti.delta15m, takerDelta15m: takerFlow.delta15m,
-    volAccel, chg1h: sparkChg1h,
+    takerBuyPressure: takerFlow.buyPressureNow, volAccel, chg1h: sparkChg1h,
   });
   const flowWarmingDirection = flowWarmingScore.longScore >= flowWarmingScore.shortScore ? 'long' : 'short';
   const flowWarmingMaxScore = Math.max(flowWarmingScore.longScore, flowWarmingScore.shortScore);
@@ -8195,7 +8343,7 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate', mexcLivePri
   const sweep = calcLiquiditySweep(c1hClosed);
   const trapScore = calcTrapScore({
     symbol: symbolNoUsdt, sweepBullish: sweep.bullish, sweepBearish: sweep.bearish,
-    takerBuyPressure: takerFlow.buyPressureNow, takerDelta5m: takerFlow.delta5m,
+    takerBuyPressure: takerFlow.buyPressureNow,
     oiDeltaPct, volAccel,
   });
   const trapDirection = trapScore.longScore >= trapScore.shortScore ? 'long' : 'short';
@@ -8301,7 +8449,26 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate', mexcLivePri
   // върху горния Volume Profile - POC е целта, HVN nodes-ите по-долу са само
   // информативни допълнителни магнити (не влизат в score-а).
   const targetScore = calcTargetScore({ price, poc: vpPoc, profileTotalVolume: volumeProfile?.totalVolume });
-  const targetTier = getTargetTier(targetScore.score, targetScore.distancePct);
+  // ПОПРАВКА (29.12.2026, собственик, независим преглед на commit 9b4a884 -
+  // "Направен е SHADOW, въпреки че потвърди директна поправка в работния
+  // branch. Изпълни договорената промяна на действителната логика, а не
+  // само диагностиката.") - evaluateTargetExhaustionShadow/
+  // calcTargetScoreShadow (established по-горе, БЕЗ промяна в самите тях)
+  // вече ГЕЙТВАТ действителното решение, не само наблюдават: distancePts
+  // участва в targetTier по-долу САМО при независимо доказано изчерпване
+  // (забавящ се ROC ИЛИ отслабващ taker flow В посоката на приближаващия
+  // ход). Реюзва ВЕЧЕ изтеглените/смятани c5Closed/takerFlow по-горе,
+  // нулева нова заявка.
+  const targetExhaustionShadow = evaluateTargetExhaustionShadow({
+    targetDirection: targetScore.direction, c5Closed, takerDelta5m: takerFlow.delta5m, takerDelta15m: takerFlow.delta15m,
+  });
+  const targetScoreShadow = { ...calcTargetScoreShadow({ targetScore, exhaustionFound: targetExhaustionShadow.exhaustionFound }), ...targetExhaustionShadow };
+  // ПОПРАВКА (29.12.2026 кръг 2, собственик) - при липсващ POC (targetScore.
+  // direction==null) calcTargetScoreShadow връща null -> spread на null дава
+  // {} -> targetScoreShadow.shadowTier е undefined, НЕ 'none'. Без тая
+  // изрична защита targetKey по-долу ставаше "null:undefined" (гаранция за
+  // честен 'none', без фиктивен ключ).
+  const targetTier = targetScoreShadow.shadowTier ?? 'none';
   const targetKey = targetTier !== 'none' ? `${targetScore.direction}:${targetTier}` : 'none';
   const targetFired = targetCanFire(state, targetKey, targetScore.direction);
   if (targetFired) markTargetFired(state, targetKey, targetScore.direction);
@@ -8312,7 +8479,7 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate', mexcLivePri
   // за разлика от TARGET по-горе - потвърдено с потребителя).
   const auctionScore = calcAuctionQualityScore({
     poc: vpPoc, vah: vpValueArea ? vpValueArea.vah : null, val: vpValueArea ? vpValueArea.val : null,
-    oiDeltaPct, takerDelta: takerFlow.delta5m, volAccel,
+    oiDeltaPct, takerBuyPressure: takerFlow.buyPressureNow, volAccel,
   });
   const auctionDirection = auctionScore.longScore >= auctionScore.shortScore ? 'long' : 'short';
   const auctionMaxScore = Math.max(auctionScore.longScore, auctionScore.shortScore);
@@ -8339,7 +8506,7 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate', mexcLivePri
   const { today: migrationToday, yesterday: migrationYesterday } = getTodayYesterdayCandles(c1h);
   const migrationScore = calcValueMigrationScore({
     todayCandles: migrationToday, yesterdayCandles: migrationYesterday,
-    oiDeltaPct, takerDelta: takerFlow.delta5m, volAccel,
+    oiDeltaPct, takerBuyPressure: takerFlow.buyPressureNow, volAccel,
   });
   const migrationDirection = migrationScore.longScore >= migrationScore.shortScore ? 'long' : 'short';
   const migrationMaxScore = Math.max(migrationScore.longScore, migrationScore.shortScore);
@@ -8367,7 +8534,7 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate', mexcLivePri
   // проверява дали цената наближава вече идентифициран силен клъстер.
   accumulateLiquidationGravity(state, liquidationOrders);
   const liqCluster = findNearestLiquidationCluster(state, price);
-  const liqGravityScore = calcLiquidationGravityScore({ price, cluster: liqCluster, oiDeltaPct, takerDelta: takerFlow.delta5m, volAccel });
+  const liqGravityScore = calcLiquidationGravityScore({ price, cluster: liqCluster, oiDeltaPct, takerBuyPressure: takerFlow.buyPressureNow, volAccel });
   // СУРОВИ GRAVITY ДАННИ ЗА БЪДЕЩА КАЛИБРАЦИЯ (12.12.2026, одобрено от
   // собственика - "разширяването на телеметрията със суровите Gravity
   // Distance, Cluster USD... включително за случаите, които не достигат
@@ -8381,7 +8548,7 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate', mexcLivePri
   // не участва в liqGravityTier/veto решението по-долу (това остава
   // непроменено, точно както преди).
   const liqGravityRawCluster = findNearestLiquidationCluster(state, price, { usdMin: 0 });
-  const liqGravityRawScore = calcLiquidationGravityScore({ price, cluster: liqGravityRawCluster, oiDeltaPct, takerDelta: takerFlow.delta5m, volAccel });
+  const liqGravityRawScore = calcLiquidationGravityScore({ price, cluster: liqGravityRawCluster, oiDeltaPct, takerBuyPressure: takerFlow.buyPressureNow, volAccel });
   const liqGravityDirection = liqGravityScore.longScore >= liqGravityScore.shortScore ? 'long' : 'short';
   const liqGravityMaxScore = Math.max(liqGravityScore.longScore, liqGravityScore.shortScore);
   const liqGravityHasHardFactor = liqGravityDirection === 'long' ? liqGravityScore.hasHardFactorLong : liqGravityScore.hasHardFactorShort;
@@ -8405,7 +8572,7 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate', mexcLivePri
   // KV; не чете/пише `state`, не влияе на никоя стойност в този return.
   if (liqDiagFetchPromise) {
     await runLiqShadowDiagnostics(env, symbol, liqDiagFetchPromise, {
-      price, oiDeltaPct, takerDelta: takerFlow.delta5m, volAccel,
+      price, oiDeltaPct, takerBuyPressure: takerFlow.buyPressureNow, volAccel,
       legacyBuyUsd: liquidationCascade.buySumUsd, legacySellUsd: liquidationCascade.sellSumUsd,
     });
   }
@@ -9311,9 +9478,24 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate', mexcLivePri
     vpVah: vpValueArea ? vpValueArea.vah : null,
     vpVal: vpValueArea ? vpValueArea.val : null,
     vpHvn: vpNodes.hvn, vpLvn: vpNodes.lvn,
+    // ВНИМАНИЕ (29.12.2026, собственик, независим преглед) - targetTier вече
+    // Е ГЕЙТНАТ (виж targetScoreShadow.shadowTier по-горе) - distancePts
+    // участва само при независимо доказано изчерпване. targetScore тук
+    // остава СУРОВИЯТ, негейтнат сбор (чист контекст/карта - виж
+    // targetDistancePct/targetLevelStrengthPct), НЕ стойността зад
+    // targetTier - за действителния гейтнат резултат виж
+    // targetScoreShadow.shadowScore по-долу.
     targetFired, targetTier, targetDirection: targetScore.direction, targetScore: targetScore.score,
     targetDistancePct: targetScore.distancePct, targetLevelStrengthPct: targetScore.levelStrengthPct,
     targetPrice: targetScore.targetPrice, targetMagnets,
+    // targetScoreShadow (Етап I.4, 29.12.2026, т.3 - виж evaluateTargetExhaustionShadow/
+    // calcTargetScoreShadow по-горе) - shadowScore/shadowTier вече СА
+    // действителните стойности зад targetTier по-горе (не независима
+    // диагностика). legacyScore/legacyDistancePts пазят старото
+    // (негейтнато) поведение само за ретроспективно сравнение. Адитивно
+    // изложена стойност в result-а, огледално на oiCross/momentumAgreement -
+    // НЕ се пише в `state` (persisted sigstate).
+    targetScoreShadow,
     auctionFired, auctionTier, auctionDirection, auctionMaxScore,
     auctionWidthPct: auctionScore.widthPct, auctionSkewRatio: auctionScore.skewRatio,
     migrationFired, migrationTier, migrationDirection, migrationMaxScore,
@@ -11784,6 +11966,9 @@ function buildFlowWarmingSummary(records) {
 
 export {
   calcDCALevels, checkDcaLevels, checkPriceLevels, sendWhatsApp, sendTelegram, scanSymbolSignals, checkMarketSignals, checkMacroSqueeze,
+  calcCycleLongScore, calcCycleShortScore, computeCyclePhase, evaluateMrRegimeStructureBreakConfirmed5m, MR_REGIME_5M_STRUCTURE_LOOKBACK,
+  calcTargetScore, getTargetTier, evaluateTargetExhaustionShadow, calcTargetScoreShadow,
+  calcVolAcceleration, SPARK_VOL_RATIO_THRESHOLD, RELOAD_VOL_CONFIRM_RATIO,
   // СИГНАЛНО ОБОЗНАЧЕНИЕ (18.12.2026) - изложени за unit тестове.
   buildSignalTagLine, STANDARD_LOGIC_VERSION, MR_STANDARD_LOGIC_VERSION, ADAPTIVE_SHORT_LOGIC_VERSION,
   // TP1-TP5 ОБЩА РЕФЕРЕНТНА СТЪЛБИЦА (актуализирана 13.12.2026) - изложени за unit тестове.
@@ -11995,6 +12180,8 @@ export {
   pickImpulseForDirection, resolveEarlyEntryAllowedMechanisms,
   evaluateEarlyEntryManagementNotification, advanceEarlyEntryManagementPlan, buildEarlyEntryManagementNotificationText,
   isEarlyEntryManagementActive,
+  // UNIFIED DIRECTION ENGINE (28.12.2026, три алтернативни правила) - изложени само за unit тестове.
+  resolveUnifiedDirectionRegime, UNIFIED_DIRECTION_RULE, UNIFIED_DIRECTION_REGIME,
   // ДОСТАВКА С RETRY (Жокер одит т.18/19, 25.12.2026) - заменя старото
   // dispatchEarlyEntryNotifications (еднократен дедуп, никога retry).
   attemptEarlyEntryDelivery, buildInitialEarlyEntryDelivery, classifyEarlyEntryDeliveryOutcome, revalidateEarlyEntryBeforeRetry,
@@ -12128,6 +12315,11 @@ export {
   // §8 - SL политика след частично затваряне - изложени за unit тестове и
   // /tp-sl-policy-compare.
   computeProtectiveSlPct, simulateTpLadderRunnerWithSlPolicy, compareSlPoliciesAfterPartialClose,
+  // АУДИТ 29.12.2026 кръг 2 (собственик, независим преглед на commit d724d24) -
+  // изложени само за unit тестове (виж worker-oi-flow-vote-audit.test.js).
+  calcTrapScore, calcFlowWarmingScore, calcAuctionQualityScore, calcValueMigrationScore,
+  getTrapTier, getFlowWarmingTier, getAuctionQualityTier, getValueMigrationTier,
+  interpretOiPriceCross,
 };
 
 // Transport mitigation (виж discussion-а "Provider rate-limit root-cause
@@ -18402,14 +18594,33 @@ async function processMrPoolMember(env, member, now) {
         direction: dcConfirmDirection,
         setupDirection: result.setupDirection, trendSetupDirection: result.trendSetupDirection,
         momentumAgreement: result.momentumAgreement,
-        oiDeltaPct: result.oiDeltaPct, takerDelta5m: result.takerDelta5m, sparkVolRatio: result.sparkVolRatio,
+        oiDeltaPct: result.oiDeltaPct, takerDelta5m: result.takerDelta5m, takerBuyPressure: result.takerBuyPressure,
+        sparkVolRatio: result.sparkVolRatio,
         armedDirection: result.armedDirection, armedStructureLossDown: result.armedStructureLossDown,
         armedStructureReclaimUp: result.armedStructureReclaimUp,
         liqGravityDirection: result.liqGravityDirection, liqGravityTier: result.liqGravityTier,
         targetDirection: result.targetDirection, targetTier: result.targetTier,
       });
-      const phase = classifyMrMovePhase({ confirmation, weakStreak: updated.weakStreak, everHadSetup: updated.everHadSetup });
-      episode.directionConfirmationShadow = { ...confirmation, phase, at: now };
+      // structureBreak5m (28.12.2026, собственик, т.4 follow-up) - реален
+      // close пробив на предходния 5м диапазон (established идиом на 15м,
+      // огледален тук - виж evaluateMrRegimeStructureBreakConfirmed5m),
+      // нулево ново изчисление (result.c5Closed вече изтеглени). deriveMrMatureEntry
+      // по-долу го изисква като ТВЪРДО условие за fast-path-а (coveragePct>=75
+      // сам вече НЕ стига - "structure" полето вътре в confirmation може да е
+      // стар ARMED без свеж тригер, виж calcMrDirectionConfirmation).
+      const structureBreak5m = evaluateMrRegimeStructureBreakConfirmed5m({ direction: dcConfirmDirection, c5Closed: result.c5Closed });
+      // counterStructureBreak5m (29.12.2026 кръг 3, собственик) - СЪЩАТА
+      // established функция, но в ОБРАТНАТА посока - единственото честно
+      // доказателство за 'reversal' в classifyMrMovePhase по-горе (виж
+      // коментара там). Липса на данни/неутрален резултат -> brokeInDirection:false,
+      // третирано от classifyMrMovePhase като 'contested', никога 'reversal'.
+      const counterDcConfirmDirection = dcConfirmDirection === 'long' ? 'short' : 'long';
+      const counterStructureBreak5m = evaluateMrRegimeStructureBreakConfirmed5m({ direction: counterDcConfirmDirection, c5Closed: result.c5Closed });
+      const phase = classifyMrMovePhase({
+        confirmation, weakStreak: updated.weakStreak, everHadSetup: updated.everHadSetup,
+        counterStructureBreakConfirmed: counterStructureBreak5m.brokeInDirection === true,
+      });
+      episode.directionConfirmationShadow = { ...confirmation, phase, structureBreak5m, counterStructureBreak5m, at: now };
     }
     const { mode: ssMode, setup: ssSetup, armed: ssArmed } = extractMrSetupArmed(sigstate);
     // МОНОТОННОСТ НА СТАТУСА (поправка 29.11, открита при GRVT - "проследяваме
@@ -20588,6 +20799,32 @@ function evaluateEarlyEntry15mStructureBreakConfirmed({ direction, c15Closed }) 
   return { brokeInDirection, lowerBound, upperBound, lastClose: lastClosed15.close };
 }
 
+// ═══ MR РЕЖИМ - 5м СТРУКТУРЕН ПРОБИВ (28.12.2026, собственик, т.4/11
+// follow-up след независимата ревизия) ═══════════════════════════════════
+// Огледален идиом на established evaluateEarlyEntry15mStructureBreakConfirmed
+// по-горе, върху c5Closed вместо c15Closed - СЪЩИЯТ lookback брой свещи
+// (не ново, произволно калибрирано число - "огледален вариант на СЪЩИЯ
+// идиом", дословно от плана). Собственикът посочи конкретно (с line цитати
+// от detectMrRegimeQuietReversal), че "тих bounce" спрямо СОБСТВЕНИЯ нов
+// swing екстремум НЕ е същото като реален пробив на СТАРАТА контра-
+// структура - затова мех. Б по-долу изисква ДВЕТЕ заедно: detectMrRegimeQuietReversal.found
+// (established, непроменена - calmedDown/recoveryAtr/stillMoving спрямо
+// новия extreme) И тая функция (реален close пробив на предходния диапазон,
+// независимо доказателство). Нулева нова заявка - c5Closed вече се тегли
+// навсякъде (scanSymbolSignals/buildQueueFastLookMarketResult).
+const MR_REGIME_5M_STRUCTURE_LOOKBACK = EARLY_ENTRY_15M_STRUCTURE_LOOKBACK;
+function evaluateMrRegimeStructureBreakConfirmed5m({ direction, c5Closed }) {
+  if (!Array.isArray(c5Closed) || c5Closed.length < MR_REGIME_5M_STRUCTURE_LOOKBACK + 1) {
+    return { brokeInDirection: false, reason: 'insufficient_5m_data' };
+  }
+  const lastClosed5 = c5Closed[c5Closed.length - 1];
+  const rangeCandles = c5Closed.slice(-(MR_REGIME_5M_STRUCTURE_LOOKBACK + 1), -1);
+  const lowerBound = Math.min(...rangeCandles.map(c => c.low));
+  const upperBound = Math.max(...rangeCandles.map(c => c.high));
+  const brokeInDirection = direction === 'long' ? lastClosed5.close > upperBound : lastClosed5.close < lowerBound;
+  return { brokeInDirection, lowerBound, upperBound, lastClose: lastClosed5.close };
+}
+
 function evaluateEarlyEntryGateLive({ direction, impulse, marketResult }) {
   const criteriaMet = { impulseAtr: false, volumeRatio: false, structureConfirmed: false };
   const c5 = marketResult?.c5Closed;
@@ -20758,24 +20995,47 @@ function detectFreshImpulseAtr(candles, now, opts = {}) {
 // обхвата на тая функция; добавянето му тук би изисквало ново KV четене на
 // всеки тик от тоя път - изрично извън обхвата ("без допълнителни KV
 // операции", собственик) - честно пропуснат, не фабрикуван.
+// т.1/2 (28.12.2026, собственик, follow-up след независимата ревизия на
+// 30-те констатации) - OI ИЗМЕРВА УЧАСТИЕ/ФАЗА, НЕ самостоятелна посока
+// ("OI показва участие, не LONG/SHORT; изчерпване на LONG не означава
+// SHORT") - пазен САМО като diagnostic поле (oiParticipation), никога
+// глас в contradicts по-долу. TAKER FLOW - разделяме АБСОЛЮТНО НИВО
+// (established calcTakerBuyPressure, 0-100 скала, вече смятано другаде -
+// marketResult.takerBuyPressure, нулево ново изчисление/заявка тук) от
+// ДЕЛТА (промяна) - "20->30% купувачи все още не е бичи поток, щом
+// продажбите доминират" (собственик, пример 1:1). Единственият истински
+// ГЛАС за contradicts е takerLevel (строго над/под established 50%
+// граница - собственикът изрично отказа произволна 35/65 буферна зона
+// без калибрирани данни за нея). ДЕЛТАТА (takerDelta, ЕДНА обединена
+// стойност от 5m/15m прозорци, не две отделни "гласа" от силно
+// припокриващи се периоди както преди) остава чисто diagnostic поле.
+// ЧЕСТНО СЛЕДСТВИЕ (собственик, т.4 от follow-up - "ако абсолютният поток
+// липсва в историческия запис, остава UNKNOWN, не конструираме стойност
+// за да мине тест") - исторически записи (напр. MAGMA snapshot) без
+// marketResult.takerBuyPressure вече дават available:false тук - самите
+// делти/OI НЕ са достатъчна база за никакво твърдение за посоката на
+// потока, дори когато са налични и сочат категорично в една посока.
+// ПОПРАВКА (29.12.2026, собственик, независим преглед на commit de53033) -
+// takerBuyPressure ТОЧНО 50% е честен НЕУТРАЛЕН/FLAT прочит (нито купувачи,
+// нито продавачи доминират) - предишната версия сравняваше с `>50`/`<50`,
+// което прави И ДВЕТЕ посоки `false` точно на границата -> `contradicts:true`
+// за LONG И за SHORT едновременно. UNKNOWN/FLAT е различно от доказано
+// противоречие (установен принцип другаде във файла) - затова точно 50%
+// сега дава `takerLevel: null` (не гласува, не противоречи на никого).
+// `available` вече следи НАЛИЧНОСТТА на самите данни (takerBuyPressure
+// съществува), не дали е успяло да гласува категорично - иначе точно 50%
+// би станало "available:false" въпреки реално наличен прочит.
 function evaluateEarlyEntryFlowContext({ direction, marketResult }) {
   const sign = direction === 'long' ? 1 : -1;
-  const oiConfirms = marketResult?.oiDeltaPct != null ? sign * marketResult.oiDeltaPct > 0 : null;
-  const taker5mConfirms = marketResult?.takerDelta5m != null ? sign * marketResult.takerDelta5m > 0 : null;
-  const taker15mConfirms = marketResult?.takerDelta15m != null ? sign * marketResult.takerDelta15m > 0 : null;
-  const signals = [oiConfirms, taker5mConfirms, taker15mConfirms].filter(v => v != null);
-  const available = signals.length > 0;
-  // ПОПРАВКА (28.12.2026, собственик, независим преглед на PR #314) -
-  // "само положителен OI блокира SHORT, а отрицателен OI блокира LONG. OI
-  // няма самостоятелна посока." С signals.length===1 (напр. само OI, taker
-  // липсва) stari every(...) върху едноелементен масив тривиално минаваше -
-  // ЕДИН ЕДИНСТВЕН индикатор решаваше "противоречи" сам. "Нито един отделен
-  // индикатор сам по себе си не доказва посоката" (оригиналното становище,
-  // т.2) - затова "противоречи" вече изисква поне ДВА НЕЗАВИСИМИ налични
-  // сигнала, ВСИЧКИ от които да сочат обратно, не само наличните измежду
-  // по-малко от два.
-  const contradicts = signals.length >= 2 && signals.every(v => v === false);
-  return { oiConfirms, taker5mConfirms, taker15mConfirms, available, contradicts };
+  const oiParticipation = marketResult?.oiDeltaPct != null ? (sign * marketResult.oiDeltaPct > 0) : null;
+  const takerDeltaRaw = marketResult?.takerDelta5m ?? marketResult?.takerDelta15m ?? null;
+  const takerDelta = takerDeltaRaw != null ? (sign * takerDeltaRaw > 0) : null;
+  const takerBuyPressure = marketResult?.takerBuyPressure;
+  const takerLevel = takerBuyPressure == null ? null
+    : (takerBuyPressure === 50 ? null : (direction === 'long' ? takerBuyPressure > 50 : takerBuyPressure < 50));
+  const available = takerBuyPressure != null;
+  const contradicts = takerLevel === false;
+  return { oiParticipation, takerDelta, takerLevel, available, contradicts };
 }
 
 const EARLY_ENTRY_DIRECTION_REGIME = {
@@ -20858,43 +21118,38 @@ function resolveEarlyEntryDirectionRegime({ direction, mechanism, impulse, marke
     return { regime: direction === 'long' ? EARLY_ENTRY_DIRECTION_REGIME.LONG_CONTINUATION : EARLY_ENTRY_DIRECTION_REGIME.SHORT_CONTINUATION, flow };
   }
 
-  // mechanism === 'b' - обрат. detectMrRegimeQuietReversal (established,
-  // непроменена) ВЕЧЕ изисква обективно потвърждение на самата свинг
-  // структура, ПРЕДИ liveEval.eligible изобщо да е true тук:
-  // structurePreserved (никоя свещ след екстремума не го е пробила обратно),
-  // calmedDown, recoveryAtr >= MR_QUIET_REVERSAL_MIN_RECOVERY_ATR_MULT
-  // (кумулативно възстановяване спрямо ATR, не единичен спайк), stillMoving,
-  // обем не пресъхнал - "обективно нарушена предишна структура" (Bug 2,
-  // собственик) вече е вградено изискване ТУК, на 5м таймфрейма, където
-  // самият мех. Б реално работи - не допълнителна бариера.
-  // structureBreak15m (evaluateEarlyEntry15mStructureBreakConfirmed по-горе) -
-  // ЧИСТО диагностично поле на по-грубия 15м таймфрейм, НЕ гейтващо тук:
-  // 15м close по естество изостава зад вече потвърден 5м recovery - твърд
-  // гейт на тоя по-груб таймфрейм би блокирал валидни мех. Б кандидати без
-  // реална полза (established detectMrRegimeQuietReversal остава
-  // единственият структурен gatekeeper за REVERSAL, непроменен).
+  // mechanism === 'b' - обрат. ПОПРАВКА (28.12.2026, собственик, т.4/11
+  // follow-up - "тих bounce спрямо СОБСТВЕНИЯ нов swing екстремум не е
+  // пробив на СТАРАТА контра-структура", с точни line цитати от
+  // detectMrRegimeQuietReversal). Предходната версия тук разчиташе на
+  // impulse (established детектор на мех. А, тривиално ненулев за EARLY
+  // ENTRY пътя по конструкция) ИЛИ structureBreak15m (по-груб таймфрейм,
+  // честно диагностично поле) - нито едното не доказва РЕАЛЕН локален
+  // 5м обрат. Сега изискваме ДВЕТЕ established/нови проверки ЗАЕДНО, на
+  // самия таймфрейм, където мех. Б реално работи:
+  //   (1) detectMrRegimeQuietReversal.found (established, непроменена) -
+  //       structurePreserved/calmedDown/recoveryAtr/stillMoving спрямо
+  //       НОВИЯ swing екстремум - "тих bounce" сам по себе си.
+  //   (2) evaluateMrRegimeStructureBreakConfirmed5m.brokeInDirection (нов,
+  //       огледален на established 15м идиом) - реален close пробив на
+  //       ПРЕДХОДНИЯ диапазон - независимо доказателство за РЕАЛЕН пробив.
+  // "Тих bounce" сам не стига (твърде локален); "пробив" сам не стига
+  // (твърде шумен без recovery проверката) - заедно дават реално
+  // положително структурно потвърждение на затворена 5м свещ. Нулева нова
+  // заявка - c5Closed вече се тегли навсякъде. Еднакво за EARLY ENTRY и
+  // MR STANDARD wiring (и двата минават през тая функция).
+  const quietReversal = detectMrRegimeQuietReversal(marketResult?.c5Closed, direction);
+  const structureBreak5m = evaluateMrRegimeStructureBreakConfirmed5m({ direction, c5Closed: marketResult?.c5Closed });
+  // structureBreak15m - ЧИСТО диагностично поле на по-грубия таймфрейм,
+  // пазено за observability/established тестова съвместимост, НЕ гейтващо.
   const structureBreak15m = evaluateEarlyEntry15mStructureBreakConfirmed({ direction, c15Closed: marketResult?.c15Closed });
-  // ПОПРАВКА (28.12.2026, собственик, независим преглед на PR #314) -
-  // "връща short_reversal дори при impulse:null, неизвестен поток и
-  // непотвърдена структура." Директивата изисква "ПОТВЪРДЕН НОВ НАСРЕЩЕН
-  // ИМПУЛС", не само "липса на противоречие" - преди тая проверка
-  // функцията разчиташе изцяло на !flow.contradicts, което UNKNOWN поток
-  // подвеждащо подминаваше. impulse!=null тук значи detectFreshImpulseAtr
-  // РЕАЛНО вижда движение в тая посока тоя тик (established структурен
-  // сигнал, нулево ново изчисление); structureBreak15m.brokeInDirection е
-  // алтернативно позитивно потвърждение на по-грубия таймфрейм. Без нито
-  // едното от двете - недостатъчна доказателствена база, WAIT, не REVERSAL
-  // по подразбиране (МЕХ. Б в EARLY ENTRY пътя винаги получава impulse!=null
-  // по конструкция, виж evaluateEarlyEntryDirectionCandidate по-горе - тая
-  // проверка е предпазна конкретно за MR STANDARD wiring-а, където
-  // pickImpulseForDirection може честно да върне null).
-  if (!impulse && !structureBreak15m?.brokeInDirection) {
-    return { regime: EARLY_ENTRY_DIRECTION_REGIME.WAIT, reason: 'reversal_impulse_not_confirmed', flow, structureBreak15m };
+  if (!(quietReversal.found && structureBreak5m.brokeInDirection)) {
+    return { regime: EARLY_ENTRY_DIRECTION_REGIME.WAIT, reason: 'reversal_structure_not_confirmed', flow, quietReversal, structureBreak5m, structureBreak15m };
   }
   if (flow.contradicts) {
-    return { regime: EARLY_ENTRY_DIRECTION_REGIME.WAIT, reason: 'reversal_contradicted_by_flow', flow, structureBreak15m };
+    return { regime: EARLY_ENTRY_DIRECTION_REGIME.WAIT, reason: 'reversal_contradicted_by_flow', flow, quietReversal, structureBreak5m, structureBreak15m };
   }
-  return { regime: direction === 'long' ? EARLY_ENTRY_DIRECTION_REGIME.LONG_REVERSAL : EARLY_ENTRY_DIRECTION_REGIME.SHORT_REVERSAL, flow, structureBreak15m };
+  return { regime: direction === 'long' ? EARLY_ENTRY_DIRECTION_REGIME.LONG_REVERSAL : EARLY_ENTRY_DIRECTION_REGIME.SHORT_REVERSAL, flow, quietReversal, structureBreak5m, structureBreak15m };
 }
 
 // РЕЖИМЪТ ОПРЕДЕЛЯ ДОПУСТИМИЯ ПЛАН ПРЕДИ ИЗБОРА ПО ИЗПЪЛНИМОСТ/R:R (28.12.2026,
@@ -20925,6 +21180,72 @@ function resolveEarlyEntryAllowedMechanisms({ direction, marketResult, now, from
     if (regimeB.regime !== EARLY_ENTRY_DIRECTION_REGIME.WAIT) result.b = regimeB; else result.bWait = regimeB;
   }
   return result;
+}
+
+// ═══ UNIFIED DIRECTION ENGINE - "АЛТЕРНАТИВНИ ПРАВИЛА, А НЕ НАТРУПВАНЕ НА
+// ЗАДЪЛЖИТЕЛНИ УСЛОВИЯ" (28.12.2026, собственик, след ликвидация по грешна
+// посока - приоритетна задача) ═══════════════════════════════════════════
+// Три АЛТЕРНАТИВНИ (не кумулативни) сценария - достатъчно е ЕДИН:
+//   ПРАВИЛО 1 (начало на импулс)      - реален потвърден пробив с обем.
+//   ПРАВИЛО 2 (действителен обрат)    - положително структурно потвърждение
+//                                       на обрат, не само липса на противоречие.
+//   ПРАВИЛО 3 (втора възможност)      - потвърден pullback+reclaim в
+//                                       ВЕЧЕ започнал тренд (IMPULSE RELOAD).
+// Тая функция НЕ преценява дали всяко правило Е изпълнено - това остава
+// работа на established, непроменени детектори (detectFreshImpulseAtr.
+// breakoutConfirmed за Правило 1, detectMrRegimeQuietReversal/
+// evaluateEarlyEntry15mStructureBreakConfirmed за Правило 2,
+// calcSecondImpulseTrigger/reloadWindow за Правило 3 - виж другаде в тоя
+// файл, НУЛЕВА промяна в самите им прагове/формули). Тук само АРБИТРИРАМЕ
+// между вече валидни candidates от кой да е от трите:
+//   - две+ правила, СЪЩАТА посока -> ЕДИН сигнал (т. "ако два валидни
+//     сценария сочат една посока - един сигнал").
+//   - правила в ПРОТИВОПОЛОЖНИ посоки (напр. mean_reversion SHORT armed +
+//     trend_continuation LONG armed едновременно - реалният документиран
+//     SUI конфликт кейс) -> WAIT, НЕЗАВИСИМО от потока (т. "ако си
+//     противоречат - изчакваме. Без принудителни сигнали").
+//   - нито едно правило изпълнено -> WAIT.
+// flow-противоречието (established evaluateEarlyEntryFlowContext, непроменена)
+// остава допълнителна проверка САМО когато вече имаме ЕДНА недвусмислена
+// посока от правилата - OI/funding/BTC/ликвидност остават контекст, не
+// самостоятелно условие (т. "не изискваме всички индикатори едновременно").
+//
+// ЧЕСТНО ОТКРИТО ПРИ ТАЯ ЗАДАЧА: Правило 3 (IMPULSE RELOAD,
+// calcSecondImpulseTrigger/reloadWindow, виж "IDEA 06" по-горе) досега
+// никога не е било свързано към тая арбитражна точка - живееше изолирано
+// в processWatchlistSymbol/scanSymbolSignals, собствено известие, без
+// кръстосана проверка срещу mean_reversion/trend_continuation. Свързването
+// му тук (Фаза 2, предстои) е точно "съществуващите детектори подават
+// информация към един общ Direction Engine" - НЕ нов механизъм.
+const UNIFIED_DIRECTION_RULE = {
+  IMPULSE_START: 'impulse_start', ACTUAL_REVERSAL: 'actual_reversal', TREND_SECOND_CHANCE: 'trend_second_chance',
+};
+const UNIFIED_DIRECTION_REGIME = { LONG: 'long', SHORT: 'short', WAIT: 'wait' };
+
+// candidates: [{ rule: UNIFIED_DIRECTION_RULE.*, direction: 'long'|'short' }, ...] -
+// ВСЕКИ елемент е правило, което ВЕЧЕ е минало собствената си established
+// проверка (caller-ът филтрира, тая функция само арбитрира). marketResult -
+// за established evaluateEarlyEntryFlowContext (нулев нов fetch/изчисление).
+function resolveUnifiedDirectionRegime({ candidates, marketResult }) {
+  const byDirection = { long: new Set(), short: new Set() };
+  for (const c of (candidates || [])) {
+    if (c && (c.direction === 'long' || c.direction === 'short') && c.rule) byDirection[c.direction].add(c.rule);
+  }
+  const longRules = [...byDirection.long];
+  const shortRules = [...byDirection.short];
+  if (longRules.length === 0 && shortRules.length === 0) {
+    return { regime: UNIFIED_DIRECTION_REGIME.WAIT, reason: 'no_rule_satisfied' };
+  }
+  if (longRules.length > 0 && shortRules.length > 0) {
+    return { regime: UNIFIED_DIRECTION_REGIME.WAIT, reason: 'opposite_direction_rule_satisfied', longRules, shortRules };
+  }
+  const direction = longRules.length > 0 ? 'long' : 'short';
+  const rules = longRules.length > 0 ? longRules : shortRules;
+  const flow = evaluateEarlyEntryFlowContext({ direction, marketResult });
+  if (flow.contradicts) {
+    return { regime: UNIFIED_DIRECTION_REGIME.WAIT, reason: 'contradicted_by_flow', rules, flow };
+  }
+  return { regime: direction, rules, flow };
 }
 
 // ═══ EARLY ENTRY ENGINE - LIVE ПРОМОЦИЯ (25.12.2026, собственик,
@@ -24544,15 +24865,29 @@ async function runExtremeReversalPrediction(env, symbol, scanResult, now = Date.
 // праг (50/75 остават established SHADOW константи, виж класификацията
 // по-долу).
 const MR_CONFIRMATION_GATE_MIN_APPLIED = 2;
+// ПОПРАВКА (29.12.2026, собственик, независим преглед на commit de53033) -
+// тая функция имаше СВОЕ, независимо копие на точно поправените в
+// evaluateEarlyEntryFlowContext (т.1/2 follow-up) грешки, което плана
+// изрично посочи като "еквивалентна логика", нуждаеща се от СЪЩАТА
+// поправка: (1) OI делта по ЗНАК никога не е самостоятелен глас за посока
+// ("OI показва участие, не посока") - преместен от `signals.oi` в чисто
+// diagnostic `oiParticipation` поле, никога не влиза в appliedCount/
+// coveragePct. (2) `flow` вече гласува по АБСОЛЮТНОТО НИВО на
+// takerBuyPressure (established идиом, огледален на evaluateEarlyEntryFlowContext.
+// takerLevel - вкл. точно 50% -> null, честен неутрален прочит), НЕ по
+// суровата делта (takerDelta5m) - "20->30% купувачи все още не е бичи
+// поток, щом продажбите доминират". Суровата делта остава видима само като
+// diagnostic `takerDelta` поле. Нов параметър takerBuyPressure (вече смятан
+// в scanSymbolSignals, нулево ново изчисление/заявка - виж caller-а).
 function calcMrDirectionConfirmation({
   direction, setupDirection, trendSetupDirection, momentumAgreement,
-  oiDeltaPct, takerDelta5m, sparkVolRatio,
+  oiDeltaPct, takerDelta5m, takerBuyPressure, sparkVolRatio,
   armedDirection, armedStructureLossDown, armedStructureReclaimUp,
   liqGravityDirection, liqGravityTier, targetDirection, targetTier,
 }) {
   if (direction !== 'long' && direction !== 'short') return null;
   // "Нямаме данни" (всички подлежащи полета липсват) -> null, НЕ false -
-  // огледално на oi/flow/volume/momentum по-долу. "Имаме данни, но те казват
+  // огледално на flow/volume/momentum по-долу. "Имаме данни, но те казват
   // 'none'/не сочат тая посока" (напр. liqGravityTier='none') Е валиден
   // "против" резултат, не празнота - затова проверката е по НАЛИЧНОСТ на
   // подлежащите полета, не по тяхната конкретна стойност.
@@ -24563,11 +24898,14 @@ function calcMrDirectionConfirmation({
   const liquidityConfirms = !hasLiquidityData ? null : ((liqGravityTier != null && liqGravityTier !== 'none' && liqGravityDirection === direction)
     || (targetTier != null && targetTier !== 'none' && targetDirection === direction));
   const hasSetupData = setupDirection != null || trendSetupDirection != null;
+  const oiParticipation = oiDeltaPct == null ? null : (direction === 'long' ? oiDeltaPct > 0 : oiDeltaPct < 0);
+  const takerDelta = takerDelta5m == null ? null : (direction === 'long' ? takerDelta5m > 0 : takerDelta5m < 0);
+  const flowConfirms = takerBuyPressure == null ? null
+    : (takerBuyPressure === 50 ? null : (direction === 'long' ? takerBuyPressure > 50 : takerBuyPressure < 50));
   const signals = {
     setup: !hasSetupData ? null : (setupDirection === direction || trendSetupDirection === direction),
     momentum: momentumAgreement === 'aligned' ? true : (momentumAgreement === 'diverging' ? false : null),
-    oi: oiDeltaPct == null ? null : (direction === 'long' ? oiDeltaPct > 0 : oiDeltaPct < 0),
-    flow: takerDelta5m == null ? null : (direction === 'long' ? takerDelta5m > 0 : takerDelta5m < 0),
+    flow: flowConfirms,
     volume: sparkVolRatio == null ? null : sparkVolRatio >= 1.3,
     structure: structureConfirms,
     liquidity: liquidityConfirms,
@@ -24576,7 +24914,7 @@ function calcMrDirectionConfirmation({
   const confirming = applied.filter(v => v === true);
   const coveragePct = applied.length ? (confirming.length / applied.length) * 100 : null;
   return {
-    direction, signals, appliedCount: applied.length, confirmingCount: confirming.length,
+    direction, signals, oiParticipation, takerDelta, appliedCount: applied.length, confirmingCount: confirming.length,
     coveragePct, calibrated: false,
   };
 }
@@ -24588,10 +24926,27 @@ function calcMrDirectionConfirmation({
 // pre-setup, точно къде е нужно "ранно разпознаване" (AT/BULLA/EVAA/BABY
 // стил случаи). Първа, непретендираща за прецизност версия (виж calibrated
 // флага по-горе) - предстои уточняване след натрупване на сравнителни данни.
-function classifyMrMovePhase({ confirmation, weakStreak, everHadSetup }) {
+// ПОПРАВКА (29.12.2026 кръг 3, собственик, независим преглед на commit
+// e0dd1d2) - кръг 2 (signals.structure===false) остана ПОГРЕШНО: това поле
+// означава само ЛИПСА НА СОБСТВЕНО структурно потвърждение (armedDirection/
+// armedStructureLossDown/armedStructureReclaimUp не сочат ТАЯ посока), НЕ
+// положително доказателство за НАСРЕЩЕН обрат - при напълно неутрални
+// armedStructureLossDown:false/armedStructureReclaimUp:false signals.structure
+// излизаше false И за LONG, И за SHORT едновременно, давайки 'reversal' за
+// двете посоки без никакъв реален контра-пробив. Поправка - отделна,
+// НАСОЧЕНА проверка на СВЕЖ насрещен структурен пробив (параметър
+// counterStructureBreakConfirmed, подаван от caller-а чрез established
+// evaluateMrRegimeStructureBreakConfirmed5m В ОБРАТНАТА посока - вече
+// наличните затворени 5м свещи, нула нови прагове/заявки): LONG изисква
+// реален close пробив НАДОЛУ на предходния диапазон; SHORT - реален пробив
+// НАГОРЕ. Липсващи данни ИЛИ неутрален (без пробив) резултат -> 'contested'
+// (честно UNKNOWN/недостатъчно съгласие), НИКОГА 'reversal'. Виж и
+// confirmationActivelyAgainst по-долу - вече не блокира валиден вход само
+// заради липса на съгласие (изисква РЕАЛНО доказан обрат).
+function classifyMrMovePhase({ confirmation, weakStreak, everHadSetup, counterStructureBreakConfirmed }) {
   if (!confirmation || confirmation.coveragePct == null) return 'unknown';
   const pct = confirmation.coveragePct;
-  if (pct < 50) return 'reversal';
+  if (pct < 50) return counterStructureBreakConfirmed === true ? 'reversal' : 'contested';
   if (weakStreak != null && weakStreak > 0) return everHadSetup ? 'pullback' : 'exhaustion';
   return pct >= 75 ? 'initial_acceleration' : 'continuation';
 }
@@ -24795,11 +25150,18 @@ function updateMrMapFlags(episode, conditionsNow, now) {
 // MR_CONFIRMATION_GATE_MIN_APPLIED (виж коментара над confirmationActivelyAgainst
 // в buildMrExperimentalSignal) - СЪЩАТА минимална статистическа защита тук:
 // appliedCount>=2, не само >0, преди да позволим fast-path вход.
+// structureBreak5m (28.12.2026, собственик, т.4 follow-up) - ТВЪРДО условие,
+// не допълнителен глас сред девет: `structure` полето вътре в confirmation
+// (coveragePct, виж calcMrDirectionConfirmation) чете armedDirection===direction,
+// което може да е стар ARMED без свеж тригер - coveragePct>=75 сам вече НЕ
+// стига за fast-path. Реален close пробив на 5м (evaluateMrRegimeStructureBreakConfirmed5m,
+// вече смятан по-горе, нулево ново изчисление тук) остава допълнителен
+// контекст-бонус в coveragePct, НЕ заместител на тая твърда проверка.
 function deriveMrMatureEntry({ engineMatureEntry, directionConfirmation, now }) {
   if (engineMatureEntry) return { ...engineMatureEntry, entrySource: 'engine' };
   const dc = directionConfirmation;
   const fastPathReady = !!(dc && dc.appliedCount >= MR_CONFIRMATION_GATE_MIN_APPLIED && dc.phase === 'initial_acceleration'
-    && (dc.direction === 'long' || dc.direction === 'short'));
+    && (dc.direction === 'long' || dc.direction === 'short') && dc.structureBreak5m?.brokeInDirection === true);
   if (!fastPathReady) return null;
   return {
     mode: 'mean_reversion', direction: dc.direction,

@@ -54,6 +54,7 @@ import {
   mrFastLookSinceLastAttempt, mrFastLookIsOverdue,
   MR_REACCEL_ATR_MULT, shouldForceMrPoolRecheck, applyMrPoolReaccel,
   calcMrDirectionConfirmation, classifyMrMovePhase, deriveMrMatureEntry,
+  evaluateMrRegimeStructureBreakConfirmed5m, MR_REGIME_5M_STRUCTURE_LOOKBACK,
   buildMrLifecycleTrace, buildDiscoveryLifecycleTrace,
   buildSignalTagLine, STANDARD_LOGIC_VERSION, MR_STANDARD_LOGIC_VERSION,
   compareQueueImpulseCandidates, rankQueueImpulseCandidates, formatQueueImpulseMexcStatus,
@@ -1880,17 +1881,33 @@ describe('ДИНАМИЧЕН ПРОЦЕНТЕН ШАБЛОН ЗА ПОТВЪРЖ
     expect(r.coveragePct).toBe(0);
   });
 
-  it('calcMrDirectionConfirmation - пълно съгласие по всички приложими сигнали -> coveragePct=100, равнотежестно (не фабрикувана "статистическа" тежест)', () => {
+  it('calcMrDirectionConfirmation - пълно съгласие по всички приложими сигнали -> coveragePct=100, равнотежестно (не фабрикувана "статистическа" тежест) - ПОПРАВКА (29.12.2026, собственик) - OI вече НЕ е самостоятелен глас (само diagnostic oiParticipation), flow гласува по АБСОЛЮТНОТО НИВО (takerBuyPressure), не по делта - затова 6 гласуващи сигнала, не 7', () => {
     const r = calcMrDirectionConfirmation({
       direction: 'long', setupDirection: 'long', trendSetupDirection: 'long', momentumAgreement: 'aligned',
-      oiDeltaPct: 5, takerDelta5m: 10, sparkVolRatio: 2,
+      oiDeltaPct: 5, takerDelta5m: 10, takerBuyPressure: 60, sparkVolRatio: 2,
       armedDirection: 'long', liqGravityDirection: 'long', liqGravityTier: 'strong',
       targetDirection: 'long', targetTier: 'watch',
     });
-    expect(r.appliedCount).toBe(7);
-    expect(r.confirmingCount).toBe(7);
+    expect(r.appliedCount).toBe(6);
+    expect(r.confirmingCount).toBe(6);
     expect(r.coveragePct).toBe(100);
     expect(r.calibrated).toBe(false);
+    expect(r.signals.oi).toBeUndefined(); // OI вече не е глас сред signals
+    expect(r.oiParticipation).toBe(true); // пази се само като diagnostic
+    expect(r.takerDelta).toBe(true); // суровата делта - диагностично, не глас
+    expect(r.signals.flow).toBe(true); // гласува абсолютното ниво (60% > 50%)
+  });
+  it('calcMrDirectionConfirmation - flow БЕЗ takerBuyPressure (само делта) -> НЕ гласува (null), остава извън appliedCount - "20->30% купувачи все още не е бичи поток, щом продажбите доминират"', () => {
+    const r = calcMrDirectionConfirmation({ direction: 'long', takerDelta5m: 10 });
+    expect(r.signals.flow).toBeNull();
+    expect(r.appliedCount).toBe(0);
+    expect(r.takerDelta).toBe(true); // видимо само като diagnostic
+  });
+  it('calcMrDirectionConfirmation - flow точно 50% takerBuyPressure -> честен неутрален прочит (null), не глас за никоя посока', () => {
+    const rLong = calcMrDirectionConfirmation({ direction: 'long', takerBuyPressure: 50 });
+    const rShort = calcMrDirectionConfirmation({ direction: 'short', takerBuyPressure: 50 });
+    expect(rLong.signals.flow).toBeNull();
+    expect(rShort.signals.flow).toBeNull();
   });
 
   it('calcMrDirectionConfirmation - structure сигналът потвърждава и през armedStructureReclaimUp/LossDown, не само през armedDirection', () => {
@@ -1918,8 +1935,79 @@ describe('ДИНАМИЧЕН ПРОЦЕНТЕН ШАБЛОН ЗА ПОТВЪРЖ
     expect(classifyMrMovePhase({ confirmation: { coveragePct: null } })).toBe('unknown');
   });
 
-  it('classifyMrMovePhase - coveragePct<50 -> "reversal" (посоката вече не се потвърждава от повечето сигнали)', () => {
-    expect(classifyMrMovePhase({ confirmation: { coveragePct: 40 } })).toBe('reversal');
+  it('ПОПРАВКА (29.12.2026 кръг 2, собственик, независим преглед) - classifyMrMovePhase - coveragePct<50 САМО по себе си (дори 0%) не доказва "reversal" - винаги "contested" без реално потвърден насрещен структурен пробив (counterStructureBreakConfirmed)', () => {
+    expect(classifyMrMovePhase({ confirmation: { coveragePct: 0, signals: { structure: null } } })).toBe('contested');
+    expect(classifyMrMovePhase({ confirmation: { coveragePct: 10, signals: {} } })).toBe('contested');
+    expect(classifyMrMovePhase({ confirmation: { coveragePct: 24 } })).toBe('contested'); // без signals изобщо
+    expect(classifyMrMovePhase({ confirmation: { coveragePct: 25, signals: { structure: true } } })).toBe('contested'); // структурата всъщност ПОТВЪРЖДАВА, не отрича
+    expect(classifyMrMovePhase({ confirmation: { coveragePct: 40 } })).toBe('contested');
+    expect(classifyMrMovePhase({ confirmation: { coveragePct: 49 } })).toBe('contested');
+  });
+
+  // ПОПРАВКА (29.12.2026 кръг 3, собственик, независим преглед на commit
+  // e0dd1d2) - кръг 2 (signals.structure===false) остана погрешно - то е
+  // само ЛИПСА НА СОБСТВЕНО структурно потвърждение, не доказателство за
+  // НАСРЕЩЕН обрат (излизаше false И за LONG, И за SHORT едновременно при
+  // armedStructureLossDown:false/armedStructureReclaimUp:false). Сега
+  // 'reversal' изисква ЕДИНСТВЕНО counterStructureBreakConfirmed===true -
+  // подаден от caller-а (processMrPoolMember) чрез established
+  // evaluateMrRegimeStructureBreakConfirmed5m В ОБРАТНАТА посока. Старото
+  // signals.structure поле вече изобщо не участва в тая функция.
+  it('ПОПРАВКА (29.12.2026 кръг 3, собственик) - classifyMrMovePhase - "reversal" изисква ЕДИНСТВЕНО counterStructureBreakConfirmed===true (истински насрещен структурен пробив), signals.structure вече НЕ участва', () => {
+    // signals.structure===false сам по себе си вече НЕ стига (кръг 2 бъгът) - без counterStructureBreakConfirmed остава 'contested'
+    expect(classifyMrMovePhase({ confirmation: { coveragePct: 0, signals: { structure: false } } })).toBe('contested');
+    expect(classifyMrMovePhase({ confirmation: { coveragePct: 49, signals: { structure: false } } })).toBe('contested');
+    // явно false (оценено, но БЕЗ пробив) -> contested, не reversal
+    expect(classifyMrMovePhase({ confirmation: { coveragePct: 0 }, counterStructureBreakConfirmed: false })).toBe('contested');
+    // липсващи данни (insufficient_5m_data -> brokeInDirection:false -> caller подава false) -> contested, никога reversal
+    expect(classifyMrMovePhase({ confirmation: { coveragePct: 0 }, counterStructureBreakConfirmed: null })).toBe('contested');
+    // РЕАЛЕН потвърден насрещен пробив -> reversal
+    expect(classifyMrMovePhase({ confirmation: { coveragePct: 0 }, counterStructureBreakConfirmed: true })).toBe('reversal');
+    expect(classifyMrMovePhase({ confirmation: { coveragePct: 49 }, counterStructureBreakConfirmed: true })).toBe('reversal');
+    // pct>=50 (мнозинство "за") -> дори потвърден насрещен пробив не прави "reversal" (само pct<50 клонът го чете)
+    expect(classifyMrMovePhase({ confirmation: { coveragePct: 60 }, counterStructureBreakConfirmed: true, weakStreak: 0 })).toBe('continuation');
+  });
+
+  // Поведенчески тестове по изричната спецификация на собственика (29.12.2026,
+  // round A): LONG изисква РЕАЛЕН структурен пробив НАДОЛУ; SHORT - НАГОРЕ;
+  // липсващ/неутрален пробив -> UNKNOWN/contested, никога reversal. Директно
+  // през реалната двойка от established функции (без фабрикуване на нови
+  // прагове) - evaluateMrRegimeStructureBreakConfirmed5m в ОБРАТНАТА посока,
+  // точно както processMrPoolMember я кара да работи.
+  it('поведенчески (29.12.2026, собственик) - LONG confirmation: реален структурен пробив НАДОЛУ (SHORT посока) -> reversal; без пробив/без данни -> contested', () => {
+    const lookback = MR_REGIME_5M_STRUCTURE_LOOKBACK;
+    const flatCandles = Array.from({ length: lookback }, () => ({ high: 100, low: 90, close: 95 }));
+    // реален break down (close под целия диапазон) -> насрещен пробив потвърден за LONG
+    const brokeDown = evaluateMrRegimeStructureBreakConfirmed5m({ direction: 'short', c5Closed: [...flatCandles, { high: 91, low: 85, close: 85 }] });
+    expect(brokeDown.brokeInDirection).toBe(true);
+    expect(classifyMrMovePhase({ confirmation: { coveragePct: 0 }, counterStructureBreakConfirmed: brokeDown.brokeInDirection === true })).toBe('reversal');
+    // без пробив (close вътре в диапазона) -> contested
+    const noBreak = evaluateMrRegimeStructureBreakConfirmed5m({ direction: 'short', c5Closed: [...flatCandles, { high: 96, low: 94, close: 95 }] });
+    expect(noBreak.brokeInDirection).toBe(false);
+    expect(classifyMrMovePhase({ confirmation: { coveragePct: 0 }, counterStructureBreakConfirmed: noBreak.brokeInDirection === true })).toBe('contested');
+    // без достатъчно данни (insufficient_5m_data) -> contested, никога reversal
+    const noData = evaluateMrRegimeStructureBreakConfirmed5m({ direction: 'short', c5Closed: [{ high: 100, low: 90, close: 95 }] });
+    expect(noData.brokeInDirection).toBe(false);
+    expect(noData.reason).toBe('insufficient_5m_data');
+    expect(classifyMrMovePhase({ confirmation: { coveragePct: 0 }, counterStructureBreakConfirmed: noData.brokeInDirection === true })).toBe('contested');
+  });
+
+  it('поведенчески (29.12.2026, собственик) - SHORT confirmation: реален структурен пробив НАГОРЕ (LONG посока) -> reversal; без пробив/без данни -> contested', () => {
+    const lookback = MR_REGIME_5M_STRUCTURE_LOOKBACK;
+    const flatCandles = Array.from({ length: lookback }, () => ({ high: 100, low: 90, close: 95 }));
+    // реален break up (close над целия диапазон) -> насрещен пробив потвърден за SHORT
+    const brokeUp = evaluateMrRegimeStructureBreakConfirmed5m({ direction: 'long', c5Closed: [...flatCandles, { high: 106, low: 101, close: 106 }] });
+    expect(brokeUp.brokeInDirection).toBe(true);
+    expect(classifyMrMovePhase({ confirmation: { coveragePct: 0 }, counterStructureBreakConfirmed: brokeUp.brokeInDirection === true })).toBe('reversal');
+    // без пробив -> contested
+    const noBreak = evaluateMrRegimeStructureBreakConfirmed5m({ direction: 'long', c5Closed: [...flatCandles, { high: 96, low: 94, close: 95 }] });
+    expect(noBreak.brokeInDirection).toBe(false);
+    expect(classifyMrMovePhase({ confirmation: { coveragePct: 0 }, counterStructureBreakConfirmed: noBreak.brokeInDirection === true })).toBe('contested');
+    // без достатъчно данни -> contested, никога reversal
+    const noData = evaluateMrRegimeStructureBreakConfirmed5m({ direction: 'long', c5Closed: [{ high: 100, low: 90, close: 95 }] });
+    expect(noData.brokeInDirection).toBe(false);
+    expect(noData.reason).toBe('insufficient_5m_data');
+    expect(classifyMrMovePhase({ confirmation: { coveragePct: 0 }, counterStructureBreakConfirmed: noData.brokeInDirection === true })).toBe('contested');
   });
 
   it('classifyMrMovePhase - weakStreak>0 + everHadSetup -> "pullback"; weakStreak>0 + !everHadSetup -> "exhaustion"', () => {
@@ -1936,9 +2024,9 @@ describe('ДИНАМИЧЕН ПРОЦЕНТЕН ШАБЛОН ЗА ПОТВЪРЖ
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
     const oiIdx = workerSrc.indexOf('episode.oiPriceCrossShadow = { value: result.oiCross, at: now };', idx);
     expect(oiIdx).toBeGreaterThan(idx);
-    const block = workerSrc.slice(oiIdx, oiIdx + 2000);
+    const block = workerSrc.slice(oiIdx, oiIdx + 3800); // 29.12.2026 кръг 3 counterStructureBreak5m изтласка разстоянието допълнително - margin
     expect(block).toContain('const dcConfirmDirection = result.direction ?? result.setupDirection ?? result.trendSetupDirection ?? null;');
-    expect(block).toContain('episode.directionConfirmationShadow = { ...confirmation, phase, at: now };');
+    expect(block).toContain('episode.directionConfirmationShadow = { ...confirmation, phase, structureBreak5m, counterStructureBreak5m, at: now };');
   });
 
   it('processMrPoolMember - без определена посока (direction/setupDirection/trendSetupDirection всички null в теста) - полето directionConfirmationShadow СИМЕТРИЧНО не се пише (липсваща посока никога не се фабрикува)', async () => {
@@ -3423,13 +3511,18 @@ describe('ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически пр
       // независим от price) - старата POC-базирана структурна проверка
       // случайно го блокираше (targetDirection излизаше 'short', противно
       // на импулса), новата 15м-диапазон проверка коректно го смята
-      // НЕУТРАЛЕН (lastClose вътре в диапазона на предходните 6 15м свещи) -
-      // гейтът минава -> 1 ЖИВА MEXC проверка (futures->spot fallback
-      // верига, established разход, виж evaluateEarlyEntryLiveEval), МЕХ.
-      // А+Б споделят СЪЩАТА котировка (нулев дублиран fetch заради втория
-      // механизъм). 2 (FastLook 5м+15м) + 2 (MEXC futures+spot fallback) = 4.
-      expect(fetchCallCount).toBe(4);
-      expect(saved.earlyEntryGateMiss.reason).toBe('mexc_execution_not_confirmed'); // мок-ът връща 503 за MEXC - честно НЕ LIVE ENTRY
+      // НЕУТРАЛЕН (lastClose вътре в диапазона на предходните 6 15м свещи).
+      // Етап I.3 (29.12.2026, т.4 follow-up) - мех. Б вече ИЗРИЧНО изисква и
+      // evaluateMrRegimeStructureBreakConfirmed5m.brokeInDirection (реален
+      // close пробив на предходния 5м диапазон), не само detectMrRegimeQuietReversal.
+      // Флетовата серия тук (klinesFlat - close е буквално КОНСТАНТЕН на всяка
+      // свещ) математически НЕ може да произведе такъв пробив -> гейтът вече
+      // честно СПИРА тук (WAIT), преди изобщо да стигне до живата MEXC
+      // проверка - 0 дублиран mrPoolDirectionWait fetch, само 2 (FastLook
+      // 5м+15м), без MEXC повикване.
+      expect(fetchCallCount).toBe(2);
+      expect(saved.earlyEntryGateMiss.reason).toBe('direction_engine_wait:reversal_structure_not_confirmed');
+      expect(saved.earlyEntryGateMiss.mechanism).toBe('b');
     });
 
     // ПОПРАВКА 25.12.2026 (собственик - "FastLook backstop изключва вече
@@ -3869,7 +3962,7 @@ describe('ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически пр
       c5.push({ openTime: base + 70 * IV['5m'], open: 100, high: 100.5, low: 99.9, close: 100.4, volume: 1200 });    // свинг МАКСИМУМ
       c5.push({ openTime: base + 71 * IV['5m'], open: 100.4, high: 100.45, low: 100.25, close: 100.3, volume: 700 });
       c5.push({ openTime: base + 72 * IV['5m'], open: 100.3, high: 100.35, low: 100.1, close: 100.15, volume: 1000 }); // triggerLevel - low=100.1
-      c5.push({ openTime: base + 73 * IV['5m'], open: 100.15, high: 100.2, low: 99.95, close: 100.0, volume: 1500 }); // финал - обемен скок
+      c5.push({ openTime: base + 73 * IV['5m'], open: 100.15, high: 100.2, low: 99.5, close: 99.6, volume: 1500 }); // финал - обемен скок + Етап I.3 реален close пробив под 99.7 (предходния 6-свещов диапазон)
       c5.push({ openTime: base + 74 * IV['5m'], open: 100.0, high: 100.05, low: 99.95, close: 100.0, volume: 10 }); // "отворена" - маха се от buildQueueFastLookMarketResult
       const now = base + 74 * IV['5m'] + 60000;
       const c15 = build15mFlatCandles(88, 100.5, 0.3, now); // 15м флет база близо до свинг МАКСИМУМА -> реален synthetic resistance над входа
@@ -4494,14 +4587,14 @@ describe('(F) processMrPoolMember - sigstate изолация (mrsigstate:, НИ
 
   it('улавя VETO (ss.vetoCount/lastVeto) от entryResult/trendEntryResult, НЕ презаписва episode.status (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 22200); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 24000); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 29.12.2026 Етап I.3 structureBreak5m изтласкаха разстоянието допълнително - margin
     expect(block).toContain("episode.ss.vetoCount = (episode.ss.vetoCount || 0) + 1;");
     expect(block).toContain("episode.ss.lastVeto = {");
   });
 
   it('episode.status никога не регресира от "mature" (GRVT регресия, поправка 29.11 - структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 21200); // 12.12 local impulse detection + 19.12 MR MAP wiring + 20.12 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 23000); // 12.12 local impulse detection + 19.12 MR MAP wiring + 20.12 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 29.12.2026 Етап I.3 structureBreak5m изтласкаха разстоянието допълнително - margin
     expect(block).toContain("if (!episode.ss.setup && ssSetup && episode.status !== 'mature') {");
     expect(block).toContain("if (!episode.ss.armed && ssArmed && episode.status !== 'mature') {");
     const idxShadow = workerSrc.indexOf('async function runMrShadowTracking(');
@@ -4819,7 +4912,7 @@ describe('(F) extractMrSetupArmed - улавя setup/armed и от mean_reversio
 
   it('processMrPoolMember/runMrShadowTracking извикват extractMrSetupArmed (структурна проверка - пази от регресия към директно четене на sigstate.setup/armed)', () => {
     const idxA = workerSrc.indexOf('async function processMrPoolMember(');
-    const blockA = workerSrc.slice(idxA, idxA + 20200); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 изтласкаха разстоянието допълнително - margin
+    const blockA = workerSrc.slice(idxA, idxA + 21200); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 29.12.2026 кръг 3 counterStructureBreak5m изтласкаха разстоянието допълнително - margin
     expect(blockA).toContain('extractMrSetupArmed(sigstate)');
     const idxB = workerSrc.indexOf('async function runMrShadowTracking(');
     const blockB = workerSrc.slice(idxB, idxB + 1600);
@@ -4882,7 +4975,7 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
   // в обратния случай, вместо просто да показва флага).
   it('sendTelegram е зад "if (!notificationSuppressed && !duplicateSuppression.suppressed)" guard (структурна проверка - гейтването реално блокира известието, не само го флагира)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 42000);  // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 43000);  // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително - margin
 
     const guardIdx = block.indexOf('if (!notificationSuppressed && !duplicateSuppression.suppressed) {');
     const sendIdx = block.indexOf('await sendTelegram(env, text);');
@@ -4891,7 +4984,7 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
   });
   it('notificationSuppressed=true отваря REWATCH (buildRewatchEpisode/buildRewatchListEntry/addRewatchEntry) с origin "mr_signal_not_usable", зад "!episode.rewatchChildId" guard', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 46100); // 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 47100); // 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително - margin
     const elseIdx = block.indexOf('} else if (!episode.rewatchChildId) {');
     expect(elseIdx).toBeGreaterThan(-1);
     const rewatchBlock = block.slice(elseIdx, elseIdx + 1800);
@@ -4903,7 +4996,7 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
   });
   it('processMrPoolMember вика sendTelegram (НЕ sendWhatsApp) за Ф3 известието (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 42000);  // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 43000);  // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително - margin
 
     expect(block).toContain('await sendTelegram(env, text);');
     expect(block).not.toContain('await sendWhatsApp(env, text);');
@@ -4914,7 +5007,7 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
   // sendTelegram гейт по-горе.
   it('"text" (Ф3 известието) съдържа buildSignalTagLine с MR-STANDARD/EXPERIMENTAL ПРЕДИ .join (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 42000);  // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 43000);  // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително - margin
 
     const tagIdx = block.indexOf("buildSignalTagLine({ strategy: 'MR-STANDARD', status: 'EXPERIMENTAL', version: MR_STANDARD_LOGIC_VERSION, now }),");
     const joinIdx = block.indexOf("].join('\\n');");
@@ -4971,7 +5064,7 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
     });
     it('wiring - processMrPoolMember извиква planMrDuplicateSymbolSuppression ПРЕДИ sendTelegram, резултатът гейтва изпращането', () => {
       const idx = workerSrc.indexOf('async function processMrPoolMember(');
-      const block = workerSrc.slice(idx, idx + 42000);  // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително - margin
+      const block = workerSrc.slice(idx, idx + 43000);  // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия + 29.12.2026 кръг 3 counterStructureBreak5m изтласкаха разстоянието допълнително - margin
 
       const planIdx = block.indexOf('duplicateSuppression = planMrDuplicateSymbolSuppression({');
       const sendIdx = block.indexOf('await sendTelegram(env, text);');
@@ -5711,7 +5804,10 @@ describe('(G) buildMrExperimentalSignal - Ф3 (SL/TP/invalidation/R:R/validity/c
     });
 
     it("engine БЕЗ matureEntry, confirmation phase='initial_acceleration' (LONG) -> синтезира fast-path вход", () => {
-      const directionConfirmation = { direction: 'long', appliedCount: 4, confirmingCount: 4, coveragePct: 100, phase: 'initial_acceleration' };
+      // Етап I.3 (29.12.2026, т.4 follow-up) - fast-path-ът вече изисква
+      // structureBreak5m.brokeInDirection===true като твърдо условие, не
+      // само coveragePct>=75 - виж коментара над deriveMrMatureEntry.
+      const directionConfirmation = { direction: 'long', appliedCount: 4, confirmingCount: 4, coveragePct: 100, phase: 'initial_acceleration', structureBreak5m: { brokeInDirection: true } };
       const r = deriveMrMatureEntry({ engineMatureEntry: null, directionConfirmation, now: NOW });
       expect(r).toEqual({
         mode: 'mean_reversion', direction: 'long', triggerClose: null, structRef: null,
@@ -5720,7 +5816,7 @@ describe('(G) buildMrExperimentalSignal - Ф3 (SL/TP/invalidation/R:R/validity/c
     });
 
     it('симетрично SHORT', () => {
-      const directionConfirmation = { direction: 'short', appliedCount: 3, confirmingCount: 3, coveragePct: 100, phase: 'initial_acceleration' };
+      const directionConfirmation = { direction: 'short', appliedCount: 3, confirmingCount: 3, coveragePct: 100, phase: 'initial_acceleration', structureBreak5m: { brokeInDirection: true } };
       const r = deriveMrMatureEntry({ engineMatureEntry: null, directionConfirmation, now: NOW });
       expect(r.direction).toBe('short');
       expect(r.entrySource).toBe('confirmation_fast_path');
@@ -5742,10 +5838,19 @@ describe('(G) buildMrExperimentalSignal - Ф3 (SL/TP/invalidation/R:R/validity/c
     });
 
     it('appliedCount=2 (минимумът) -> fast-path сработва, точно на границата', () => {
-      const directionConfirmation = { direction: 'long', appliedCount: 2, confirmingCount: 2, coveragePct: 100, phase: 'initial_acceleration' };
+      const directionConfirmation = { direction: 'long', appliedCount: 2, confirmingCount: 2, coveragePct: 100, phase: 'initial_acceleration', structureBreak5m: { brokeInDirection: true } };
       const r = deriveMrMatureEntry({ engineMatureEntry: null, directionConfirmation, now: NOW });
       expect(r).not.toBeNull();
       expect(r.entrySource).toBe('confirmation_fast_path');
+    });
+
+    it('phase="initial_acceleration" + coveragePct>=75, НО structureBreak5m.brokeInDirection:false -> null (т.4 follow-up - fast-path изисква реален close-пробив, не само structure/liquidity глас)', () => {
+      const directionConfirmation = { direction: 'long', appliedCount: 4, confirmingCount: 4, coveragePct: 100, phase: 'initial_acceleration', structureBreak5m: { brokeInDirection: false } };
+      expect(deriveMrMatureEntry({ engineMatureEntry: null, directionConfirmation, now: NOW })).toBeNull();
+    });
+    it('phase="initial_acceleration" + coveragePct>=75, structureBreak5m изобщо липсва (undefined) -> null (честно UNKNOWN никога не минава за потвърждение)', () => {
+      const directionConfirmation = { direction: 'long', appliedCount: 4, confirmingCount: 4, coveragePct: 100, phase: 'initial_acceleration' };
+      expect(deriveMrMatureEntry({ engineMatureEntry: null, directionConfirmation, now: NOW })).toBeNull();
     });
 
     it('directionConfirmation===null -> null (нищо за работа)', () => {
@@ -6136,7 +6241,7 @@ describe('(G) buildMrExperimentalSignal - Ф3 (SL/TP/invalidation/R:R/validity/c
 
   it('AKE находка (30.11) - episode.ss.entry.price е СЪЩАТА цена като experimental.entryPriceBinance (matureEntry.triggerClose), не отделен result.price (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 26600); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 27600); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително - margin
     expect(block).toContain('episode.ss.entry = { at: now, price: matureEntry.triggerClose ?? result.price,');
   });
 });
@@ -7599,7 +7704,7 @@ describe('ENTRY SNAPSHOT wiring (2026-12-06) - пише се еднократн�
 
   it('structural - directionConfirmationShadow блокът (viz. oiPriceCrossShadow съседа) предхожда ENTRY блока в СЪЩАТА processMrPoolMember функция - "вече преизчислен тоя тик" предположението е вярно', () => {
     const fnIdx = workerSrc.indexOf('async function processMrPoolMember(');
-    const shadowIdx = workerSrc.indexOf('episode.directionConfirmationShadow = { ...confirmation, phase, at: now };', fnIdx);
+    const shadowIdx = workerSrc.indexOf('episode.directionConfirmationShadow = { ...confirmation, phase, structureBreak5m, counterStructureBreak5m, at: now };', fnIdx);
     const entryIdx = workerSrc.indexOf('episode.directionConfirmationAtEntry = episode.directionConfirmationShadow;', fnIdx);
     expect(shadowIdx).toBeGreaterThan(fnIdx);
     expect(entryIdx).toBeGreaterThan(shadowIdx);
@@ -7609,7 +7714,7 @@ describe('ENTRY SNAPSHOT wiring (2026-12-06) - пише се еднократн�
 describe('POC lookback разкриване в известието (2026-12-06, т.3 от директивата) - показваме периода, не измисляме възраст на конкретния bucket', () => {
   it('структурно - TP от vp_poc_target/hvn_magnet носи реда с прозореца (MR_VOLUME_PROFILE_LOOKBACK_DAYS=30)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 34200); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 36000); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + 29.12.2026 Етап I.3 structureBreak5m изтласкаха разстоянието допълнително - margin
     expect(block).toContain("experimental.primaryTpSource === 'vp_poc_target' || experimental.primaryTpSource === 'hvn_magnet'");
     expect(block).toContain('TP база: исторически обемен профил');
     expect(block).toContain('${MR_VOLUME_PROFILE_LOOKBACK_DAYS}');
