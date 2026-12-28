@@ -7281,7 +7281,14 @@ function calcMACDCrossover(candles, opts = {}) {
 // (0-2=NEUTRAL, 3=WATCH, 4=SETUP, 5+=STRONG) - абсолютните прагове не са
 // преизчислени за новия максимум от 9 (вместо 7), умишлено: по-лесно
 // достигане на STRONG с допълнителните фактори е приемливо, не грешка.
-function calcCycleLongScore({ warmDirectionUp, earlyLong, buildUpConfirmLong, preImpulseLong, bigVol4hUp, oiCross, fundingOK, wallBiasLong, macdBullishCross, liquidationCascadeBullish }) {
+// structuralLongConfirm (28.12.2026, собственик, т.30 follow-up) - LONG
+// аналог на established structuralShortConfirm (`shiftDown || confirmed.short`,
+// виж по-долу) - СЪЩИЯТ идиом, огледално: `shift` (1ч EMA20/50 бичи
+// кръстосване + RSI>45, established `calcShiftSignal`) ИЛИ `confirmed.long`
+// (established `calcConfirmedSignal`, 15м pullback потвърждение спрямо 1ч
+// HTF режим). И двата вече се смятат на всеки тик (виж `shift`/`confirmed`
+// по-долу в checkMarketSignals) - нулева нова заявка/логика, само реюз.
+function calcCycleLongScore({ warmDirectionUp, earlyLong, buildUpConfirmLong, preImpulseLong, bigVol4hUp, oiCross, fundingOK, wallBiasLong, macdBullishCross, liquidationCascadeBullish, structuralLongConfirm }) {
   let score = 0;
   if (warmDirectionUp) score++;
   if (earlyLong) score++;
@@ -7292,6 +7299,7 @@ function calcCycleLongScore({ warmDirectionUp, earlyLong, buildUpConfirmLong, pr
   if (fundingOK && wallBiasLong) score++;
   if (macdBullishCross) score++;
   if (liquidationCascadeBullish) score++;
+  if (structuralLongConfirm) score++;
   return score;
 }
 // SHORT_SCORE (Секция B "EXHAUSTION/TOP HUNTER") - оценява се САМО когато
@@ -7331,15 +7339,32 @@ const PHASE_LABELS = {
   BREAKDOWN: '💥 BREAKDOWN',
   NEUTRAL: '⚪ NEUTRAL / NO TRADE',
 };
-function computeCyclePhase({ longScore, shortScore, overheated, topWatch, warmTierActive, breakdownConfirmed }) {
+// т.30 (28.12.2026, собственик) - structuralShortConfirm/structuralLongConfirm
+// вдигнати от "1 от 9 гласа" (вътре в calcCycleShortScore/calcCycleLongScore
+// по-горе) до ЗАДЪЛЖИТЕЛНО условие за STRONG_SHORT/SHORT_SETUP (огледално за
+// STRONG_LONG/LONG_SETUP) - не само за BREAKDOWN, както беше досега. Преди
+// тая поправка score>=5 от ЧИСТО производни фактори (deathCross/dmaBear/
+// oiReversal/sellWallDominant/longOverloaded/MACD/ликвидационна каскада -
+// БЕЗ нито един реален структурен пробив) грешно излизаше като STRONG_SHORT -
+// етикет, подразбиращ структурно потвърждение, каквото реално няма.
+// ЧЕСТНА ПОСЛЕДИЦА: тъй като breakdownConfirmed Е structuralShortConfirm
+// (идентична стойност, виж извикването по-долу) STRONG_SHORT вече само се
+// връща в случаите, в които BREAKDOWN проверката по-горе НЕ Е хванала първа -
+// което на практика е НИКОГА при score>=5 (BREAKDOWN изисква точно същото
+// условие при същия праг). STRONG_SHORT/STRONG_LONG като ОТДЕЛНИ, разграничими
+// от BREAKDOWN фази стават практически непостижими резултат от тая поправка,
+// докато не съществува отделен, по-строг критерий за самия BREAKDOWN -
+// съзнателно НЕ добавям такъв тук (извън одобрения обхват на т.30) - разкрито
+// изрично пред собственика, не мълчаливо пропуснато.
+function computeCyclePhase({ longScore, shortScore, overheated, topWatch, warmTierActive, breakdownConfirmed, structuralShortConfirm, structuralLongConfirm }) {
   if (topWatch && shortScore >= 5 && breakdownConfirmed) return 'BREAKDOWN';
-  if (topWatch && shortScore >= 5) return 'STRONG_SHORT';
-  if (topWatch && shortScore >= 4) return 'SHORT_SETUP';
+  if (topWatch && shortScore >= 5 && structuralShortConfirm) return 'STRONG_SHORT';
+  if (topWatch && shortScore >= 4 && structuralShortConfirm) return 'SHORT_SETUP';
   if (topWatch && shortScore >= 3) return 'SHORT_WATCH';
   if (topWatch) return 'TOP_WATCH';
   if (overheated) return 'OVERHEATED_NO_CHASE';
-  if (longScore >= 5) return 'STRONG_LONG';
-  if (longScore >= 4) return 'LONG_SETUP';
+  if (longScore >= 5 && structuralLongConfirm) return 'STRONG_LONG';
+  if (longScore >= 4 && structuralLongConfirm) return 'LONG_SETUP';
   if (longScore >= 3) return 'LONG_WATCH';
   if (warmTierActive) return 'WARMING';
   return 'NEUTRAL';
@@ -8072,6 +8097,7 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate', mexcLivePri
   const dmaBear = calcEmaTrendFilter(c1dClosed).bear;
   const bearishStructureActive = (warmTier !== 'none' && warming.direction === 'down') || buildUpConfirmShort || preImpulseShort;
   const structuralShortConfirm = shiftDown || confirmed.short;
+  const structuralLongConfirm = shift || confirmed.long;
   const oiReversal = oiCross === 'short_continuation' || oiCross === 'long_exhaustion_risk';
   const macdCross = c1dClosed.length ? calcMACDCrossover(c1dClosed) : { bullish: false, bearish: false };
   const liquidationCascade = calcLiquidationCascade(liquidationOrders);
@@ -8084,6 +8110,7 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate', mexcLivePri
     oiCross, fundingOK, wallBiasLong,
     macdBullishCross: macdCross.bullish,
     liquidationCascadeBullish: liquidationCascade.bullish,
+    structuralLongConfirm,
   });
   // SHORT_SCORE се смята САМО ако вече сме в TOP WATCH (секция B от
   // предложението - SHORT CONFIRMATION идва СЛЕД TOP WATCH gate-а, не преди).
@@ -8096,7 +8123,7 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate', mexcLivePri
   const cyclePhase = computeCyclePhase({
     longScore: cycleLongScore, shortScore: cycleShortScore, overheated, topWatch,
     warmTierActive: warmTier !== 'none',
-    breakdownConfirmed: structuralShortConfirm,
+    breakdownConfirmed: structuralShortConfirm, structuralShortConfirm, structuralLongConfirm,
   });
   const cyclePhaseChanged = cyclePhaseCanFire(state, cyclePhase);
   if (cyclePhaseChanged) markCyclePhase(state, cyclePhase);
@@ -11784,6 +11811,7 @@ function buildFlowWarmingSummary(records) {
 
 export {
   calcDCALevels, checkDcaLevels, checkPriceLevels, sendWhatsApp, sendTelegram, scanSymbolSignals, checkMarketSignals, checkMacroSqueeze,
+  calcCycleLongScore, calcCycleShortScore, computeCyclePhase,
   // СИГНАЛНО ОБОЗНАЧЕНИЕ (18.12.2026) - изложени за unit тестове.
   buildSignalTagLine, STANDARD_LOGIC_VERSION, MR_STANDARD_LOGIC_VERSION, ADAPTIVE_SHORT_LOGIC_VERSION,
   // TP1-TP5 ОБЩА РЕФЕРЕНТНА СТЪЛБИЦА (актуализирана 13.12.2026) - изложени за unit тестове.
