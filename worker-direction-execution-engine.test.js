@@ -32,7 +32,7 @@ import worker, {
   detectFreshImpulseAtr, evaluateEarlyEntry15mStructureConfirmed, evaluateEarlyEntry15mStructureBreakConfirmed,
   evaluateEarlyEntryFlowContext, resolveEarlyEntryDirectionRegime, EARLY_ENTRY_DIRECTION_REGIME,
   buildEarlyEntryManagementPlan, evaluateEarlyEntryShadowForMember, attemptEarlyEntryLivePromotion,
-  pickImpulseForDirection, buildQueueFastLookMarketResult,
+  pickImpulseForDirection, buildQueueFastLookMarketResult, detectMrRegimeQuietReversal,
 } from './worker/worker.js';
 
 const realFetch = globalThis.fetch;
@@ -604,5 +604,104 @@ describe('(12) QUEUED пул - buildQueueFastLookMarketResult ЧЕСТНО ли�
     await attemptEarlyEntryLivePromotion({}, episode, queuedMarketResult, now);
     expect(episode.earlyEntry).toBeFalsy();
     expect(episode.earlyEntryDirectionWait.reason).toBe('opposite_continuation_confirmed_by_flow');
+  });
+});
+
+// (13) EULUSDT - реален контролен казус (28.12.2026, 01:40:15 UTC, episode
+// 1213879b51fb6e898a22, т.3 от директивата). ORIGINAL (реално доставен
+// EARLY ENTRY, мех. "б"/quiet_reversal_mr) SHORT: entryPrice 0.6859,
+// sl 0.6961265895534599, tp 0.6592171392814966, netRiskRewardRatio≈2.336.
+// REVERSE EXPERIMENTAL structuralVariant (SHADOW-само сравнение, НИКОГА
+// част от решението, ИЗРИЧНО НЕ пипнат тук): sl 0.6833581003569871,
+// tp 0.708275, netRiskRewardRatio≈5.774 - по-високото R:R идва главно от
+// по-тесен SL, не от доказано правилна посока (собственик).
+//
+// ЧЕСТНО ЗА ДАННИТЕ: собственикът/координаторът бе помолен за реалната
+// суровa 5м/15м MEXC futures свещна история около тоя момент (виж
+// /analytics-candles диагностичния ендпойнт) - в тая сесия нямаше достъп
+// до production домейна (само вътрешното Cloudflare име "orange-grass-
+// d809" от коментар в кода), нито позволена мрежова политика за непознат
+// хост - потвърдено собственикът изрично одобри (отговор, 28.12.2026):
+// "синтетичният тест е допустим само като техническа регресия, не като
+// доказателство за исторически правилна посока... не блокирай останалата
+// реализация заради това". Затова candle фикстурата по-долу Е СИНТЕТИЧНА
+// (огледало+рескейл на established buildQuietReversalFixture - СЪЩАТА
+// структура, реюзната в (5) по-горе, само преобразувана в SHORT и
+// рескейлната до реалното EUL ценово ниво) - НЕ представлява доказана
+// историческа цена свещ по свещ. OI/taker-flow данните са ЧЕСТНО UNKNOWN
+// (marketResult без oiDeltaPct/takerDelta5m/takerDelta15m) - за разлика от
+// МАГМА, тоя episode няма queueImpulseNoEntry snapshot, затова вероятно
+// НЕ е имало заснет поток тоя тик (координаторско предположение, не
+// потвърдено чрез реален fetch в тая сесия). Ако реалните свещи/поток
+// пристигнат по-късно, тоя describe блок трябва да се замени/допълни, не
+// да се трие мълчаливо.
+describe('(13) EULUSDT - реален контролен казус (мех. Б, SHORT) - ЧЕСТНО синтетична candle фикстура (техническа регресия, НЕ исторически доказана), без поглед напред', () => {
+  function eulPatternFixture() {
+    // Огледало+рескейл на established buildQuietReversalFixture (виж (5) по-
+    // горе): open'=K-open, high'=K-low, low'=K-high, close'=K-close
+    // (K=199.5, превръща LONG swing-low-recovery в SHORT swing-high-
+    // decline), после линейно рескейлнато към реалното EUL ниво
+    // (EUL_BASE=0.6859 - СЪВПАДА с реалния ORIGINAL entryPrice, чиста
+    // координата на мащаба, не поглед напред към изхода на сделката).
+    const K = 199.5, EUL_BASE = 0.6859, EUL_SCALE = 0.02;
+    const mirrorRescale = (o, h, l, c) => {
+      const mo = K - o, mh = K - l, ml = K - h, mc = K - c;
+      const f = (p) => EUL_BASE + (p - 99.5) * EUL_SCALE;
+      return [f(mo), f(mh), f(ml), f(mc)];
+    };
+    const origTail = [
+      [100, 100.1, 99.5, 99.6, 1200],
+      [99.6, 99.75, 99.55, 99.7, 700],
+      [99.7, 99.9, 99.65, 99.85, 1000],
+      [99.85, 100.05, 99.8, 100.0, 1500],
+    ];
+    const flatEul = (n) => { const out = []; for (let i = 0; i < n; i++) out.push(candle(BASE + i * SPAN, EUL_BASE, EUL_BASE * 1.001, EUL_BASE * 0.999, EUL_BASE, 1000)); return out; };
+    const tail = origTail.map(([o, h, l, c, v], i) => {
+      const [no, nh, nl, nc] = mirrorRescale(o, h, l, c);
+      return candle(BASE + (70 + i) * SPAN, no, nh, nl, nc, v);
+    });
+    const c5 = [...flatEul(70), ...tail];
+    const now = BASE + 73 * SPAN + 60000;
+    return { now, c5 };
+  }
+
+  it('детекторът (установен, непроменен detectMrRegimeQuietReversal) реално намира SHORT обрат на тая фикстура - swingPrice≈0.696 (≈реалния SL 0.6961), lastPrice=0.6859 (=реалния entryPrice)', () => {
+    const { c5 } = eulPatternFixture();
+    const reversal = detectMrRegimeQuietReversal(c5, 'short');
+    expect(reversal.found).toBe(true);
+    expect(reversal.direction).toBe('short');
+    expect(reversal.lastPrice).toBeCloseTo(0.6859, 4);
+    expect(reversal.swingPrice).toBeCloseTo(0.6959, 3);
+  });
+
+  it('ЧЕСТНО UNKNOWN поток (без oiDeltaPct/takerDelta5m/takerDelta15m, никакъв поглед напред) -> resolveEarlyEntryDirectionRegime НЕ блокира - short_reversal, съвпада с реално доставения SHORT', () => {
+    const { now, c5 } = eulPatternFixture();
+    const rawImpulse = detectFreshImpulseAtr(c5, now);
+    const marketResult = { c5Closed: c5, c15Closed: [] }; // ИЗРИЧНО без flow полета - честно UNKNOWN
+    const regime = resolveEarlyEntryDirectionRegime({
+      direction: 'short', mechanism: 'b', impulse: pickImpulseForDirection(rawImpulse, 'short'), marketResult,
+    });
+    expect(regime.flow.available).toBe(false); // UNKNOWN, не фабрикувано потвърждение
+    expect(regime.regime).toBe(EARLY_ENTRY_DIRECTION_REGIME.SHORT_REVERSAL); // не WAIT - съвпада с реалния изход
+  });
+
+  it('решението е НЕЗАВИСИМО от номиналното R:R на алтернативата (REVERSE EXPERIMENTAL, structuralVariant) - resolveEarlyEntryDirectionRegime изобщо НЕ приема sl/tp/R:R параметър, затова по-тесният SL (R:R≈5.77 vs ≈2.34) структурно НЕ МОЖЕ да промени регима', () => {
+    // Статична проверка на самата сигнатура - без REVERSE EXPERIMENTAL
+    // извикване тук (изрично забранена зона за тая задача).
+    const src = readFileSync(new URL('./worker/worker.js', import.meta.url), 'utf8');
+    const m = src.match(/function resolveEarlyEntryDirectionRegime\(\{ ([^}]+) \}\)/);
+    expect(m).toBeTruthy();
+    expect(m[1]).toBe('direction, mechanism, impulse, marketResult');
+    expect(m[1]).not.toMatch(/sl|tp|riskReward|netRiskReward/i);
+    // Поведенчески - СЪЩИТЕ direction/mechanism/impulse/marketResult входове
+    // -> детерминирано СЪЩИЯТ регим, без значение на никакъв хипотетичен
+    // "R:R контекст" извън тях (функцията просто няма откъде да го прочете).
+    const { now, c5 } = eulPatternFixture();
+    const rawImpulse = detectFreshImpulseAtr(c5, now);
+    const marketResult = { c5Closed: c5, c15Closed: [] };
+    const impulse = pickImpulseForDirection(rawImpulse, 'short');
+    const r1 = resolveEarlyEntryDirectionRegime({ direction: 'short', mechanism: 'b', impulse, marketResult });
+    const r2 = resolveEarlyEntryDirectionRegime({ direction: 'short', mechanism: 'b', impulse, marketResult });
+    expect(r1.regime).toBe(r2.regime);
   });
 });
