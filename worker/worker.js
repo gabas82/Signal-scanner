@@ -1870,28 +1870,40 @@ async function fetchSpotKlinesWorker(env, symbol, interval = '5m', limit = 13) {
 // да е събрала достатъчно "меки" точки, за да мине SPARK прага. Byte-identical
 // копие на функциите от signal-logic.js.
 const FLOW_WARMING_TAKER_DELTA_THRESHOLD = 3; // пунктове (% buy pressure delta за 15м)
-function calcFlowWarmingScore({ symbol, oiDelta15m, takerDelta15m, volAccel, chg1h }) {
+// ПОПРАВКА (29.12.2026 кръг 2, собственик - "FLOW WARMING не е извън
+// обхвата... участва чрез calcFlowVeto/calcFlowBoost в реалните MR и TREND
+// CONTINUATION входове") - оригиналът изискваше OI ДА ускорява В СЪЩАТА
+// посока като сделката (oiAccelUp за LONG/oiAccelDown за SHORT), но
+// нарастващ OI показва растящо участие на пазара изобщо, не КОЯ страна
+// отваря позиции ("OI е участие, не посока"). OI ускорението вече се
+// проверява БЕЗ посока (участие); посоката идва изцяло от потока -
+// АБСОЛЮТНОТО ниво (takerBuyPressure), а не суровата делта - делтата
+// остава изискване за РЕАЛНО ускорение В тая вече потвърдена от нивото
+// посока ("делтата е промяна", не самостоятелен глас). Структурата (ДВОЙНО
+// условие OI+flow, max score 4) остава непроменена спрямо SPARK.
+function calcFlowWarmingScore({ symbol, oiDelta15m, takerDelta15m, takerBuyPressure, volAccel, chg1h }) {
   const tier = getSparkCoinTier(symbol);
   const oiThreshold = SPARK_OI_THRESHOLD[tier];
   const volThreshold = SPARK_VOL_RATIO_THRESHOLD[tier];
-  const oiAccelUp = oiDelta15m != null && oiDelta15m >= oiThreshold;
-  const oiAccelDown = oiDelta15m != null && oiDelta15m <= -oiThreshold;
-  const takerAccelUp = takerDelta15m != null && takerDelta15m >= FLOW_WARMING_TAKER_DELTA_THRESHOLD;
-  const takerAccelDown = takerDelta15m != null && takerDelta15m <= -FLOW_WARMING_TAKER_DELTA_THRESHOLD;
+  const oiAccelerating = oiDelta15m != null && Math.abs(oiDelta15m) >= oiThreshold;
+  const takerConfirmLong = takerBuyPressure != null && takerBuyPressure > 50;
+  const takerConfirmShort = takerBuyPressure != null && takerBuyPressure < 50;
+  const takerAccelUp = takerConfirmLong && takerDelta15m != null && takerDelta15m >= FLOW_WARMING_TAKER_DELTA_THRESHOLD;
+  const takerAccelDown = takerConfirmShort && takerDelta15m != null && takerDelta15m <= -FLOW_WARMING_TAKER_DELTA_THRESHOLD;
   const volAccelOK = volAccel != null && volAccel.ratio != null && volAccel.ratio >= volThreshold;
   const priceCompressed = chg1h != null && Math.abs(chg1h) <= 4;
 
   let longScore = 0, shortScore = 0;
-  if (oiAccelUp && takerAccelUp) longScore += 2;
-  if (oiAccelDown && takerAccelDown) shortScore += 2;
+  if (oiAccelerating && takerAccelUp) longScore += 2;
+  if (oiAccelerating && takerAccelDown) shortScore += 2;
   if (volAccelOK) { longScore++; shortScore++; }
   if (priceCompressed) { longScore++; shortScore++; }
 
   // Твърд фактор тук е ДВОЙНО условие (за разлика от SPARK-овия hasHardFactor,
-  // който е "ИЛИ") - изисква OI И CVD едновременно да ускоряват в СЪЩАТА
-  // посока, не поотделно. Именно тази комбинация е новото спрямо SPARK.
-  const hasHardFactorLong = oiAccelUp && takerAccelUp;
-  const hasHardFactorShort = oiAccelDown && takerAccelDown;
+  // който е "ИЛИ") - изисква OI участие И потвърден/ускоряващ се flow в
+  // посоката, не поотделно.
+  const hasHardFactorLong = oiAccelerating && takerAccelUp;
+  const hasHardFactorShort = oiAccelerating && takerAccelDown;
   return { longScore, shortScore, hasHardFactorLong, hasHardFactorShort };
 }
 const FLOW_WARMING_LABELS = {
@@ -1928,12 +1940,16 @@ function calcLiquiditySweep(candles, opts = {}) {
   return { bullish, bearish, lowestLow, highestHigh };
 }
 
-const TRAP_TAKER_DELTA_THRESHOLD = 2;
-function calcTrapScore({ symbol, sweepBullish, sweepBearish, takerBuyPressure, takerDelta5m, oiDeltaPct, volAccel }) {
+function calcTrapScore({ symbol, sweepBullish, sweepBearish, takerBuyPressure, oiDeltaPct, volAccel }) {
   const tier = getSparkCoinTier(symbol);
   const volThreshold = SPARK_VOL_RATIO_THRESHOLD[tier];
-  const bullishAbsorbed = sweepBullish && ((takerBuyPressure != null && takerBuyPressure >= 50) || (takerDelta5m != null && takerDelta5m >= TRAP_TAKER_DELTA_THRESHOLD));
-  const bearishAbsorbed = sweepBearish && ((takerBuyPressure != null && takerBuyPressure <= 50) || (takerDelta5m != null && takerDelta5m <= -TRAP_TAKER_DELTA_THRESHOLD));
+  // Независим преглед (29.12.2026, т.1/2/26/29/30) - суровата делта ПРЕМАХНАТА
+  // от гласуването (можеше да потвърди посока дори при абсолютно ниво,
+  // категорично против нея - "OR" логика). Само абсолютното ниво гласува,
+  // стриктни неравенства - точно 50% вече честно не потвърждава НИТО едната
+  // посока (преди >=50/<=50 го броеше за потвърждение и на двете едновременно).
+  const bullishAbsorbed = sweepBullish && takerBuyPressure != null && takerBuyPressure > 50;
+  const bearishAbsorbed = sweepBearish && takerBuyPressure != null && takerBuyPressure < 50;
   const oiHeld = oiDeltaPct != null && oiDeltaPct >= 0;
   const volAccelOK = volAccel != null && volAccel.ratio != null && volAccel.ratio >= volThreshold;
 
@@ -2183,9 +2199,22 @@ function evaluateTargetExhaustionShadow({ targetDirection, c5Closed, takerDelta5
     }
   }
 
+  // ПОПРАВКА (29.12.2026 кръг 2, собственик) - delta5m/delta15m НЕ са
+  // съпоставими по голата си величина: delta15m покрива 3х по-дълъг,
+  // ПРИПОКРИВАЩ delta5m прозорец (и двата завършват "сега"), затова по-
+  // голяма делта15m е структурно очаквана, не доказателство за ускорение.
+  // Честно сравнение - темп (% на минута) върху НЕприпокриващи се
+  // прозорци: последните 5м (recentRate=delta5m/5) срещу предходните 10м
+  // (от "преди 15м" до "преди 5м" - priorRate=(delta15m-delta5m)/10),
+  // огледално на established ROC проверката по-горе (последни 3 свещи
+  // срещу трите преди тях).
   let takerFlowWeakening = null;
-  if (takerDelta5m != null && takerDelta15m != null && sign * takerDelta15m > 0) {
-    takerFlowWeakening = (sign * takerDelta5m) < (sign * takerDelta15m);
+  if (takerDelta5m != null && takerDelta15m != null) {
+    const recentRate = takerDelta5m / 5;
+    const priorRate = (takerDelta15m - takerDelta5m) / 10;
+    if (sign * priorRate > 0) {
+      takerFlowWeakening = (sign * recentRate) < (sign * priorRate);
+    }
   }
 
   const exhaustionFound = rocDecelerating === true || takerFlowWeakening === true;
@@ -2340,7 +2369,7 @@ const AUCTION_NARROW_WIDTH_PCT = 6; // Value Area под 6% от POC ценат�
 const AUCTION_SKEW_THRESHOLD = 0.15; // |skewRatio| >= 0.15 (от -0.5..+0.5 обхват) = достатъчно скосена от центъра
 
 // skewRatio: -0.5 (POC точно на VAL) .. 0 (POC точно по средата, симетрично) .. +0.5 (POC точно на VAH).
-function calcAuctionQualityScore({ poc, vah, val, oiDeltaPct, takerDelta, volAccel }) {
+function calcAuctionQualityScore({ poc, vah, val, oiDeltaPct, takerBuyPressure, volAccel }) {
   if (!poc || poc.price == null || vah == null || val == null || !(vah > val) || !(poc.price > 0)) {
     return { longScore: 0, shortScore: 0, hasHardFactorLong: false, hasHardFactorShort: false, widthPct: null, skewRatio: null };
   }
@@ -2350,14 +2379,16 @@ function calcAuctionQualityScore({ poc, vah, val, oiDeltaPct, takerDelta, volAcc
   const isSkewedLong = skewRatio >= AUCTION_SKEW_THRESHOLD; // POC изместен към VAH - купувачите защитават високите нива
   const isSkewedShort = skewRatio <= -AUCTION_SKEW_THRESHOLD; // POC изместен към VAL - продавачите защитават ниските нива
 
-  const oiConfirmLong = oiDeltaPct != null && oiDeltaPct > 0;
-  const oiConfirmShort = oiDeltaPct != null && oiDeltaPct < 0;
-  const cvdConfirmLong = takerDelta != null && takerDelta > 0;
-  const cvdConfirmShort = takerDelta != null && takerDelta < 0;
+  // Независим преглед (29.12.2026, т.1/2/26/29/30) - OI е участие, НЕ посочен
+  // глас (oiDeltaPct вече не участва в hard-factor решението). Потокът
+  // гласува по АБСОЛЮТНОТО ниво (takerBuyPressure), не по суровата делта -
+  // точно 50% е честно неутрално, не потвърждение за никоя посока.
+  const flowConfirmLong = takerBuyPressure != null && takerBuyPressure > 50;
+  const flowConfirmShort = takerBuyPressure != null && takerBuyPressure < 50;
   const volOK = volAccel != null && volAccel.tier !== 'none';
 
-  const hasHardFactorLong = isNarrow && isSkewedLong && (oiConfirmLong || cvdConfirmLong);
-  const hasHardFactorShort = isNarrow && isSkewedShort && (oiConfirmShort || cvdConfirmShort);
+  const hasHardFactorLong = isNarrow && isSkewedLong && flowConfirmLong;
+  const hasHardFactorShort = isNarrow && isSkewedShort && flowConfirmShort;
 
   let longScore = 0, shortScore = 0;
   if (isNarrow) { longScore++; shortScore++; }
@@ -5877,7 +5908,7 @@ function getTodayYesterdayCandles(candles) {
 
 // Score 0-4: hard factor (OI/CVD потвърждение на посоката) гейтва tier-а изцяло
 // (виж getValueMigrationTier) - огледално на TRAP/AUCTION.
-function calcValueMigrationScore({ todayCandles, yesterdayCandles, oiDeltaPct, takerDelta, volAccel }) {
+function calcValueMigrationScore({ todayCandles, yesterdayCandles, oiDeltaPct, takerBuyPressure, volAccel }) {
   if (!Array.isArray(todayCandles) || todayCandles.length < MIGRATION_MIN_CANDLES ||
       !Array.isArray(yesterdayCandles) || yesterdayCandles.length === 0) {
     return { longScore: 0, shortScore: 0, hasHardFactorLong: false, hasHardFactorShort: false, migrationPct: null, todayPoc: null, yesterdayPoc: null };
@@ -5892,14 +5923,14 @@ function calcValueMigrationScore({ todayCandles, yesterdayCandles, oiDeltaPct, t
   const migratingUp = migrationPct >= MIGRATION_MIN_PCT;
   const migratingDown = migrationPct <= -MIGRATION_MIN_PCT;
 
-  const oiConfirmLong = oiDeltaPct != null && oiDeltaPct > 0;
-  const oiConfirmShort = oiDeltaPct != null && oiDeltaPct < 0;
-  const cvdConfirmLong = takerDelta != null && takerDelta > 0;
-  const cvdConfirmShort = takerDelta != null && takerDelta < 0;
+  // OI е участие, НЕ посочен глас; поток гласува по абсолютно ниво, не по
+  // делта (виж коментара в calcAuctionQualityScore по-горе).
+  const flowConfirmLong = takerBuyPressure != null && takerBuyPressure > 50;
+  const flowConfirmShort = takerBuyPressure != null && takerBuyPressure < 50;
   const volOK = volAccel != null && volAccel.tier !== 'none';
 
-  const hasHardFactorLong = migratingUp && (oiConfirmLong || cvdConfirmLong);
-  const hasHardFactorShort = migratingDown && (oiConfirmShort || cvdConfirmShort);
+  const hasHardFactorLong = migratingUp && flowConfirmLong;
+  const hasHardFactorShort = migratingDown && flowConfirmShort;
 
   let longScore = 0, shortScore = 0;
   if (migratingUp) longScore += 2;
@@ -5999,7 +6030,7 @@ function findNearestLiquidationCluster(state, price, opts = {}) {
 
 // Score 0-4: hard factor (OI/CVD потвърждение на посоката) гейтва tier-а
 // изцяло (виж getLiquidationGravityTier) - огледално на TRAP/AUCTION/MIGRATION.
-function calcLiquidationGravityScore({ price, cluster, oiDeltaPct, takerDelta, volAccel }) {
+function calcLiquidationGravityScore({ price, cluster, oiDeltaPct, takerBuyPressure, volAccel }) {
   if (price == null || !(price > 0) || !cluster) {
     return { longScore: 0, shortScore: 0, hasHardFactorLong: false, hasHardFactorShort: false, distancePct: null, clusterPrice: null, clusterUsd: null };
   }
@@ -6008,14 +6039,14 @@ function calcLiquidationGravityScore({ price, cluster, oiDeltaPct, takerDelta, v
   const isNear = absDistance <= LIQ_GRAVITY_PROXIMITY_PCT;
   const direction = distancePct > 0 ? 'long' : 'short'; // клъстер НАД цената -> цената приближава го отдолу (LONG посока на движение натам)
 
-  const oiConfirmLong = oiDeltaPct != null && oiDeltaPct > 0;
-  const oiConfirmShort = oiDeltaPct != null && oiDeltaPct < 0;
-  const cvdConfirmLong = takerDelta != null && takerDelta > 0;
-  const cvdConfirmShort = takerDelta != null && takerDelta < 0;
+  // OI е участие, НЕ посочен глас; поток гласува по абсолютно ниво, не по
+  // делта (виж коментара в calcAuctionQualityScore по-горе).
+  const flowConfirmLong = takerBuyPressure != null && takerBuyPressure > 50;
+  const flowConfirmShort = takerBuyPressure != null && takerBuyPressure < 50;
   const volOK = volAccel != null && volAccel.tier !== 'none';
 
-  const hasHardFactorLong = isNear && direction === 'long' && (oiConfirmLong || cvdConfirmLong);
-  const hasHardFactorShort = isNear && direction === 'short' && (oiConfirmShort || cvdConfirmShort);
+  const hasHardFactorLong = isNear && direction === 'long' && flowConfirmLong;
+  const hasHardFactorShort = isNear && direction === 'short' && flowConfirmShort;
 
   let longScore = 0, shortScore = 0;
   if (isNear && direction === 'long') longScore += 2;
@@ -6961,7 +6992,7 @@ function emptyLiqDiagState() {
 // accumulateLiquidationGravity, findNearestLiquidationCluster,
 // calcLiquidationGravityScore, getLiquidationGravityTier), така че показва
 // точно какво БИ направил production при реални данни - но само го записва.
-function applyLiqShadowStep(prevDiag, fetchResult, { price = null, oiDeltaPct = null, takerDelta = null, volAccel = null, legacyBuyUsd = 0, legacySellUsd = 0 } = {}) {
+function applyLiqShadowStep(prevDiag, fetchResult, { price = null, oiDeltaPct = null, takerBuyPressure = null, volAccel = null, legacyBuyUsd = 0, legacySellUsd = 0 } = {}) {
   const d = prevDiag && prevDiag.v === 1 ? JSON.parse(JSON.stringify(prevDiag)) : emptyLiqDiagState();
   const now = fetchResult.at ?? Date.now();
   if (!d.createdAt) d.createdAt = now;
@@ -7008,7 +7039,7 @@ function applyLiqShadowStep(prevDiag, fetchResult, { price = null, oiDeltaPct = 
   if (usable) accumulateLiquidationGravity(shadowWrap, orders);
   d.shadowGravity = shadowWrap.liqGravity;
   const cluster = findNearestLiquidationCluster(shadowWrap, price);
-  const gScore = calcLiquidationGravityScore({ price, cluster, oiDeltaPct, takerDelta, volAccel });
+  const gScore = calcLiquidationGravityScore({ price, cluster, oiDeltaPct, takerBuyPressure, volAccel });
   const gDir = gScore.longScore >= gScore.shortScore ? 'long' : 'short';
   const gMax = Math.max(gScore.longScore, gScore.shortScore);
   const gHard = gDir === 'long' ? gScore.hasHardFactorLong : gScore.hasHardFactorShort;
@@ -7257,13 +7288,19 @@ async function fetch24hChangeWorker(env, symbol) {
 // PRICE↑+OI↑ = продължение; PRICE↑+OI↓ = възможно изчерпване (затваряния);
 // PRICE↓+OI↑ = SHORT продължение; PRICE↓+OI↓ = flush/exhaustion (ликвидации).
 const OI_DELTA_SIGNIFICANT_PCT = 2; // праг под който Δ се смята за шум, не реална промяна
-function interpretOiPriceCross(priceUp, oiDeltaPct) {
-  if (oiDeltaPct == null) return 'unknown';
+// Независим преглед (29.12.2026, т.1/2/26/29/30) - приема ТРИстепенна
+// посока на цената директно ('up'/'down'/'flat'/null), не boolean. Преди
+// caller-ът подаваше `warming.direction === 'up'`, което колабираше ФЛАТ
+// цена (warming.direction==='flat') до false - третирана СЪЩО като "цена
+// надолу". FLAT цена сега честно връща 'flat', не се бърка с DOWN.
+function interpretOiPriceCross(priceDirection, oiDeltaPct) {
+  if (oiDeltaPct == null || priceDirection == null) return 'unknown';
   if (Math.abs(oiDeltaPct) < OI_DELTA_SIGNIFICANT_PCT) return 'flat';
+  if (priceDirection !== 'up' && priceDirection !== 'down') return 'flat';
   const oiUp = oiDeltaPct > 0;
-  if (priceUp && oiUp) return 'long_continuation';
-  if (priceUp && !oiUp) return 'long_exhaustion_risk';
-  if (!priceUp && oiUp) return 'short_continuation';
+  if (priceDirection === 'up' && oiUp) return 'long_continuation';
+  if (priceDirection === 'up' && !oiUp) return 'long_exhaustion_risk';
+  if (priceDirection === 'down' && oiUp) return 'short_continuation';
   return 'long_flush_or_exhaustion';
 }
 
@@ -8161,7 +8198,7 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate', mexcLivePri
   // липсата на данни като потвърждение.
   const liquidationHasData = liquidationFetch.hasData;
   const oiDeltaPct = calcOiDeltaPct(oiHist);
-  const oiCross = interpretOiPriceCross(warming.direction === 'up', oiDeltaPct);
+  const oiCross = interpretOiPriceCross(warming.direction, oiDeltaPct);
   const wallBiasLong = !!wallsRaw && wallsRaw.buyWallUsd > wallsRaw.sellWallUsd;
   const sellWallDominant = !!wallsRaw && wallsRaw.sellWallUsd >= wallsRaw.buyWallUsd * WALL_DOMINANCE_RATIO;
   const chg7d = calcChg7dPct(c1dClosed);
@@ -8170,13 +8207,19 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate', mexcLivePri
   const overheated = calcOverheated(chg24h, chg7d, price, ema50d);
   const cycleLongPct = longShortCycle ? parseFloat(longShortCycle.longPct) : null;
   const topWatch = isTopWatch(overheated, fundingCycle, cycleLongPct);
-  const fundingOK = fundingCycle == null || fundingCycle < TOP_WATCH_FUNDING_MIN;
+  // Независим преглед (29.12.2026, т.1/2/26/29/30) - липсващ funding вече
+  // НЕ брои за потвърждение (null никога не гласува "за").
+  const fundingOK = fundingCycle != null && fundingCycle < TOP_WATCH_FUNDING_MIN;
   const deathCross = c1dClosed.length ? calcDeathCross(c1dClosed) : false;
   const dmaBear = calcEmaTrendFilter(c1dClosed).bear;
   const bearishStructureActive = (warmTier !== 'none' && warming.direction === 'down') || buildUpConfirmShort || preImpulseShort;
   const structuralShortConfirm = shiftDown || confirmed.short;
   const structuralLongConfirm = shift || confirmed.long;
-  const oiReversal = oiCross === 'short_continuation' || oiCross === 'long_exhaustion_risk';
+  // Независим преглед (29.12.2026, т.1/2/26/29/30) - 'long_exhaustion_risk'
+  // (изчерпване на LONG - цена нагоре, OI надолу) вече НЕ гласува за SHORT:
+  // изчерпване не означава автоматичен обрат. Само 'short_continuation'
+  // (цена+OI реално потвърждават SHORT заедно) гласува.
+  const oiReversal = oiCross === 'short_continuation';
   const macdCross = c1dClosed.length ? calcMACDCrossover(c1dClosed) : { bullish: false, bearish: false };
   const liquidationCascade = calcLiquidationCascade(liquidationOrders);
 
@@ -8283,7 +8326,7 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate', mexcLivePri
   // мрежови заявки), собствено, независимо известие/cooldown от SPARK.
   const flowWarmingScore = calcFlowWarmingScore({
     symbol: symbolNoUsdt, oiDelta15m: oiMulti.delta15m, takerDelta15m: takerFlow.delta15m,
-    volAccel, chg1h: sparkChg1h,
+    takerBuyPressure: takerFlow.buyPressureNow, volAccel, chg1h: sparkChg1h,
   });
   const flowWarmingDirection = flowWarmingScore.longScore >= flowWarmingScore.shortScore ? 'long' : 'short';
   const flowWarmingMaxScore = Math.max(flowWarmingScore.longScore, flowWarmingScore.shortScore);
@@ -8300,7 +8343,7 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate', mexcLivePri
   const sweep = calcLiquiditySweep(c1hClosed);
   const trapScore = calcTrapScore({
     symbol: symbolNoUsdt, sweepBullish: sweep.bullish, sweepBearish: sweep.bearish,
-    takerBuyPressure: takerFlow.buyPressureNow, takerDelta5m: takerFlow.delta5m,
+    takerBuyPressure: takerFlow.buyPressureNow,
     oiDeltaPct, volAccel,
   });
   const trapDirection = trapScore.longScore >= trapScore.shortScore ? 'long' : 'short';
@@ -8420,7 +8463,12 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate', mexcLivePri
     targetDirection: targetScore.direction, c5Closed, takerDelta5m: takerFlow.delta5m, takerDelta15m: takerFlow.delta15m,
   });
   const targetScoreShadow = { ...calcTargetScoreShadow({ targetScore, exhaustionFound: targetExhaustionShadow.exhaustionFound }), ...targetExhaustionShadow };
-  const targetTier = targetScoreShadow.shadowTier;
+  // ПОПРАВКА (29.12.2026 кръг 2, собственик) - при липсващ POC (targetScore.
+  // direction==null) calcTargetScoreShadow връща null -> spread на null дава
+  // {} -> targetScoreShadow.shadowTier е undefined, НЕ 'none'. Без тая
+  // изрична защита targetKey по-долу ставаше "null:undefined" (гаранция за
+  // честен 'none', без фиктивен ключ).
+  const targetTier = targetScoreShadow.shadowTier ?? 'none';
   const targetKey = targetTier !== 'none' ? `${targetScore.direction}:${targetTier}` : 'none';
   const targetFired = targetCanFire(state, targetKey, targetScore.direction);
   if (targetFired) markTargetFired(state, targetKey, targetScore.direction);
@@ -8431,7 +8479,7 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate', mexcLivePri
   // за разлика от TARGET по-горе - потвърдено с потребителя).
   const auctionScore = calcAuctionQualityScore({
     poc: vpPoc, vah: vpValueArea ? vpValueArea.vah : null, val: vpValueArea ? vpValueArea.val : null,
-    oiDeltaPct, takerDelta: takerFlow.delta5m, volAccel,
+    oiDeltaPct, takerBuyPressure: takerFlow.buyPressureNow, volAccel,
   });
   const auctionDirection = auctionScore.longScore >= auctionScore.shortScore ? 'long' : 'short';
   const auctionMaxScore = Math.max(auctionScore.longScore, auctionScore.shortScore);
@@ -8458,7 +8506,7 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate', mexcLivePri
   const { today: migrationToday, yesterday: migrationYesterday } = getTodayYesterdayCandles(c1h);
   const migrationScore = calcValueMigrationScore({
     todayCandles: migrationToday, yesterdayCandles: migrationYesterday,
-    oiDeltaPct, takerDelta: takerFlow.delta5m, volAccel,
+    oiDeltaPct, takerBuyPressure: takerFlow.buyPressureNow, volAccel,
   });
   const migrationDirection = migrationScore.longScore >= migrationScore.shortScore ? 'long' : 'short';
   const migrationMaxScore = Math.max(migrationScore.longScore, migrationScore.shortScore);
@@ -8486,7 +8534,7 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate', mexcLivePri
   // проверява дали цената наближава вече идентифициран силен клъстер.
   accumulateLiquidationGravity(state, liquidationOrders);
   const liqCluster = findNearestLiquidationCluster(state, price);
-  const liqGravityScore = calcLiquidationGravityScore({ price, cluster: liqCluster, oiDeltaPct, takerDelta: takerFlow.delta5m, volAccel });
+  const liqGravityScore = calcLiquidationGravityScore({ price, cluster: liqCluster, oiDeltaPct, takerBuyPressure: takerFlow.buyPressureNow, volAccel });
   // СУРОВИ GRAVITY ДАННИ ЗА БЪДЕЩА КАЛИБРАЦИЯ (12.12.2026, одобрено от
   // собственика - "разширяването на телеметрията със суровите Gravity
   // Distance, Cluster USD... включително за случаите, които не достигат
@@ -8500,7 +8548,7 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate', mexcLivePri
   // не участва в liqGravityTier/veto решението по-долу (това остава
   // непроменено, точно както преди).
   const liqGravityRawCluster = findNearestLiquidationCluster(state, price, { usdMin: 0 });
-  const liqGravityRawScore = calcLiquidationGravityScore({ price, cluster: liqGravityRawCluster, oiDeltaPct, takerDelta: takerFlow.delta5m, volAccel });
+  const liqGravityRawScore = calcLiquidationGravityScore({ price, cluster: liqGravityRawCluster, oiDeltaPct, takerBuyPressure: takerFlow.buyPressureNow, volAccel });
   const liqGravityDirection = liqGravityScore.longScore >= liqGravityScore.shortScore ? 'long' : 'short';
   const liqGravityMaxScore = Math.max(liqGravityScore.longScore, liqGravityScore.shortScore);
   const liqGravityHasHardFactor = liqGravityDirection === 'long' ? liqGravityScore.hasHardFactorLong : liqGravityScore.hasHardFactorShort;
@@ -8524,7 +8572,7 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate', mexcLivePri
   // KV; не чете/пише `state`, не влияе на никоя стойност в този return.
   if (liqDiagFetchPromise) {
     await runLiqShadowDiagnostics(env, symbol, liqDiagFetchPromise, {
-      price, oiDeltaPct, takerDelta: takerFlow.delta5m, volAccel,
+      price, oiDeltaPct, takerBuyPressure: takerFlow.buyPressureNow, volAccel,
       legacyBuyUsd: liquidationCascade.buySumUsd, legacySellUsd: liquidationCascade.sellSumUsd,
     });
   }
@@ -12267,6 +12315,11 @@ export {
   // §8 - SL политика след частично затваряне - изложени за unit тестове и
   // /tp-sl-policy-compare.
   computeProtectiveSlPct, simulateTpLadderRunnerWithSlPolicy, compareSlPoliciesAfterPartialClose,
+  // АУДИТ 29.12.2026 кръг 2 (собственик, независим преглед на commit d724d24) -
+  // изложени само за unit тестове (виж worker-oi-flow-vote-audit.test.js).
+  calcTrapScore, calcFlowWarmingScore, calcAuctionQualityScore, calcValueMigrationScore,
+  getTrapTier, getFlowWarmingTier, getAuctionQualityTier, getValueMigrationTier,
+  interpretOiPriceCross,
 };
 
 // Transport mitigation (виж discussion-а "Provider rate-limit root-cause
@@ -24863,21 +24916,22 @@ function calcMrDirectionConfirmation({
 // pre-setup, точно къде е нужно "ранно разпознаване" (AT/BULLA/EVAA/BABY
 // стил случаи). Първа, непретендираща за прецизност версия (виж calibrated
 // флага по-горе) - предстои уточняване след натрупване на сравнителни данни.
-// ПОПРАВКА (29.12.2026, собственик, независим преглед на commit de53033) -
-// "coveragePct<50% не е доказан обрат, а липса на съгласие". Старата версия
-// връщаше 'reversal' за ВСЯКО coveragePct под 50% - 49% (почти равно
-// разделени сигнали) получаваше СЪЩИЯ етикет като 0% (всички налични
-// сигнали категорично против). Симетрично на established 75% прага за
-// 'initial_acceleration' (силно мнозинство "за"), сега 'reversal' изисква
-// огледалното силно мнозинство "против" (<25%) - реално доказателство за
-// обрат, не просто леко малцинство. 25-50% диапазонът е честно 'contested'
-// (сигналите са разделени - нито продължение, нито обрат доказани), НЕ
-// автоматично нито едното, нито другото.
+// ПОПРАВКА (29.12.2026 кръг 2, собственик, независим преглед на commit
+// d724d24) - "местенето на прага от 50% на 25% не решава логическата
+// грешка - дори 0% съгласие не доказва обрат". Самата coveragePct, колкото
+// и ниска, е само ЛИПСА НА СЪГЛАСИЕ между SOFT сигнали (momentum/volume/
+// setup/...) - не е позитивно доказателство за насрещна посока. 'reversal'
+// сега изисква РЕАЛНО структурно доказателство: signals.structure===false
+// (armedDirection/armedStructureLossDown/armedStructureReclaimUp КОНКРЕТНО
+// против тая посока, не просто липсваща/неутрална структура). Без това
+// доказателство, недостатъчно съгласие остава честно 'contested' - нито
+// продължение, нито обрат. Виж и confirmationActivelyAgainst по-долу
+// (16838) - вече не блокира валиден вход само заради липса на съгласие.
 function classifyMrMovePhase({ confirmation, weakStreak, everHadSetup }) {
   if (!confirmation || confirmation.coveragePct == null) return 'unknown';
   const pct = confirmation.coveragePct;
-  if (pct < 25) return 'reversal';
-  if (pct < 50) return 'contested';
+  const structuralCounterEvidence = confirmation.signals != null && confirmation.signals.structure === false;
+  if (pct < 50) return structuralCounterEvidence ? 'reversal' : 'contested';
   if (weakStreak != null && weakStreak > 0) return everHadSetup ? 'pullback' : 'exhaustion';
   return pct >= 75 ? 'initial_acceleration' : 'continuation';
 }

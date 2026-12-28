@@ -122,20 +122,36 @@ describe('evaluateTargetExhaustionShadow - забавящ се ROC ИЛИ отс
     expect(r.rocDecelerating).toBeNull();
   });
 
-  it('отслабващ taker flow (approach SHORT - delta5m по-слабо отрицателен от delta15m) -> takerFlowWeakening:true, exhaustionFound:true', () => {
+  // ПОПРАВКА (29.12.2026 кръг 2, собственик - "сравняването на 5м и 15м
+  // taker делти само по величина не доказва отслабване"). delta5m/delta15m
+  // покриват различни по дължина, ПРИПОКРИВАЩи се прозорци (и двата
+  // завършват "сега") - честно сравнение е темп (% на минута) върху
+  // НЕприпокриващи се прозорци: последните 5м (delta5m/5) срещу
+  // предходните 10м, извлечени от разликата ((delta15m-delta5m)/10).
+  it('отслабващ taker flow (approach SHORT - честен предходен 10м темп е -0.4/мин, последните 5м само -0.2/мин) -> takerFlowWeakening:true, exhaustionFound:true', () => {
+    // delta5m=-1 (recentRate=-0.2/мин), delta15m=-5 -> предходни 10м = delta15m-delta5m = -4 (priorRate=-0.4/мин) - СЪЩАТА (short/approach) посока, по-слаб в последните 5м.
     const r = evaluateTargetExhaustionShadow({ targetDirection: 'long', c5Closed: [], takerDelta5m: -1, takerDelta15m: -5 });
     expect(r.approachDirection).toBe('short');
     expect(r.takerFlowWeakening).toBe(true);
     expect(r.exhaustionFound).toBe(true);
   });
-  it('ЗАДЪЛБОЧАВАЩ се taker flow (delta5m по-силно отрицателен от delta15m) -> takerFlowWeakening:false', () => {
-    const r = evaluateTargetExhaustionShadow({ targetDirection: 'long', c5Closed: [], takerDelta5m: -6, takerDelta15m: -2 });
+  it('ЗАДЪЛБОЧАВАЩ се taker flow (честен предходен 10м темп е -0.4/мин, последните 5м -1.2/мин - по-стръмно) -> takerFlowWeakening:false', () => {
+    // delta5m=-6 (recentRate=-1.2/мин), delta15m=-10 -> предходни 10м = -10-(-6) = -4 (priorRate=-0.4/мин).
+    const r = evaluateTargetExhaustionShadow({ targetDirection: 'long', c5Closed: [], takerDelta5m: -6, takerDelta15m: -10 });
     expect(r.takerFlowWeakening).toBe(false);
     expect(r.exhaustionFound).toBe(false);
   });
   it('delta15m дори не е в approach посоката -> takerFlowWeakening:null', () => {
     const r = evaluateTargetExhaustionShadow({ targetDirection: 'long', c5Closed: [], takerDelta5m: -1, takerDelta15m: 3 });
     expect(r.takerFlowWeakening).toBeNull();
+  });
+  it('honestно изведеният ПРЕДХОДЕН 10м темп дори не е в approach посоката (макар delta15m сам по себе си да е) -> takerFlowWeakening:null (без честна база)', () => {
+    // delta5m=-6 (recentRate=-1.2/мин), delta15m=-2 -> предходни 10м = -2-(-6) = +4 (priorRate=+0.4/мин, РАСТЯЛ, не approach посока) -
+    // под СТАРАТА (поправена) логика delta5m "по-отрицателна" от delta15m изглеждаше като "задълбочаване", но честният
+    // НЕприпокриващ се предходен прозорец показва, че всъщност е НАРАСТВАЛ преди последните 5м - нямаме честна база.
+    const r = evaluateTargetExhaustionShadow({ targetDirection: 'long', c5Closed: [], takerDelta5m: -6, takerDelta15m: -2 });
+    expect(r.takerFlowWeakening).toBeNull();
+    expect(r.exhaustionFound).toBe(false);
   });
   it('null входове (липсващи данни) -> takerFlowWeakening:null, НЕ false', () => {
     const r = evaluateTargetExhaustionShadow({ targetDirection: 'long', c5Closed: [], takerDelta5m: null, takerDelta15m: null });
@@ -151,6 +167,17 @@ describe('evaluateTargetExhaustionShadow - забавящ се ROC ИЛИ отс
 describe('calcTargetScoreShadow - distancePts участва САМО при exhaustionFound, strengthPts винаги; reuse на getTargetTier', () => {
   it('targetScore без направление (null) -> null (нищо за модулиране)', () => {
     expect(calcTargetScoreShadow({ targetScore: { direction: null }, exhaustionFound: true })).toBeNull();
+  });
+
+  it('ПОПРАВКА (29.12.2026 кръг 2, собственик) - липсващ POC (targetScore.direction:null) -> точната wiring формула от scanSymbolSignals дава честно targetTier:"none", НЕ undefined (и следователно НЕ "null:undefined" ключ)', () => {
+    const targetScore = { direction: null, score: null, distancePct: null };
+    const targetExhaustionShadow = { exhaustionFound: false, rocDecelerating: null, takerFlowWeakening: null, approachDirection: null };
+    // точно wiring израза от worker.js (виж source guard теста по-долу за литералния текст)
+    const targetScoreShadow = { ...calcTargetScoreShadow({ targetScore, exhaustionFound: targetExhaustionShadow.exhaustionFound }), ...targetExhaustionShadow };
+    const targetTier = targetScoreShadow.shadowTier ?? 'none';
+    expect(targetTier).toBe('none');
+    const targetKey = targetTier !== 'none' ? `${targetScore.direction}:${targetTier}` : 'none';
+    expect(targetKey).toBe('none');
   });
 
   it('ПОПРАВКА (29.12.2026, собственик) - exhaustionFound:false -> shadowDistancePts:0 (дистанцията пада до чист контекст), strengthPts остава; legacyScore/legacyDistancePts (преди: "liveScore/liveDistancePts") пазят старото негейтнато поведение само за сравнение - shadowTier вече е ДЕЙСТВИТЕЛНИЯТ резултат, не liveScore', () => {
@@ -187,7 +214,7 @@ describe('structural - wiring в scanSymbolSignals: targetScoreShadow ДЕЙСТ
     const block = workerSrc.slice(idx, auctionIdx);
     expect(block).toContain('const targetExhaustionShadow = evaluateTargetExhaustionShadow({');
     expect(block).toContain('const targetScoreShadow = { ...calcTargetScoreShadow({ targetScore, exhaustionFound: targetExhaustionShadow.exhaustionFound }), ...targetExhaustionShadow };');
-    expect(block).toContain('const targetTier = targetScoreShadow.shadowTier;');
+    expect(block).toContain("const targetTier = targetScoreShadow.shadowTier ?? 'none';");
     expect(block).toContain('if (targetFired) markTargetFired(state, targetKey, targetScore.direction);');
     // НЕ бива да пише НА `state` (persisted sigstate KV) - виж worker-liquidation-live.test.js
     // байт-идентичната sigstate регресия, "state.targetScoreShadow" НЕ трябва да съществува никъде.
@@ -195,7 +222,7 @@ describe('structural - wiring в scanSymbolSignals: targetScoreShadow ДЕЙСТ
   });
   it('targetExhaustionShadow/targetScoreShadow се смятат СТРОГО ПРЕДИ targetTier (гейтнатата стойност) - редът на зависимост е коректен', () => {
     const idx = workerSrc.indexOf('const targetScore = calcTargetScore({ price, poc: vpPoc, profileTotalVolume: volumeProfile?.totalVolume });');
-    const tierIdx = workerSrc.indexOf('const targetTier = targetScoreShadow.shadowTier;', idx);
+    const tierIdx = workerSrc.indexOf("const targetTier = targetScoreShadow.shadowTier ?? 'none';", idx);
     expect(tierIdx).toBeGreaterThan(idx);
     const block = workerSrc.slice(idx, tierIdx);
     expect(block).toContain('const targetExhaustionShadow = evaluateTargetExhaustionShadow({');

@@ -100,7 +100,7 @@ describe('(A) legacy fetchLiquidationOrdersWorker - какво реално се
     expect(s1.liqGravity).toEqual({ buckets: {}, lastSeenTime: 0 });
     expect(s2.liqGravity).toEqual({ buckets: {}, lastSeenTime: 0 });
     expect(findNearestLiquidationCluster(s1, 100000)).toBeNull();
-    const sc = calcLiquidationGravityScore({ price: 100000, cluster: null, oiDeltaPct: 1, takerDelta: 1, volAccel: { tier: 'hot' } });
+    const sc = calcLiquidationGravityScore({ price: 100000, cluster: null, oiDeltaPct: 1, takerBuyPressure: 60, volAccel: { tier: 'hot' } });
     expect(getLiquidationGravityTier(Math.max(sc.longScore, sc.shortScore), sc.hasHardFactorLong)).toBe('none');
   });
 
@@ -124,8 +124,11 @@ describe('(B) последствия при активиране с реални
     const cluster = findNearestLiquidationCluster(st, 100000);
     expect(cluster).not.toBeNull();
     expect(cluster.usd).toBe(5000000); // >= 2*2M -> +1 "особено силен"
-    const sc = calcLiquidationGravityScore({ price: 100000, cluster, oiDeltaPct: 0.1, takerDelta: null, volAccel: { tier: 'hot' } });
-    // близо (+2) + обем (+1) + силен (+1) = 4, hard factor = OI > 0 -> CONFIRMED още на първия тик
+    // Независим преглед (29.12.2026, т.1/2/26/29/30) - OI вече НЕ е hard
+    // factor (само участие, не посочен глас); hard factor изисква реално
+    // ниво на taker flow (takerBuyPressure>50 за LONG), не само OI знак.
+    const sc = calcLiquidationGravityScore({ price: 100000, cluster, oiDeltaPct: 0.1, takerBuyPressure: 60, volAccel: { tier: 'hot' } });
+    // близо (+2) + обем (+1) + силен (+1) = 4, hard factor = flow>50% -> CONFIRMED още на първия тик
     expect(getLiquidationGravityTier(sc.longScore, sc.hasHardFactorLong)).toBe('confirmed');
   });
 
@@ -150,8 +153,8 @@ describe('(B) последствия при активиране с реални
 
   it('GRAVITY: клъстер в кошчето на текущата цена -> посоката зависи от знака на минимално разстояние', () => {
     const cluster = { price: 100000.01, usd: 5e6 };
-    const up = calcLiquidationGravityScore({ price: 100000, cluster, oiDeltaPct: 1, takerDelta: null, volAccel: null });
-    const dn = calcLiquidationGravityScore({ price: 100000.02, cluster, oiDeltaPct: -1, takerDelta: null, volAccel: null });
+    const up = calcLiquidationGravityScore({ price: 100000, cluster, oiDeltaPct: 1, takerBuyPressure: null, volAccel: null });
+    const dn = calcLiquidationGravityScore({ price: 100000.02, cluster, oiDeltaPct: -1, takerBuyPressure: null, volAccel: null });
     expect(up.longScore).toBeGreaterThan(up.shortScore);
     expect(dn.shortScore).toBeGreaterThan(dn.longScore);
   });

@@ -1934,12 +1934,20 @@ describe('ДИНАМИЧЕН ПРОЦЕНТЕН ШАБЛОН ЗА ПОТВЪРЖ
     expect(classifyMrMovePhase({ confirmation: { coveragePct: null } })).toBe('unknown');
   });
 
-  it('ПОПРАВКА (29.12.2026, собственик, независим преглед) - classifyMrMovePhase - coveragePct<25 -> "reversal" (реално силно мнозинство против, симетрично на 75% прага за initial_acceleration); 25-50% е "contested" (разделени сигнали, липса на съгласие - НЕ автоматично доказан обрат)', () => {
-    expect(classifyMrMovePhase({ confirmation: { coveragePct: 10 } })).toBe('reversal');
-    expect(classifyMrMovePhase({ confirmation: { coveragePct: 24 } })).toBe('reversal');
-    expect(classifyMrMovePhase({ confirmation: { coveragePct: 25 } })).toBe('contested');
+  it('ПОПРАВКА (29.12.2026 кръг 2, собственик, независим преглед) - classifyMrMovePhase - coveragePct<50 САМО по себе си (дори 0%) не доказва "reversal" - винаги "contested" без реално структурно доказателство (signals.structure===false)', () => {
+    expect(classifyMrMovePhase({ confirmation: { coveragePct: 0, signals: { structure: null } } })).toBe('contested');
+    expect(classifyMrMovePhase({ confirmation: { coveragePct: 10, signals: {} } })).toBe('contested');
+    expect(classifyMrMovePhase({ confirmation: { coveragePct: 24 } })).toBe('contested'); // без signals изобщо
+    expect(classifyMrMovePhase({ confirmation: { coveragePct: 25, signals: { structure: true } } })).toBe('contested'); // структурата всъщност ПОТВЪРЖДАВА, не отрича
     expect(classifyMrMovePhase({ confirmation: { coveragePct: 40 } })).toBe('contested');
     expect(classifyMrMovePhase({ confirmation: { coveragePct: 49 } })).toBe('contested');
+  });
+
+  it('ПОПРАВКА (29.12.2026 кръг 2, собственик) - classifyMrMovePhase - "reversal" САМО с РЕАЛНО структурно доказателство (signals.structure===false - armedDirection/loss/reclaim КОНКРЕТНО против тая посока), при pct<50', () => {
+    expect(classifyMrMovePhase({ confirmation: { coveragePct: 0, signals: { structure: false } } })).toBe('reversal');
+    expect(classifyMrMovePhase({ confirmation: { coveragePct: 49, signals: { structure: false } } })).toBe('reversal');
+    // pct>=50 (мнозинство "за") -> структурното несъгласие само по себе си не прави "reversal"
+    expect(classifyMrMovePhase({ confirmation: { coveragePct: 60, signals: { structure: false }, weakStreak: 0 } })).toBe('continuation');
   });
 
   it('classifyMrMovePhase - weakStreak>0 + everHadSetup -> "pullback"; weakStreak>0 + !everHadSetup -> "exhaustion"', () => {
