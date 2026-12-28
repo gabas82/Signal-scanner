@@ -1,15 +1,18 @@
-// TARGET/POC SHADOW - НЕЗАВИСИМО ДОКАЗАТЕЛСТВО ЗА ИЗЧЕРПВАНЕ (Етап I.4,
+// TARGET/POC - НЕЗАВИСИМО ДОКАЗАТЕЛСТВО ЗА ИЗЧЕРПВАНЕ (Етап I.4,
 // 29.12.2026, т.3 от окончателния списък "revizia-30-tochki-v2-final.md").
 //
 // Проблем, установен в плана: calcTargetScore дава distancePts САМО защото
 // цената е далеч от POC - чиста дистанция, без никакво доказателство, че
-// ходът, довел я там, реално е изчерпан. Договорен подход: SHADOW период
-// ПРЕДИ жива промяна на централната роля на тая дистанция в score/SETUP -
-// evaluateTargetExhaustionShadow/calcTargetScoreShadow по-долу смятат какъв
-// БИ бил score-ът, АКО distancePts изискваха независимо доказателство
-// (забавящ се ROC ИЛИ отслабващ taker flow В посоката на approach тренда),
-// но НЕ пипат calcTargetScore/calcSetupState/targetTier/SETUP решението
-// никъде - чисто observability, записано на state.targetScoreShadow.
+// ходът, довел я там, реално е изчерпан.
+//
+// ПОПРАВКА (29.12.2026, собственик, независим преглед на commit 9b4a884) -
+// първата версия тук БЕШЕ чист SHADOW период (observability, без да пипа
+// targetTier/SETUP). Собственикът изрично поиска РЕАЛНАТА промяна, не само
+// диагностика - evaluateTargetExhaustionShadow/calcTargetScoreShadow (БЕЗ
+// промяна в самите функции) вече ГЕЙТВАТ действителното targetTier/
+// targetKey/targetFired (виж wiring-а в scanSymbolSignals): distancePts
+// участва в решението САМО при независимо доказано изчерпване (забавящ се
+// ROC ИЛИ отслабващ taker flow В посоката на approach тренда).
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import worker, {
@@ -150,17 +153,17 @@ describe('calcTargetScoreShadow - distancePts участва САМО при exh
     expect(calcTargetScoreShadow({ targetScore: { direction: null }, exhaustionFound: true })).toBeNull();
   });
 
-  it('exhaustionFound:false -> shadowDistancePts:0 (дистанцията пада до чист контекст), strengthPts остава, shadowTier понижен спрямо liveScore', () => {
+  it('ПОПРАВКА (29.12.2026, собственик) - exhaustionFound:false -> shadowDistancePts:0 (дистанцията пада до чист контекст), strengthPts остава; legacyScore/legacyDistancePts (преди: "liveScore/liveDistancePts") пазят старото негейтнато поведение само за сравнение - shadowTier вече е ДЕЙСТВИТЕЛНИЯТ резултат, не liveScore', () => {
     const targetScore = calcTargetScore({ price: 100, poc: { price: 112, volume: 10 }, profileTotalVolume: 100 }); // score:5 (distancePts:3+strengthPts:2)
     const r = calcTargetScoreShadow({ targetScore, exhaustionFound: false });
     expect(r.shadowDistancePts).toBe(0);
     expect(r.shadowScore).toBe(2); // само strengthPts
-    expect(r.liveScore).toBe(5);
-    expect(r.liveDistancePts).toBe(3);
+    expect(r.legacyScore).toBe(5);
+    expect(r.legacyDistancePts).toBe(3);
     expect(r.shadowTier).toBe(getTargetTier(2, targetScore.distancePct)); // 'watch' (score>=2)
   });
 
-  it('exhaustionFound:true -> shadowScore === liveScore (distancePts напълно възстановени, byte-identical на живия сбор)', () => {
+  it('exhaustionFound:true -> shadowScore === legacyScore (distancePts напълно възстановени, byte-identical на суровия сбор)', () => {
     const targetScore = calcTargetScore({ price: 100, poc: { price: 112, volume: 10 }, profileTotalVolume: 100 });
     const r = calcTargetScoreShadow({ targetScore, exhaustionFound: true });
     expect(r.shadowScore).toBe(targetScore.score);
@@ -175,25 +178,28 @@ describe('calcTargetScoreShadow - distancePts участва САМО при exh
   });
 });
 
-describe('structural - wiring в scanSymbolSignals: targetScoreShadow се смята ВЕДНАГА след targetMagnets, ПРЕДИ IDEA 03 (AUCTION); изложено В result-а (огледално на oiCross/momentumAgreement), НЕ в `state` (persisted sigstate) - targetTier/targetKey/targetFired/setupState НЕ се пипат', () => {
-  it('evaluateTargetExhaustionShadow/calcTargetScoreShadow се извикват СЛЕД targetMagnets, ПРЕДИ auctionScore (т.е. SHADOW пресмятането не измества съществуващия ред)', () => {
-    const idx = workerSrc.indexOf('const targetMagnets = findNearestMagnets(price, targetScore.direction, targetScore.targetPrice, vpNodes.hvn);');
+describe('structural - wiring в scanSymbolSignals: targetScoreShadow ДЕЙСТВИТЕЛНО гейтва targetTier/targetKey/targetFired (ПОПРАВКА 29.12.2026, собственик - вече не чист SHADOW); изложено В result-а (огледално на oiCross/momentumAgreement), НЕ в `state` (persisted sigstate)', () => {
+  it('targetExhaustionShadow/targetScoreShadow се смятат СЛЕД targetScore, ПРЕДИ targetTier/targetKey/targetFired/markTargetFired (живото решение ЧЕТЕ shadowTier)', () => {
+    const idx = workerSrc.indexOf('const targetScore = calcTargetScore({ price, poc: vpPoc, profileTotalVolume: volumeProfile?.totalVolume });');
     expect(idx).toBeGreaterThan(-1);
     const auctionIdx = workerSrc.indexOf('const auctionScore = calcAuctionQualityScore(', idx);
     expect(auctionIdx).toBeGreaterThan(idx);
     const block = workerSrc.slice(idx, auctionIdx);
     expect(block).toContain('const targetExhaustionShadow = evaluateTargetExhaustionShadow({');
     expect(block).toContain('const targetScoreShadow = { ...calcTargetScoreShadow({ targetScore, exhaustionFound: targetExhaustionShadow.exhaustionFound }), ...targetExhaustionShadow };');
+    expect(block).toContain('const targetTier = targetScoreShadow.shadowTier;');
+    expect(block).toContain('if (targetFired) markTargetFired(state, targetKey, targetScore.direction);');
     // НЕ бива да пише НА `state` (persisted sigstate KV) - виж worker-liquidation-live.test.js
     // байт-идентичната sigstate регресия, "state.targetScoreShadow" НЕ трябва да съществува никъде.
     expect(workerSrc).not.toContain('state.targetScoreShadow');
   });
-  it('targetTier/targetKey/targetFired/markTargetFired остават строго ПРЕДИ SHADOW блока - живото решение не чете SHADOW резултата', () => {
+  it('targetExhaustionShadow/targetScoreShadow се смятат СТРОГО ПРЕДИ targetTier (гейтнатата стойност) - редът на зависимост е коректен', () => {
     const idx = workerSrc.indexOf('const targetScore = calcTargetScore({ price, poc: vpPoc, profileTotalVolume: volumeProfile?.totalVolume });');
-    const shadowIdx = workerSrc.indexOf('const targetExhaustionShadow = evaluateTargetExhaustionShadow({', idx);
-    const block = workerSrc.slice(idx, shadowIdx);
-    expect(block).toContain('const targetTier = getTargetTier(targetScore.score, targetScore.distancePct);');
-    expect(block).toContain('if (targetFired) markTargetFired(state, targetKey, targetScore.direction);');
+    const tierIdx = workerSrc.indexOf('const targetTier = targetScoreShadow.shadowTier;', idx);
+    expect(tierIdx).toBeGreaterThan(idx);
+    const block = workerSrc.slice(idx, tierIdx);
+    expect(block).toContain('const targetExhaustionShadow = evaluateTargetExhaustionShadow({');
+    expect(block).toContain('const targetScoreShadow = { ...calcTargetScoreShadow(');
   });
   it('targetScoreShadow се връща в resultа от scanSymbolSignals (огледално на oiCross/momentumAgreement идиома)', () => {
     const idx = workerSrc.indexOf('targetDistancePct: targetScore.distancePct, targetLevelStrengthPct: targetScore.levelStrengthPct,');

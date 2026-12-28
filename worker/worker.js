@@ -2140,7 +2140,7 @@ function calcTargetScore({ price, poc, profileTotalVolume }) {
   return { score: distancePts + strengthPts, direction, distancePct, levelStrengthPct, targetPrice: poc.price, distancePts, strengthPts };
 }
 
-// ═══ TARGET/POC SHADOW - НЕЗАВИСИМО ДОКАЗАТЕЛСТВО ЗА ИЗЧЕРПВАНЕ (Етап I.4,
+// ═══ TARGET/POC - НЕЗАВИСИМО ДОКАЗАТЕЛСТВО ЗА ИЗЧЕРПВАНЕ (Етап I.4,
 // 29.12.2026, т.3 от окончателния списък) ═══════════════════════════════════
 // Проблем: distancePts по-горе дава точки САМО защото цената е далеч от POC -
 // чиста дистанция, без никакво доказателство, че ходът, който я е отнесъл
@@ -2150,10 +2150,15 @@ function calcTargetScore({ price, poc, profileTotalVolume }) {
 // taker flow В посоката на тренда, довел до тая дистанция (approachDirection -
 // точно ОБРАТНАТА посока на targetDirection, защото targetDirection е посоката
 // на ОЧАКВАНИЯ пул НАЗАД към POC, не посоката на самия приближаващ ход).
-// SHADOW период (одобрен подход, виж критерия за приемане в плана) - тая
-// функция и calcTargetScoreShadow по-долу НЕ пипат calcTargetScore/
-// calcSetupState/targetTier/SETUP решението никъде - чисто observability за
-// бъдеща сравнителна калибрация, докато не се натрупат достатъчно данни.
+// ПОПРАВКА (29.12.2026, собственик, независим преглед на commit 9b4a884) -
+// първата версия тук БЕШЕ чист SHADOW (observability, без да пипа
+// targetTier/SETUP решението) - собственикът изрично поиска РЕАЛНАТА
+// промяна, не само диагностика. Сега тая функция и calcTargetScoreShadow
+// по-долу ДЕЙСТВИТЕЛНО ГЕЙТВАТ targetTier/targetKey/targetFired/
+// setupState (виж wiring-а в scanSymbolSignals) - distancePts участва в
+// РЕШЕНИЕТО само при независимо доказано изчерпване. calcTargetScore.score
+// (суровия, негейтнат сбор) остава непроменен само като контекст/карта в
+// result-а (targetDistancePct/targetLevelStrengthPct), не вход за решението.
 //
 // ROC деселерация: established calcPriceChangePct (реюзван, не нова ROC
 // формула) върху последните 3 затворени 5м свещи СПРЯМО трите преди тях -
@@ -2187,18 +2192,25 @@ function evaluateTargetExhaustionShadow({ targetDirection, c5Closed, takerDelta5
   return { exhaustionFound, rocDecelerating, takerFlowWeakening, approachDirection };
 }
 
-// Модулиран SHADOW score - distancePts участва САМО ако exhaustionFound,
-// иначе дистанцията остава 0 точки (чист контекст, не самостоятелен глас);
+// Гейтнат score - distancePts участва САМО ако exhaustionFound, иначе
+// дистанцията остава 0 точки (чист контекст, не самостоятелен глас);
 // strengthPts (силата на самия POC ниво - отделен, непроменен сигнал)
-// участва винаги, точно както в живия score. Реюзва established getTargetTier
-// за shadowTier - НЕ нова tier логика. liveScore/liveDistancePts са чисто за
-// сравнение в SHADOW телеметрията, не ново изчисление.
+// участва винаги. Реюзва established getTargetTier - НЕ нова tier логика.
+// ПОПРАВКА (29.12.2026, собственик) - shadowScore/shadowTier вече СА
+// действителните стойности, използвани за targetTier/targetKey/targetFired
+// (виж wiring-а в scanSymbolSignals) - имената "shadow*" остават само за
+// съвместимост с established тестове/result полета, вече НЕ означават
+// "непренесена в живия път диагностика". legacyScore/legacyDistancePts
+// (преди: "liveScore/liveDistancePts", преименувани за честност - това вече
+// НЕ е живата стойност) пазят СТАРОТО (негейтнато) поведение само за
+// ретроспективно сравнение колко често поправката реално суспендира
+// targetTier спрямо преди.
 function calcTargetScoreShadow({ targetScore, exhaustionFound }) {
   if (!targetScore || targetScore.direction == null) return null;
   const shadowDistancePts = exhaustionFound ? targetScore.distancePts : 0;
   const shadowScore = shadowDistancePts + targetScore.strengthPts;
   const shadowTier = getTargetTier(shadowScore, targetScore.distancePct);
-  return { shadowScore, shadowTier, shadowDistancePts, liveScore: targetScore.score, liveDistancePts: targetScore.distancePts };
+  return { shadowScore, shadowTier, shadowDistancePts, legacyScore: targetScore.score, legacyDistancePts: targetScore.distancePts };
 }
 
 const TARGET_LABELS = {
@@ -8394,25 +8406,25 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate', mexcLivePri
   // върху горния Volume Profile - POC е целта, HVN nodes-ите по-долу са само
   // информативни допълнителни магнити (не влизат в score-а).
   const targetScore = calcTargetScore({ price, poc: vpPoc, profileTotalVolume: volumeProfile?.totalVolume });
-  const targetTier = getTargetTier(targetScore.score, targetScore.distancePct);
+  // ПОПРАВКА (29.12.2026, собственик, независим преглед на commit 9b4a884 -
+  // "Направен е SHADOW, въпреки че потвърди директна поправка в работния
+  // branch. Изпълни договорената промяна на действителната логика, а не
+  // само диагностиката.") - evaluateTargetExhaustionShadow/
+  // calcTargetScoreShadow (established по-горе, БЕЗ промяна в самите тях)
+  // вече ГЕЙТВАТ действителното решение, не само наблюдават: distancePts
+  // участва в targetTier по-долу САМО при независимо доказано изчерпване
+  // (забавящ се ROC ИЛИ отслабващ taker flow В посоката на приближаващия
+  // ход). Реюзва ВЕЧЕ изтеглените/смятани c5Closed/takerFlow по-горе,
+  // нулева нова заявка.
+  const targetExhaustionShadow = evaluateTargetExhaustionShadow({
+    targetDirection: targetScore.direction, c5Closed, takerDelta5m: takerFlow.delta5m, takerDelta15m: takerFlow.delta15m,
+  });
+  const targetScoreShadow = { ...calcTargetScoreShadow({ targetScore, exhaustionFound: targetExhaustionShadow.exhaustionFound }), ...targetExhaustionShadow };
+  const targetTier = targetScoreShadow.shadowTier;
   const targetKey = targetTier !== 'none' ? `${targetScore.direction}:${targetTier}` : 'none';
   const targetFired = targetCanFire(state, targetKey, targetScore.direction);
   if (targetFired) markTargetFired(state, targetKey, targetScore.direction);
   const targetMagnets = findNearestMagnets(price, targetScore.direction, targetScore.targetPrice, vpNodes.hvn);
-  // TARGET/POC SHADOW (Етап I.4, 29.12.2026, т.3 follow-up - виж
-  // evaluateTargetExhaustionShadow/calcTargetScoreShadow по-горе) - реюзва
-  // ВЕЧЕ изтеглените/смятани c5Closed/takerFlow по-горе, нулева нова заявка.
-  // Чисто observability за SHADOW калибрационния период - targetTier/
-  // targetKey/targetFired/setupState по-долу остават НЕПИПНАТИ.
-  const targetExhaustionShadow = evaluateTargetExhaustionShadow({
-    targetDirection: targetScore.direction, c5Closed, takerDelta5m: takerFlow.delta5m, takerDelta15m: takerFlow.delta15m,
-  });
-  // ИЗЛОЖЕНО В result-а, НЕ в `state` (виж коментара над oiCross/
-  // momentumAgreement по-горе - СЪЩИЯТ established идиом за чисто адитивна
-  // observability) - state е persisted sigstate KV blob-ът, тестван за
-  // байт-идентичност при LIQ_LIVE_ENABLED=false регресията
-  // (worker-liquidation-live.test.js) - SHADOW полето тук НЕ бива да го пипа.
-  const targetScoreShadow = { ...calcTargetScoreShadow({ targetScore, exhaustionFound: targetExhaustionShadow.exhaustionFound }), ...targetExhaustionShadow };
 
   // IDEA 03 - "AUCTION QUALITY" (виж calcAuctionQualityScore по-горе) -
   // изцяло отделно известие, огледално на TRAP (ИМА hard factor изискване,
@@ -9418,14 +9430,23 @@ async function scanSymbolSignals(env, symbol, kvPrefix = 'sigstate', mexcLivePri
     vpVah: vpValueArea ? vpValueArea.vah : null,
     vpVal: vpValueArea ? vpValueArea.val : null,
     vpHvn: vpNodes.hvn, vpLvn: vpNodes.lvn,
+    // ВНИМАНИЕ (29.12.2026, собственик, независим преглед) - targetTier вече
+    // Е ГЕЙТНАТ (виж targetScoreShadow.shadowTier по-горе) - distancePts
+    // участва само при независимо доказано изчерпване. targetScore тук
+    // остава СУРОВИЯТ, негейтнат сбор (чист контекст/карта - виж
+    // targetDistancePct/targetLevelStrengthPct), НЕ стойността зад
+    // targetTier - за действителния гейтнат резултат виж
+    // targetScoreShadow.shadowScore по-долу.
     targetFired, targetTier, targetDirection: targetScore.direction, targetScore: targetScore.score,
     targetDistancePct: targetScore.distancePct, targetLevelStrengthPct: targetScore.levelStrengthPct,
     targetPrice: targetScore.targetPrice, targetMagnets,
-    // targetScoreShadow (Етап I.4, 29.12.2026, т.3 follow-up - виж
-    // evaluateTargetExhaustionShadow/calcTargetScoreShadow по-горе) - чисто
-    // адитивно изложена стойност, огледално на oiCross/momentumAgreement -
-    // НЕ се пише в `state` (persisted sigstate), не пипа targetTier/
-    // setupState/никое живо решение.
+    // targetScoreShadow (Етап I.4, 29.12.2026, т.3 - виж evaluateTargetExhaustionShadow/
+    // calcTargetScoreShadow по-горе) - shadowScore/shadowTier вече СА
+    // действителните стойности зад targetTier по-горе (не независима
+    // диагностика). legacyScore/legacyDistancePts пазят старото
+    // (негейтнато) поведение само за ретроспективно сравнение. Адитивно
+    // изложена стойност в result-а, огледално на oiCross/momentumAgreement -
+    // НЕ се пише в `state` (persisted sigstate).
     targetScoreShadow,
     auctionFired, auctionTier, auctionDirection, auctionMaxScore,
     auctionWidthPct: auctionScore.widthPct, auctionSkewRatio: auctionScore.skewRatio,
@@ -18520,7 +18541,8 @@ async function processMrPoolMember(env, member, now) {
         direction: dcConfirmDirection,
         setupDirection: result.setupDirection, trendSetupDirection: result.trendSetupDirection,
         momentumAgreement: result.momentumAgreement,
-        oiDeltaPct: result.oiDeltaPct, takerDelta5m: result.takerDelta5m, sparkVolRatio: result.sparkVolRatio,
+        oiDeltaPct: result.oiDeltaPct, takerDelta5m: result.takerDelta5m, takerBuyPressure: result.takerBuyPressure,
+        sparkVolRatio: result.sparkVolRatio,
         armedDirection: result.armedDirection, armedStructureLossDown: result.armedStructureLossDown,
         armedStructureReclaimUp: result.armedStructureReclaimUp,
         liqGravityDirection: result.liqGravityDirection, liqGravityTier: result.liqGravityTier,
@@ -20930,15 +20952,25 @@ function detectFreshImpulseAtr(candles, now, opts = {}) {
 // marketResult.takerBuyPressure вече дават available:false тук - самите
 // делти/OI НЕ са достатъчна база за никакво твърдение за посоката на
 // потока, дори когато са налични и сочат категорично в една посока.
+// ПОПРАВКА (29.12.2026, собственик, независим преглед на commit de53033) -
+// takerBuyPressure ТОЧНО 50% е честен НЕУТРАЛЕН/FLAT прочит (нито купувачи,
+// нито продавачи доминират) - предишната версия сравняваше с `>50`/`<50`,
+// което прави И ДВЕТЕ посоки `false` точно на границата -> `contradicts:true`
+// за LONG И за SHORT едновременно. UNKNOWN/FLAT е различно от доказано
+// противоречие (установен принцип другаде във файла) - затова точно 50%
+// сега дава `takerLevel: null` (не гласува, не противоречи на никого).
+// `available` вече следи НАЛИЧНОСТТА на самите данни (takerBuyPressure
+// съществува), не дали е успяло да гласува категорично - иначе точно 50%
+// би станало "available:false" въпреки реално наличен прочит.
 function evaluateEarlyEntryFlowContext({ direction, marketResult }) {
   const sign = direction === 'long' ? 1 : -1;
   const oiParticipation = marketResult?.oiDeltaPct != null ? (sign * marketResult.oiDeltaPct > 0) : null;
   const takerDeltaRaw = marketResult?.takerDelta5m ?? marketResult?.takerDelta15m ?? null;
   const takerDelta = takerDeltaRaw != null ? (sign * takerDeltaRaw > 0) : null;
-  const takerLevel = marketResult?.takerBuyPressure != null
-    ? (direction === 'long' ? marketResult.takerBuyPressure > 50 : marketResult.takerBuyPressure < 50)
-    : null;
-  const available = takerLevel != null;
+  const takerBuyPressure = marketResult?.takerBuyPressure;
+  const takerLevel = takerBuyPressure == null ? null
+    : (takerBuyPressure === 50 ? null : (direction === 'long' ? takerBuyPressure > 50 : takerBuyPressure < 50));
+  const available = takerBuyPressure != null;
   const contradicts = takerLevel === false;
   return { oiParticipation, takerDelta, takerLevel, available, contradicts };
 }
@@ -24770,15 +24802,29 @@ async function runExtremeReversalPrediction(env, symbol, scanResult, now = Date.
 // праг (50/75 остават established SHADOW константи, виж класификацията
 // по-долу).
 const MR_CONFIRMATION_GATE_MIN_APPLIED = 2;
+// ПОПРАВКА (29.12.2026, собственик, независим преглед на commit de53033) -
+// тая функция имаше СВОЕ, независимо копие на точно поправените в
+// evaluateEarlyEntryFlowContext (т.1/2 follow-up) грешки, което плана
+// изрично посочи като "еквивалентна логика", нуждаеща се от СЪЩАТА
+// поправка: (1) OI делта по ЗНАК никога не е самостоятелен глас за посока
+// ("OI показва участие, не посока") - преместен от `signals.oi` в чисто
+// diagnostic `oiParticipation` поле, никога не влиза в appliedCount/
+// coveragePct. (2) `flow` вече гласува по АБСОЛЮТНОТО НИВО на
+// takerBuyPressure (established идиом, огледален на evaluateEarlyEntryFlowContext.
+// takerLevel - вкл. точно 50% -> null, честен неутрален прочит), НЕ по
+// суровата делта (takerDelta5m) - "20->30% купувачи все още не е бичи
+// поток, щом продажбите доминират". Суровата делта остава видима само като
+// diagnostic `takerDelta` поле. Нов параметър takerBuyPressure (вече смятан
+// в scanSymbolSignals, нулево ново изчисление/заявка - виж caller-а).
 function calcMrDirectionConfirmation({
   direction, setupDirection, trendSetupDirection, momentumAgreement,
-  oiDeltaPct, takerDelta5m, sparkVolRatio,
+  oiDeltaPct, takerDelta5m, takerBuyPressure, sparkVolRatio,
   armedDirection, armedStructureLossDown, armedStructureReclaimUp,
   liqGravityDirection, liqGravityTier, targetDirection, targetTier,
 }) {
   if (direction !== 'long' && direction !== 'short') return null;
   // "Нямаме данни" (всички подлежащи полета липсват) -> null, НЕ false -
-  // огледално на oi/flow/volume/momentum по-долу. "Имаме данни, но те казват
+  // огледално на flow/volume/momentum по-долу. "Имаме данни, но те казват
   // 'none'/не сочат тая посока" (напр. liqGravityTier='none') Е валиден
   // "против" резултат, не празнота - затова проверката е по НАЛИЧНОСТ на
   // подлежащите полета, не по тяхната конкретна стойност.
@@ -24789,11 +24835,14 @@ function calcMrDirectionConfirmation({
   const liquidityConfirms = !hasLiquidityData ? null : ((liqGravityTier != null && liqGravityTier !== 'none' && liqGravityDirection === direction)
     || (targetTier != null && targetTier !== 'none' && targetDirection === direction));
   const hasSetupData = setupDirection != null || trendSetupDirection != null;
+  const oiParticipation = oiDeltaPct == null ? null : (direction === 'long' ? oiDeltaPct > 0 : oiDeltaPct < 0);
+  const takerDelta = takerDelta5m == null ? null : (direction === 'long' ? takerDelta5m > 0 : takerDelta5m < 0);
+  const flowConfirms = takerBuyPressure == null ? null
+    : (takerBuyPressure === 50 ? null : (direction === 'long' ? takerBuyPressure > 50 : takerBuyPressure < 50));
   const signals = {
     setup: !hasSetupData ? null : (setupDirection === direction || trendSetupDirection === direction),
     momentum: momentumAgreement === 'aligned' ? true : (momentumAgreement === 'diverging' ? false : null),
-    oi: oiDeltaPct == null ? null : (direction === 'long' ? oiDeltaPct > 0 : oiDeltaPct < 0),
-    flow: takerDelta5m == null ? null : (direction === 'long' ? takerDelta5m > 0 : takerDelta5m < 0),
+    flow: flowConfirms,
     volume: sparkVolRatio == null ? null : sparkVolRatio >= 1.3,
     structure: structureConfirms,
     liquidity: liquidityConfirms,
@@ -24802,7 +24851,7 @@ function calcMrDirectionConfirmation({
   const confirming = applied.filter(v => v === true);
   const coveragePct = applied.length ? (confirming.length / applied.length) * 100 : null;
   return {
-    direction, signals, appliedCount: applied.length, confirmingCount: confirming.length,
+    direction, signals, oiParticipation, takerDelta, appliedCount: applied.length, confirmingCount: confirming.length,
     coveragePct, calibrated: false,
   };
 }
@@ -24814,10 +24863,21 @@ function calcMrDirectionConfirmation({
 // pre-setup, точно къде е нужно "ранно разпознаване" (AT/BULLA/EVAA/BABY
 // стил случаи). Първа, непретендираща за прецизност версия (виж calibrated
 // флага по-горе) - предстои уточняване след натрупване на сравнителни данни.
+// ПОПРАВКА (29.12.2026, собственик, независим преглед на commit de53033) -
+// "coveragePct<50% не е доказан обрат, а липса на съгласие". Старата версия
+// връщаше 'reversal' за ВСЯКО coveragePct под 50% - 49% (почти равно
+// разделени сигнали) получаваше СЪЩИЯ етикет като 0% (всички налични
+// сигнали категорично против). Симетрично на established 75% прага за
+// 'initial_acceleration' (силно мнозинство "за"), сега 'reversal' изисква
+// огледалното силно мнозинство "против" (<25%) - реално доказателство за
+// обрат, не просто леко малцинство. 25-50% диапазонът е честно 'contested'
+// (сигналите са разделени - нито продължение, нито обрат доказани), НЕ
+// автоматично нито едното, нито другото.
 function classifyMrMovePhase({ confirmation, weakStreak, everHadSetup }) {
   if (!confirmation || confirmation.coveragePct == null) return 'unknown';
   const pct = confirmation.coveragePct;
-  if (pct < 50) return 'reversal';
+  if (pct < 25) return 'reversal';
+  if (pct < 50) return 'contested';
   if (weakStreak != null && weakStreak > 0) return everHadSetup ? 'pullback' : 'exhaustion';
   return pct >= 75 ? 'initial_acceleration' : 'continuation';
 }

@@ -25,6 +25,22 @@
 // SHORT на R:R) - честно НЕ достатъчно за реален регресионен тест, затова
 // тук реюзваме established, вече одобрен синтетичен калибровъчен фикстур,
 // не фабрикуваме нов "реален" казус.
+//
+// ПОПРАВКА (29.12.2026, собственик, независим преглед на commit 61f41da) -
+// Етап I.3 бе ВРЕМЕННО пренастроило magmaPatternFixture/"magma" свещните
+// масиви по-долу (инжектирайки изкуствен close-пробив в последната свещ),
+// САМО за да продължат секции (4)/(10) да връщат старите "SHORT влиза"
+// резултати под новия evaluateMrRegimeStructureBreakConfirmed5m гейт. Това
+// обърка две отделни неща: candle МАСИВЪТ е и винаги е бил синтетичен
+// (виж по-горе), докато oiDeltaPct/takerDelta5m/takerDelta15m СА точните
+// реални заснети стойности. Тюнинг на СИНТЕТИЧНИТЕ свещи, за да се "спаси"
+// резултат, заявен с РЕАЛНИ делти, създава невярно впечатление, че реалният
+// MAGMA инцидент би минал новия структурен гейт - нещо, което НЕ МОЖЕМ да
+// докажем без суровата история. Candle масивите в секции (4)/(10) са
+// ВЪРНАТИ към оригиналната форма (established преди Етап I.3); честният
+// резултат под текущия код (WAIT, не вход - виж тестовете по-долу) остава
+// точно такъв, какъвто го дава кодът - не коригиран назад, за да съвпадне
+// с по-старо очакване.
 import { describe, it, expect, afterEach } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -191,10 +207,16 @@ describe('(3) evaluateEarlyEntryFlowContext - т.1/2 поправка (28.12.202
     expect(flow.takerLevel).toBe(false); // но нивото (30% купувачи) категорично НЕ е
     expect(flow.contradicts).toBe(true); // решава НИВОТО, не делтата
   });
-  it('takerBuyPressure точно 50% (истинско равенство) - не потвърждава нито посока, available:true, contradicts:true за двете посоки (нулев edge, честно "никой не доминира")', () => {
+  it('ПОПРАВКА (29.12.2026, собственик, независим преглед) - takerBuyPressure точно 50% е честен НЕУТРАЛЕН прочит, не потвърдено противоречие за ДВЕТЕ посоки едновременно - available:true (данните съществуват), contradicts:false, takerLevel:null (нито една посока не гласува)', () => {
     const marketResult = { takerBuyPressure: 50 };
-    expect(evaluateEarlyEntryFlowContext({ direction: 'long', marketResult }).contradicts).toBe(true);
-    expect(evaluateEarlyEntryFlowContext({ direction: 'short', marketResult }).contradicts).toBe(true);
+    const flowLong = evaluateEarlyEntryFlowContext({ direction: 'long', marketResult });
+    const flowShort = evaluateEarlyEntryFlowContext({ direction: 'short', marketResult });
+    expect(flowLong.available).toBe(true);
+    expect(flowLong.takerLevel).toBe(null);
+    expect(flowLong.contradicts).toBe(false);
+    expect(flowShort.available).toBe(true);
+    expect(flowShort.takerLevel).toBe(null);
+    expect(flowShort.contradicts).toBe(false);
   });
   it('available:false когато takerBuyPressure липсва - честно UNKNOWN, дори ако OI/делта са налични и категорични (никога фабрикувано потвърждение/противоречие)', () => {
     const flow = evaluateEarlyEntryFlowContext({ direction: 'long', marketResult: { oiDeltaPct: -5, takerDelta5m: -5, takerDelta15m: -5 } });
@@ -221,34 +243,50 @@ describe('(3) evaluateEarlyEntryFlowContext - т.1/2 поправка (28.12.202
 });
 
 describe('(4) МАГМА РЕГРЕСИЯ - пълен тръбопровод (attemptEarlyEntryLivePromotion), реалните заснети OI/taker-flow стойности', () => {
+  // ПОПРАВКА (29.12.2026, собственик, независим преглед на commit 61f41da) -
+  // Етап I.3 бе ВРЕМЕННО променило тая фикстура (последната свещ close/low
+  // 99.45/99.4 вместо оригиналните 100.0/99.7), за да инжектира изкуствен
+  // close-пробив, САМО за да продължат тия тестове да връщат "SHORT влиза"
+  // под новия evaluateMrRegimeStructureBreakConfirmed5m гейт. Това обърка
+  // две различни неща: candle масивът по-долу е и винаги е бил СИНТЕТИЧЕН
+  // (виж честната бележка в началото на файла - реалната 5м Binance история
+  // за MAGMA инцидента никога не е била достъпна), докато oiDeltaPct/
+  // takerDelta5m/takerDelta15m в теста по-долу СА точните реални заснети
+  // стойности. Тюнинг на СИНТЕТИЧНИТЕ свещи, за да се "спаси" резултат,
+  // заявен от РЕАЛНИ данни, създава невярно впечатление, че реалният MAGMA
+  // инцидент би минал новия структурен гейт - нещо, което НЕ МОЖЕМ да
+  // докажем, защото суровата свещна история никога не е била заснета.
+  // Фикстурата по-долу е ВЪРНАТА към оригиналната (close 100.0, low 99.7,
+  // established преди Етап I.3) - честният резултат под текущия код е
+  // показан по-долу: WAIT, не вход. Това НЕ е регресия в тестовете - това е
+  // честно разкритие, че по-строгите Етап I гейтове (breakoutConfirmed за
+  // мех. А, реален close-пробив за мех. Б) вече не пускат тая конкретна
+  // илюстративна свещна форма - не знаем дали РЕАЛНИТЕ MAGMA свещи биха
+  // минали или не биха минали тия гейтове.
   function magmaPatternFixture() {
-    // Етап I.3 (29.12.2026) - последната затворена свещ вече РЕАЛНО затваря
-    // под диапазона на предходните 6 (99.5) - без тоя реален close-пробив
-    // evaluateMrRegimeStructureBreakConfirmed5m вече честно отказва
-    // мех. Б (виж коментара над resolveEarlyEntryDirectionRegime мех. 'b').
     const c5 = [...flatBaseline(76),
       candle(BASE + 76 * SPAN, 100, 100.7, 99.5, 100.0, 1000),
       candle(BASE + 77 * SPAN, 100.0, 100.3, 99.6, 100.0, 1050),
       candle(BASE + 78 * SPAN, 100.0, 100.25, 99.65, 100.0, 1100),
-      candle(BASE + 79 * SPAN, 100.0, 100.2, 99.4, 99.45, 1500),
+      candle(BASE + 79 * SPAN, 100.0, 100.2, 99.7, 100.0, 1500),
     ];
     const now = BASE + 79 * SPAN + 60000;
     return { now, c5 };
   }
 
-  it('БЕЗ OI/taker-flow данни - SHORT (по-силният структурен кандидат тоя тик) ВЛИЗА нормално (контролен случай - двигателят не блокира без основание)', async () => {
+  it('ЧЕСТНО (29.12.2026, собственик, независим преглед) - БЕЗ OI/taker-flow данни, с оригиналната (винаги синтетична) свещна форма - мех. А отказва (breakoutConfirmed:false), мех. Б отказва (реален close-пробив липсва) -> WAIT, не вход. Не знаем дали реалните MAGMA свещи биха минали тоя гейт - само че тая конкретна илюстративна форма не минава.', async () => {
     const { now, c5 } = magmaPatternFixture();
     const marketResult = { price: 100.0, atr1h: 2, support: null, resistance: 101, vpVal: null, vpVah: null, targetDirection: 'short', targetPrice: 90, targetMagnets: [], c5Closed: c5 };
     globalThis.fetch = mexcRouter('100.0', '99.9', '100.1', now);
     const episode = { id: 'evt-magma-control', symbol: 'MAGMACONTROLUSDT', ss: {} };
     evaluateEarlyEntryShadowForMember(episode, marketResult, now);
     await attemptEarlyEntryLivePromotion({}, episode, marketResult, now);
-    expect(episode.earlyEntry).toBeTruthy();
-    expect(episode.earlyEntry.direction).toBe('short');
-    expect(episode.earlyEntry.directionRegime.flow.available).toBe(false);
+    expect(episode.earlyEntry).toBeFalsy();
+    expect(episode.earlyEntryDirectionWait).toBeTruthy();
+    expect(episode.earlyEntryDirectionWait.reason).toBe('continuation_breakout_not_confirmed');
   });
 
-  it('ЧЕСТНА ПОПРАВКА (28.12.2026, собственик, follow-up след т.1/2) - само реалните заснети MAGMA делти (БЕЗ takerBuyPressure в историческия snapshot) вече НЕ стигат да блокират SHORT - available:false е честен резултат, не фабрикувано "потвърждение". SHORT влиза СЪЩО като контролния случай. ВАЖНО: това НЕ е регресия в LIVE система - marketResult.takerBuyPressure се смята и пази на всеки реален тик (виж calcTakerFlowDelta/scanSymbolSignals) - само тоя ЗАМРАЗЕН исторически snapshot (captured преди takerBuyPressure да се пази отделно) няма полето. Собственикът изрично поиска точно тая честност вместо стария фабрикуван "contradicts:true" само от делти.', async () => {
+  it('ЧЕСТНО (29.12.2026, собственик, независим преглед) - реалните заснети MAGMA делти (queueImpulseNoEntry.anomalyContext.snapshot, episode ffeb19c0c379f2b6c865; БЕЗ реално заснет takerBuyPressure в тоя исторически snapshot), с оригиналната (винаги синтетична) свещна форма -> СЪЩИЯТ WAIT като контролния случай - флоу данните дори не достигат до оценка, защото мех. А/Б вече честно отказват на структурно ниво, ПРЕДИ flow проверката изобщо да се стигне. Тая фикстура НЕ доказва нито че реалният инцидент би влязъл, нито че би чакал - само че candle ФОРМАТА, с която разполагаме (винаги илюстративна), не минава текущите гейтове.', async () => {
     const { now, c5 } = magmaPatternFixture();
     const marketResult = {
       price: 100.0, atr1h: 2, support: null, resistance: 101, vpVal: null, vpVah: null, targetDirection: 'short', targetPrice: 90, targetMagnets: [], c5Closed: c5,
@@ -260,9 +298,9 @@ describe('(4) МАГМА РЕГРЕСИЯ - пълен тръбопровод (a
     const episode = { id: 'evt-magma-blocked', symbol: 'MAGMABLOCKEDUSDT', ss: {} };
     evaluateEarlyEntryShadowForMember(episode, marketResult, now);
     await attemptEarlyEntryLivePromotion({}, episode, marketResult, now);
-    expect(episode.earlyEntry).toBeTruthy(); // честно: делти без ниво не доказват нищо, SHORT влиза
-    expect(episode.earlyEntry.direction).toBe('short');
-    expect(episode.earlyEntry.directionRegime.flow.available).toBe(false);
+    expect(episode.earlyEntry).toBeFalsy();
+    expect(episode.earlyEntryDirectionWait).toBeTruthy();
+    expect(episode.earlyEntryDirectionWait.reason).toBe('continuation_breakout_not_confirmed');
   });
 
   it('ИЛЮСТРАТИВЕН (синтетичен, НЕ реален исторически запис) - когато marketResult.takerBuyPressure Е РЕАЛНО наличен (какъвто е на всеки жив тик) и категорично показва доминиращи купувачи - SHORT НЕ влиза, системата ЧАКА', async () => {
@@ -276,13 +314,15 @@ describe('(4) МАГМА РЕГРЕСИЯ - пълен тръбопровод (a
     evaluateEarlyEntryShadowForMember(episode, marketResult, now);
     await attemptEarlyEntryLivePromotion({}, episode, marketResult, now);
     expect(episode.earlyEntry).toBeFalsy(); // НЕ изпратен SHORT
-    // Етап I.3 (29.12.2026) - след реалния close-пробив (виж magmaPatternFixture)
-    // LONG вече честно НЕ е shadow-кандидат (swing_level_broken_since - движението
-    // продължи надолу, не отскочи) - единствената останала посока е SHORT, а нея
-    // поддържащият поток (takerBuyPressure:72) контрира - честен единичен WAIT,
-    // не конфликт между две посоки.
-    expect(episode.earlyEntryGateMiss).toBeTruthy();
-    expect(episode.earlyEntryGateMiss.reason).toBe('direction_engine_wait:continuation_contradicted_by_flow');
+    // ПОПРАВКА (29.12.2026, собственик) - оригиналната (винаги синтетична,
+    // established) свещна форма е ВЪРНАТА (виж бележката над
+    // magmaPatternFixture) - тук опозиционната LONG проверка (established,
+    // непроменена от Етап I.3) отказва SHORT заради по-добре поддържания
+    // насрещен LONG кандидат, преди изобщо да се стигне до мех.-специфична
+    // (А/Б) проверка.
+    expect(episode.earlyEntryDirectionWait).toBeTruthy();
+    expect(episode.earlyEntryDirectionWait.reason).toBe('opposite_continuation_confirmed_by_flow');
+    expect(episode.earlyEntryDirectionWait.opposite.direction).toBe('long');
   });
 
   it('симетрично огледало (конструиран казус - НЕ реален исторически) - LONG като погрешен кандидат, реално доминиращи продавачи (takerBuyPressure) блокират', async () => {
@@ -504,37 +544,42 @@ describe('(9) MR STANDARD - TREND CONTINUATION (мех. А) през resolveEarl
 });
 
 describe('(10) MR STANDARD - MEAN REVERSION (мех. Б) през resolveEarlyEntryDirectionRegime, с реални MAGMA числа, приложени към новия wiring', () => {
-  // Етап I.3 (29.12.2026) - последната затворена свещ вече РЕАЛНО затваря
-  // под диапазона на предходните 6 (99.5) - виж evaluateMrRegimeStructureBreakConfirmed5m.
+  // ПОПРАВКА (29.12.2026, собственик, независим преглед на commit 61f41da) -
+  // Етап I.3 бе ВРЕМЕННО инжектирало изкуствен close-пробив в последната
+  // свещ (99.45/99.4), само за да "спаси" старите assertion-и под новия
+  // структурен гейт - виж идентичната бележка над magmaPatternFixture в
+  // секция (4). Candle масивът тук е и винаги е бил СИНТЕТИЧЕН (суровата
+  // 5м Binance история за MAGMA никога не е била заснета) - върнат към
+  // оригиналната форма (close 100.0, low 99.7). oiDeltaPct/takerDelta
+  // остават извън тая секция (директно resolveEarlyEntryDirectionRegime
+  // извиквания, не през marketResult с реални делти) - само takerBuyPressure
+  // тук е илюстративен/синтетичен, изрично означен като такъв.
   const magma = [...flatBaseline(76),
     candle(BASE + 76 * SPAN, 100, 100.7, 99.5, 100.0, 1000),
     candle(BASE + 77 * SPAN, 100.0, 100.3, 99.6, 100.0, 1050),
     candle(BASE + 78 * SPAN, 100.0, 100.25, 99.65, 100.0, 1100),
-    candle(BASE + 79 * SPAN, 100.0, 100.2, 99.4, 99.45, 1500),
+    candle(BASE + 79 * SPAN, 100.0, 100.2, 99.7, 100.0, 1500),
   ];
   const now = BASE + 79 * SPAN + 60000;
 
-  it('ИЛЮСТРАТИВЕН (синтетичен takerBuyPressure, какъвто е реално наличен на всеки жив тик) бичи поток срещу MEAN REVERSION SHORT (hypothetical mapping) -> WAIT, поддържащ SHORT поток липсва, насрещен LONG потвърден', () => {
+  it('ИЛЮСТРАТИВЕН (синтетичен takerBuyPressure, какъвто е реално наличен на всеки жив тик) бичи поток срещу MEAN REVERSION SHORT (hypothetical mapping) -> WAIT, насрещен LONG потвърден от потока (established поведение, непроменено от оригиналната, винаги синтетична свещна форма)', () => {
     const raw = detectFreshImpulseAtr(magma, now);
     const marketResult = { c5Closed: magma, c15Closed: [], takerBuyPressure: 68 };
     const regime = resolveEarlyEntryDirectionRegime({
       direction: 'short', mechanism: 'b', impulse: pickImpulseForDirection(raw, 'short'), marketResult,
     });
     expect(regime.regime).toBe(EARLY_ENTRY_DIRECTION_REGIME.WAIT);
-    // Етап I.3 (29.12.2026) - след реалния close-пробив (виж magma по-горе)
-    // detectFreshImpulseAtr вече разпознава еднозначен SHORT импулс, без
-    // opposite чифт - честната мех. Б проверка сама отказва SHORT заради
-    // противоречащия поток (takerBuyPressure:68, категорично >50%).
-    expect(regime.reason).toBe('reversal_contradicted_by_flow');
-    expect(regime.flow.contradicts).toBe(true);
+    expect(regime.reason).toBe('opposite_continuation_confirmed_by_flow');
+    expect(regime.opposite.direction).toBe('long');
   });
 
-  it('контролен - без поток данни (честно UNKNOWN) -> не блокира, MEAN REVERSION SHORT продължава нормално', () => {
+  it('ЧЕСТНО (29.12.2026, собственик, независим преглед) - контролен, без поток данни, с оригиналната (винаги синтетична) свещна форма -> WAIT, reason=reversal_structure_not_confirmed (реален close-пробив липсва). ЗАБЕЛЕЖКА: преди Етап I.3 тая форма минаваше към SHORT_REVERSAL (по-старият, по-слаб гейт за мех. Б) - по-строгият реален close-пробив гейт вече честно отказва тая конкретна илюстративна форма. Не знаем дали РЕАЛНИТЕ MAGMA свещи биха минали или не биха минали тоя гейт, защото суровата история никога не е била заснета - знаем само, че тая синтетична форма вече не минава.', () => {
     const raw = detectFreshImpulseAtr(magma, now);
     const regime = resolveEarlyEntryDirectionRegime({
       direction: 'short', mechanism: 'b', impulse: pickImpulseForDirection(raw, 'short'), marketResult: { c5Closed: magma, c15Closed: [] },
     });
-    expect(regime.regime).toBe(EARLY_ENTRY_DIRECTION_REGIME.SHORT_REVERSAL);
+    expect(regime.regime).toBe(EARLY_ENTRY_DIRECTION_REGIME.WAIT);
+    expect(regime.reason).toBe('reversal_structure_not_confirmed');
   });
 });
 

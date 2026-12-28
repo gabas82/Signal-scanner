@@ -1880,17 +1880,33 @@ describe('ДИНАМИЧЕН ПРОЦЕНТЕН ШАБЛОН ЗА ПОТВЪРЖ
     expect(r.coveragePct).toBe(0);
   });
 
-  it('calcMrDirectionConfirmation - пълно съгласие по всички приложими сигнали -> coveragePct=100, равнотежестно (не фабрикувана "статистическа" тежест)', () => {
+  it('calcMrDirectionConfirmation - пълно съгласие по всички приложими сигнали -> coveragePct=100, равнотежестно (не фабрикувана "статистическа" тежест) - ПОПРАВКА (29.12.2026, собственик) - OI вече НЕ е самостоятелен глас (само diagnostic oiParticipation), flow гласува по АБСОЛЮТНОТО НИВО (takerBuyPressure), не по делта - затова 6 гласуващи сигнала, не 7', () => {
     const r = calcMrDirectionConfirmation({
       direction: 'long', setupDirection: 'long', trendSetupDirection: 'long', momentumAgreement: 'aligned',
-      oiDeltaPct: 5, takerDelta5m: 10, sparkVolRatio: 2,
+      oiDeltaPct: 5, takerDelta5m: 10, takerBuyPressure: 60, sparkVolRatio: 2,
       armedDirection: 'long', liqGravityDirection: 'long', liqGravityTier: 'strong',
       targetDirection: 'long', targetTier: 'watch',
     });
-    expect(r.appliedCount).toBe(7);
-    expect(r.confirmingCount).toBe(7);
+    expect(r.appliedCount).toBe(6);
+    expect(r.confirmingCount).toBe(6);
     expect(r.coveragePct).toBe(100);
     expect(r.calibrated).toBe(false);
+    expect(r.signals.oi).toBeUndefined(); // OI вече не е глас сред signals
+    expect(r.oiParticipation).toBe(true); // пази се само като diagnostic
+    expect(r.takerDelta).toBe(true); // суровата делта - диагностично, не глас
+    expect(r.signals.flow).toBe(true); // гласува абсолютното ниво (60% > 50%)
+  });
+  it('calcMrDirectionConfirmation - flow БЕЗ takerBuyPressure (само делта) -> НЕ гласува (null), остава извън appliedCount - "20->30% купувачи все още не е бичи поток, щом продажбите доминират"', () => {
+    const r = calcMrDirectionConfirmation({ direction: 'long', takerDelta5m: 10 });
+    expect(r.signals.flow).toBeNull();
+    expect(r.appliedCount).toBe(0);
+    expect(r.takerDelta).toBe(true); // видимо само като diagnostic
+  });
+  it('calcMrDirectionConfirmation - flow точно 50% takerBuyPressure -> честен неутрален прочит (null), не глас за никоя посока', () => {
+    const rLong = calcMrDirectionConfirmation({ direction: 'long', takerBuyPressure: 50 });
+    const rShort = calcMrDirectionConfirmation({ direction: 'short', takerBuyPressure: 50 });
+    expect(rLong.signals.flow).toBeNull();
+    expect(rShort.signals.flow).toBeNull();
   });
 
   it('calcMrDirectionConfirmation - structure сигналът потвърждава и през armedStructureReclaimUp/LossDown, не само през armedDirection', () => {
@@ -1918,8 +1934,12 @@ describe('ДИНАМИЧЕН ПРОЦЕНТЕН ШАБЛОН ЗА ПОТВЪРЖ
     expect(classifyMrMovePhase({ confirmation: { coveragePct: null } })).toBe('unknown');
   });
 
-  it('classifyMrMovePhase - coveragePct<50 -> "reversal" (посоката вече не се потвърждава от повечето сигнали)', () => {
-    expect(classifyMrMovePhase({ confirmation: { coveragePct: 40 } })).toBe('reversal');
+  it('ПОПРАВКА (29.12.2026, собственик, независим преглед) - classifyMrMovePhase - coveragePct<25 -> "reversal" (реално силно мнозинство против, симетрично на 75% прага за initial_acceleration); 25-50% е "contested" (разделени сигнали, липса на съгласие - НЕ автоматично доказан обрат)', () => {
+    expect(classifyMrMovePhase({ confirmation: { coveragePct: 10 } })).toBe('reversal');
+    expect(classifyMrMovePhase({ confirmation: { coveragePct: 24 } })).toBe('reversal');
+    expect(classifyMrMovePhase({ confirmation: { coveragePct: 25 } })).toBe('contested');
+    expect(classifyMrMovePhase({ confirmation: { coveragePct: 40 } })).toBe('contested');
+    expect(classifyMrMovePhase({ confirmation: { coveragePct: 49 } })).toBe('contested');
   });
 
   it('classifyMrMovePhase - weakStreak>0 + everHadSetup -> "pullback"; weakStreak>0 + !everHadSetup -> "exhaustion"', () => {
