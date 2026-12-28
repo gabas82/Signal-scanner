@@ -11995,6 +11995,8 @@ export {
   pickImpulseForDirection, resolveEarlyEntryAllowedMechanisms,
   evaluateEarlyEntryManagementNotification, advanceEarlyEntryManagementPlan, buildEarlyEntryManagementNotificationText,
   isEarlyEntryManagementActive,
+  // UNIFIED DIRECTION ENGINE (28.12.2026, три алтернативни правила) - изложени само за unit тестове.
+  resolveUnifiedDirectionRegime, UNIFIED_DIRECTION_RULE, UNIFIED_DIRECTION_REGIME,
   // ДОСТАВКА С RETRY (Жокер одит т.18/19, 25.12.2026) - заменя старото
   // dispatchEarlyEntryNotifications (еднократен дедуп, никога retry).
   attemptEarlyEntryDelivery, buildInitialEarlyEntryDelivery, classifyEarlyEntryDeliveryOutcome, revalidateEarlyEntryBeforeRetry,
@@ -20925,6 +20927,72 @@ function resolveEarlyEntryAllowedMechanisms({ direction, marketResult, now, from
     if (regimeB.regime !== EARLY_ENTRY_DIRECTION_REGIME.WAIT) result.b = regimeB; else result.bWait = regimeB;
   }
   return result;
+}
+
+// ═══ UNIFIED DIRECTION ENGINE - "АЛТЕРНАТИВНИ ПРАВИЛА, А НЕ НАТРУПВАНЕ НА
+// ЗАДЪЛЖИТЕЛНИ УСЛОВИЯ" (28.12.2026, собственик, след ликвидация по грешна
+// посока - приоритетна задача) ═══════════════════════════════════════════
+// Три АЛТЕРНАТИВНИ (не кумулативни) сценария - достатъчно е ЕДИН:
+//   ПРАВИЛО 1 (начало на импулс)      - реален потвърден пробив с обем.
+//   ПРАВИЛО 2 (действителен обрат)    - положително структурно потвърждение
+//                                       на обрат, не само липса на противоречие.
+//   ПРАВИЛО 3 (втора възможност)      - потвърден pullback+reclaim в
+//                                       ВЕЧЕ започнал тренд (IMPULSE RELOAD).
+// Тая функция НЕ преценява дали всяко правило Е изпълнено - това остава
+// работа на established, непроменени детектори (detectFreshImpulseAtr.
+// breakoutConfirmed за Правило 1, detectMrRegimeQuietReversal/
+// evaluateEarlyEntry15mStructureBreakConfirmed за Правило 2,
+// calcSecondImpulseTrigger/reloadWindow за Правило 3 - виж другаде в тоя
+// файл, НУЛЕВА промяна в самите им прагове/формули). Тук само АРБИТРИРАМЕ
+// между вече валидни candidates от кой да е от трите:
+//   - две+ правила, СЪЩАТА посока -> ЕДИН сигнал (т. "ако два валидни
+//     сценария сочат една посока - един сигнал").
+//   - правила в ПРОТИВОПОЛОЖНИ посоки (напр. mean_reversion SHORT armed +
+//     trend_continuation LONG armed едновременно - реалният документиран
+//     SUI конфликт кейс) -> WAIT, НЕЗАВИСИМО от потока (т. "ако си
+//     противоречат - изчакваме. Без принудителни сигнали").
+//   - нито едно правило изпълнено -> WAIT.
+// flow-противоречието (established evaluateEarlyEntryFlowContext, непроменена)
+// остава допълнителна проверка САМО когато вече имаме ЕДНА недвусмислена
+// посока от правилата - OI/funding/BTC/ликвидност остават контекст, не
+// самостоятелно условие (т. "не изискваме всички индикатори едновременно").
+//
+// ЧЕСТНО ОТКРИТО ПРИ ТАЯ ЗАДАЧА: Правило 3 (IMPULSE RELOAD,
+// calcSecondImpulseTrigger/reloadWindow, виж "IDEA 06" по-горе) досега
+// никога не е било свързано към тая арбитражна точка - живееше изолирано
+// в processWatchlistSymbol/scanSymbolSignals, собствено известие, без
+// кръстосана проверка срещу mean_reversion/trend_continuation. Свързването
+// му тук (Фаза 2, предстои) е точно "съществуващите детектори подават
+// информация към един общ Direction Engine" - НЕ нов механизъм.
+const UNIFIED_DIRECTION_RULE = {
+  IMPULSE_START: 'impulse_start', ACTUAL_REVERSAL: 'actual_reversal', TREND_SECOND_CHANCE: 'trend_second_chance',
+};
+const UNIFIED_DIRECTION_REGIME = { LONG: 'long', SHORT: 'short', WAIT: 'wait' };
+
+// candidates: [{ rule: UNIFIED_DIRECTION_RULE.*, direction: 'long'|'short' }, ...] -
+// ВСЕКИ елемент е правило, което ВЕЧЕ е минало собствената си established
+// проверка (caller-ът филтрира, тая функция само арбитрира). marketResult -
+// за established evaluateEarlyEntryFlowContext (нулев нов fetch/изчисление).
+function resolveUnifiedDirectionRegime({ candidates, marketResult }) {
+  const byDirection = { long: new Set(), short: new Set() };
+  for (const c of (candidates || [])) {
+    if (c && (c.direction === 'long' || c.direction === 'short') && c.rule) byDirection[c.direction].add(c.rule);
+  }
+  const longRules = [...byDirection.long];
+  const shortRules = [...byDirection.short];
+  if (longRules.length === 0 && shortRules.length === 0) {
+    return { regime: UNIFIED_DIRECTION_REGIME.WAIT, reason: 'no_rule_satisfied' };
+  }
+  if (longRules.length > 0 && shortRules.length > 0) {
+    return { regime: UNIFIED_DIRECTION_REGIME.WAIT, reason: 'opposite_direction_rule_satisfied', longRules, shortRules };
+  }
+  const direction = longRules.length > 0 ? 'long' : 'short';
+  const rules = longRules.length > 0 ? longRules : shortRules;
+  const flow = evaluateEarlyEntryFlowContext({ direction, marketResult });
+  if (flow.contradicts) {
+    return { regime: UNIFIED_DIRECTION_REGIME.WAIT, reason: 'contradicted_by_flow', rules, flow };
+  }
+  return { regime: direction, rules, flow };
 }
 
 // ═══ EARLY ENTRY ENGINE - LIVE ПРОМОЦИЯ (25.12.2026, собственик,
