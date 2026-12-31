@@ -12139,7 +12139,7 @@ export {
   planMrPoolRewatchDuplicateCleanup,
   TAG_OUTCOME_FLUSH_SHADOW_LOOKBACK_MS, buildRecentFlushBySymbol, buildRecentFlushShadowSummary,
   verifyMrSignature, isValidMrEvent, mrBinanceUsdmSymbol, findMrAlreadyActive,
-  computeMrRank, MR_MATURE_RANK_PENALTY, MR_FLUSH_RANK_BONUS, MR_QUEUED_GENUINE_SIGNAL_BONUS, MR_QUEUED_GENUINE_SIGNAL_WINDOW_MS, computeMrCheckIntervalMin, shouldMrMemberExit, computeMrPoolUpdate,
+  computeMrRank, MR_MATURE_RANK_PENALTY, MR_FLUSH_RANK_BONUS, MR_QUEUED_PRICE_PRIORITY_BONUS, MR_QUEUED_PRICE_PRIORITY_WINDOW_MS, computeMrCheckIntervalMin, shouldMrMemberExit, computeMrPoolUpdate,
   markMrPoolRejectedDuplicates,
   MR_REACCEL_ATR_MULT, shouldForceMrPoolRecheck, applyMrPoolReaccel,
   calcMrDirectionConfirmation, classifyMrMovePhase,
@@ -12669,24 +12669,39 @@ const MR_MATURE_RANK_PENALTY = 100000;
 // позволява да изпревари по-силен (по-нисък priority номер) кандидат без
 // флъш - priority си остава доминиращият сигнал.
 const MR_FLUSH_RANK_BONUS = 200;
-// ОПАШКОВ ПРИОРИТЕТ ПРИ ДЕЙСТВИТЕЛНО НОВ СИГНАЛ (Етап II, т.3, 28.12.2026 -
+// ОПАШКОВ ПРЕДВАРИТЕЛЕН ЦЕНОВИ ПРИОРИТЕТ (Етап II, т.3, 28.12.2026 -
 // собственикът изрично поиска "ограничен приоритет на чакащите без анализ
 // монети при действително нов, валиден MR импулс... реално да влияе върху
 // следващия съществуващ цикъл, без да позволява една монета да монополизира
-// капацитета или да измества постоянно останалите кандидати"). ЗА РАЗЛИКА от
-// rankMrShadowG по-долу (собственика изрично остави в SHADOW - "перспективен,
-// не доказан", ~69% съвпадение с реалните изходи) - тук НЕ промотираме целия
-// G механизъм. Строго по-тесен обхват:
+// капацитета или да измества постоянно останалите кандидати").
+//
+// ПРЕИМЕНУВАНО (31.12.2026, собственик, ВТОРИ КРЪГ на ревизията на Етап II,
+// т.3, "приемам вариант 2") - честно ПРЕДОГОВОРЕНА семантика: тая проверка
+// пресмята само че ЦЕНАТА се е променила с >= MR_FASTLOOK_STALE_MOVE_PCT%
+// спрямо последния познат reference (виж applyMrPoolReaccel по-долу) - това
+// НЕ доказва самостоятелно нов структурен импулс (3% цена може да е отскок/
+// фитил, не нова структура). Полето/константите по-долу вече НЕ се казват
+// "genuine"/"действително нов сигнал" - те дават само ВРЕМЕННО ограничен
+// ПРЕДВАРИТЕЛЕН приоритет в опашката (computeMrRank по-долу), НИКОГА не
+// участват като самостоятелен ENTRY или посока някъде другаде в кода.
+// Истинското структурно потвърждение идва ЕДИНСТВЕНО при първия реален
+// scanSymbolSignals анализ на члена (вече съществуващите детектори -
+// detectFreshImpulseAtr/detectMrRegimeQuietReversal/MR STANDARD
+// mean_reversion/trend_continuation arbitration), с вече наличните данни -
+// нулева нова заявка. ЗА РАЗЛИКА от rankMrShadowG по-долу (собственика
+// изрично остави в SHADOW - "перспективен, не доказан", ~69% съвпадение с
+// реалните изходи) - тук НЕ промотираме целия G механизъм. Строго по-тесен
+// обхват:
 // (1) САМО за ОПАШКАТА (firstAnalysisPrice==null, никога анализиран член) -
 //     АКТИВНИТЕ членове вече имат собствен реален механизъм (shouldForceMrPoolRecheck/
 //     applyMrPoolReaccel по-долу, ATR-базиран).
 // (2) САМО когато applyMrPoolReaccel долу е потвърдил цената действително
-//     се е променила - "повторно старо известие не е нов импулс", не просто
-//     repeatSignalCount>0.
-// (3) ПЛОСЪК бонус (НЕ скалиран с repeatSignalCount като G) - един-единствен
-//     действително нов сигнал дава ЕДИН и СЪЩ бонус, независимо колко пъти се
-//     повтори - никакво неограничено натрупване от един символ.
-// (4) ВРЕМЕННО ОГРАНИЧЕН (queuedGenuineSignalUntil, MR_QUEUED_GENUINE_SIGNAL_WINDOW_MS
+//     се е променила - "повторно старо известие не е предварителен приоритет",
+//     не просто repeatSignalCount>0.
+// (3) ПЛОСЪК бонус (НЕ скалиран с repeatSignalCount като G) - едно-единствено
+//     ценово движение над прага дава ЕДИН и СЪЩ бонус, независимо колко пъти
+//     се повтори - никакво неограничено натрупване от един символ.
+// (4) ВРЕМЕННО ОГРАНИЧЕН (queuedPricePriorityUntil, MR_QUEUED_PRICE_PRIORITY_WINDOW_MS
 //     по-долу) - "следващия СЪЩЕСТВУВАЩ цикъл", не постоянно предимство;
 //     изтича автоматично - останалите кандидати не остават трайно изместени.
 // (5) Магнитудът е изведен от вече съществуващите константи, не произволен -
@@ -12696,16 +12711,16 @@ const MR_FLUSH_RANK_BONUS = 200;
 //     съзнателен допълнителен буфер - същия предпазлив принцип като
 //     съществуващия коментар за flushBonus margin-а. Никога не може да
 //     прескочи priority tier.
-const MR_QUEUED_GENUINE_SIGNAL_BONUS = 40;
-const MR_QUEUED_GENUINE_SIGNAL_WINDOW_MS = MR_CHECK_INTERVAL_LATE_MIN * 60000;
+const MR_QUEUED_PRICE_PRIORITY_BONUS = 40;
+const MR_QUEUED_PRICE_PRIORITY_WINDOW_MS = MR_CHECK_INTERVAL_LATE_MIN * 60000;
 function computeMrRank(member, now) {
   const ageMin = Math.min((now - member.enteredAt) / 60000, 720);
   const scoreBonus = (member.lastScore ?? 0) * 5;
   const maturePenalty = member.everHadEntry ? MR_MATURE_RANK_PENALTY : 0;
   const flushBonus = member.recentFlushShadow ? MR_FLUSH_RANK_BONUS : 0;
   const queuedGenuineSignalBonus = (member.firstAnalysisPrice == null
-    && member.queuedGenuineSignalUntil != null && now <= member.queuedGenuineSignalUntil)
-    ? MR_QUEUED_GENUINE_SIGNAL_BONUS : 0;
+    && member.queuedPricePriorityUntil != null && now <= member.queuedPricePriorityUntil)
+    ? MR_QUEUED_PRICE_PRIORITY_BONUS : 0;
   return member.priority * 1000 + ageMin - scoreBonus + maturePenalty - flushBonus - queuedGenuineSignalBonus;
 }
 
@@ -13142,21 +13157,25 @@ async function applyMrPoolReaccel(env, symbol, price, now) {
     if (member.active && shouldForceMrPoolRecheck(member, price ?? null, now)) {
       updatedMember = { ...updatedMember, nextCheckAt: now, forcedRecheckAt: now };
     }
-    // ОПАШКОВ ПРИОРИТЕТ ПРИ ДЕЙСТВИТЕЛНО НОВ СИГНАЛ (Етап II, т.3 - виж
-    // коментара при MR_QUEUED_GENUINE_SIGNAL_BONUS по-горе за пълния обхват/
-    // мотивацията). САМО за опашката (never active, never analyzed) -
-    // активните вече имат shouldForceMrPoolRecheck по-горе. "Действително
-    // нов" = цената реално се е променила спрямо последната позната цена
-    // (lastRepeatSignalPrice, или admission цената при първия повторен
-    // сигнал) с поне MR_FASTLOOK_STALE_MOVE_PCT% - реюзва ВЕЧЕ установения
-    // праг от FastLook (нулев нов магически процент), не самия
-    // repeatSignalCount>0 - "повторно старо известие не е нов импулс".
+    // ОПАШКОВ ПРЕДВАРИТЕЛЕН ЦЕНОВИ ПРИОРИТЕТ (Етап II, т.3 - виж коментара
+    // при MR_QUEUED_PRICE_PRIORITY_BONUS по-горе за пълния обхват/мотивацията
+    // и ПРЕИМЕНУВАНЕТО от 31.12.2026, ВТОРИ КРЪГ - "3% е предварителен
+    // ценови приоритет, НЕ потвърден нов импулс"). САМО за опашката (never
+    // active, never analyzed) - активните вече имат shouldForceMrPoolRecheck
+    // по-горе. "Движение над прага" = цената реално се е променила спрямо
+    // последната позната цена (lastRepeatSignalPrice, или admission цената
+    // при първия повторен сигнал) с поне MR_FASTLOOK_STALE_MOVE_PCT% - реюзва
+    // ВЕЧЕ установения праг от FastLook (нулев нов магически процент), не
+    // самия repeatSignalCount>0 - "повторно старо известие не е дори
+    // предварителен приоритет". ЧЕСТНО: тая проверка САМА по себе си не
+    // доказва структура/импулс - виж коментара по-горе за къде идва реалното
+    // потвърждение.
     if (!member.active && member.firstAnalysisPrice == null && price != null) {
       const referencePrice = member.lastRepeatSignalPrice ?? member.lastPrice;
-      const genuinelyNewSignal = referencePrice != null && referencePrice > 0
+      const priceMoveAboveThreshold = referencePrice != null && referencePrice > 0
         && (Math.abs(price - referencePrice) / referencePrice) * 100 >= MR_FASTLOOK_STALE_MOVE_PCT;
-      if (genuinelyNewSignal) {
-        updatedMember = { ...updatedMember, queuedGenuineSignalUntil: now + MR_QUEUED_GENUINE_SIGNAL_WINDOW_MS };
+      if (priceMoveAboveThreshold) {
+        updatedMember = { ...updatedMember, queuedPricePriorityUntil: now + MR_QUEUED_PRICE_PRIORITY_WINDOW_MS };
       }
     }
     poolWithReaccel[idx] = updatedMember;
@@ -19373,12 +19392,18 @@ async function runQueueImpulseTop5Ranking(env, pool, now) {
       minutesSinceImpulseStart: tc.minutesSinceImpulseStart,
       entryPrice: tc.entryPrice, primarySl: tc.primarySl, primaryTp: tc.primaryTp,
       mapCountMet: episode.map?.countMet ?? null,
-      // ЕТАП II, т.5 ВТОРИ КРЪГ (31.12.2026) - реалният 1h ATR на символа
-      // (member.firstAnalysisAtr1h, установен field отпреди - виж
-      // shouldForceMrPoolRecheck/applyMrPoolReaccel по-горе за същия reuse),
-      // НЕ стоп-дистанцията (R) - за ATR-нормализираната близост в
-      // compareQueueImpulseCandidates.
-      atr1h: member.firstAnalysisAtr1h ?? null,
+      // ЕТАП II, т.5 ТРЕТИ КРЪГ (31.12.2026, собственик - "провери
+      // свежестта на firstAnalysisAtr1h и съпоставимия таймфрейм; липсващ
+      // или невалиден ATR остава UNKNOWN") - tc.atr1h (смятан в СЪЩИЯ тик
+      // като tc.lastEvaluatedAt/lastEvaluatedPrice - виж коментара в
+      // evaluateTop5CandidateForEpisode по-горе), НЕ member.firstAnalysisAtr1h
+      // (замразен ЕДНОКРАТНО при първия анализ на члена - можеше да е
+      // застаряла волатилност за дълго стоящ в пула член). И двата пътя
+      // (активен/queued FastLook) смятат 1ч/14-период ATR по СЪЩАТА формула
+      // (calcATR(_, 14)) - вече established съпоставимост, не ново
+      // допускане тук. compareQueueImpulseCandidates вече третира
+      // null/≤0 като честно UNKNOWN (губи срещу всяка налична стойност).
+      atr1h: tc.atr1h ?? null,
       evaluatedPrice, evaluatedAt: tc.lastEvaluatedAt, volumeDiagnostics: tc.volumeDiagnostics ?? null, episode,
     });
   }
@@ -20728,6 +20753,17 @@ function evaluateTop5CandidateForEpisode(episode, marketResult, now) {
     // member.lastPrice (queued членове не получават FastLook опресняване на
     // пуловото поле, виж runQueueImpulseTop5Ranking по-долу).
     lastEvaluatedPrice: marketResult?.price ?? null,
+    // ЕТАП II ревизия (31.12.2026, собственик, т.5 трети кръг - "провери
+    // свежестта на firstAnalysisAtr1h... липсващ или невалиден ATR остава
+    // UNKNOWN") - member.firstAnalysisAtr1h се замразява ВЕДНЪЖ при ПЪРВИЯ
+    // анализ на члена (виж по-горе) и никога не се опреснява - за дълго
+    // стоящ в пула член тая стойност може да е застаряла волатилност спрямо
+    // текущия режим. marketResult.atr1h тук Е ПРЕСЕН - смятан в СЪЩИЯ тик
+    // като lastEvaluatedAt/lastEvaluatedPrice по-горе (установен field,
+    // нулев нов fetch/изчисление - calcATR(_, 14) 1ч/14-период, СЪЩАТА
+    // формула и за активния, и за queued FastLook пътя - виж
+    // buildQueueFastLookMarketResult по-горе, вече established еквивалент).
+    atr1h: marketResult?.atr1h ?? null,
     reason: best.reason, netRiskRewardRatio: best.netRiskRewardRatio,
     entryPrice: best.entryPrice, primarySl: best.primarySl, primaryTp: best.primaryTp,
     // minutesSinceImpulseStart - само мех. А (и gate-miss огледалото му) го
