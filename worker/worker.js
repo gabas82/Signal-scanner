@@ -10925,8 +10925,27 @@ const DISCOVERY_WEAK_TICK_LIMIT = 4; // толкова ПОРЕДНИ слаби
 // отпада, независимо от TTL/score/ranking. sigstate е точно това, което
 // loadSymbolState(env, symbol) връща (виж по-горе) - state.setup/state.armed
 // са обекти при активно състояние, null иначе.
-function isDiscoveryPoolMemberLocked(sigstate) {
-  return !!(sigstate && (sigstate.setup || sigstate.armed));
+// ПОПРАВКА (31.12.2026, независим преглед на собственика, т.4 ВТОРИ КРЪГ -
+// "автоматично освобождаване при изтекъл TTL... дори SETUP/ARMED още да
+// присъства в sigstate") - checkMarketSignals (runDiscoveryFullAnalysis) и
+// updateDiscoverySnapshotState (-> updateDiscoveryPool, тая функция) се
+// викат В ЕДИН И СЪЩ Promise.all в scheduled() (без гарантиран ред) - реален
+// race: ARMED, който ТОЧНО тоя тик е надхвърлил ARMED_EXPIRY_HOURS, може все
+// още да стои необновен в KV, ако checkMarketSignals за символа не е
+// приключил/записал преди тая проверка да прочете sigstate. Без тая проверка
+// DISCOVERY би го третирал като "заключен" до СЛЕДВАЩИЯ ПЪЛЕН тик. Поправка:
+// ревалидираме възрастта НАПРАВО тук със СЪЩАТА константа, която
+// checkMarketSignals ползва за собственото си самоизтичане (ARMED_EXPIRY_HOURS,
+// нулев нов параметър) - изтекъл ARMED никога не заключва, независимо дали
+// записът в KV вече е нулиран. SETUP няма аналогична възрастова граница
+// никъде в системата (само loss-of-direction, който изисква живо
+// преизчисление, не просто четене на съхранено състояние) - честно НЕ added
+// тук без изрично решение на собственика за конкретна стойност.
+function isDiscoveryPoolMemberLocked(sigstate, now = Date.now()) {
+  if (!sigstate) return false;
+  const armedExpired = !!(sigstate.armed && (now - sigstate.armed.at) >= ARMED_EXPIRY_HOURS * 3600000);
+  const liveArmed = sigstate.armed && !armedExpired ? sigstate.armed : null;
+  return !!(sigstate.setup || liveArmed);
 }
 
 // Чиста orchestrator функция - взима текущия pool + тазтиковите score-ове +
@@ -11199,10 +11218,13 @@ async function updateDiscoveryPool(env, scoresBySymbol, now = Date.now(), wakeup
     const lockedDirectionBySymbol = {};
     for (const member of currentPool) {
       const sigstate = await loadSymbolState(env, member.symbol);
-      if (isDiscoveryPoolMemberLocked(sigstate)) {
+      if (isDiscoveryPoolMemberLocked(sigstate, now)) {
         lockedSymbols.add(member.symbol);
-        // ARMED е по-напреднал етап от SETUP - предпочитаме посоката му, щом я има.
-        const direction = sigstate.armed?.direction ?? sigstate.setup?.direction;
+        // ARMED е по-напреднал етап от SETUP - предпочитаме посоката му, щом е
+        // ВСЕ ОЩЕ жив (не изтекъл по ARMED_EXPIRY_HOURS - огледално на
+        // проверката в isDiscoveryPoolMemberLocked, иначе падаме на setup).
+        const armedLive = sigstate.armed && (now - sigstate.armed.at) < ARMED_EXPIRY_HOURS * 3600000 ? sigstate.armed : null;
+        const direction = armedLive?.direction ?? sigstate.setup?.direction;
         if (direction) lockedDirectionBySymbol[member.symbol] = direction;
       }
       if (sigstate && sigstate.trapSnapshot) trapBySymbol[member.symbol] = sigstate.trapSnapshot;
@@ -12228,6 +12250,7 @@ export {
   // (задача №5, 24.12.2026) - изложени само за unit тестове (виж
   // worker-discovery-full-slots-diagnostic.test.js).
   computeDiscoveryPoolUpdate, updateDiscoveryFullSlotsDiagnostic, buildMrLifecycleRearmStats, updateDiscoveryPool,
+  ARMED_EXPIRY_HOURS,
   buildDiscoveryZeroScoreLockUpdate, updateDiscoveryZeroScoreLockDiagnostic,
   isDiscoveryPoolMemberLocked, DISCOVERY_POOL_MAX_SIZE, DISCOVERY_WEAK_SCORE_THRESHOLD, DISCOVERY_WEAK_TICK_LIMIT,
   resolveMrPriceScale, MR_PRICE_SCALE_CANDIDATES, MR_PRICE_SCALE_SANE_PCT_BOUND,
@@ -18796,13 +18819,32 @@ async function processMrPoolMember(env, member, now) {
     if (result.reloadFired) {
       mrPoolUnifiedCandidates.push({ rule: UNIFIED_DIRECTION_RULE.TREND_SECOND_CHANCE, direction: result.reloadDirection });
     }
+    // ЕТАП II ревизия (31.12.2026, собственик - "общият арбитраж трябва да
+    // обхваща и EARLY ENTRY А/Б спрямо MR STANDARD и RELOAD") - attemptEarlyEntryLivePromotion
+    // (по-горе, СЪЩИЯТ тик) вече е записал episode.earlyEntry преди тая
+    // точка - ако е противоположен на matureEntry.direction, WAIT тук
+    // (огледално на IMPULSE_START/ACTUAL_REVERSAL/TREND_SECOND_CHANCE по-горе,
+    // не нов механизъм); ако е СЪЩАТА посока, двата candidate-а се сливат в
+    // ЕДИН regime resultat (т. "два валидни сценария, една посока - един
+    // сигнал") - самата exclusivity (без двоен запис) идва от guard-а по-долу.
+    if (episode.earlyEntry) {
+      mrPoolUnifiedCandidates.push({ rule: UNIFIED_DIRECTION_RULE.EARLY_ENTRY_ALREADY_SHOWN, direction: episode.earlyEntry.direction });
+    }
     const mrPoolUnifiedRegime = resolveUnifiedDirectionRegime({ candidates: mrPoolUnifiedCandidates, marketResult: result });
     if (mrPoolUnifiedRegime.regime !== matureEntry.direction) {
       mrPoolDirectionWait = { at: now, direction: matureEntry.direction, mechanism: matureEntry.mode === 'trend_continuation' ? 'a' : 'b', ...mrPoolUnifiedRegime };
       episode.mrStandardDirectionWait = mrPoolDirectionWait; // чисто диагностично поле - честно разкрива защо НЕ е записан тоя тик
     }
   }
-  if (matureEntry && episode && !episode.ss.entry && !mrPoolDirectionWait) {
+  // ПОПРАВКА (31.12.2026, независим преглед на собственика, т.1 ВТОРИ КРЪГ -
+  // "двойният ENTRY... блокиращ проблем, независимо кога е възникнал") -
+  // ПРЕДИ тая поправка тук се проверяваше САМО episode.ss.entry - ако EARLY
+  // ENTRY вече беше промотирал (episode.earlyEntry), MR STANDARD пак можеше
+  // да запише СОБСТВЕН, независим episode.ss.entry за СЪЩИЯ episode (двоен
+  // запис/известие за една и съща възможност). Огледално на established
+  // guard-а в attemptEarlyEntryLivePromotion (`if (episode.ss?.entry ||
+  // episode.earlyEntry) return false;`) - сега симетрично и в двете посоки.
+  if (matureEntry && episode && !episode.ss.entry && !episode.earlyEntry && !mrPoolDirectionWait) {
     updated.everHadEntry = true;
     // ANALYTICAL RUNNER SHADOW (2026-12-04, т.3-5) - виж buildMatureRunnerShadowSummary по-горе. Чисто observability.
     updated.matureRunnerShadow = { wouldHaveReleasedAt: now };
@@ -19093,19 +19135,20 @@ async function processMrPoolMember(env, member, now) {
 //     оттук (беше тук, "само при равна карта" - вече никъде в тая функция).
 //     Вместо него: действителна близост до тригера - дистанция между
 //     lastEvaluatedPrice (вече наличен, нулев нов fetch) и entryPrice,
-//     НОРМАЛИЗИРАНА спрямо стоп-дистанцията |entryPrice-primarySl| (вече
-//     наличен field, нулев нов fetch/изчисление), НЕ спрямо голия entryPrice.
-//     ПОПРАВКА (31.12.2026, независим преглед на собственика - "съпоставими
-//     ATR-нормализирани единици, не raw %") - кандидатите тук са от РАЗЛИЧНИ
-//     символи с различна волатилност; 1% дистанция при нискоAТР монета е
-//     структурно по-значима от 1% при високоATR монета - сравнение по чист
-//     %-от-цената смесва мащаби между символите. Стоп-дистанцията вече е
-//     volatility-производна (SL се извежда от ATR другаде във файла) - "R
-//     единици до тригера" е сравнимо между символи по конструкция, без нов
-//     разход (primarySl вече се носи от всеки slot). Липсваща дистанция
-//     (без entryPrice/primarySl, или нулева стоп-дистанция) НЕ се третира
-//     като 0 - губи срещу всяка налична стойност (огледално на предишния
-//     null-aware принцип за R:R).
+//     НОРМАЛИЗИРАНА спрямо ATR (член.firstAnalysisAtr1h - вече наличен field,
+//     нулев нов fetch/изчисление, установеният 1h ATR, използван другаде в
+//     тоя файл за същия тип нормализация, виж shouldForceMrPoolRecheck/
+//     applyMrPoolReaccel по-горе), НЕ спрямо голия entryPrice.
+//     ПОПРАВКА (31.12.2026, независим преглед на собственика, т.5 ВТОРИ КРЪГ -
+//     "стоп-дистанцията е R, не ATR. Искаме сравнение в еднакви ATR единици") -
+//     предишната версия тук нормализираше по стоп-дистанцията (|entryPrice-
+//     primarySl|, R-единици) - собственикът изрично поправи: това Е R, НЕ
+//     ATR, и ги иска именно в ATR единици, не R:R-свързана мярка. Сменено на
+//     firstAnalysisAtr1h - реалната волатилностна мярка на символа (установен
+//     field, нулев нов разход), сравнима между символи по конструкция, без
+//     R:R да участва никъде. Липсваща дистанция (без entryPrice/atr1h, или
+//     нулево ATR) НЕ се третира като 0 - губи срещу всяка налична стойност
+//     (огледално на предишния null-aware принцип за R:R).
 // Финален детерминиран tie-break по symbol. БЕЗ нови блокиращи прагове/VETO.
 function compareQueueImpulseCandidates(a, b, now) {
   const bucketMs = QUEUE_TIMELY_ENTRY_WINDOW_MIN * 60000;
@@ -19114,10 +19157,8 @@ function compareQueueImpulseCandidates(a, b, now) {
   if (bucketA !== bucketB) return bucketA - bucketB;
   const mapA = a.mapCountMet ?? -1, mapB = b.mapCountMet ?? -1;
   if (mapA !== mapB) return mapB - mapA;
-  const stopDistA = (a.entryPrice != null && a.primarySl != null) ? Math.abs(a.entryPrice - a.primarySl) : null;
-  const stopDistB = (b.entryPrice != null && b.primarySl != null) ? Math.abs(b.entryPrice - b.primarySl) : null;
-  const distA = (stopDistA != null && stopDistA > 0 && a.evaluatedPrice != null) ? Math.abs(a.evaluatedPrice - a.entryPrice) / stopDistA : null;
-  const distB = (stopDistB != null && stopDistB > 0 && b.evaluatedPrice != null) ? Math.abs(b.evaluatedPrice - b.entryPrice) / stopDistB : null;
+  const distA = (a.atr1h > 0 && a.entryPrice != null && a.evaluatedPrice != null) ? Math.abs(a.evaluatedPrice - a.entryPrice) / a.atr1h : null;
+  const distB = (b.atr1h > 0 && b.entryPrice != null && b.evaluatedPrice != null) ? Math.abs(b.evaluatedPrice - b.entryPrice) / b.atr1h : null;
   if (distA != null && distB != null && distA !== distB) return distA - distB;
   if (distA != null && distB == null) return -1;
   if (distA == null && distB != null) return 1;
@@ -19332,6 +19373,12 @@ async function runQueueImpulseTop5Ranking(env, pool, now) {
       minutesSinceImpulseStart: tc.minutesSinceImpulseStart,
       entryPrice: tc.entryPrice, primarySl: tc.primarySl, primaryTp: tc.primaryTp,
       mapCountMet: episode.map?.countMet ?? null,
+      // ЕТАП II, т.5 ВТОРИ КРЪГ (31.12.2026) - реалният 1h ATR на символа
+      // (member.firstAnalysisAtr1h, установен field отпреди - виж
+      // shouldForceMrPoolRecheck/applyMrPoolReaccel по-горе за същия reuse),
+      // НЕ стоп-дистанцията (R) - за ATR-нормализираната близост в
+      // compareQueueImpulseCandidates.
+      atr1h: member.firstAnalysisAtr1h ?? null,
       evaluatedPrice, evaluatedAt: tc.lastEvaluatedAt, volumeDiagnostics: tc.volumeDiagnostics ?? null, episode,
     });
   }
@@ -21340,6 +21387,10 @@ function resolveEarlyEntryAllowedMechanisms({ direction, marketResult, now, from
 // информация към един общ Direction Engine" - НЕ нов механизъм.
 const UNIFIED_DIRECTION_RULE = {
   IMPULSE_START: 'impulse_start', ACTUAL_REVERSAL: 'actual_reversal', TREND_SECOND_CHANCE: 'trend_second_chance',
+  // ЕТАП II ревизия (31.12.2026) - EARLY ENTRY А/Б вече е показало тая
+  // конкретна възможност на собственика (episode.earlyEntry зададен) -
+  // участва като пълноправен candidate тук, не само като отделна проверка.
+  EARLY_ENTRY_ALREADY_SHOWN: 'early_entry_already_shown',
 };
 const UNIFIED_DIRECTION_REGIME = { LONG: 'long', SHORT: 'short', WAIT: 'wait' };
 
@@ -22308,6 +22359,23 @@ async function attemptEarlyEntryLivePromotion(env, episode, marketResult, now) {
   // общия Direction Engine"). Реален противоположен RELOAD тук е точно
   // толкова реален конфликт, колкото противоположен shadow.a/b сигнал.
   if (directions.size > 0 && marketResult.reloadFired) directions.add(marketResult.reloadDirection);
+  // ЕТАП II ревизия (31.12.2026, собственик - "общият арбитраж трябва да
+  // обхваща и EARLY ENTRY А/Б спрямо MR STANDARD и RELOAD. Двойният ENTRY и
+  // обходът на WAIT са блокиращи, независимо кога са възникнали") - огледално
+  // на RELOAD веднага отгоре: MR STANDARD (mean_reversion/trend_continuation,
+  // marketResult.entryResult/trendEntryResult - вече изчислени от СЪЩИЯ
+  // scanSymbolSignals повик по-горе, нулев нов fetch) участва тук САМО като
+  // conflict сигнал срещу вече съществуващ shadow.a/b кандидат - МR STANDARD
+  // няма собствена EARLY ENTRY цена/eligibility механика, затова не става
+  // самостоятелен trigger тук, ако directions е все още празен (огледално
+  // "НЕ нов механизъм"). Противоположен MR STANDARD кандидат тук е точно
+  // толкова реален конфликт, колкото противоположен shadow.a/b сигнал - преди
+  // тая поправка можеше тихо да се подмине (EARLY ENTRY да промотира, а
+  // MR STANDARD по-долу в СЪЩАТА функция/тик да запише собствен, евентуално
+  // противоположен episode.ss.entry - виж guard-а на тоя запис по-долу,
+  // сега допълнен с `!episode.earlyEntry`).
+  if (directions.size > 0 && marketResult.trendEntryResult?.status === 'entry') directions.add(marketResult.trendEntryResult.direction);
+  if (directions.size > 0 && marketResult.entryResult?.status === 'entry') directions.add(marketResult.entryResult.direction);
   if (directions.size === 0) return false;
   if (directions.size > 1) {
     return attemptEarlyEntryConflictResolution(env, episode, shadow, marketResult, now, [...directions]);

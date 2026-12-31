@@ -10,7 +10,7 @@ import {
   buildDiscoveryZeroScoreLockUpdate, updateDiscoveryZeroScoreLockDiagnostic,
   buildMrSetupCreatedRecord, buildMrArmedCreatedRecord, buildMrArmedResetRecord,
   DISCOVERY_POOL_MAX_SIZE, DISCOVERY_WEAK_SCORE_THRESHOLD, DISCOVERY_WEAK_TICK_LIMIT,
-  updateDiscoveryPool,
+  updateDiscoveryPool, ARMED_EXPIRY_HOURS,
 } from './worker/worker.js';
 
 function makeKv(seed = {}) {
@@ -334,5 +334,45 @@ describe('ЕТАП II, т.4 - updateDiscoveryPool ревалидира lockedSym
     await updateDiscoveryPool(env, weakScore, enteredAt + 1);
     const pool = JSON.parse(kv.m.get('discoverypool'));
     expect(pool.find(m => m.symbol === 'SHAREDUSDT')).toBeUndefined(); // изгонен - MR заключването в mrsigstate: не пази DISCOVERY слота
+  });
+
+  // ПОПРАВКА (31.12.2026, независим преглед на собственика, т.4 ВТОРИ КРЪГ -
+  // "автоматично освобождаване при изтекъл TTL... дори SETUP/ARMED още да
+  // присъства в sigstate") - checkMarketSignals (self-clearing на armed по
+  // ARMED_EXPIRY_HOURS) и updateDiscoveryPool тук се викат в ЕДИН И СЪЩ
+  // Promise.all в scheduled(), без гарантиран ред - sigstate.armed може все
+  // още да стои необновен в KV дори след да е надхвърлил ARMED_EXPIRY_HOURS.
+  it('armed, вече надхвърлил ARMED_EXPIRY_HOURS, но все още физически присъстващ в sigstate (симулира race с checkMarketSignals) - НЕ заключва', async () => {
+    const enteredAt = 1000;
+    const expiredArmedAt = enteredAt - (ARMED_EXPIRY_HOURS * 3600000 + 1); // точно 1мс отвъд прага
+    const kv = makeKv({
+      discoverypool: JSON.stringify([
+        { symbol: 'STALEARMEDUSDT', enteredAt, weakTicks: DISCOVERY_WEAK_TICK_LIMIT - 1, locked: false, lastScore: 0 },
+      ]),
+      // sigstate.armed физически още тук (checkMarketSignals не го е нулирал тоя тик) - но вече изтекъл по възраст.
+      'sigstate:STALEARMEDUSDT': JSON.stringify({ armed: { at: expiredArmedAt, direction: 'long' } }),
+    });
+    const env = { ALERT_STATE: kv };
+    const weakScore = { STALEARMEDUSDT: { score: 0, direction: 'long', confidence: null, price: 1 } };
+    await updateDiscoveryPool(env, weakScore, enteredAt);
+    const pool = JSON.parse(kv.m.get('discoverypool'));
+    expect(pool.find(m => m.symbol === 'STALEARMEDUSDT')).toBeUndefined(); // изгонен - изтеклият armed не заключва, въпреки че обектът все още е в sigstate
+  });
+
+  it('armed все още В РАМКИТЕ на ARMED_EXPIRY_HOURS (не изтекъл) продължава да заключва нормално', async () => {
+    const enteredAt = 1000;
+    const freshArmedAt = enteredAt - (ARMED_EXPIRY_HOURS * 3600000 - 60000); // 1мин преди прага
+    const kv = makeKv({
+      discoverypool: JSON.stringify([
+        { symbol: 'FRESHARMEDUSDT', enteredAt, weakTicks: DISCOVERY_WEAK_TICK_LIMIT - 1, locked: false, lastScore: 0 },
+      ]),
+      'sigstate:FRESHARMEDUSDT': JSON.stringify({ armed: { at: freshArmedAt, direction: 'long' } }),
+    });
+    const env = { ALERT_STATE: kv };
+    const weakScore = { FRESHARMEDUSDT: { score: 0, direction: 'long', confidence: null, price: 1 } };
+    await updateDiscoveryPool(env, weakScore, enteredAt);
+    const pool = JSON.parse(kv.m.get('discoverypool'));
+    expect(pool.find(m => m.symbol === 'FRESHARMEDUSDT')).toBeDefined(); // все още жив - заключен, защитен
+    expect(pool.find(m => m.symbol === 'FRESHARMEDUSDT').locked).toBe(true);
   });
 });

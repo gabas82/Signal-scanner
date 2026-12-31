@@ -1784,7 +1784,7 @@ describe('OI/PRICE CROSS SHADOW (2026-12-04, т.2 от директивата - 
 
   it('structural - полето се пише ВЪТРЕ в if (episode) блока, ПРЕДИ ARMED/SETUP guard-а, от result.oiCross', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 18000); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine управленски известия (ЦЕЛЕВА поправка) изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 18000); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine управленски известия (ЦЕЛЕВА поправка) изтласкаха разстоянието допълнително + 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) - margin
     expect(block).toContain("if (result.oiCross != null) {");
     expect(block).toContain("episode.oiPriceCrossShadow = { value: result.oiCross, at: now };");
   });
@@ -2663,52 +2663,55 @@ describe('QUEUE IMPULSE + TOP 5 POTENTIAL (20.12.2026, финално одобр
     // ЕТАП II, т.4 (29.12.2026, собственик - "TOP5: без участие на R:R в
     // класирането, включително tie-break") - R:R вече НЕ решава тук, дори
     // при голяма разлика - заменено от действителна близост до тригера.
-    it('СЪЩИЯТ freshness бъкет и карта - R:R вече НЕ решава (дори голяма разлика), печели по-малката R-нормализирана дистанция до entryPrice', () => {
+    it('СЪЩИЯТ freshness бъкет и карта - R:R вече НЕ решава (дори голяма разлика), печели по-малката ATR-нормализирана дистанция до entryPrice', () => {
       const now = FIXED_NOW;
       // b има по-добро R:R (2.5 vs 1.5), но е по-далеч от своя entryPrice
-      // В R-ЕДИНИЦИ (0.4 стоп-разстояния срещу 1.0) - ако R:R все още
-      // решаваше, b щеше да е ПРЕДИ a.
-      const a = { symbol: 'AAAUSDT', firstSeenAt: now - 5 * 60000, netRiskRewardRatio: 1.5, mapCountMet: 2, entryPrice: 100, evaluatedPrice: 102, primarySl: 95 }; // |102-100|/|100-95| = 2/5 = 0.4
-      const b = { symbol: 'BBBUSDT', firstSeenAt: now - 5 * 60000, netRiskRewardRatio: 2.5, mapCountMet: 2, entryPrice: 100, evaluatedPrice: 110, primarySl: 90 }; // |110-100|/|100-90| = 10/10 = 1.0
-      expect(compareQueueImpulseCandidates(a, b, now)).toBeLessThan(0); // a (по-близо в R-единици) ПРЕДИ b, въпреки по-слабото R:R
+      // В ATR ЕДИНИЦИ (0.4 ATR срещу 1.0 ATR) - ако R:R все още решаваше,
+      // b щеше да е ПРЕДИ a.
+      const a = { symbol: 'AAAUSDT', firstSeenAt: now - 5 * 60000, netRiskRewardRatio: 1.5, mapCountMet: 2, entryPrice: 100, evaluatedPrice: 102, atr1h: 5 }; // |102-100|/5 = 0.4
+      const b = { symbol: 'BBBUSDT', firstSeenAt: now - 5 * 60000, netRiskRewardRatio: 2.5, mapCountMet: 2, entryPrice: 100, evaluatedPrice: 110, atr1h: 10 }; // |110-100|/10 = 1.0
+      expect(compareQueueImpulseCandidates(a, b, now)).toBeLessThan(0); // a (по-близо в ATR-единици) ПРЕДИ b, въпреки по-слабото R:R
     });
-    // ПОПРАВКА (31.12.2026, независим преглед на собственика - "съпоставими
-    // ATR-нормализирани единици, не raw %") - директно доказва ЗАЩО суровият
-    // %-от-цената е грешен между РАЗЛИЧНИ символи: нискоATR символ (тесен
-    // стоп) и високоATR символ (широк стоп) с нарочно ОБЪРНАТ суров-% ред
-    // спрямо R-нормализирания ред.
-    it('ATR-НОРМАЛИЗАЦИЯ между РАЗЛИЧНИ символи - по-голям суров % срещу по-широк стоп печели пред по-малък суров % срещу тесен стоп (R-единици, не % от цената)', () => {
+    // ПОПРАВКА (31.12.2026, независим преглед на собственика, т.5 ВТОРИ КРЪГ -
+    // "стоп-дистанцията е R, не ATR. Искаме сравнение в еднакви ATR единици")
+    // - директно доказва ЗАЩО суровият %-от-цената е грешен между РАЗЛИЧНИ
+    // символи: нискоATR символ и високоATR символ с нарочно ОБЪРНАТ
+    // суров-% ред спрямо реално-ATR-нормализирания ред. atr1h тук е
+    // member.firstAnalysisAtr1h (established field), НЕ стоп-дистанция.
+    it('ATR-НОРМАЛИЗАЦИЯ (реален firstAnalysisAtr1h, не стоп-дистанция) между РАЗЛИЧНИ символи - по-голям суров % срещу по-висок ATR печели пред по-малък суров % срещу нисък ATR', () => {
       const now = FIXED_NOW;
-      // tightStop: само 1% суров % дистанция, НО тесен стоп (0.5) -> 1/0.5 = 2.0 R - ДАЛЕЧ в R-единици
-      const tightStop = { symbol: 'LOWATRUSDT', firstSeenAt: now - 5 * 60000, mapCountMet: 1, entryPrice: 100, evaluatedPrice: 101, primarySl: 99.5 };
-      // wideStop: 3% суров % дистанция (3x по-голяма), НО широк стоп (10) -> 3/10 = 0.3 R - БЛИЗО в R-единици
-      const wideStop = { symbol: 'HIGHATRUSDT', firstSeenAt: now - 5 * 60000, mapCountMet: 1, entryPrice: 100, evaluatedPrice: 103, primarySl: 90 };
-      // Ако сравнението беше по суров %-от-цената, tightStop (1%) щеше да е ПРЕДИ wideStop (3%) - точно обратното.
-      expect(compareQueueImpulseCandidates(wideStop, tightStop, now)).toBeLessThan(0);
+      // lowAtr: само 1% суров % дистанция, НО нисък ATR (0.5) -> 1/0.5 = 2.0 ATR - ДАЛЕЧ в ATR-единици
+      const lowAtr = { symbol: 'LOWATRUSDT', firstSeenAt: now - 5 * 60000, mapCountMet: 1, entryPrice: 100, evaluatedPrice: 101, atr1h: 0.5 };
+      // highAtr: 3% суров % дистанция (3x по-голяма), НО висок ATR (10) -> 3/10 = 0.3 ATR - БЛИЗО в ATR-единици
+      const highAtr = { symbol: 'HIGHATRUSDT', firstSeenAt: now - 5 * 60000, mapCountMet: 1, entryPrice: 100, evaluatedPrice: 103, atr1h: 10 };
+      // Ако сравнението беше по суров %-от-цената, lowAtr (1%) щеше да е ПРЕДИ highAtr (3%) - точно обратното.
+      expect(compareQueueImpulseCandidates(highAtr, lowAtr, now)).toBeLessThan(0);
     });
     it('равна дистанция до тригера -> R:R-то (дори много различно) не разграничава - пада до symbol tie-break', () => {
       const now = FIXED_NOW;
-      const a = { symbol: 'AAAUSDT', firstSeenAt: now - 5 * 60000, netRiskRewardRatio: 0.1, mapCountMet: 2, entryPrice: 100, evaluatedPrice: 101, primarySl: 95 };
-      const b = { symbol: 'ZZZUSDT', firstSeenAt: now - 5 * 60000, netRiskRewardRatio: 9.9, mapCountMet: 2, entryPrice: 100, evaluatedPrice: 101, primarySl: 95 };
+      const a = { symbol: 'AAAUSDT', firstSeenAt: now - 5 * 60000, netRiskRewardRatio: 0.1, mapCountMet: 2, entryPrice: 100, evaluatedPrice: 101, atr1h: 5 };
+      const b = { symbol: 'ZZZUSDT', firstSeenAt: now - 5 * 60000, netRiskRewardRatio: 9.9, mapCountMet: 2, entryPrice: 100, evaluatedPrice: 101, atr1h: 5 };
       expect(compareQueueImpulseCandidates(a, b, now)).toBeLessThan(0); // 'AAA' < 'ZZZ', R:R-то (0.1 vs 9.9) е без значение
     });
     it('по-свеж firstSeenAt (по-млад freshness бъкет) печели ПРЕДИ близост-до-тригер сравнение, дори при по-голяма дистанция', () => {
       const now = FIXED_NOW;
-      const fresh = { symbol: 'AAAUSDT', firstSeenAt: now - 5 * 60000, mapCountMet: 1, entryPrice: 100, evaluatedPrice: 120, primarySl: 95 };
-      const stale = { symbol: 'CCCUSDT', firstSeenAt: now - 25 * 60000, mapCountMet: 1, entryPrice: 100, evaluatedPrice: 100.1, primarySl: 95 }; // >20мин (QUEUE_TIMELY_ENTRY_WINDOW_MIN) -> друг бъкет
+      const fresh = { symbol: 'AAAUSDT', firstSeenAt: now - 5 * 60000, mapCountMet: 1, entryPrice: 100, evaluatedPrice: 120, atr1h: 5 };
+      const stale = { symbol: 'CCCUSDT', firstSeenAt: now - 25 * 60000, mapCountMet: 1, entryPrice: 100, evaluatedPrice: 100.1, atr1h: 5 }; // >20мин (QUEUE_TIMELY_ENTRY_WINDOW_MIN) -> друг бъкет
       expect(compareQueueImpulseCandidates(fresh, stale, now)).toBeLessThan(0);
     });
-    it('липсваща дистанция до тригера (без primarySl/стоп-дистанция) винаги губи от присъстваща стойност (честно непълни данни, не фаворизирани)', () => {
+    it('липсваща дистанция до тригера (без entryPrice/ATR) винаги губи от присъстваща стойност (честно непълни данни, не фаворизирани)', () => {
       const now = FIXED_NOW;
-      const withDist = { symbol: 'AAAUSDT', firstSeenAt: now - 5 * 60000, mapCountMet: 1, entryPrice: 100, evaluatedPrice: 150, primarySl: 90 }; // голяма, но НАЛИЧНА дистанция (5.0 R)
-      const noDist = { symbol: 'BBBUSDT', firstSeenAt: now - 5 * 60000, mapCountMet: 1, entryPrice: null, evaluatedPrice: 100, primarySl: 95 };
+      const withDist = { symbol: 'AAAUSDT', firstSeenAt: now - 5 * 60000, mapCountMet: 1, entryPrice: 100, evaluatedPrice: 150, atr1h: 10 }; // голяма, но НАЛИЧНА дистанция (5.0 ATR)
+      const noDist = { symbol: 'BBBUSDT', firstSeenAt: now - 5 * 60000, mapCountMet: 1, entryPrice: null, evaluatedPrice: 100, atr1h: 5 };
       expect(compareQueueImpulseCandidates(withDist, noDist, now)).toBeLessThan(0);
     });
-    it('нулева/липсваща стоп-дистанция (primarySl===entryPrice или primarySl:null) се третира като липсваща, не като деление на нула', () => {
+    it('нулево/липсващо ATR (atr1h:0 или atr1h:null) се третира като липсваща дистанция, не като деление на нула', () => {
       const now = FIXED_NOW;
-      const zeroStop = { symbol: 'AAAUSDT', firstSeenAt: now - 5 * 60000, mapCountMet: 1, entryPrice: 100, evaluatedPrice: 105, primarySl: 100 }; // стоп-дистанция = 0
-      const withDist = { symbol: 'BBBUSDT', firstSeenAt: now - 5 * 60000, mapCountMet: 1, entryPrice: 100, evaluatedPrice: 150, primarySl: 90 };
-      expect(compareQueueImpulseCandidates(withDist, zeroStop, now)).toBeLessThan(0); // налична (макар голяма) дистанция печели пред невалидна нулева
+      const zeroAtr = { symbol: 'AAAUSDT', firstSeenAt: now - 5 * 60000, mapCountMet: 1, entryPrice: 100, evaluatedPrice: 105, atr1h: 0 };
+      const nullAtr = { symbol: 'BBBUSDT', firstSeenAt: now - 5 * 60000, mapCountMet: 1, entryPrice: 100, evaluatedPrice: 105, atr1h: null };
+      const withDist = { symbol: 'CCCUSDT', firstSeenAt: now - 5 * 60000, mapCountMet: 1, entryPrice: 100, evaluatedPrice: 150, atr1h: 10 };
+      expect(compareQueueImpulseCandidates(withDist, zeroAtr, now)).toBeLessThan(0); // налична (макар голяма) дистанция печели пред невалидно нулево ATR
+      expect(compareQueueImpulseCandidates(withDist, nullAtr, now)).toBeLessThan(0); // налична дистанция печели пред липсващо ATR
     });
     it('равна дистанция до тригера (и двете null) -> карта А/Б/В/Г завършеност тайбрейк, после symbol (детерминизъм)', () => {
       const now = FIXED_NOW;
@@ -2719,15 +2722,15 @@ describe('QUEUE IMPULSE + TOP 5 POTENTIAL (20.12.2026, финално одобр
       const d = { symbol: 'AAAUSDT', firstSeenAt: now, mapCountMet: 1 };
       expect(compareQueueImpulseCandidates(c, d, now)).toBeGreaterThan(0); // всичко равно -> symbol.localeCompare ('AAA' < 'ZZZ')
     });
-    it('rankQueueImpulseCandidates - сортира входния списък по действителна R-нормализирана близост до тригера (R:R вече без участие, дори обратен на дистанцията), НЕ запълва принудително 5 места', () => {
+    it('rankQueueImpulseCandidates - сортира входния списък по действителна ATR-нормализирана близост до тригера (R:R вече без участие, дори обратен на дистанцията), НЕ запълва принудително 5 места', () => {
       const now = FIXED_NOW;
       const candidates = [
-        { id: '1', symbol: 'A1USDT', firstSeenAt: now, netRiskRewardRatio: 5, entryPrice: 100, evaluatedPrice: 120, primarySl: 95 }, // най-добро R:R, но най-далеч (20/5=4.0R) - трябва да е ПОСЛЕДЕН
-        { id: '2', symbol: 'A2USDT', firstSeenAt: now, netRiskRewardRatio: 1, entryPrice: 100, evaluatedPrice: 101, primarySl: 95 }, // най-слабо R:R, но най-близо (1/5=0.2R) - трябва да е ПЪРВИ
-        { id: '3', symbol: 'A3USDT', firstSeenAt: now, netRiskRewardRatio: 2, entryPrice: 100, evaluatedPrice: 105, primarySl: 95 }, // 5/5=1.0R
+        { id: '1', symbol: 'A1USDT', firstSeenAt: now, netRiskRewardRatio: 5, entryPrice: 100, evaluatedPrice: 120, atr1h: 5 }, // най-добро R:R, но най-далеч (20/5=4.0 ATR) - трябва да е ПОСЛЕДЕН
+        { id: '2', symbol: 'A2USDT', firstSeenAt: now, netRiskRewardRatio: 1, entryPrice: 100, evaluatedPrice: 101, atr1h: 5 }, // най-слабо R:R, но най-близо (1/5=0.2 ATR) - трябва да е ПЪРВИ
+        { id: '3', symbol: 'A3USDT', firstSeenAt: now, netRiskRewardRatio: 2, entryPrice: 100, evaluatedPrice: 105, atr1h: 5 }, // 5/5=1.0 ATR
       ];
       const { ranked, top5 } = rankQueueImpulseCandidates(candidates, now);
-      expect(ranked.map(c => c.id)).toEqual(['2', '3', '1']); // възходящо по R-нормализирана дистанция до тригера, R:R-то (5>2>1) е огледално обратно - доказва че не то решава
+      expect(ranked.map(c => c.id)).toEqual(['2', '3', '1']); // възходящо по ATR-нормализирана дистанция до тригера, R:R-то (5>2>1) е огледално обратно - доказва че не то решава
       expect(top5.length).toBe(3); // без принудително запълване до 5
     });
 
@@ -2778,7 +2781,7 @@ describe('QUEUE IMPULSE + TOP 5 POTENTIAL (20.12.2026, финално одобр
         const id = `evt-top5-${i}`, symbol = `TOP5${i}USDT`;
         const episode = makeTop5Episode(id, symbol, { netRR: i * 0.5, entryPrice: 100, lastEvaluatedPrice: 100 + (7 - i) });
         await kv.put(`mrepisode:${id}`, JSON.stringify(episode));
-        pool.push({ id, symbol, active: true, lastPrice: 100 });
+        pool.push({ id, symbol, active: true, lastPrice: 100, firstAnalysisAtr1h: 1 }); // еднакво ATR за 6-те - запазва същия относителен ред, доказва реален ATR-based ranking пуска (не null fallback)
       }
       await runQueueImpulseTop5Ranking(env, pool, FIXED_NOW);
       expect(telegramCalls.length).toBe(5); // точно TOP 5, не 6
@@ -4766,14 +4769,14 @@ describe('(F) processMrPoolMember - sigstate изолация (mrsigstate:, НИ
 
   it('улавя VETO (ss.vetoCount/lastVeto) от entryResult/trendEntryResult, НЕ презаписва episode.status (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 24000); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 29.12.2026 Етап I.3 structureBreak5m изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 24000); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 29.12.2026 Етап I.3 structureBreak5m изтласкаха разстоянието допълнително + 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) - margin
     expect(block).toContain("episode.ss.vetoCount = (episode.ss.vetoCount || 0) + 1;");
     expect(block).toContain("episode.ss.lastVeto = {");
   });
 
   it('episode.status никога не регресира от "mature" (GRVT регресия, поправка 29.11 - структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 23000); // 12.12 local impulse detection + 19.12 MR MAP wiring + 20.12 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 29.12.2026 Етап I.3 structureBreak5m изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 23000); // 12.12 local impulse detection + 19.12 MR MAP wiring + 20.12 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 29.12.2026 Етап I.3 structureBreak5m изтласкаха разстоянието допълнително + 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) - margin
     expect(block).toContain("if (!episode.ss.setup && ssSetup && episode.status !== 'mature') {");
     expect(block).toContain("if (!episode.ss.armed && ssArmed && episode.status !== 'mature') {");
     const idxShadow = workerSrc.indexOf('async function runMrShadowTracking(');
@@ -5091,7 +5094,7 @@ describe('(F) extractMrSetupArmed - улавя setup/armed и от mean_reversio
 
   it('processMrPoolMember/runMrShadowTracking извикват extractMrSetupArmed (структурна проверка - пази от регресия към директно четене на sigstate.setup/armed)', () => {
     const idxA = workerSrc.indexOf('async function processMrPoolMember(');
-    const blockA = workerSrc.slice(idxA, idxA + 21200); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 29.12.2026 кръг 3 counterStructureBreak5m изтласкаха разстоянието допълнително - margin
+    const blockA = workerSrc.slice(idxA, idxA + 21200); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 29.12.2026 кръг 3 counterStructureBreak5m изтласкаха разстоянието допълнително + 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) - margin
     expect(blockA).toContain('extractMrSetupArmed(sigstate)');
     const idxB = workerSrc.indexOf('async function runMrShadowTracking(');
     const blockB = workerSrc.slice(idxB, idxB + 1600);
@@ -5154,7 +5157,7 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
   // в обратния случай, вместо просто да показва флага).
   it('sendTelegram е зад "if (!notificationSuppressed && !duplicateSuppression.suppressed)" guard (структурна проверка - гейтването реално блокира известието, не само го флагира)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 45000);  // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 46500);  // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително + 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) - margin
 
     const guardIdx = block.indexOf('if (!notificationSuppressed && !duplicateSuppression.suppressed) {');
     const sendIdx = block.indexOf('await sendTelegram(env, text);');
@@ -5163,7 +5166,7 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
   });
   it('notificationSuppressed=true отваря REWATCH (buildRewatchEpisode/buildRewatchListEntry/addRewatchEntry) с origin "mr_signal_not_usable", зад "!episode.rewatchChildId" guard', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 47100); // 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 48600); // 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително + 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) - margin
     const elseIdx = block.indexOf('} else if (!episode.rewatchChildId) {');
     expect(elseIdx).toBeGreaterThan(-1);
     const rewatchBlock = block.slice(elseIdx, elseIdx + 1800);
@@ -5175,7 +5178,7 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
   });
   it('processMrPoolMember вика sendTelegram (НЕ sendWhatsApp) за Ф3 известието (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 45000);  // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 46500);  // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително + 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) - margin
 
     expect(block).toContain('await sendTelegram(env, text);');
     expect(block).not.toContain('await sendWhatsApp(env, text);');
@@ -5186,7 +5189,7 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
   // sendTelegram гейт по-горе.
   it('"text" (Ф3 известието) съдържа buildSignalTagLine с MR-STANDARD/EXPERIMENTAL ПРЕДИ .join (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 45000);  // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 46500);  // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително + 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) - margin
 
     const tagIdx = block.indexOf("buildSignalTagLine({ strategy: 'MR-STANDARD', status: 'EXPERIMENTAL', version: MR_STANDARD_LOGIC_VERSION, now }),");
     const joinIdx = block.indexOf("].join('\\n');");
@@ -5243,7 +5246,7 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
     });
     it('wiring - processMrPoolMember извиква planMrDuplicateSymbolSuppression ПРЕДИ sendTelegram, резултатът гейтва изпращането', () => {
       const idx = workerSrc.indexOf('async function processMrPoolMember(');
-      const block = workerSrc.slice(idx, idx + 45000);  // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия + 29.12.2026 кръг 3 counterStructureBreak5m изтласкаха разстоянието допълнително - margin
+      const block = workerSrc.slice(idx, idx + 46500);  // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия + 29.12.2026 кръг 3 counterStructureBreak5m изтласкаха разстоянието допълнително + 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) - margin
 
       const planIdx = block.indexOf('duplicateSuppression = planMrDuplicateSymbolSuppression({');
       const sendIdx = block.indexOf('await sendTelegram(env, text);');
@@ -5260,28 +5263,28 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
   // изпълнимост безусловно щом имаше ЧИСЛО, независимо от venue.
   it('MEXC формулировка - винаги "референтна цена", НИКЪДЕ безусловно "изпълнима" (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 43100);  // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 44600);  // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително + 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) - margin
 
     expect(block).toContain('MEXC референтна цена: ~$');
     expect(block).not.toContain('MEXC изпълнима цена:');
   });
   it('MEXC формулировка - SPOT venue явно маркиран като НЕ пряко изпълним за фючърсния контракт', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 43100);  // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 44600);  // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително + 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) - margin
 
     expect(block).toContain("referenceVenue === 'mexc_spot'");
     expect(block).toContain('друг инструмент, НЕ пряко изпълнима за фючърсния контракт');
   });
   it('MEXC формулировка - futures venue явно маркиран като потвърден за контракта', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 43100);  // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 44600);  // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително + 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) - margin
 
     expect(block).toContain("referenceVenue === 'mexc_futures'");
     expect(block).toContain('потвърдено за фючърсния контракт');
   });
   it('MEXC формулировка - спред/финансиране от стар snapshot изрично обозначени отделно от самата цена, с явна възраст в часове (12.12 т.5 follow-up)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 43100);  // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 44600);  // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително + 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) - margin
 
     expect(block).toContain('experimental.mexc.dataAgeMs != null');
     expect(block).toContain('Спред/финансиране: отпреди');
@@ -5294,29 +5297,29 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
   // ("риск от squeeze" без посока) е премахната изцяло, не само допълнена.
   it('SQUEEZE формулировка - старата посока-неутрална реплика е премахната изцяло', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 34200); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 34200); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал изтласкаха разстоянието допълнително + 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) - margin
     expect(block).not.toContain('Финансирането подсказва пренаселена позиция (риск от squeeze)');
   });
   it('SQUEEZE формулировка - SHORT вход сочи изрично SHORT SQUEEZE ↑ риск срещу SHORT ENTRY', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 40100); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 41600); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително + 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) - margin
     expect(block).toContain('⚠️ Потенциален SHORT SQUEEZE ↑ · риск срещу SHORT ENTRY');
   });
   it('SQUEEZE формулировка - LONG вход сочи изрично LONG SQUEEZE ↓ риск срещу LONG ENTRY', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 40100); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 41600); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително + 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) - margin
     expect(block).toContain('⚠️ Потенциален LONG SQUEEZE ↓ · риск срещу LONG ENTRY');
   });
   it('SQUEEZE формулировка - изрично уточнява, че оценката е по MR snapshot funding, не потвърдено движение (и за двете посоки)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 40100); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 41600); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително + 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) - margin
     expect(block).toContain('(по финансиране от MR snapshot, не потвърдено движение)');
     const occurrences = block.split('по финансиране от MR snapshot, не потвърдено движение').length - 1;
     expect(occurrences).toBe(2); // и SHORT, и LONG клона
   });
   it('SQUEEZE формулировка - избира клона по experimental.direction, не по статичен текст (структурна проверка на ternary-а)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 40100); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 41600); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително + 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) - margin
     // '⚠️ Потенциален' е уникален за самия message-array ternary (за разлика
     // от 'experimental.reversalRisk.fundingAgainstPosition', което СЪЩО се
     // среща по-рано в squeezeRisk изчислението, виж classifyMrSqueezeRisk
@@ -6413,14 +6416,14 @@ describe('(G) buildMrExperimentalSignal - Ф3 (SL/TP/invalidation/R:R/validity/c
 
   it('processMrPoolMember извиква buildMrExperimentalSignal и пази резултата в episode.experimental (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 31000); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 32600); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително + 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) - margin
     expect(block).toContain('buildMrExperimentalSignal(');
     expect(block).toContain('episode.experimental = experimental;');
   });
 
   it('AKE находка (30.11) - episode.ss.entry.price е СЪЩАТА цена като experimental.entryPriceBinance (matureEntry.triggerClose), не отделен result.price (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 29500); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 31100); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително + 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) - margin
     expect(block).toContain('episode.ss.entry = { at: now, price: matureEntry.triggerClose ?? result.price,');
   });
 });
@@ -7893,7 +7896,7 @@ describe('ENTRY SNAPSHOT wiring (2026-12-06) - пише се еднократн�
 describe('POC lookback разкриване в известието (2026-12-06, т.3 от директивата) - показваме периода, не измисляме възраст на конкретния bucket', () => {
   it('структурно - TP от vp_poc_target/hvn_magnet носи реда с прозореца (MR_VOLUME_PROFILE_LOOKBACK_DAYS=30)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 38000); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + 29.12.2026 Етап I.3 structureBreak5m изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 39600); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + 29.12.2026 Етап I.3 structureBreak5m изтласкаха разстоянието допълнително + 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) - margin
     expect(block).toContain("experimental.primaryTpSource === 'vp_poc_target' || experimental.primaryTpSource === 'hvn_magnet'");
     expect(block).toContain('TP база: исторически обемен профил');
     expect(block).toContain('${MR_VOLUME_PROFILE_LOOKBACK_DAYS}');

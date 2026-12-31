@@ -227,7 +227,7 @@ describe('(3) СТРУКТУРНО ДОКАЗАТЕЛСТВО (source inspection
     // worker.js ~18778.
     const firstMexcLivePriceAfter = src.indexOf('mexcLivePrice', callEndIdx);
     expect(firstMexcLivePriceAfter).toBeGreaterThan(callEndIdx);
-    const matureEntryGateIdx = src.indexOf('if (matureEntry && episode && !episode.ss.entry && !mrPoolDirectionWait) {', callEndIdx);
+    const matureEntryGateIdx = src.indexOf('if (matureEntry && episode && !episode.ss.entry && !episode.earlyEntry && !mrPoolDirectionWait) {', callEndIdx);
     expect(matureEntryGateIdx).toBeGreaterThan(callEndIdx);
     expect(firstMexcLivePriceAfter).toBeGreaterThan(matureEntryGateIdx);
   });
