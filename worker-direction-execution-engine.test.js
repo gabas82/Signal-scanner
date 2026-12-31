@@ -51,7 +51,7 @@ import worker, {
   pickImpulseForDirection, buildQueueFastLookMarketResult, detectMrRegimeQuietReversal,
   resolveEarlyEntryAllowedMechanisms, evaluateEarlyEntryManagementNotification, advanceEarlyEntryManagementPlan,
   buildEarlyEntryManagementNotificationText, attemptEarlyEntryConflictResolution, isEarlyEntryManagementActive,
-  resolveUnifiedDirectionRegime, UNIFIED_DIRECTION_RULE,
+  resolveUnifiedDirectionRegime, UNIFIED_DIRECTION_RULE, UNIFIED_DIRECTION_REGIME,
 } from './worker/worker.js';
 
 const realFetch = globalThis.fetch;
@@ -993,7 +993,7 @@ describe('(17) т.1 (Етап II - 29.12.2026) - MR STANDARD Telegram (processMr
   it('структурна проверка - mrPoolUnifiedCandidates/mrPoolUnifiedRegime смятани ПРЕДИ "if (matureEntry && episode && !episode.ss.entry...", и WAIT добавя !mrPoolDirectionWait към самото условие (не просто флагира)', () => {
     const idx = src.indexOf('let mrPoolDirectionWait = null;');
     expect(idx).toBeGreaterThan(-1);
-    const block = src.slice(idx, idx + 3400); // 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) изтласка разстоянието допълнително - margin
+    const block = src.slice(idx, idx + 4700); // 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) изтласка разстоянието + ЕТАП II независима ревизия т.1 блокиращ №1 (bothViable candidate) допълнително - margin
     const candidatesIdx = block.indexOf('const mrPoolUnifiedCandidates = [];');
     const regimeIdx = block.indexOf('const mrPoolUnifiedRegime = resolveUnifiedDirectionRegime(');
     const ifIdx = block.indexOf('if (matureEntry && episode && !episode.ss.entry && !episode.earlyEntry && !mrPoolDirectionWait) {');
@@ -1008,13 +1008,13 @@ describe('(17) т.1 (Етап II - 29.12.2026) - MR STANDARD Telegram (processMr
 
   it('избор на механизъм за диагностичния mrPoolDirectionWait - "a" за trend_continuation (matureEntry.mode), "b" за всичко друго (mean_reversion) - симетрично на WhatsApp канала (processWatchlistSymbol)', () => {
     const idx = src.indexOf('let mrPoolDirectionWait = null;');
-    const block = src.slice(idx, idx + 3400); // 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) изтласка разстоянието допълнително - margin
+    const block = src.slice(idx, idx + 4700); // 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) изтласка разстоянието + ЕТАП II независима ревизия т.1 блокиращ №1 (bothViable candidate) допълнително - margin
     expect(block).toContain("mechanism: matureEntry.mode === 'trend_continuation' ? 'a' : 'b'");
   });
 
   it('WAIT НЕ заключва бъдещ валиден вход - episode.ss.entry/episode.status НИКОГА не се пипат в тоя клон (честен no-op, episode остава на разположение за следващия тик)', () => {
     const idx = src.indexOf('let mrPoolDirectionWait = null;');
-    const block = src.slice(idx, idx + 3400); // 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) изтласка разстоянието допълнително - margin
+    const block = src.slice(idx, idx + 4700); // 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) изтласка разстоянието + ЕТАП II независима ревизия т.1 блокиращ №1 (bothViable candidate) допълнително - margin
     // WAIT клонът (преди самия if-блок) съдържа САМО диагностичното поле -
     // никакво presence на everHadEntry/ss.entry/status мутация тук.
     const waitBranchEnd = block.indexOf('if (matureEntry && episode && !episode.ss.entry && !episode.earlyEntry && !mrPoolDirectionWait) {');
@@ -1027,14 +1027,14 @@ describe('(17) т.1 (Етап II - 29.12.2026) - MR STANDARD Telegram (processMr
 
   it('свежи свещи, не замразеният candidate.impulse - detectFreshImpulseAtr(result.c5Closed, now) се вика наново тук (за Правило 1), не чете episode.earlyEntryCandidateLock (запазеният triggerLevel/срок не значат замразена посока)', () => {
     const idx = src.indexOf('let mrPoolDirectionWait = null;');
-    const block = src.slice(idx, idx + 3400); // 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) изтласка разстоянието допълнително - margin
+    const block = src.slice(idx, idx + 4700); // 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) изтласка разстоянието + ЕТАП II независима ревизия т.1 блокиращ №1 (bothViable candidate) допълнително - margin
     expect(block).toContain('detectFreshImpulseAtr(result.c5Closed, now)');
     expect(block).not.toContain('earlyEntryCandidateLock');
   });
 
   it('IMPULSE RELOAD (Правило 3) участва тук САМО като conflict/потвърждаващ сигнал, НЕ самостоятелен trigger - MR pool episode няма собствена RELOAD цена/известие механика (за разлика от watchlist WhatsApp пътя)', () => {
     const idx = src.indexOf('let mrPoolDirectionWait = null;');
-    const block = src.slice(idx - 500, idx + 3400); // 31.12.2026 ЕТАП II ревизия т.1 - margin
+    const block = src.slice(idx - 500, idx + 4700); // 31.12.2026 ЕТАП II ревизия т.1 - margin
     expect(block).toContain('НЕ нов механизъм');
   });
 });
@@ -1253,7 +1253,19 @@ describe('(18) ЕТАП II ревизия, т.1 ВТОРИ КРЪГ (31.12.2026,
     return { now, c5 };
   }
 
-  it('attemptEarlyEntryLivePromotion - EARLY ENTRY мех. Б (LONG, реален SHADOW сигнал) СРЕЩУ МR STANDARD matureEntry (entryResult.status="entry", SHORT) НА СЪЩИЯ тик -> directions.size>1, маршрутизира ПРЕЗ attemptEarlyEntryConflictResolution (episode.earlyEntryConflict записан с И ДВЕТЕ посоки), НЕ слепия директен промоут път', async () => {
+  // ПОПРАВКА (ЕТАП II независима ревизия, 31.12.2026, собственик, блокиращ
+  // проблем №1 - "attemptEarlyEntryConflictResolution продължава да избира
+  // първия допустим кандидат... нужен е интеграционен тест с два
+  // действително структурно валидни противоположни кандидата, при който
+  // резултатът е WAIT"). ПРЕДИ тая поправка тоя тест твърдеше, че LONG
+  // печели автоматично - само защото MR STANDARD-овият SHORT нямаше
+  // собствен EARLY ENTRY анкор/прозорец (earlyEntryConflictWindowOpen го
+  // отхвърляше от stillOpen), НЕ защото реално е по-слаб кандидат. И двете
+  // посоки тук СА действително структурно валидни (LONG - established мех.
+  // Б гейт; SHORT - MR STANDARD-овия СОБСТВЕН, напълно независим engine,
+  // entryResult.status==='entry') - верният резултат е WAIT, нулев запис/
+  // известие от нито един поток.
+  it('attemptEarlyEntryLivePromotion - EARLY ENTRY мех. Б (LONG, реален SHADOW сигнал) СРЕЩУ МR STANDARD matureEntry (entryResult.status="entry", SHORT), И ДВЕТЕ действително структурно валидни -> WAIT (episode.earlyEntry НЕ записан, episode.earlyEntryConflict.bothViable=["long","short"])', async () => {
     const { now, c5 } = quietReversalFixture();
     const marketResult = {
       price: 100.0, atr1h: 2, support: 90, resistance: null, vpVal: null, vpVah: null, targetDirection: 'long', targetPrice: 110, targetMagnets: [], c5Closed: c5,
@@ -1267,20 +1279,52 @@ describe('(18) ЕТАП II ревизия, т.1 ВТОРИ КРЪГ (31.12.2026,
     evaluateEarlyEntryShadowForMember(episode, marketResult, now);
     expect(episode.earlyEntryShadow.b.long.signal).toBeTruthy(); // established, непроменено - мех. Б реално вижда LONG тук
     await attemptEarlyEntryLivePromotion({}, episode, marketResult, now);
-    // ДОКАЗАТЕЛСТВО - конфликтът Е засечен и арбитриран (ПРЕДИ поправката
-    // episode.earlyEntryConflict тук би останал undefined, защото directions
-    // щеше да съдържа САМО 'long' - MR STANDARD-овият SHORT кандидат никога
-    // не би стигнал до directions Set-а).
     expect(episode.earlyEntryConflict).toBeTruthy();
     expect([...episode.earlyEntryConflict.directions].sort()).toEqual(['long', 'short']);
-    // 'short' тук идва ЕДИНСТВЕНО като conflict сигнал (MR STANDARD няма
-    // собствен EARLY ENTRY anchor/прозорец) - stillOpen филтрира до 'long',
-    // който легитимно печели (established мех. Б гейт, непроменен). Без
-    // двоен ENTRY: episode.ss.entry тук НИКОГА не се пипа от тая функция
-    // (отделна грижа на processMrPoolMember - виж следващия тест).
-    expect(episode.earlyEntry).toBeTruthy();
-    expect(episode.earlyEntry.direction).toBe('long');
-    expect(episode.earlyEntryConflict.resolvedDirection).toBe('long');
+    // И ДВЕТЕ посоки реално structural-valid тоя тик -> WAIT, не победа по
+    // Set insertion order.
+    expect([...episode.earlyEntryConflict.bothViable].sort()).toEqual(['long', 'short']);
+    expect(episode.earlyEntryConflict.expired).toBe(false);
+    expect(episode.earlyEntryConflict.resolvedDirection).toBeUndefined();
+    expect(episode.earlyEntry).toBeFalsy(); // нулев запис от EARLY ENTRY страната
+  });
+
+  // RELOAD вариант (собственик, независима ревизия - "включително RELOAD").
+  // Огледално на теста по-горе, само с marketResult.reloadFired/reloadDirection
+  // вместо entryResult - established поле, нулево ново изчисление.
+  it('attemptEarlyEntryLivePromotion - EARLY ENTRY мех. Б (LONG) СРЕЩУ IMPULSE RELOAD (reloadFired=true, reloadDirection="short"), И ДВЕТЕ действително структурно валидни -> WAIT', async () => {
+    const { now, c5 } = quietReversalFixture();
+    const marketResult = {
+      price: 100.0, atr1h: 2, support: 90, resistance: null, vpVal: null, vpVah: null, targetDirection: 'long', targetPrice: 110, targetMagnets: [], c5Closed: c5,
+      oiDeltaPct: 1.5, takerDelta5m: 2.0, takerDelta15m: 1.0,
+      reloadFired: true, reloadDirection: 'short',
+    };
+    globalThis.fetch = mexcRouter('100.0', '99.9', '100.1', now);
+    const episode = { id: 'evt-t1-conflict-reload', symbol: 'T1CONFLICTRELOADUSDT', ss: {} };
+    evaluateEarlyEntryShadowForMember(episode, marketResult, now);
+    expect(episode.earlyEntryShadow.b.long.signal).toBeTruthy();
+    await attemptEarlyEntryLivePromotion({}, episode, marketResult, now);
+    expect(episode.earlyEntryConflict).toBeTruthy();
+    expect([...episode.earlyEntryConflict.bothViable].sort()).toEqual(['long', 'short']);
+    expect(episode.earlyEntry).toBeFalsy();
+  });
+
+  // ДОКАЗАТЕЛСТВО ЗА ПЪЛНИЯ ПЪТ (собственик - "няма запис/известие от
+  // нито един поток") - processMrPoolMember-овата СОБСТВЕНА UNIFIED
+  // DIRECTION ENGINE проверка (resolveUnifiedDirectionRegime, секция (17)/
+  // (18) по-долу) трябва да ВИДИ episode.earlyEntryConflict.bothViable и
+  // да WAIT-не СЪЩО, иначе MR STANDARD-овата страна би записала episode.ss.entry
+  // необезпокоявана, въпреки доказания конфликт на EARLY ENTRY страната -
+  // огледално на следващия тест в секция (17)/(18) за resolveUnifiedDirectionRegime
+  // директно (pure функция, нулев episode/MEXC fetch нужен там).
+  it('resolveUnifiedDirectionRegime - MR STANDARD-ова страна ВИЖДА episode.earlyEntryConflict.bothViable (НЕ само episode.earlyEntry) -> WAIT (opposite_direction_rule_satisfied), дори когато EARLY ENTRY решил WAIT (episode.earlyEntry все още undefined)', () => {
+    const candidates = [
+      { rule: UNIFIED_DIRECTION_RULE.ACTUAL_REVERSAL, direction: 'short' }, // MR STANDARD-овия собствен matureEntry кандидат
+      { rule: UNIFIED_DIRECTION_RULE.EARLY_ENTRY_CONFLICT_CANDIDATE, direction: 'long' }, // от bothViable, НЕ EARLY_ENTRY_ALREADY_SHOWN
+    ];
+    const regime = resolveUnifiedDirectionRegime({ candidates, marketResult: {} });
+    expect(regime.regime).toBe(UNIFIED_DIRECTION_REGIME.WAIT);
+    expect(regime.reason).toBe('opposite_direction_rule_satisfied');
   });
 
   it('resolveUnifiedDirectionRegime - MR STANDARD-ова страна на СЪЩАТА симетрия: episode.earlyEntry (вече показан, LONG) като EARLY_ENTRY_ALREADY_SHOWN candidate СРЕЩУ противоположен IMPULSE_START (SHORT) -> WAIT (opposite_direction_rule_satisfied), НЕ произволно надделяване - точно гейтът, който сега пази processMrPoolMember-овия episode.ss.entry запис (виж !episode.earlyEntry guard-а, секция (17))', () => {

@@ -91,7 +91,7 @@ describe('(1) Изолация - непроменен ORIGINAL/REVERSE код', 
     evaluateEarlyEntryLiveEval: '22b2fb79bc1292a9',
     writeEarlyEntry: 'f1f6e9a5a40b2f8f', // DIRECTION & EXECUTION ENGINE, 28.12.2026 - directionRegime+managementPlan
     evaluateEarlyEntryIndependentAB: '221efd036d65f971',
-    attemptEarlyEntryConflictResolution: '2d567a3507446143', // DIRECTION & EXECUTION ENGINE, 28.12.2026 - режимът определя допустимия механизъм ПРЕДИ изпълнимост/R:R (т.2 от независимия преглед на PR #314)
+    attemptEarlyEntryConflictResolution: 'bb821014448cf602', // ЕТАП II независима ревизия, 31.12.2026 (собственик, блокиращ проблем №1) - MR STANDARD/RELOAD конфликтни посоки вече реално конкурират (не само диагностично записани); при 2+ независимо структурно valid посоки -> WAIT ПРЕДИ която и да е live executability оценка, нулев запис/известие от двете страни
     attemptEarlyEntryLivePromotion: 'ad8f7986926346b4', // ЕТАП II ревизия, т.1 ВТОРИ КРЪГ, 31.12.2026 (независим преглед на собственика) - MR STANDARD (result.trendEntryResult/entryResult) добавен в conflict Set-а, огледално на RELOAD, само като conflict сигнал (виж коментара в самата функция)
     attemptEarlyEntryDelivery: '4c81141b3f8add2a',
     buildEarlyEntryNotificationText: 'b0582ca4a72f886e',

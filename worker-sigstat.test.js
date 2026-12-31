@@ -232,7 +232,7 @@ describe('ПЕРМАНЕНТНА СТАТИСТИКА ПО СИГНАЛ (sigstat
     it('ENTRY (Telegram MR experimental) - attemptMrSignalDelivery: recordSigStat СЛЕД await sendTelegram(env, d.text), носи referenceLadder+individualTargets+delivery', () => {
       const idx = workerSrc.indexOf('async function attemptMrSignalDelivery(');
       expect(idx).toBeGreaterThan(-1);
-      const block = workerSrc.slice(idx, idx + 1500);
+      const block = workerSrc.slice(idx, idx + 2500); // 31.12.2026 независима ревизия на 28dc534 (блокиращ проблем №2 - expire/revalidate преди retry, sigstat ЕДНОКРАТНО на ПЪРВИЯ опит) изтласкаха разстоянието допълнително - margin
       const sendIdx = block.indexOf('const result = await sendTelegram(env, d.text);');
       const recIdx = block.indexOf('SIGSTAT_STAGE.ENTRY', sendIdx);
       expect(sendIdx).toBeGreaterThan(-1);
