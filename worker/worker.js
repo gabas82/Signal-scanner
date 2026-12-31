@@ -12227,7 +12227,7 @@ export {
   // DISCOVERY TOP5 ЗАКЛЮЧЕНИ СЛОТОВЕ - МИНИМАЛНО ДИАГНОСТИЧНО ДОПЪЛНЕНИЕ
   // (задача №5, 24.12.2026) - изложени само за unit тестове (виж
   // worker-discovery-full-slots-diagnostic.test.js).
-  computeDiscoveryPoolUpdate, updateDiscoveryFullSlotsDiagnostic, buildMrLifecycleRearmStats,
+  computeDiscoveryPoolUpdate, updateDiscoveryFullSlotsDiagnostic, buildMrLifecycleRearmStats, updateDiscoveryPool,
   buildDiscoveryZeroScoreLockUpdate, updateDiscoveryZeroScoreLockDiagnostic,
   isDiscoveryPoolMemberLocked, DISCOVERY_POOL_MAX_SIZE, DISCOVERY_WEAK_SCORE_THRESHOLD, DISCOVERY_WEAK_TICK_LIMIT,
   resolveMrPriceScale, MR_PRICE_SCALE_CANDIDATES, MR_PRICE_SCALE_SANE_PCT_BOUND,
@@ -19091,11 +19091,21 @@ async function processMrPoolMember(env, member, now) {
 // (3) ЕТАП II, т.4 (29.12.2026, собственик - "TOP5: без участие на R:R в
 //     класирането, включително tie-break") - НЕТНОТО R:R Е ИЗЦЯЛО ИЗВАДЕНО
 //     оттук (беше тук, "само при равна карта" - вече никъде в тая функция).
-//     Вместо него: действителна близост до тригера - относителна дистанция
-//     между lastEvaluatedPrice (вече наличен, нулев нов fetch) и entryPrice;
-//     по-малка дистанция печели. Липсваща дистанция (без entryPrice) НЕ се
-//     третира като 0 - губи срещу всяка налична стойност (огледално на
-//     предишния null-aware принцип за R:R).
+//     Вместо него: действителна близост до тригера - дистанция между
+//     lastEvaluatedPrice (вече наличен, нулев нов fetch) и entryPrice,
+//     НОРМАЛИЗИРАНА спрямо стоп-дистанцията |entryPrice-primarySl| (вече
+//     наличен field, нулев нов fetch/изчисление), НЕ спрямо голия entryPrice.
+//     ПОПРАВКА (31.12.2026, независим преглед на собственика - "съпоставими
+//     ATR-нормализирани единици, не raw %") - кандидатите тук са от РАЗЛИЧНИ
+//     символи с различна волатилност; 1% дистанция при нискоAТР монета е
+//     структурно по-значима от 1% при високоATR монета - сравнение по чист
+//     %-от-цената смесва мащаби между символите. Стоп-дистанцията вече е
+//     volatility-производна (SL се извежда от ATR другаде във файла) - "R
+//     единици до тригера" е сравнимо между символи по конструкция, без нов
+//     разход (primarySl вече се носи от всеки slot). Липсваща дистанция
+//     (без entryPrice/primarySl, или нулева стоп-дистанция) НЕ се третира
+//     като 0 - губи срещу всяка налична стойност (огледално на предишния
+//     null-aware принцип за R:R).
 // Финален детерминиран tie-break по symbol. БЕЗ нови блокиращи прагове/VETO.
 function compareQueueImpulseCandidates(a, b, now) {
   const bucketMs = QUEUE_TIMELY_ENTRY_WINDOW_MIN * 60000;
@@ -19104,8 +19114,10 @@ function compareQueueImpulseCandidates(a, b, now) {
   if (bucketA !== bucketB) return bucketA - bucketB;
   const mapA = a.mapCountMet ?? -1, mapB = b.mapCountMet ?? -1;
   if (mapA !== mapB) return mapB - mapA;
-  const distA = (a.entryPrice != null && a.evaluatedPrice != null) ? Math.abs(a.evaluatedPrice - a.entryPrice) / a.entryPrice : null;
-  const distB = (b.entryPrice != null && b.evaluatedPrice != null) ? Math.abs(b.evaluatedPrice - b.entryPrice) / b.entryPrice : null;
+  const stopDistA = (a.entryPrice != null && a.primarySl != null) ? Math.abs(a.entryPrice - a.primarySl) : null;
+  const stopDistB = (b.entryPrice != null && b.primarySl != null) ? Math.abs(b.entryPrice - b.primarySl) : null;
+  const distA = (stopDistA != null && stopDistA > 0 && a.evaluatedPrice != null) ? Math.abs(a.evaluatedPrice - a.entryPrice) / stopDistA : null;
+  const distB = (stopDistB != null && stopDistB > 0 && b.evaluatedPrice != null) ? Math.abs(b.evaluatedPrice - b.entryPrice) / stopDistB : null;
   if (distA != null && distB != null && distA !== distB) return distA - distB;
   if (distA != null && distB == null) return -1;
   if (distA == null && distB != null) return 1;

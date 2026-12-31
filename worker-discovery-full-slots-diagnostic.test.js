@@ -10,7 +10,22 @@ import {
   buildDiscoveryZeroScoreLockUpdate, updateDiscoveryZeroScoreLockDiagnostic,
   buildMrSetupCreatedRecord, buildMrArmedCreatedRecord, buildMrArmedResetRecord,
   DISCOVERY_POOL_MAX_SIZE, DISCOVERY_WEAK_SCORE_THRESHOLD, DISCOVERY_WEAK_TICK_LIMIT,
+  updateDiscoveryPool,
 } from './worker/worker.js';
+
+function makeKv(seed = {}) {
+  const m = new Map(Object.entries(seed));
+  return {
+    m,
+    get: async (k) => (m.has(k) ? m.get(k) : null),
+    put: async (k, v) => { m.set(k, v); },
+    delete: async (k) => { m.delete(k); },
+    list: async ({ prefix = '' } = {}) => {
+      const keys = [...m.keys()].filter(k => k.startsWith(prefix)).sort();
+      return { keys: keys.map(name => ({ name })), list_complete: true, cursor: undefined };
+    },
+  };
+}
 
 const baseConfig = { maxSize: DISCOVERY_POOL_MAX_SIZE, ttlMs: 48 * 3600000, weakScoreThreshold: DISCOVERY_WEAK_SCORE_THRESHOLD, weakTickLimit: DISCOVERY_WEAK_TICK_LIMIT };
 
@@ -264,5 +279,60 @@ describe('updateDiscoveryZeroScoreLockDiagnostic - KV wiring (активен к�
     expect(archived.durationMin).toBeCloseTo(10, 5);
     const active = JSON.parse(await kv.get('discoveryzeroscorelockactive'));
     expect(active.KERNELUSDT).toBeUndefined();
+  });
+});
+
+// ЕТАП II, независим преглед на собственика (31.12.2026), т.4 - "Заключените
+// DISCOVERY слотове се ревалидират реално, отделно от MR пула." Доказва с
+// поведенчески тест (не само код-четене) двете твърдения: (1) updateDiscoveryPool
+// пресмята lockedSymbols НАНОВО от живия sigstate: на ВСЕКИ извикване (НЕ
+// кеширано между тиковете) - огледално на runMrPoolAnalysis/mrsigstate:
+// (виж worker-mr-integration.test.js, "ЕТАП II, т.3, клауза (б)"); (2)
+// loadSymbolState(env, symbol) БЕЗ трети аргумент чете 'sigstate:' - напълно
+// ОТДЕЛЕН KV namespace от MR пула ('mrsigstate:'), затова DISCOVERY
+// заключването е неутрално спрямо MR пула.
+describe('ЕТАП II, т.4 - updateDiscoveryPool ревалидира lockedSymbols НАНОВО от живия sigstate: на всеки тик, отделно от MR пула', () => {
+  it('член със слаб score, но жив sigstate.setup, остава заключен и защитен от weak-score eviction; веднага щом sigstate се изчисти, следващият тик го изгонва - без допълнителен "due" цикъл', async () => {
+    const enteredAt = 1000;
+    const kv = makeKv({
+      discoverypool: JSON.stringify([
+        { symbol: 'LOCKEDUSDT', enteredAt, weakTicks: DISCOVERY_WEAK_TICK_LIMIT - 1, locked: false, lastScore: 0 },
+      ]),
+      'sigstate:LOCKEDUSDT': JSON.stringify({ setup: { at: enteredAt, direction: 'long' } }),
+    });
+    const env = { ALERT_STATE: kv };
+    // слаб score (0 < DISCOVERY_WEAK_SCORE_THRESHOLD) тоя тик - без заключване,
+    // weakTicks щеше да стигне лимита и членът да бъде изгонен.
+    const weakScore = { LOCKEDUSDT: { score: 0, direction: 'long', confidence: null, price: 1 } };
+    await updateDiscoveryPool(env, weakScore, enteredAt + 1);
+    let pool = JSON.parse(kv.m.get('discoverypool'));
+    expect(pool.find(m => m.symbol === 'LOCKEDUSDT')).toBeDefined(); // жив setup -> заключен, защитен, weakTicks НЕ се брои
+    expect(pool.find(m => m.symbol === 'LOCKEDUSDT').locked).toBe(true);
+
+    // sigstate се изчиства (setup вече не е жив) - СЪЩИЯТ член, СЪЩИЯТ слаб score.
+    await kv.put('sigstate:LOCKEDUSDT', JSON.stringify({}));
+    await updateDiscoveryPool(env, weakScore, enteredAt + 2);
+    pool = JSON.parse(kv.m.get('discoverypool'));
+    expect(pool.find(m => m.symbol === 'LOCKEDUSDT')).toBeUndefined(); // веднага изгонен - weakTicks вече >= лимита от ПРЕДИШНИЯ (незаключен) тик
+  });
+
+  it('DISCOVERY заключването чете sigstate: - напълно отделен KV namespace от MR пула (mrsigstate:) - живо MR заключване НЕ заключва DISCOVERY слота на СЪЩИЯ символ', async () => {
+    const enteredAt = 1000;
+    const kv = makeKv({
+      discoverypool: JSON.stringify([
+        { symbol: 'SHAREDUSDT', enteredAt, weakTicks: 0, locked: false, lastScore: 0 },
+      ]),
+      // MR пула има жив setup за СЪЩИЯ символ, но в mrsigstate: - DISCOVERY не го чете.
+      'mrsigstate:SHAREDUSDT': JSON.stringify({ setup: { at: enteredAt, direction: 'long' } }),
+    });
+    const env = { ALERT_STATE: kv };
+    const weakScore = { SHAREDUSDT: { score: 0, direction: 'long', confidence: null, price: 1 } };
+    // weakTicks вече на лимита-1, този тик пак слаб -> ако DISCOVERY грешно четеше MR заключването, членът щеше да остане.
+    await kv.put('discoverypool', JSON.stringify([
+      { symbol: 'SHAREDUSDT', enteredAt, weakTicks: DISCOVERY_WEAK_TICK_LIMIT - 1, locked: false, lastScore: 0 },
+    ]));
+    await updateDiscoveryPool(env, weakScore, enteredAt + 1);
+    const pool = JSON.parse(kv.m.get('discoverypool'));
+    expect(pool.find(m => m.symbol === 'SHAREDUSDT')).toBeUndefined(); // изгонен - MR заключването в mrsigstate: не пази DISCOVERY слота
   });
 });

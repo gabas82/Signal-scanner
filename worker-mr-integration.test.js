@@ -2663,31 +2663,52 @@ describe('QUEUE IMPULSE + TOP 5 POTENTIAL (20.12.2026, финално одобр
     // ЕТАП II, т.4 (29.12.2026, собственик - "TOP5: без участие на R:R в
     // класирането, включително tie-break") - R:R вече НЕ решава тук, дори
     // при голяма разлика - заменено от действителна близост до тригера.
-    it('СЪЩИЯТ freshness бъкет и карта - R:R вече НЕ решава (дори голяма разлика), печели по-малката дистанция до entryPrice', () => {
+    it('СЪЩИЯТ freshness бъкет и карта - R:R вече НЕ решава (дори голяма разлика), печели по-малката R-нормализирана дистанция до entryPrice', () => {
       const now = FIXED_NOW;
       // b има по-добро R:R (2.5 vs 1.5), но е по-далеч от своя entryPrice
-      // (10% срещу 2%) - ако R:R все още решаваше, b щеше да е ПРЕДИ a.
-      const a = { symbol: 'AAAUSDT', firstSeenAt: now - 5 * 60000, netRiskRewardRatio: 1.5, mapCountMet: 2, entryPrice: 100, evaluatedPrice: 102 };
-      const b = { symbol: 'BBBUSDT', firstSeenAt: now - 5 * 60000, netRiskRewardRatio: 2.5, mapCountMet: 2, entryPrice: 100, evaluatedPrice: 110 };
-      expect(compareQueueImpulseCandidates(a, b, now)).toBeLessThan(0); // a (по-близо до тригера) ПРЕДИ b, въпреки по-слабото R:R
+      // В R-ЕДИНИЦИ (0.4 стоп-разстояния срещу 1.0) - ако R:R все още
+      // решаваше, b щеше да е ПРЕДИ a.
+      const a = { symbol: 'AAAUSDT', firstSeenAt: now - 5 * 60000, netRiskRewardRatio: 1.5, mapCountMet: 2, entryPrice: 100, evaluatedPrice: 102, primarySl: 95 }; // |102-100|/|100-95| = 2/5 = 0.4
+      const b = { symbol: 'BBBUSDT', firstSeenAt: now - 5 * 60000, netRiskRewardRatio: 2.5, mapCountMet: 2, entryPrice: 100, evaluatedPrice: 110, primarySl: 90 }; // |110-100|/|100-90| = 10/10 = 1.0
+      expect(compareQueueImpulseCandidates(a, b, now)).toBeLessThan(0); // a (по-близо в R-единици) ПРЕДИ b, въпреки по-слабото R:R
+    });
+    // ПОПРАВКА (31.12.2026, независим преглед на собственика - "съпоставими
+    // ATR-нормализирани единици, не raw %") - директно доказва ЗАЩО суровият
+    // %-от-цената е грешен между РАЗЛИЧНИ символи: нискоATR символ (тесен
+    // стоп) и високоATR символ (широк стоп) с нарочно ОБЪРНАТ суров-% ред
+    // спрямо R-нормализирания ред.
+    it('ATR-НОРМАЛИЗАЦИЯ между РАЗЛИЧНИ символи - по-голям суров % срещу по-широк стоп печели пред по-малък суров % срещу тесен стоп (R-единици, не % от цената)', () => {
+      const now = FIXED_NOW;
+      // tightStop: само 1% суров % дистанция, НО тесен стоп (0.5) -> 1/0.5 = 2.0 R - ДАЛЕЧ в R-единици
+      const tightStop = { symbol: 'LOWATRUSDT', firstSeenAt: now - 5 * 60000, mapCountMet: 1, entryPrice: 100, evaluatedPrice: 101, primarySl: 99.5 };
+      // wideStop: 3% суров % дистанция (3x по-голяма), НО широк стоп (10) -> 3/10 = 0.3 R - БЛИЗО в R-единици
+      const wideStop = { symbol: 'HIGHATRUSDT', firstSeenAt: now - 5 * 60000, mapCountMet: 1, entryPrice: 100, evaluatedPrice: 103, primarySl: 90 };
+      // Ако сравнението беше по суров %-от-цената, tightStop (1%) щеше да е ПРЕДИ wideStop (3%) - точно обратното.
+      expect(compareQueueImpulseCandidates(wideStop, tightStop, now)).toBeLessThan(0);
     });
     it('равна дистанция до тригера -> R:R-то (дори много различно) не разграничава - пада до symbol tie-break', () => {
       const now = FIXED_NOW;
-      const a = { symbol: 'AAAUSDT', firstSeenAt: now - 5 * 60000, netRiskRewardRatio: 0.1, mapCountMet: 2, entryPrice: 100, evaluatedPrice: 101 };
-      const b = { symbol: 'ZZZUSDT', firstSeenAt: now - 5 * 60000, netRiskRewardRatio: 9.9, mapCountMet: 2, entryPrice: 100, evaluatedPrice: 101 };
+      const a = { symbol: 'AAAUSDT', firstSeenAt: now - 5 * 60000, netRiskRewardRatio: 0.1, mapCountMet: 2, entryPrice: 100, evaluatedPrice: 101, primarySl: 95 };
+      const b = { symbol: 'ZZZUSDT', firstSeenAt: now - 5 * 60000, netRiskRewardRatio: 9.9, mapCountMet: 2, entryPrice: 100, evaluatedPrice: 101, primarySl: 95 };
       expect(compareQueueImpulseCandidates(a, b, now)).toBeLessThan(0); // 'AAA' < 'ZZZ', R:R-то (0.1 vs 9.9) е без значение
     });
     it('по-свеж firstSeenAt (по-млад freshness бъкет) печели ПРЕДИ близост-до-тригер сравнение, дори при по-голяма дистанция', () => {
       const now = FIXED_NOW;
-      const fresh = { symbol: 'AAAUSDT', firstSeenAt: now - 5 * 60000, mapCountMet: 1, entryPrice: 100, evaluatedPrice: 120 };
-      const stale = { symbol: 'CCCUSDT', firstSeenAt: now - 25 * 60000, mapCountMet: 1, entryPrice: 100, evaluatedPrice: 100.1 }; // >20мин (QUEUE_TIMELY_ENTRY_WINDOW_MIN) -> друг бъкет
+      const fresh = { symbol: 'AAAUSDT', firstSeenAt: now - 5 * 60000, mapCountMet: 1, entryPrice: 100, evaluatedPrice: 120, primarySl: 95 };
+      const stale = { symbol: 'CCCUSDT', firstSeenAt: now - 25 * 60000, mapCountMet: 1, entryPrice: 100, evaluatedPrice: 100.1, primarySl: 95 }; // >20мин (QUEUE_TIMELY_ENTRY_WINDOW_MIN) -> друг бъкет
       expect(compareQueueImpulseCandidates(fresh, stale, now)).toBeLessThan(0);
     });
-    it('липсваща дистанция до тригера (без entryPrice) винаги губи от присъстваща стойност (честно непълни данни, не фаворизирани)', () => {
+    it('липсваща дистанция до тригера (без primarySl/стоп-дистанция) винаги губи от присъстваща стойност (честно непълни данни, не фаворизирани)', () => {
       const now = FIXED_NOW;
-      const withDist = { symbol: 'AAAUSDT', firstSeenAt: now - 5 * 60000, mapCountMet: 1, entryPrice: 100, evaluatedPrice: 150 };
-      const noDist = { symbol: 'BBBUSDT', firstSeenAt: now - 5 * 60000, mapCountMet: 1, entryPrice: null, evaluatedPrice: 100 };
+      const withDist = { symbol: 'AAAUSDT', firstSeenAt: now - 5 * 60000, mapCountMet: 1, entryPrice: 100, evaluatedPrice: 150, primarySl: 90 }; // голяма, но НАЛИЧНА дистанция (5.0 R)
+      const noDist = { symbol: 'BBBUSDT', firstSeenAt: now - 5 * 60000, mapCountMet: 1, entryPrice: null, evaluatedPrice: 100, primarySl: 95 };
       expect(compareQueueImpulseCandidates(withDist, noDist, now)).toBeLessThan(0);
+    });
+    it('нулева/липсваща стоп-дистанция (primarySl===entryPrice или primarySl:null) се третира като липсваща, не като деление на нула', () => {
+      const now = FIXED_NOW;
+      const zeroStop = { symbol: 'AAAUSDT', firstSeenAt: now - 5 * 60000, mapCountMet: 1, entryPrice: 100, evaluatedPrice: 105, primarySl: 100 }; // стоп-дистанция = 0
+      const withDist = { symbol: 'BBBUSDT', firstSeenAt: now - 5 * 60000, mapCountMet: 1, entryPrice: 100, evaluatedPrice: 150, primarySl: 90 };
+      expect(compareQueueImpulseCandidates(withDist, zeroStop, now)).toBeLessThan(0); // налична (макар голяма) дистанция печели пред невалидна нулева
     });
     it('равна дистанция до тригера (и двете null) -> карта А/Б/В/Г завършеност тайбрейк, после symbol (детерминизъм)', () => {
       const now = FIXED_NOW;
@@ -2698,15 +2719,15 @@ describe('QUEUE IMPULSE + TOP 5 POTENTIAL (20.12.2026, финално одобр
       const d = { symbol: 'AAAUSDT', firstSeenAt: now, mapCountMet: 1 };
       expect(compareQueueImpulseCandidates(c, d, now)).toBeGreaterThan(0); // всичко равно -> symbol.localeCompare ('AAA' < 'ZZZ')
     });
-    it('rankQueueImpulseCandidates - сортира входния списък по действителна близост до тригера (R:R вече без участие, дори обратен на дистанцията), НЕ запълва принудително 5 места', () => {
+    it('rankQueueImpulseCandidates - сортира входния списък по действителна R-нормализирана близост до тригера (R:R вече без участие, дори обратен на дистанцията), НЕ запълва принудително 5 места', () => {
       const now = FIXED_NOW;
       const candidates = [
-        { id: '1', symbol: 'A1USDT', firstSeenAt: now, netRiskRewardRatio: 5, entryPrice: 100, evaluatedPrice: 120 }, // най-добро R:R, но най-далеч - трябва да е ПОСЛЕДЕН
-        { id: '2', symbol: 'A2USDT', firstSeenAt: now, netRiskRewardRatio: 1, entryPrice: 100, evaluatedPrice: 101 }, // най-слабо R:R, но най-близо - трябва да е ПЪРВИ
-        { id: '3', symbol: 'A3USDT', firstSeenAt: now, netRiskRewardRatio: 2, entryPrice: 100, evaluatedPrice: 105 },
+        { id: '1', symbol: 'A1USDT', firstSeenAt: now, netRiskRewardRatio: 5, entryPrice: 100, evaluatedPrice: 120, primarySl: 95 }, // най-добро R:R, но най-далеч (20/5=4.0R) - трябва да е ПОСЛЕДЕН
+        { id: '2', symbol: 'A2USDT', firstSeenAt: now, netRiskRewardRatio: 1, entryPrice: 100, evaluatedPrice: 101, primarySl: 95 }, // най-слабо R:R, но най-близо (1/5=0.2R) - трябва да е ПЪРВИ
+        { id: '3', symbol: 'A3USDT', firstSeenAt: now, netRiskRewardRatio: 2, entryPrice: 100, evaluatedPrice: 105, primarySl: 95 }, // 5/5=1.0R
       ];
       const { ranked, top5 } = rankQueueImpulseCandidates(candidates, now);
-      expect(ranked.map(c => c.id)).toEqual(['2', '3', '1']); // възходящо по дистанция до тригера, R:R-то (5>2>1) е огледално обратно - доказва че не то решава
+      expect(ranked.map(c => c.id)).toEqual(['2', '3', '1']); // възходящо по R-нормализирана дистанция до тригера, R:R-то (5>2>1) е огледално обратно - доказва че не то решава
       expect(top5.length).toBe(3); // без принудително запълване до 5
     });
 
