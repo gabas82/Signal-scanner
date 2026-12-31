@@ -8,6 +8,7 @@ import { describe, it, expect } from 'vitest';
 import {
   computeDiscoveryPoolUpdate, updateDiscoveryFullSlotsDiagnostic, buildMrLifecycleRearmStats,
   buildDiscoveryZeroScoreLockUpdate, updateDiscoveryZeroScoreLockDiagnostic,
+  buildDiscoverySetupStagnationUpdate, updateDiscoverySetupStagnationDiagnostic,
   buildMrSetupCreatedRecord, buildMrArmedCreatedRecord, buildMrArmedResetRecord,
   DISCOVERY_POOL_MAX_SIZE, DISCOVERY_WEAK_SCORE_THRESHOLD, DISCOVERY_WEAK_TICK_LIMIT,
   updateDiscoveryPool, ARMED_EXPIRY_HOURS,
@@ -278,6 +279,91 @@ describe('updateDiscoveryZeroScoreLockDiagnostic - KV wiring (активен к�
     const archived = JSON.parse(await kv.get('discoveryzeroscorelockarchive:KERNELUSDT:1000'));
     expect(archived.durationMin).toBeCloseTo(10, 5);
     const active = JSON.parse(await kv.get('discoveryzeroscorelockactive'));
+    expect(active.KERNELUSDT).toBeUndefined();
+  });
+});
+
+// ЕТАП II ревизия, т.4 SETUP (31.12.2026, собственик - "вариант 2: първо
+// наблюдение и телеметрия. Не освобождаваме валиден SETUP само поради
+// възраст или конкуренция за слот"). Огледално на ZERO-SCORE LOCK тестовете
+// по-горе - доказва, че диагностиката е ЧИСТО observability (не пипа
+// locked/eviction решението), следи КОНКРЕТНО "заключен заради SETUP, никога
+// не е достигнал ARMED" продължителността.
+describe('buildDiscoverySetupStagnationUpdate - продължителност на SETUP-locked слот БЕЗ нито едно ARMED (собственик, Етап II т.4, 31.12.2026)', () => {
+  it('стартира нов стрийк за заключен член с активен SETUP и НИКОГА armed', () => {
+    const { active, closed } = buildDiscoverySetupStagnationUpdate(null, [{ symbol: 'KERNELUSDT', locked: true }], { KERNELUSDT: { hasSetup: true, hasArmed: false } }, 1000);
+    expect(active.KERNELUSDT).toEqual({ since: 1000, lastSeenAt: 1000 });
+    expect(closed).toHaveLength(0);
+  });
+
+  it('член БЕЗ активен SETUP (hasSetup:false) НЕ стартира стрийк, дори ако е locked', () => {
+    const { active } = buildDiscoverySetupStagnationUpdate(null, [{ symbol: 'ALABUSDT', locked: true }], { ALABUSDT: { hasSetup: false, hasArmed: false } }, 1000);
+    expect(active.ALABUSDT).toBeUndefined();
+  });
+
+  it('член, КОЙТО вече е/е бил ARMED (hasArmed:true), НЕ се брои за стагниращ - доказано прогресирал, независимо колко дълго SETUP стои локиран след това', () => {
+    const { active } = buildDiscoverySetupStagnationUpdate(null, [{ symbol: 'ARMEDUSDT', locked: true }], { ARMEDUSDT: { hasSetup: true, hasArmed: true } }, 1000);
+    expect(active.ARMEDUSDT).toBeUndefined();
+  });
+
+  it('продължава съществуващ стрийк (запазва since, обновява lastSeenAt)', () => {
+    const prevActive = { KERNELUSDT: { since: 1000, lastSeenAt: 1000 } };
+    const { active } = buildDiscoverySetupStagnationUpdate(prevActive, [{ symbol: 'KERNELUSDT', locked: true }], { KERNELUSDT: { hasSetup: true, hasArmed: false } }, 2000);
+    expect(active.KERNELUSDT).toEqual({ since: 1000, lastSeenAt: 2000 });
+  });
+
+  it('затваря стрийк щом членът най-после достигне ARMED (hasArmed става true)', () => {
+    const prevActive = { KERNELUSDT: { since: 1000, lastSeenAt: 1500 } };
+    const { active, closed } = buildDiscoverySetupStagnationUpdate(prevActive, [{ symbol: 'KERNELUSDT', locked: true }], { KERNELUSDT: { hasSetup: true, hasArmed: true } }, 2000);
+    expect(active.KERNELUSDT).toBeUndefined();
+    expect(closed).toEqual([{ symbol: 'KERNELUSDT', since: 1000, endAt: 2000, durationMin: (2000 - 1000) / 60000 }]);
+  });
+
+  it('затваря стрийк щом членът вече не е заключен (SETUP се е изчистил/напуснал pool-а)', () => {
+    const prevActive = { KERNELUSDT: { since: 1000, lastSeenAt: 1500 } };
+    const { active, closed } = buildDiscoverySetupStagnationUpdate(prevActive, [], {}, 2000);
+    expect(active.KERNELUSDT).toBeUndefined();
+    expect(closed).toHaveLength(1);
+    expect(closed[0].symbol).toBe('KERNELUSDT');
+  });
+
+  it('независими стрийкове за различни символи едновременно', () => {
+    const { active } = buildDiscoverySetupStagnationUpdate(null, [
+      { symbol: 'KERNELUSDT', locked: true },
+      { symbol: 'ALABUSDT', locked: true },
+    ], { KERNELUSDT: { hasSetup: true, hasArmed: false }, ALABUSDT: { hasSetup: true, hasArmed: false } }, 1000);
+    expect(Object.keys(active).sort()).toEqual(['ALABUSDT', 'KERNELUSDT']);
+  });
+});
+
+describe('updateDiscoverySetupStagnationDiagnostic - KV wiring (активен ключ + per-символ архив, собствен namespace от ZERO-SCORE)', () => {
+  function fakeKv() {
+    const store = new Map();
+    return {
+      async get(key) { return store.has(key) ? store.get(key) : null; },
+      async put(key, value) { store.set(key, value); },
+      async delete(key) { store.delete(key); },
+      _store: store,
+    };
+  }
+
+  it('персистира active обекта в ЕДИН консолидиран ключ, отделен от discoveryzeroscorelockactive', async () => {
+    const kv = fakeKv();
+    const env = { ALERT_STATE: kv };
+    await updateDiscoverySetupStagnationDiagnostic(env, [{ symbol: 'KERNELUSDT', locked: true }], { KERNELUSDT: { hasSetup: true, hasArmed: false } }, 1000);
+    const active = JSON.parse(await kv.get('discoverysetupstagnationactive'));
+    expect(active.KERNELUSDT.since).toBe(1000);
+    expect(await kv.get('discoveryzeroscorelockactive')).toBeNull();
+  });
+
+  it('архивира ЗАТВОРЕН стрийк на отделен per-символ ключ щом членът достигне ARMED', async () => {
+    const kv = fakeKv();
+    const env = { ALERT_STATE: kv };
+    await updateDiscoverySetupStagnationDiagnostic(env, [{ symbol: 'KERNELUSDT', locked: true }], { KERNELUSDT: { hasSetup: true, hasArmed: false } }, 1000);
+    await updateDiscoverySetupStagnationDiagnostic(env, [{ symbol: 'KERNELUSDT', locked: true }], { KERNELUSDT: { hasSetup: true, hasArmed: true } }, 601000); // най-после ARMED - затваря
+    const archived = JSON.parse(await kv.get('discoverysetupstagnationarchive:KERNELUSDT:1000'));
+    expect(archived.durationMin).toBeCloseTo(10, 5);
+    const active = JSON.parse(await kv.get('discoverysetupstagnationactive'));
     expect(active.KERNELUSDT).toBeUndefined();
   });
 });

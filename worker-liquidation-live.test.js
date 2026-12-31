@@ -965,11 +965,16 @@ describe('RECALL LONG - MAX CHASE/ZONE suppression гейт на WhatsApp ENTRY 
     const block = workerSrc.slice(idx, idx + 150);
     expect(block).toContain("if (trendEntryResult.entryQualityTier !== 'D' && !slTpForWhatsapp?.notificationSuppressed) {");
   });
-  it('Telegram MR (processMrPoolMember) - потвърждение, че КАНАЛЪТ ВЕЧЕ проверява notificationSuppressed преди sendTelegram (не се нуждае от фикс, само потвърждение)', () => {
+  // ПОПРАВКА (т.12, 31.12.2026) - реалният sendTelegram вече е изместен в
+  // отделната attemptMrSignalDelivery (виж worker-mr-integration.test.js,
+  // describe "attemptMrSignalDelivery..."); тук потвърждаваме само че
+  // КАНАЛЪТ продължава да проверява notificationSuppressed/duplicateSuppression
+  // преди да конструира episode.ss.signalDelivery (гейтваната точка).
+  it('Telegram MR (processMrPoolMember) - потвърждение, че КАНАЛЪТ ВЕЧЕ проверява notificationSuppressed преди episode.ss.signalDelivery (не се нуждае от фикс, само потвърждение)', () => {
     const idx = workerSrc.indexOf('if (!notificationSuppressed && !duplicateSuppression.suppressed) {');
     expect(idx).toBeGreaterThan(-1);
-    const block = workerSrc.slice(idx, idx + 350);
-    expect(block).toContain('await sendTelegram(env, text);');
+    const block = workerSrc.slice(idx, idx + 850);
+    expect(block).toContain('episode.ss.signalDelivery = buildInitialMrSignalDelivery(text, {');
   });
   it('гейтът е ЧИСТО добавъчен - И (not OR) с entryQualityTier, никога не праща, когато преди не би пратило', () => {
     // Регресия срещу обратна грешка (OR вместо AND би ЗАСЛАБИЛО защитата).

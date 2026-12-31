@@ -223,18 +223,36 @@ describe('ПЕРМАНЕНТНА СТАТИСТИКА ПО СИГНАЛ (sigstat
       expect(recBlock).toContain('delivery: asDeliveryResult');
     });
 
-    it('ENTRY (Telegram MR experimental) - recordSigStat СЛЕД await sendTelegram(env, text), носи referenceLadder+individualTargets+delivery', () => {
-      const block = workerSrc.slice(idxMrPool, idxMrPool + 47400); // 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия + 29.12.2026 кръг 3 counterStructureBreak5m + 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) изтласкаха разстоянието допълнително - margin
-      const sendIdx = block.indexOf('const mrDeliveryResult = await sendTelegram(env, text);');
+    // ПОПРАВКА (т.12, 31.12.2026) - реалният sendTelegram + recordSigStat за
+    // Ф3 ENTRY вече е изместен в отделната attemptMrSignalDelivery (sigStatContext
+    // се замразява при ENTRY момента в processMrPoolMember - entryPrice/sl/
+    // individualTargets - виж "wiring - processMrPoolMember вика
+    // attemptMrSignalDelivery..." в worker-mr-integration.test.js за
+    // ENTRY->sigStatContext freeze проверката).
+    it('ENTRY (Telegram MR experimental) - attemptMrSignalDelivery: recordSigStat СЛЕД await sendTelegram(env, d.text), носи referenceLadder+individualTargets+delivery', () => {
+      const idx = workerSrc.indexOf('async function attemptMrSignalDelivery(');
+      expect(idx).toBeGreaterThan(-1);
+      const block = workerSrc.slice(idx, idx + 1500);
+      const sendIdx = block.indexOf('const result = await sendTelegram(env, d.text);');
       const recIdx = block.indexOf('SIGSTAT_STAGE.ENTRY', sendIdx);
       expect(sendIdx).toBeGreaterThan(-1);
       expect(recIdx).toBeGreaterThan(sendIdx);
       const recBlock = block.slice(recIdx, recIdx + 500);
-      expect(recBlock).toContain('entryPrice: experimental.entryPriceBinance');
-      expect(recBlock).toContain('sl: experimental.primarySl');
-      expect(recBlock).toContain('individualTargets: experimental.tpLadder');
+      expect(recBlock).toContain('entryPrice: ctx.entryPrice');
+      expect(recBlock).toContain('sl: ctx.sl');
+      expect(recBlock).toContain('individualTargets: ctx.individualTargets');
       expect(recBlock).toContain('referenceLadder:');
-      expect(recBlock).toContain('delivery: mrDeliveryResult');
+      expect(recBlock).toContain('delivery: result');
+
+      // sigStatContext се замразява при ENTRY детекцията, ПРЕДИ да се чака
+      // доставка - entryPrice/sl/individualTargets идват от истинските
+      // experimental стойности, не произволни.
+      const ctxIdx = workerSrc.indexOf('episode.ss.signalDelivery = buildInitialMrSignalDelivery(text, {');
+      expect(ctxIdx).toBeGreaterThan(-1);
+      const ctxBlock = workerSrc.slice(ctxIdx, ctxIdx + 400);
+      expect(ctxBlock).toContain('entryPrice: experimental.entryPriceBinance');
+      expect(ctxBlock).toContain('sl: experimental.primarySl');
+      expect(ctxBlock).toContain('individualTargets: experimental.tpLadder');
     });
 
     it('WhatsApp batch случаите (ADAPTIVE SHORT + ENTRY) НЕ подават delivery - честно ограничение, batch-ва се СЛЕД известието, не изпраща директно (17.12.2026)', () => {

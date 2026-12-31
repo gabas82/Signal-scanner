@@ -11199,6 +11199,58 @@ async function updateDiscoveryZeroScoreLockDiagnostic(env, newPool, now) {
   } catch (e) { console.error(`DISCOVERY ZERO-SCORE LOCK diagnostic error: ${e.message}`); }
 }
 
+// ═══ DISCOVERY SETUP STAGNATION DIAGNOSTIC (Етап II ревизия, т.4 SETUP,
+// 31.12.2026, собственик - "вариант 2: първо наблюдение и телеметрия. Не
+// освобождаваме валиден SETUP само поради възраст или конкуренция за слот")
+// ═══════════════════════════════════════════════════════════════════════
+// Различно от DISCOVERY ZERO-SCORE LOCK по-горе (следи score===0, независимо
+// от SETUP/ARMED) - тук следим КОНКРЕТНО "локиран слот заради активен SETUP,
+// който НИКОГА не е прогресирал до ARMED" - точно отвореният въпрос от
+// независимия преглед (локиран SETUP държи слота безусловно, неограничено
+// дълго, ако никога не прерасне в ARMED - дали това реално блокира капацитет
+// на практика, или е рядко изключение). ЧИСТО observability - identical
+// гаранция като ZERO-SCORE/FULL-SLOTS диагностиките по-горе: собствен KV
+// namespace, собствен try/catch, НУЛЕВО влияние върху isDiscoveryPoolMemberLocked/
+// computeDiscoveryPoolUpdate/известията - лок-решението остава изцяло
+// непипнато, докато не се натрупат достатъчно реални данни за решение.
+// hasArmed е "някога armed" (sigstate.armed != null), НЕ "currently live
+// armed" - member, който веднъж е достигнал ARMED (дори вече изтекъл по
+// ARMED_EXPIRY_HOURS), е доказано прогресирал и НЕ се брои за стагниращ,
+// колкото и дълго SETUP да стои локиран след това.
+function buildDiscoverySetupStagnationUpdate(activeState, lockedPoolMembers, setupInfoBySymbol, now) {
+  const active = activeState ? { ...activeState } : {};
+  const stillStagnant = new Set();
+  for (const m of lockedPoolMembers) {
+    const info = setupInfoBySymbol[m.symbol];
+    if (info && info.hasSetup && !info.hasArmed) {
+      stillStagnant.add(m.symbol);
+      active[m.symbol] = active[m.symbol] ? { ...active[m.symbol], lastSeenAt: now } : { since: now, lastSeenAt: now };
+    }
+  }
+  const closed = [];
+  for (const symbol of Object.keys(active)) {
+    if (!stillStagnant.has(symbol)) {
+      closed.push({ symbol, since: active[symbol].since, endAt: now, durationMin: (now - active[symbol].since) / 60000 });
+      delete active[symbol];
+    }
+  }
+  return { active, closed };
+}
+// Wiring - огледално на updateDiscoveryZeroScoreLockDiagnostic по-горе.
+async function updateDiscoverySetupStagnationDiagnostic(env, newPool, setupInfoBySymbol, now) {
+  if (!env.ALERT_STATE) return;
+  try {
+    const raw = await env.ALERT_STATE.get('discoverysetupstagnationactive');
+    const activeState = raw ? JSON.parse(raw) : {};
+    const lockedPoolMembers = (newPool || []).filter((m) => m.locked);
+    const { active, closed } = buildDiscoverySetupStagnationUpdate(activeState, lockedPoolMembers, setupInfoBySymbol, now);
+    await env.ALERT_STATE.put('discoverysetupstagnationactive', JSON.stringify(active));
+    for (const c of closed) {
+      await env.ALERT_STATE.put(`discoverysetupstagnationarchive:${c.symbol}:${c.since}`, JSON.stringify(c));
+    }
+  } catch (e) { console.error(`DISCOVERY SETUP STAGNATION diagnostic error: ${e.message}`); }
+}
+
 // Wiring: чете/пише discoverypool в KV, чете sigstate само за текущите (макс.
 // DISCOVERY_POOL_MAX_SIZE) pool членове, за да прецени locked статуса им -
 // собствен try/catch, за да не завлече вече записаните score-ове по-горе,
@@ -11216,8 +11268,15 @@ async function updateDiscoveryPool(env, scoresBySymbol, now = Date.now(), wakeup
     const lockedSymbols = new Set();
     const trapBySymbol = {};
     const lockedDirectionBySymbol = {};
+    // setupInfoBySymbol (Етап II ревизия, т.4 SETUP, 31.12.2026) - за
+    // updateDiscoverySetupStagnationDiagnostic по-долу, чисто observability -
+    // виж коментара там. hasArmed е "някога armed" (sigstate.armed != null),
+    // НЕ currently-live - разчита на СЪЩИЯ вече зареден sigstate тук, нулево
+    // допълнително KV четене.
+    const setupInfoBySymbol = {};
     for (const member of currentPool) {
       const sigstate = await loadSymbolState(env, member.symbol);
+      setupInfoBySymbol[member.symbol] = { hasSetup: !!(sigstate && sigstate.setup), hasArmed: !!(sigstate && sigstate.armed) };
       if (isDiscoveryPoolMemberLocked(sigstate, now)) {
         lockedSymbols.add(member.symbol);
         // ARMED е по-напреднал етап от SETUP - предпочитаме посоката му, щом е
@@ -11245,6 +11304,10 @@ async function updateDiscoveryPool(env, scoresBySymbol, now = Date.now(), wakeup
     // updateDiscoveryZeroScoreLockDiagnostic по-горе) - собствен try/catch
     // вътре, нулево влияние върху pool/известие логиката по-долу.
     await updateDiscoveryZeroScoreLockDiagnostic(env, newPool, now);
+    // DISCOVERY SETUP STAGNATION DIAGNOSTIC (Етап II ревизия, т.4 SETUP,
+    // виж коментара над updateDiscoverySetupStagnationDiagnostic по-горе) -
+    // собствен try/catch вътре, нулево влияние върху pool/известие логиката.
+    await updateDiscoverySetupStagnationDiagnostic(env, newPool, setupInfoBySymbol, now);
 
     await env.ALERT_STATE.put('discoverypool', JSON.stringify(newPool));
     if (exited.length) {
@@ -12230,6 +12293,7 @@ export {
   // ДОСТАВКА С RETRY (Жокер одит т.18/19, 25.12.2026) - заменя старото
   // dispatchEarlyEntryNotifications (еднократен дедуп, никога retry).
   attemptEarlyEntryDelivery, buildInitialEarlyEntryDelivery, classifyEarlyEntryDeliveryOutcome, revalidateEarlyEntryBeforeRetry,
+  attemptMrSignalDelivery, buildInitialMrSignalDelivery,
   isEarlyEntryImpulseWindowExpired,
   EARLY_ENTRY_DELIVERY_MAX_ATTEMPTS, EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS, EARLY_ENTRY_DELIVERY_EXPIRE_MS,
   // ЕДИННА МЕТОДОЛОГИЯ ЗА СРАВНЕНИЕ (задача №5, 26.12.2026) - изложени само
@@ -12252,6 +12316,7 @@ export {
   computeDiscoveryPoolUpdate, updateDiscoveryFullSlotsDiagnostic, buildMrLifecycleRearmStats, updateDiscoveryPool,
   ARMED_EXPIRY_HOURS,
   buildDiscoveryZeroScoreLockUpdate, updateDiscoveryZeroScoreLockDiagnostic,
+  buildDiscoverySetupStagnationUpdate, updateDiscoverySetupStagnationDiagnostic,
   isDiscoveryPoolMemberLocked, DISCOVERY_POOL_MAX_SIZE, DISCOVERY_WEAK_SCORE_THRESHOLD, DISCOVERY_WEAK_TICK_LIMIT,
   resolveMrPriceScale, MR_PRICE_SCALE_CANDIDATES, MR_PRICE_SCALE_SANE_PCT_BOUND,
   rankMrShadowF, rankMrShadowFBounded, MR_SHADOW_RANK_VARIANTS, computeMrPoolShadowDiff,
@@ -19067,18 +19132,22 @@ async function processMrPoolMember(env, member, now) {
       });
     }
     if (!notificationSuppressed && !duplicateSuppression.suppressed) {
-      episode.ss.signal_sent = now;
       // TELEGRAM, НЕ sendWhatsApp - отделен канал по изрична заявка на
       // собственика (30.11), за да не се губят/смесват с обичайните CORE/
-      // DISCOVERY WhatsApp известия.
-      const mrDeliveryResult = await sendTelegram(env, text);
-      await recordSigStat(env, buildSigStatRecord({
-        symbol: member.symbol, direction: experimental.direction, channel: 'telegram_mr', stage: SIGSTAT_STAGE.ENTRY, at: now, mode: matureEntry.mode,
-        entryPrice: experimental.entryPriceBinance, sl: experimental.primarySl,
-        individualTargets: experimental.tpLadder ?? (experimental.primaryTp != null ? { tp1: experimental.primaryTp } : null),
-        referenceLadder: experimental.entryPriceBinance != null ? calcTakeProfitLevels(experimental.entryPriceBinance, experimental.direction) : null,
-        delivery: mrDeliveryResult,
-      }));
+      // DISCOVERY WhatsApp известия. ПОПРАВКА (т.12, 31.12.2026) - виж
+      // коментара над attemptMrSignalDelivery по-горе - тук само се
+      // КОНСТРУИРА персистираната delivery state машина (текстът/контекстът
+      // се замразяват ЕДНОКРАТНО, в самия момент на ENTRY); РЕАЛНОТО
+      // изпращане (пръв опит И всеки следващ retry) се случва ЕДИНСТВЕНО в
+      // безусловния call в края на тая функция - СЪЩИЯТ код path за "пръв
+      // опит" и "повторен опит", без дублиране на логика.
+      if (!episode.ss.signalDelivery) {
+        episode.ss.signalDelivery = buildInitialMrSignalDelivery(text, {
+          symbol: member.symbol, direction: experimental.direction, mode: matureEntry.mode,
+          entryPrice: experimental.entryPriceBinance, sl: experimental.primarySl,
+          individualTargets: experimental.tpLadder ?? (experimental.primaryTp != null ? { tp1: experimental.primaryTp } : null),
+        });
+      }
     } else if (duplicateSuppression.suppressed) {
       // Честно записваме ПРИЧИНАТА (т.3 - "защо потвърден, блокиран или
       // отпаднал") - episode.status остава 'mature' (входът Е реален, Entry
@@ -19127,8 +19196,77 @@ async function processMrPoolMember(env, member, now) {
     episode.experimental = buildMrExperimentalSignal({ matureEntry: backfillEntry, result, mrEvent, now, liqRelayLiveState });
   }
 
+  // КОНТРОЛИРАН RETRY ЗА PENDING/FAILED/UNKNOWN MR STANDARD ДОСТАВКА (т.12,
+  // 31.12.2026) - виж коментара над attemptMrSignalDelivery по-горе. Викан
+  // БЕЗУСЛОВНО на ВСЕКИ тик (огледално на attemptEarlyEntryDelivery call
+  // site-а другаде) - обслужва едновременно ПЪРВИЯ опит (episode.ss.signalDelivery
+  // току-що създаден по-горе, status:'pending', attempts:0 -> изпраща СЕГА)
+  // И всеки следващ retry на по-късен тик (episode.status вече 'mature',
+  // извън matureEntry блока по-горе, но signalDelivery все още персистиран
+  // на episode) - функцията сама е no-op (връща false), ако няма
+  // signalDelivery или вече е 'sent'.
+  if (episode) await attemptMrSignalDelivery(env, episode, now);
+
   if (episode) await saveMrEpisode(env, episode);
   return updated;
+}
+
+// ═══ MR STANDARD SIGNAL DELIVERY (Етап II ревизия, т.12, 31.12.2026,
+// собственик - "signal_sent се записва само след потвърдено успешно
+// приемане от Telegram. Провери неуспешна доставка, повторен опит, timeout
+// с неясен резултат и защита срещу дублиране. Без промяна на ENTRY
+// логиката.") ════════════════════════════════════════════════════════════
+// ПРЕДИ тая поправка: episode.ss.signal_sent = now се пишеше БЕЗУСЛОВНО
+// ПРЕДИ sendTelegram (виж processMrPoolMember по-горе) - дори при реален
+// HTTP провал/timeout, полето лъжливо твърдеше "изпратено". Поправка,
+// огледална на established EARLY ENTRY delivery механизма
+// (attemptEarlyEntryDelivery/classifyEarlyEntryDeliveryOutcome по-долу,
+// задача №49/Жокер одит т.18) - СЪЩИТЕ константи
+// (EARLY_ENTRY_DELIVERY_MAX_ATTEMPTS=3, EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS=5мин),
+// нулева нова произволна стойност. НЕ пипа ENTRY/VETO/посока - episode.ss.entry
+// се пише точно както преди, в СЪЩИЯ момент; само ДОСТАВКАТА на известието
+// вече е персистирана, retry-ваема state машина:
+//   - 'pending' -> 'sent' (result.ok, потвърден HTTP отговор) - ЕДИНСТВЕНИЯТ
+//     момент, в който signal_sent получава стойност.
+//   - 'pending' -> 'failed' (result.status присъства, реален грешен HTTP
+//     отговор) - retry-ваемо, огледално на EARLY ENTRY "потвърден неуспех".
+//   - 'pending' -> 'unknown' (мрежово изключение/timeout, НИКОГА HTTP
+//     отговор) - честно "неясен резултат", НЕ третирано като нито сигурен
+//     успех, нито сигурен провал - СЪЩИЯТ ограничен retry/cooldown, за да не
+//     се изгуби реален сигнал само защото fetch-ът е бил прекъснат.
+// ЗАЩИТА СРЕЩУ ДУБЛИРАНЕ: d.status==='sent' спира ВСЯКА по-нататъшна
+// доставка завинаги (терминално); d.attempts>=MAX спира след изчерпан таван
+// (остава видимо в диагностиката); cooldown пази от веднага-повторен опит в
+// СЪЩИЯ/следващия тик. text/sigStatContext се замразяват ЕДНОКРАТНО в
+// момента на ENTRY (episode.ss.signalDelivery, създаден вътре в самия
+// matureEntry блок на processMrPoolMember по-горе) - retry изпраща ТОЧНО
+// СЪЩИЯ текст, не прекомпозира сигнала от текущи данни (т.12 не е
+// ревалидация на съдържанието, само на доставката).
+function buildInitialMrSignalDelivery(text, sigStatContext) {
+  return { status: 'pending', attempts: 0, lastAttemptAt: null, lastError: null, sentAt: null, text, sigStatContext };
+}
+async function attemptMrSignalDelivery(env, episode, now) {
+  const d = episode?.ss?.signalDelivery;
+  if (!d || d.status === 'sent') return false; // нищо за правене ИЛИ вече потвърдено - защита срещу дублиране
+  if (d.attempts >= EARLY_ENTRY_DELIVERY_MAX_ATTEMPTS) return false; // таван изчерпан, остава видимо в диагностиката
+  if (d.lastAttemptAt != null && (now - d.lastAttemptAt) < EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS) return false; // контролиран retry, не веднага
+  const result = await sendTelegram(env, d.text);
+  d.attempts += 1;
+  d.lastAttemptAt = now;
+  d.status = classifyEarlyEntryDeliveryOutcome(result); // reuse established sent/failed/unknown класификатор
+  d.lastError = (result && !result.ok) ? (result.error ?? (result.status != null ? `HTTP ${result.status}` : null)) : null;
+  if (d.status === 'sent') {
+    d.sentAt = now;
+    episode.ss.signal_sent = now; // ЕДИНСТВЕНИЯТ момент - потвърден успех, не предварително
+  }
+  const ctx = d.sigStatContext || {};
+  await recordSigStat(env, buildSigStatRecord({
+    symbol: ctx.symbol, direction: ctx.direction, channel: 'telegram_mr', stage: SIGSTAT_STAGE.ENTRY, at: now, mode: ctx.mode,
+    entryPrice: ctx.entryPrice, sl: ctx.sl, individualTargets: ctx.individualTargets,
+    referenceLadder: ctx.entryPrice != null ? calcTakeProfitLevels(ctx.entryPrice, ctx.direction) : null,
+    delivery: result,
+  }));
+  return true;
 }
 
 // ---- MR INTEGRATION - tick orchestrator (извиква се от scheduled()) -------
