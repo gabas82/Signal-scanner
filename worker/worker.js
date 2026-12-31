@@ -12349,6 +12349,7 @@ export {
   buildAdaptiveShortSignal, buildAdaptiveShortMessage,
   ADAPTIVE_SHORT_SL_ATR_MULT, ADAPTIVE_SHORT_TP_ATR_MULT, ADAPTIVE_SHORT_VALID_HOURS, ADAPTIVE_SHORT_COOLDOWN_MIN,
   classifyAdaptiveShortOutcomeR, classifyAdaptiveShortOutcomeRLegacy, classifyAdaptiveShortOutcomeRHeuristic, isAdaptiveShortRecordResolved, buildAdaptiveShortComparison,
+  classifyAdaptiveShortUnconfirmedReason,
   summarizeAdaptiveShortRSeries, ADAPTIVE_SHORT_TOTAL_COST_PCT, buildAdaptiveShortAgeBreakdown, FIRST_TOUCH_DEPLOY_AT,
   evaluateAdaptiveShortCandidate, recordAdaptiveShortFunnelEvent, loadAdaptiveShortFunnelEvents, buildAdaptiveShortFunnelSummary,
   ADAPTIVE_SHORT_FUNNEL_INDEX_KEY, ADAPTIVE_SHORT_FUNNEL_INDEX_MAX,
@@ -14922,7 +14923,13 @@ function buildAdaptiveShortFunnelSummary(events, since, until) {
   const inRange = (events || []).filter(e => e && e.at >= since && e.at <= until);
   const byStage = {};
   const byChannel = {};
-  const oppKeys = new Set();
+  // ДИАГНОСТИЧНО ДОПЪЛНЕНИЕ (31.12.2026, собственик - "разликата 106->104 да
+  // бъде проследима") - Map вместо Set, за да пазим КОИ конкретни събития
+  // са се сблъскали на един bucket (symbol+5мин), не само крайния брой.
+  // Това е funnel-ниво дедупликация (ВСИЧКИ stage-ове, вкл. blocked) -
+  // ОТДЕЛНА от duplicateOpportunities по-долу (само сред ПОТВЪРДЕНИТЕ
+  // adaptiveShort записи) - затова двата списъка не се очаква да съвпадат.
+  const oppMap = new Map();
   const confirmedLatenciesMin = [];
   for (const e of inRange) {
     byStage[e.stage] = (byStage[e.stage] || 0) + 1;
@@ -14930,7 +14937,9 @@ function buildAdaptiveShortFunnelSummary(events, since, until) {
     byChannel[e.channel].detected++;
     if (e.stage === 'confirmed') byChannel[e.channel].confirmed++;
     else byChannel[e.channel].blocked++;
-    oppKeys.add(`${e.symbol}:${Math.floor(e.at / 300000)}`);
+    const bucketKey = `${e.symbol}:${Math.floor(e.at / 300000)}`;
+    if (!oppMap.has(bucketKey)) oppMap.set(bucketKey, []);
+    oppMap.get(bucketKey).push({ symbol: e.symbol, at: e.at, channel: e.channel, stage: e.stage });
     // ЗАКЪСНЕНИЕ НА ВХОДА (14.12.2026, т.2 от наблюдателната директива -
     // "време от началото на реалното движение до изпращането на сигнала") -
     // refAt е референтната точка на detectAdaptiveShortMove (свещта
@@ -14946,12 +14955,26 @@ function buildAdaptiveShortFunnelSummary(events, since, until) {
   const medianLatencyMin = midLen
     ? (midLen % 2 === 1 ? confirmedLatenciesMin[(midLen - 1) / 2] : (confirmedLatenciesMin[midLen / 2 - 1] + confirmedLatenciesMin[midLen / 2]) / 2)
     : null;
+  // funnelDuplicates - всяко събитие СЛЕД първото на даден bucket (symbol+
+  // 5мин), независимо от канал/stage - точно обясняват totalDetected->
+  // uniqueOpportunities разликата (за разлика от duplicateOpportunities,
+  // която гледа само confirmed adaptiveShort записите).
+  const funnelDuplicates = [];
+  for (const occurrences of oppMap.values()) {
+    for (let i = 1; i < occurrences.length; i++) {
+      funnelDuplicates.push({
+        symbol: occurrences[i].symbol, at: occurrences[i].at, channel: occurrences[i].channel, stage: occurrences[i].stage,
+        duplicateOfEvent: { at: occurrences[0].at, channel: occurrences[0].channel, stage: occurrences[0].stage },
+      });
+    }
+  }
   return {
     totalDetected: inRange.length,
     byStage,
     byChannel,
-    uniqueOpportunities: oppKeys.size,
+    uniqueOpportunities: oppMap.size,
     medianSignalLatencyMin: medianLatencyMin,
+    funnelDuplicates,
   };
 }
 
@@ -15303,6 +15326,32 @@ function summarizeAdaptiveShortRSeries(rs, label) {
 // РАВНОМЕРНО от всеки резултат (печеливш или губещ) - реално се плаща при
 // всяко влизане+излизане, независимо от изхода.
 const ADAPTIVE_SHORT_TOTAL_COST_PCT = MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE * 2 + 0.05;
+// ДИАГНОСТИЧНО ДОПЪЛНЕНИЕ (31.12.2026, собственик - "точна разбивка на
+// непотвърдените резултати по причина, историческите отделени от
+// нееднозначната последователност и липсващите данни, неизвестните
+// остават UNKNOWN") - прилага се САМО върху записи, вече преброени в
+// unconfirmedCount (резолвнати, но classifyFn връща null). Чете единствено
+// firstTouch/firstTouchGapReason полетата, вече записани от
+// resolveAdaptiveShortFirstTouch - нулева допълнителна заявка.
+// 'ambiguous_same_candle' - TP и SL в ЕДНА свещ, недоказан ред (firstTouch
+//   === 'unconfirmed_sequence', независимо от конкретния gapReason -
+//   виж двата различни early-return пътя в resolveAdaptiveShortFirstTouch).
+// 'insufficient_data' - firstTouch Е бил изчислен, но данните не стигат
+//   (missing_pending_fields/no_candles_in_window/insufficient_candle_history).
+// 'pre_deploy_backlog' - записът НИКОГА не е имал firstTouch изчислен
+//   (firstTouch==null И firstTouchGapReason==null) - резолвнал се е и е
+//   напуснал pendingOutcomes ПРЕДИ 23.12.2026 deploy-а, затова завинаги
+//   остава без firstTouch (виж коментара над isAdaptiveShortRecordResolved).
+// 'unknown' - честно UNKNOWN за всичко извън трите установени случая -
+//   без предположения.
+function classifyAdaptiveShortUnconfirmedReason(record) {
+  if (record.firstTouch === 'unconfirmed_sequence') return 'ambiguous_same_candle';
+  if (record.firstTouchGapReason === 'missing_pending_fields'
+    || record.firstTouchGapReason === 'no_candles_in_window'
+    || record.firstTouchGapReason === 'insufficient_candle_history') return 'insufficient_data';
+  if (record.firstTouch == null && record.firstTouchGapReason == null) return 'pre_deploy_backlog';
+  return 'unknown';
+}
 function buildAdaptiveShortComparison(records, { slAtrMult, tpAtrMult, label, classifyFn = classifyAdaptiveShortOutcomeR, totalCostPct = ADAPTIVE_SHORT_TOTAL_COST_PCT }) {
   const rs = [];
   const netRs = [];
@@ -15312,7 +15361,16 @@ function buildAdaptiveShortComparison(records, { slAtrMult, tpAtrMult, label, cl
   // но classifyFn нарочно връща null, защото TP/SL последователността е
   // нееднозначна или ценовото покритие е недостатъчно (виж
   // classifyAdaptiveShortOutcomeR по-горе) - НЕ се смесва с wins/losses.
+  // unconfirmedReasonBreakdown (31.12.2026) - само когато classifyFn е
+  // ПЪРВИЧНИЯТ firstTouch-базиран класификатор (classifyAdaptiveShortOutcomeR) -
+  // за baseline/legacy/heuristic класификаторите firstTouch полетата не са
+  // релевантни за ТЯХНАТА собствена null-причина (различна методология),
+  // затова разбивката там остава null, не подвеждащо преброена.
   let unresolvedCount = 0, unconfirmedCount = 0;
+  const trackUnconfirmedReasons = classifyFn === classifyAdaptiveShortOutcomeR;
+  const unconfirmedReasonBreakdown = trackUnconfirmedReasons
+    ? { ambiguous_same_candle: 0, insufficient_data: 0, pre_deploy_backlog: 0, unknown: 0 }
+    : null;
   for (const r of (records || [])) {
     const v = classifyFn(r, slAtrMult, tpAtrMult);
     if (v != null) {
@@ -15323,12 +15381,13 @@ function buildAdaptiveShortComparison(records, { slAtrMult, tpAtrMult, label, cl
       }
       continue;
     }
-    if (!isAdaptiveShortRecordResolved(r)) unresolvedCount++;
-    else unconfirmedCount++;
+    if (!isAdaptiveShortRecordResolved(r)) { unresolvedCount++; continue; }
+    unconfirmedCount++;
+    if (trackUnconfirmedReasons) unconfirmedReasonBreakdown[classifyAdaptiveShortUnconfirmedReason(r)]++;
   }
   const gross = summarizeAdaptiveShortRSeries(rs, label);
   const net = totalCostPct != null ? summarizeAdaptiveShortRSeries(netRs, label + '_net') : null;
-  return { ...gross, unresolvedCount, unconfirmedCount, net };
+  return { ...gross, unresolvedCount, unconfirmedCount, unconfirmedReasonBreakdown, net };
 }
 
 // ВЪЗРАСТОВА РАЗБИВКА ПО КАНАЛ (24.12.2026, т.2 от директивата за надеждна

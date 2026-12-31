@@ -11,7 +11,7 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import worker, {
   classifyAdaptiveShortOutcomeR, classifyAdaptiveShortOutcomeRLegacy, classifyAdaptiveShortOutcomeRHeuristic, isAdaptiveShortRecordResolved,
-  buildAdaptiveShortComparison, dedupAdaptiveShortOpportunities, resolveAdaptiveShortFirstTouch,
+  buildAdaptiveShortComparison, dedupAdaptiveShortOpportunities, resolveAdaptiveShortFirstTouch, classifyAdaptiveShortUnconfirmedReason,
   adaptiveShortChannelToStateKvPrefix, planAdaptiveShortOrphanSweep, sweepOrphanedAdaptiveShortOutcomes,
   buildPendingOutcomeHorizons, ADAPTIVE_SHORT_SL_ATR_MULT, ADAPTIVE_SHORT_TP_ATR_MULT, ADAPTIVE_SHORT_COOLDOWN_MIN,
   resolveOrphanSymbolPendingOutcomes, planMrQueueShadowOrphanSweep, sweepOrphanedMrPoolPendingOutcomes,
@@ -94,6 +94,11 @@ describe('(A) GUAUSDT/SKYAIUSDT/MIRAUSDT - реални записи от /adapt
     expect(classifyAdaptiveShortOutcomeR(skyaiUsdt, ADAPTIVE_SHORT_SL_ATR_MULT, ADAPTIVE_SHORT_TP_ATR_MULT)).toBeNull();
     expect(classifyAdaptiveShortOutcomeR(miraUsdt, ADAPTIVE_SHORT_SL_ATR_MULT, ADAPTIVE_SHORT_TP_ATR_MULT)).toBeNull();
   });
+  it('31.12.2026 - причината е конкретно pre_deploy_backlog (НЕ ambiguous/insufficient_data) - тия записи нямат firstTouch/firstTouchGapReason изобщо, предхождат 23.12.2026 deploy-а', () => {
+    expect(classifyAdaptiveShortUnconfirmedReason(guaUsdt)).toBe('pre_deploy_backlog');
+    expect(classifyAdaptiveShortUnconfirmedReason(skyaiUsdt)).toBe('pre_deploy_backlog');
+    expect(classifyAdaptiveShortUnconfirmedReason(miraUsdt)).toBe('pre_deploy_backlog');
+  });
   it('buildAdaptiveShortComparison - старите 16 срещу евристично коригираните 19 (n се качва, PF се подобрява) - запазено за сравнение', () => {
     // 16 стари резолвнати (опростена фикстура - 4 печеливши/12 губещи, R=4/3 и -1) + трите нови.
     const oldResolved = [
@@ -115,6 +120,9 @@ describe('(A) GUAUSDT/SKYAIUSDT/MIRAUSDT - реални записи от /adapt
     const primarySummary = buildAdaptiveShortComparison(correctedAll, { slAtrMult: ADAPTIVE_SHORT_SL_ATR_MULT, tpAtrMult: ADAPTIVE_SHORT_TP_ATR_MULT, label: 'primary' });
     expect(primarySummary.n).toBe(0);
     expect(primarySummary.unconfirmedCount).toBe(19);
+    // 31.12.2026 - всичките 19 (16-те опростени фикстури + GUA/SKYAI/MIRA) нямат
+    // firstTouch изобщо -> всичките 19 са pre_deploy_backlog, нито едно ambiguous/insufficient_data/unknown.
+    expect(primarySummary.unconfirmedReasonBreakdown).toEqual({ ambiguous_same_candle: 0, insufficient_data: 0, pre_deploy_backlog: 19, unknown: 0 });
   });
 });
 
@@ -131,12 +139,16 @@ describe('(A2) baseline (mean_reversion/trend_continuation) НИКОГА не н
     const summary = buildAdaptiveShortComparison([baselineRec(), baselineRec(), baselineRec()], { slAtrMult: 1.5, tpAtrMult: 2.0, label: 'trap' });
     expect(summary.n).toBe(0);
     expect(summary.unconfirmedCount).toBe(3);
+    expect(summary.unconfirmedReasonBreakdown).toEqual({ ambiguous_same_candle: 0, insufficient_data: 0, pre_deploy_backlog: 3, unknown: 0 });
   });
   it('ПРАВИЛНО: classifyFn=classifyAdaptiveShortOutcomeRHeuristic класифицира baseline записите коректно, точно както /adaptive-short-diagnostics трябва да го вика за baselineShort', () => {
     const summary = buildAdaptiveShortComparison([baselineRec(), baselineRec(), baselineRec()], { slAtrMult: 1.5, tpAtrMult: 2.0, label: 'baseline', classifyFn: classifyAdaptiveShortOutcomeRHeuristic });
     expect(summary.n).toBe(3);
     expect(summary.unconfirmedCount).toBe(0);
     expect(summary.wins).toBe(3);
+    // 31.12.2026 - НЕ default (firstTouch-primary) класификатор -> разбивката е null,
+    // не подвеждащо преброена (baseline никога не носи firstTouch полета).
+    expect(summary.unconfirmedReasonBreakdown).toBeNull();
   });
 });
 

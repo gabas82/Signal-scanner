@@ -26,6 +26,7 @@ import {
   ADAPTIVE_SHORT_SL_ATR_MULT, ADAPTIVE_SHORT_TP_ATR_MULT, ADAPTIVE_SHORT_VALID_HOURS, ADAPTIVE_SHORT_COOLDOWN_MIN,
   MR_SIGNAL_MIN_NET_RR, calcMexcExecutionConfirmed,
   classifyAdaptiveShortOutcomeR, classifyAdaptiveShortOutcomeRHeuristic, buildAdaptiveShortComparison,
+  classifyAdaptiveShortUnconfirmedReason,
   evaluateAdaptiveShortCandidate, recordAdaptiveShortFunnelEvent, loadAdaptiveShortFunnelEvents, buildAdaptiveShortFunnelSummary,
   ADAPTIVE_SHORT_FUNNEL_INDEX_KEY, ADAPTIVE_SHORT_FUNNEL_INDEX_MAX,
   ADAPTIVE_SHORT_TELEMETRY_INDEX_KEY, ADAPTIVE_SHORT_TELEMETRY_INDEX_MAX,
@@ -388,6 +389,10 @@ describe('(H) classifyAdaptiveShortOutcomeRHeuristic / buildAdaptiveShortCompari
     expect(buildAdaptiveShortComparison([], { slAtrMult: 1.5, tpAtrMult: 2.0, label: 'empty' })).toEqual({
       label: 'empty', n: 0, winRatePct: null, profitFactor: null, expectancyR: null, maxDrawdownR: null, totalR: null,
       wins: 0, losses: 0, unresolvedCount: 0, unconfirmedCount: 0,
+      // 31.12.2026 - разбивка на unconfirmedCount по причина (само за
+      // ПЪРВИЧНИЯ firstTouch-базиран класификатор - default тук) - виж
+      // classifyAdaptiveShortUnconfirmedReason.
+      unconfirmedReasonBreakdown: { ambiguous_same_candle: 0, insufficient_data: 0, pre_deploy_backlog: 0, unknown: 0 },
       net: {
         label: 'empty_net', n: 0, winRatePct: null, profitFactor: null, expectancyR: null, maxDrawdownR: null, totalR: null,
         wins: 0, losses: 0,
@@ -470,6 +475,19 @@ describe('(H2) classifyAdaptiveShortOutcomeR (НОВ primary, 23.12.2026) - firs
     expect(summary.losses).toBe(1);
     expect(summary.unconfirmedCount).toBe(1);
     expect(summary.unresolvedCount).toBe(1);
+    // 31.12.2026 (собственик - "разделяне на историческите записи отпреди
+    // firstTouch, нееднозначната последователност и липсващите данни") -
+    // единственият unconfirmed запис тук е 'unconfirmed_sequence' -> ambiguous_same_candle.
+    expect(summary.unconfirmedReasonBreakdown).toEqual({ ambiguous_same_candle: 1, insufficient_data: 0, pre_deploy_backlog: 0, unknown: 0 });
+  });
+  it('classifyAdaptiveShortUnconfirmedReason - 4-те категории: ambiguous_same_candle/insufficient_data/pre_deploy_backlog/unknown', () => {
+    expect(classifyAdaptiveShortUnconfirmedReason({ firstTouch: 'unconfirmed_sequence', firstTouchReliable: false, firstTouchGapReason: 'entry_candle_ambiguous_touch' })).toBe('ambiguous_same_candle');
+    expect(classifyAdaptiveShortUnconfirmedReason({ firstTouch: 'unconfirmed_sequence', firstTouchReliable: false, firstTouchGapReason: null })).toBe('ambiguous_same_candle'); // главния classifyMrPathStatus път не носи gapReason
+    expect(classifyAdaptiveShortUnconfirmedReason({ firstTouch: null, firstTouchReliable: false, firstTouchGapReason: 'missing_pending_fields' })).toBe('insufficient_data');
+    expect(classifyAdaptiveShortUnconfirmedReason({ firstTouch: null, firstTouchReliable: false, firstTouchGapReason: 'no_candles_in_window' })).toBe('insufficient_data');
+    expect(classifyAdaptiveShortUnconfirmedReason({ firstTouch: null, firstTouchReliable: false, firstTouchGapReason: 'insufficient_candle_history' })).toBe('insufficient_data');
+    expect(classifyAdaptiveShortUnconfirmedReason({ firstTouch: null, firstTouchReliable: undefined, firstTouchGapReason: null })).toBe('pre_deploy_backlog'); // никога не е имал firstTouch изчислен
+    expect(classifyAdaptiveShortUnconfirmedReason({ firstTouch: 'something_future_unhandled', firstTouchReliable: false, firstTouchGapReason: 'some_future_reason' })).toBe('unknown'); // честно UNKNOWN, без предположения
   });
 });
 
@@ -647,12 +665,32 @@ describe('(J) ADAPTIVE SHORT funnel наблюдение (14.12.2026, офици
     expect(summary.byChannel.whatsapp).toEqual({ detected: 2, confirmed: 1, blocked: 1 });
     expect(summary.byChannel.telegram_mr).toEqual({ detected: 2, confirmed: 1, blocked: 1 });
     expect(summary.uniqueOpportunities).toBe(3); // AAA (двата канала = 1) + BBB + CCC
+    // 31.12.2026 (собственик - "разликата 106->104 да бъде проследима") -
+    // funnelDuplicates пази КОНКРЕТНОТО събитие (telegram_mr, AAA), сблъскало
+    // се с ПЪРВОТО (whatsapp, AAA) на СЪЩИЯ bucket - независимо от
+    // confirmed/blocked, независимо от duplicateOpportunities (само confirmed).
+    expect(summary.funnelDuplicates).toHaveLength(1);
+    expect(summary.funnelDuplicates[0].symbol).toBe('AAA');
+    expect(summary.funnelDuplicates[0].channel).toBe('telegram_mr');
+    expect(summary.funnelDuplicates[0].duplicateOfEvent.channel).toBe('whatsapp');
+  });
+  it('buildAdaptiveShortFunnelSummary - 3 събития на СЪЩИЯ bucket (не само 2) -> 2 funnelDuplicates записа, всеки сочи към ПЪРВОТО събитие', () => {
+    const events = [
+      { symbol: 'XXX', channel: 'whatsapp', at: 1000 * 60000, stage: 'blocked_regime', movePct: 5 },
+      { symbol: 'XXX', channel: 'telegram_mr', at: 1000 * 60000 + 5000, stage: 'blocked_regime', movePct: 5 },
+      { symbol: 'XXX', channel: 'whatsapp', at: 1000 * 60000 + 10000, stage: 'confirmed', movePct: 5 },
+    ];
+    const summary = buildAdaptiveShortFunnelSummary(events, 0, Infinity);
+    expect(summary.totalDetected).toBe(3);
+    expect(summary.uniqueOpportunities).toBe(1);
+    expect(summary.funnelDuplicates).toHaveLength(2);
+    expect(summary.funnelDuplicates.every(d => d.duplicateOfEvent.at === events[0].at)).toBe(true);
   });
   it('buildAdaptiveShortFunnelSummary - филтрира по since/until, празен вход -> нулеви стойности, никога не хвърля', () => {
     const events = [{ symbol: 'AAA', channel: 'whatsapp', at: 5000, stage: 'confirmed', movePct: 5 }];
     expect(buildAdaptiveShortFunnelSummary(events, 10000, 20000).totalDetected).toBe(0);
-    expect(buildAdaptiveShortFunnelSummary([], 0, Infinity)).toEqual({ totalDetected: 0, byStage: {}, byChannel: {}, uniqueOpportunities: 0, medianSignalLatencyMin: null });
-    expect(buildAdaptiveShortFunnelSummary(null, 0, Infinity)).toEqual({ totalDetected: 0, byStage: {}, byChannel: {}, uniqueOpportunities: 0, medianSignalLatencyMin: null });
+    expect(buildAdaptiveShortFunnelSummary([], 0, Infinity)).toEqual({ totalDetected: 0, byStage: {}, byChannel: {}, uniqueOpportunities: 0, medianSignalLatencyMin: null, funnelDuplicates: [] });
+    expect(buildAdaptiveShortFunnelSummary(null, 0, Infinity)).toEqual({ totalDetected: 0, byStage: {}, byChannel: {}, uniqueOpportunities: 0, medianSignalLatencyMin: null, funnelDuplicates: [] });
   });
   it('buildAdaptiveShortFunnelSummary - т.2 от наблюдателната директива: медианно закъснение (refAt -> at) само за confirmed', () => {
     const events = [
