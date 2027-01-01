@@ -101,16 +101,20 @@ describe('(4) calcNetZeroAndTargetPct - % до нетна нула и нетна
   });
 });
 
-describe('(5) calcDynamicProfitLockSL - динамичен net-lock SL, само от ниво >=3', () => {
-  it('level<3 -> null, не се активира преждевременно', () => {
-    expect(calcDynamicProfitLockSL({ side: 'long', level: 2, avgPrice: 100, totalQty: 3, totalMarginUsd: 100, feePct: 0.05, fundingAccruedUsd: 0 })).toBeNull();
+describe('(5) calcDynamicProfitLockSL - динамичен net-lock SL, от ТРЕТИЯ ОБЩ вход нататък (ВХОД+2 добавяния = level 2 тук)', () => {
+  // ВНИМАНИЕ - `level` брои ДОПЪЛНИТЕЛНИТЕ входове (ВХОД=level 0, DCA1=level 1, DCA2=level 2).
+  // "Третият ОБЩ вход" (директивата) = ВХОД+DCA1+DCA2 = level 2, НЕ level 3. Поправен off-by-one
+  // от независимата ревизия на собственика (2027-01-01) - преди тази поправка profit-lock никога
+  // не се задействаше при точно 2 добавяния (реален KOMA SHORT walk-forward случай).
+  it('level<2 -> null, не се активира преждевременно (само 1 добавяне - 2-ри общ вход)', () => {
+    expect(calcDynamicProfitLockSL({ side: 'long', level: 1, avgPrice: 100, totalQty: 3, totalMarginUsd: 100, feePct: 0.05, fundingAccruedUsd: 0 })).toBeNull();
   });
-  it('level>=3 LONG - SL е НАД нетната нула (заключва нетна печалба, не просто breakeven)', () => {
-    const r = calcDynamicProfitLockSL({ side: 'long', level: 3, avgPrice: 100, totalQty: 3, totalMarginUsd: 100, feePct: 0.05, fundingAccruedUsd: 0 });
+  it('level>=2 LONG (3-ти общ вход) - SL е НАД нетната нула (заключва нетна печалба, не просто breakeven)', () => {
+    const r = calcDynamicProfitLockSL({ side: 'long', level: 2, avgPrice: 100, totalQty: 3, totalMarginUsd: 100, feePct: 0.05, fundingAccruedUsd: 0 });
     expect(r.slPrice).toBeGreaterThan(r.basedOnNetZeroPrice);
   });
-  it('level>=3 SHORT - SL е ПОД нетната нула', () => {
-    const r = calcDynamicProfitLockSL({ side: 'short', level: 3, avgPrice: 100, totalQty: 3, totalMarginUsd: 100, feePct: 0.05, fundingAccruedUsd: 0 });
+  it('level>=2 SHORT (3-ти общ вход) - SL е ПОД нетната нула', () => {
+    const r = calcDynamicProfitLockSL({ side: 'short', level: 2, avgPrice: 100, totalQty: 3, totalMarginUsd: 100, feePct: 0.05, fundingAccruedUsd: 0 });
     expect(r.slPrice).toBeLessThan(r.basedOnNetZeroPrice);
   });
 });

@@ -121,13 +121,18 @@ function calcNetZeroAndTargetPct({ side, avgPrice, totalQty, totalMarginUsd, fee
   };
 }
 
-// ─── Динамичен SL net-lock (ТЕСТОВ вариант) - от 3-тия вход (level>=3) нататък,
-// след като всички разходи са покрити, преместваме SL на цена, която заключва
-// НЕТНА печалба (не просто breakeven) - "заключване на нетна печалба" от директивата.
-// НЕ се активира преди level 3 - изрично изискване. Връща null, ако позицията все още
-// не е на ниво >=3 или нетната цел не е физически достижима (caller трябва да WAIT/чака).
+// ─── Динамичен SL net-lock (ТЕСТОВ вариант) - от третия ОБЩ вход нататък, след
+// като всички разходи са покрити, преместваме SL на цена, която заключва НЕТНА
+// печалба (не просто breakeven) - "заключване на нетна печалба от третия вход
+// нататък" от директивата. ВНИМАНИЕ - `level` тук брои ДОПЪЛНИТЕЛНИТЕ входове
+// (ВХОД самият е level 0, DCA1=level 1, DCA2=level 2) - "третият ОБЩ вход" =
+// ВХОД+DCA1+DCA2 = level 2, НЕ level 3 (level 3 би било 4-тият общ вход -開
+// грешка, открита и поправена при независимата ревизия на собственика, 2027-01-01:
+// при level<3 guard-а profit-lock никога не се задействаше след точно 2 добавяния,
+// какъвто беше реалният KOMA SHORT walk-forward случай). Връща null, ако позицията
+// все още не е на 3-тия общ вход (level<2) или нетната цел не е физически достижима.
 function calcDynamicProfitLockSL({ side, level, avgPrice, totalQty, totalMarginUsd, feePct = 0, fundingAccruedUsd = 0, lockBufferPct = 0.3 }) {
-  if (level < 3) return null;
+  if (level < 2) return null;
   const netZero = calcNetZeroAndTargetPct({ side, avgPrice, totalQty, totalMarginUsd, feePct, fundingAccruedUsd, targetNetProfitPctOfMargin: 0 });
   if (!netZero) return null;
   // SL леко ОТВЪД нетната нула (в посока печалба) - заключва малък, но ГАРАНТИРАНО нетен resultат.
@@ -242,7 +247,7 @@ function buildDynamicDcaPlan({
     totalQty = newTotalQty; totalMarginUsd = newTotalMargin; avgPrice = newAvg;
     fundingAccruedUsd += (newTotalMargin * leverage) * (fundingRatePctPerFundingPeriod / 100) * (side === 'long' ? 1 : -1);
 
-    let dynamicSlLock = level >= 3
+    let dynamicSlLock = level >= 2
       ? calcDynamicProfitLockSL({ side, level, avgPrice, totalQty, totalMarginUsd, feePct, fundingAccruedUsd })
       : null;
 
@@ -384,8 +389,17 @@ function runDcaWalkForwardOnRealCandles({
   const maintenanceRate = getMaintenanceRate(symbol);
   let qty = initialMarginUsd * leverage / entryPrice, marginUsd = initialMarginUsd, avgPrice = entryPrice;
   let liqPrice = calcLiquidationPrice(entryPrice, avgPrice, marginUsd * leverage, leverage, side, maintenanceRate);
+  // Защитен SL от ПЪРВИЯ вход (собственика, т.1/т.3) - максималната $ загуба се определя
+  // ВЕДНЪЖ тук, от входа, и НИКОГА не расте след добавяне - независимо от размера на DCA.
+  // Ако caller-ът не подаде изрично друга стойност, това е ПОДРАЗБИРАЩИЯТ СЕ (защитен по
+  // подразбиране) таван - НЕ неограничен. Корекция от независимата ревизия на собственика
+  // (2027-01-01) - преди тази поправка maxLossUsd=null правеше guard-а на practice изключен.
+  const entryMaxLossAtSlUsd = Math.abs(entryPrice - structuralSl) / entryPrice * marginUsd * leverage;
+  const effectiveMaxLossUsd = maxLossUsd != null ? maxLossUsd : entryMaxLossAtSlUsd;
   let level = 0, frozenNew = false, fundingAccruedUsd = 0, peakEquityUsd = marginUsd, maxDrawdownUsd = 0;
-  const events = [{ type: 'entry', atIndex: entryIndex, price: entryPrice, addMarginUsd: initialMarginUsd, marginUsd, avgPrice, liqPrice }];
+  let maxLossAtSlEverExceededEntryRisk = false;
+  const maxLossAtSlHistory = [{ level: 0, maxLossAtSlUsd: entryMaxLossAtSlUsd }];
+  const events = [{ type: 'entry', atIndex: entryIndex, price: entryPrice, addMarginUsd: initialMarginUsd, marginUsd, avgPrice, liqPrice, maxLossAtSlUsd: entryMaxLossAtSlUsd }];
 
   // Старият модел строи ФИКСИРАНАТА си стълбица ВЕДНЪЖ, спрямо entryPrice - нивата никога
   // не се пребазират (точно както calcDCALevels работи реално - фиксирани % от входа/DCA2).
@@ -475,7 +489,7 @@ function runDcaWalkForwardOnRealCandles({
             const maxLossAtSl = Math.abs(newAvg - structuralSl) / newAvg * newMargin * leverage;
             if (beyondLiq) { frozenNew = true; waitReason = 'beyond_current_liquidation'; }
             else if (beyondSl) { frozenNew = true; waitReason = 'beyond_structural_sl'; }
-            else if (maxLossUsd != null && maxLossAtSl > maxLossUsd) { frozenNew = true; waitReason = 'would_exceed_max_loss'; }
+            else if (maxLossAtSl > effectiveMaxLossUsd + 1e-9) { frozenNew = true; waitReason = 'would_exceed_max_loss'; }
             else { qAddForThisLevel = qAdd; }
           }
         }
@@ -492,7 +506,18 @@ function runDcaWalkForwardOnRealCandles({
       avgPrice = (avgPrice * (qty - addQtyActual) + fillPrice * addQtyActual) / qty;
       liqPrice = calcLiquidationPrice(entryPrice, avgPrice, marginUsd * leverage, leverage, side, maintenanceRate);
       level++;
-      events.push({ type: 'dca_add', level, atIndex: i, price: fillPrice, addMarginUsd: addMarginActual, marginUsd, avgPrice, liqPrice, exceedsStatedBudget, fillRatio });
+      // Честно отчитане на РЕАЛНАТА $ загуба при (фиксирания) structuralSl СЛЕД добавянето -
+      // за стария модел това НЕ е guard-нато (реалният код няма такъв guard) - показва се
+      // само за да личи честно дали/колко нараства спрямо риска от самия вход (собственика, т.1/т.2).
+      const maxLossAtSlUsd = Math.abs(avgPrice - structuralSl) / avgPrice * marginUsd * leverage;
+      if (maxLossAtSlUsd > entryMaxLossAtSlUsd + 1e-9) maxLossAtSlEverExceededEntryRisk = true;
+      maxLossAtSlHistory.push({ level, maxLossAtSlUsd });
+      // Profit-lock SL (ТЕСТОВ вариант, ОТДЕЛНО отчетен, не заменя основното recovery правило
+      // по-горе) - от третия ОБЩ вход нататък (level>=2 тук, виж бележката при функцията).
+      const profitLockSl = model === 'new' && level >= 2
+        ? calcDynamicProfitLockSL({ side, level, avgPrice, totalQty: qty, totalMarginUsd: marginUsd, feePct, fundingAccruedUsd })
+        : null;
+      events.push({ type: 'dca_add', level, atIndex: i, price: fillPrice, addMarginUsd: addMarginActual, marginUsd, avgPrice, liqPrice, exceedsStatedBudget, fillRatio, maxLossAtSlUsd, exceedsEntryMaxLoss: maxLossAtSlUsd > entryMaxLossAtSlUsd + 1e-9, profitLockSl });
     }
   }
 
@@ -503,8 +528,18 @@ function runDcaWalkForwardOnRealCandles({
   }
 
   const netZeroFinal = calcNetZeroAndTargetPct({ side, avgPrice, totalQty: qty, totalMarginUsd: marginUsd, feePct, fundingAccruedUsd });
+  const netResultUsd = outcomeDetail.realizedUsd ?? outcomeDetail.unrealizedUsd ?? null;
   return {
     model, side, symbol, entryPrice, initialMarginUsd, maxTotalBudgetUsd, maxLossUsd,
+    // Защитен SL от първия вход (собственика, т.1) - фиксиран риск-таван, изведен САМО от
+    // входа, никога преизчисляван нагоре след добавяне. За стария модел (без реален guard)
+    // maxLossAtSlHistory/maxLossAtSlEverExceededEntryRisk показват честно дали и колко реално
+    // е нараснал рискът спрямо тоя фиксиран таван.
+    entryMaxLossAtSlUsd, effectiveMaxLossUsd, maxLossAtSlHistory, maxLossAtSlEverExceededEntryRisk,
+    // Нормализиран резултат спрямо ЕДИНИЯ И СЪЩ риск-таван (entryMaxLossAtSlUsd) - за сравнение
+    // на двата модела при еднакъв допустим риск (собственика, т.2), а не по абсолютен $ резултат
+    // при различно ангажиран капитал.
+    netResultAsPctOfEntryMaxLoss: netResultUsd != null && entryMaxLossAtSlUsd > 0 ? (netResultUsd / entryMaxLossAtSlUsd) * 100 : null,
     outcome, outcomeDetail, events, numAdds: level, numRefusals: events.filter(e => e.type === 'wait').length,
     finalMarginUsd: marginUsd, finalAvgPrice: avgPrice, finalLiqPrice: liqPrice, maxDrawdownUsd,
     requiredPctToNetZero: netZeroFinal?.netZeroPct ?? null, fundingAccruedUsd,
