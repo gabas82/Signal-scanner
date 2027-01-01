@@ -248,6 +248,33 @@ async function sendWhatsAppSerialized(env, text) {
 // бот). Ако chatId липсва (напр. env.MR_TOP5_TELEGRAM_CHAT_ID все още не е
 // зададен в Cloudflare) - ok:false с ясна грешка, НИКОГА тих fallback към
 // основния чат (би възпроизвело точно бъга, който тая поправка затваря).
+// ПОПРАВКА (ФИНАЛНА РЕВИЗИЯ на df948d5, независима ревизия на
+// собственика - "остава същият дефект в транспортната класификация. HTTP
+// 403/429 + HTML от прокси -> FAILED -> повторен send. HTTP 200 + HTML или
+// JSON ok:false -> SENT, въпреки липсата на потвърдено изпращане. SENT да
+// изисква валиден Telegram JSON с ok:true и result.message_id; FAILED да
+// изисква потвърден отказ от Telegram (валиден ok:false с error_code), а
+// всеки нееднозначен/невалиден отговор, включително 5xx, да остава UNKNOWN
+// без retry.") - ПРЕДИШНАТА поправка (7a8d028) разчиташе на ГОЛИЯ HTTP
+// статус (r.ok/r.status) - honest за 5xx, но ВСЕ ОЩЕ сляпа за прокси,
+// седящ ПРЕД Telegram: прокси може да върне 200 с HTML грешна страница
+// (никога НЕ достига истинския Telegram) ИЛИ 403/429 с HTML (rate-limit/
+// firewall на самия прокси, не на Telegram) - статус кодът сам по себе си
+// вече НЕ доказва нищо за РЕШЕНИЕТО на Telegram. Единственото доказателство
+// е СЪДЪРЖАНИЕТО на тялото, ако е валиден Telegram JSON:
+//   - ДОКАЗАН УСПЕХ: { ok: true, result: { message_id, ... } } - message_id
+//     е конкретното поле, което Telegram ГАРАНТИРАНО връща само при реално
+//     приета/изпратена порака (https://core.telegram.org/bots/api#message).
+//   - ДОКАЗАН ОТКАЗ: { ok: false, error_code, description } - error_code е
+//     конкретното поле, което Telegram ГАРАНТИРАНО връща само при реално
+//     обработена (и отхвърлена) от САМИЯ Telegram заявка.
+//   - ВСИЧКО ОСТАНАЛО (невалиден JSON/HTML, частичен/неочакван JSON,
+//     липсващи message_id/error_code) - нееднозначно, честно 'unknown',
+//     НИКОГА сляпо третирано като потвърдено изпращане или потвърден отказ,
+//     независимо от самия HTTP статус код (дори 200/400/403/429).
+// Скоупнато строго до Telegram transport-а (sendTelegram) - не пипа
+// sendWhatsAppSerialized, класификатора (classifyEarlyEntryDeliveryOutcome,
+// непроменен) или retry механиката на другите стратегии/канали изобщо.
 async function sendTelegram(env, text, chatId = env.TELEGRAM_CHAT_ID) {
   if (!env.TELEGRAM_BOT_TOKEN || !chatId) {
     console.error('Telegram secrets not set - skipping notification');
@@ -261,26 +288,24 @@ async function sendTelegram(env, text, chatId = env.TELEGRAM_CHAT_ID) {
       body: JSON.stringify({ chat_id: chatId, text }),
     });
     const body = await r.text();
-    if (r.ok) return { ok: true, status: r.status, body: body.slice(0, 500) };
-    console.error(`Telegram non-OK response: HTTP ${r.status}: ${body.slice(0, 300)}`);
-    // ПОПРАВКА (HOLD на 7a8d028, независима ревизия на собственика -
-    // "worker.js:251-271 и 24967-24971 третират всякакъв non-ok HTTP
-    // отговор с наличен status като failed... това не е доказан отказ от
-    // самия Telegram. Политиката изисква UNKNOWN и без retry при
-    // нееднозначен HTTP/прокси резултат; retry само при ясно потвърден
-    // отказ.") - 5xx (напр. 502 Bad Gateway) е инфраструктурна/прокси
-    // грешка между нас и Telegram - Telegram API изобщо НЕ Е взел решение
-    // по заявката (нито прието, нито отхвърлено). САМО 4xx е РЕАЛЕН
-    // application-level отговор ОТ самия Telegram (потвърден отказ -
-    // 400/401/403/404/429 и т.н.), genuinely retry-ваем. За 5xx честно
-    // НЕ връщаме `status` изобщо - downstream classifyEarlyEntryDeliveryOutcome
-    // (result.status != null -> 'failed') тогава естествено пада в клона
-    // без status -> 'unknown', огледално на мрежово изключение, СЪЩАТА
-    // пътека като catch-а по-долу. Скоупнато строго до Telegram transport-а
-    // (sendTelegram) - не пипа sendWhatsAppSerialized, класификатора или
-    // retry механиката на другите стратегии/канали изобщо.
-    if (r.status >= 500) return { ok: false, error: `gateway_error:HTTP ${r.status}`, body: body.slice(0, 300) };
-    return { ok: false, status: r.status, body: body.slice(0, 300) };
+    let parsed = null;
+    try { parsed = JSON.parse(body); } catch { /* невалиден JSON - напр. HTML грешна страница от прокси */ }
+    if (parsed && parsed.ok === true && parsed.result && parsed.result.message_id != null) {
+      return { ok: true, status: r.status, messageId: parsed.result.message_id, body: body.slice(0, 500) };
+    }
+    if (parsed && parsed.ok === false && parsed.error_code != null) {
+      console.error(`Telegram confirmed rejection: error_code ${parsed.error_code}: ${String(parsed.description ?? '').slice(0, 200)}`);
+      return { ok: false, status: r.status, body: body.slice(0, 300) };
+    }
+    // 5xx запазва отделния, по-конкретен label (established на df948d5) -
+    // инфраструктурна/прокси грешка, различима diagnostic причина от
+    // "невалидно/неочаквано съдържание на тялото" при друг статус.
+    if (r.status >= 500) {
+      console.error(`Telegram gateway/infra error: HTTP ${r.status}: ${body.slice(0, 300)}`);
+      return { ok: false, error: `gateway_error:HTTP ${r.status}`, body: body.slice(0, 300) };
+    }
+    console.error(`Telegram ambiguous/invalid response: HTTP ${r.status}: ${body.slice(0, 300)}`);
+    return { ok: false, error: `ambiguous_response:HTTP ${r.status}`, body: body.slice(0, 300) };
   } catch (e) {
     console.error(`Telegram send error: ${e.message}`);
     return { ok: false, error: e.message };
@@ -24981,11 +25006,15 @@ function buildInitialEarlyEntryDelivery() {
 // отговор (sendTelegram/sendWhatsAppSerialized catch клоновете - само
 // result.error, без result.status) - НЕ знаем дали е стигнало, честно
 // 'unknown', никога третирано като потвърдено "не е изпратено". ВАЖНО
-// (HOLD на 7a8d028, независима ревизия на собственика) - за Telegram
-// sendTelegram (по-горе) вече НЕ връща result.status за 5xx (gateway/
-// прокси грешка, напр. 502) - такъв резултат естествено пада тук в
-// 'unknown' клона (без status), точно защото 5xx НЕ е решение, взето от
-// самия Telegram, а инфраструктурна неяснота между нас и доставчика.
+// (ФИНАЛНА РЕВИЗИЯ на df948d5, независима ревизия на собственика) - за
+// Telegram sendTelegram (по-горе) вече валидира самото СЪДЪРЖАНИЕ на
+// тялото, не само HTTP статуса - result.ok=true изисква РЕАЛЕН Telegram
+// JSON с result.message_id; result.status се връща САМО при РЕАЛЕН
+// Telegram JSON с ok:false И error_code (потвърден отказ ОТ самия
+// Telegram). 5xx (gateway/прокси), невалиден JSON/HTML (прокси грешна
+// страница, дори под 200/403/429) или частичен/неочакван JSON - всички
+// честно падат тук в 'unknown' клона (без status) - HTTP статус кодът сам
+// по себе си вече НЕ доказва нищо за решението на самия Telegram.
 function classifyEarlyEntryDeliveryOutcome(result) {
   if (result && result.ok) return 'sent';
   if (result && result.status != null) return 'failed';

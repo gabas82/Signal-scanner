@@ -1910,7 +1910,7 @@ describe('REVERSE EXPERIMENTAL ACTIVE PATH candleSource (27.12.2026, втори 
         const body = interval === '5m' ? fiveMinKlines() : otherIntervalKlines(interval, limit);
         return new Response(JSON.stringify(body), { status: 200 });
       }
-      if (s.includes('telegram.org')) return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      if (s.includes('telegram.org')) return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
       return new Response(JSON.stringify({ code: -1, msg: 'mock unavailable' }), { status: 503 });
     };
   }
@@ -2658,7 +2658,7 @@ describe('QUEUE IMPULSE + TOP 5 POTENTIAL (20.12.2026, финално одобр
       if (s.includes('api.mexc.com')) return new Response(JSON.stringify({ success: false }), { status: 200 });
       if (s.includes('api.telegram.org')) {
         telegramCalls.push(JSON.parse(options.body));
-        return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
       }
       return new Response(JSON.stringify({ code: -1 }), { status: 503 });
     };
@@ -2975,7 +2975,7 @@ describe('QUEUE IMPULSE + TOP 5 POTENTIAL (20.12.2026, финално одобр
         if (s.includes('api.mexc.com')) return new Response(JSON.stringify({ success: false }), { status: 200 });
         if (s.includes('api.telegram.org')) {
           mockNow = deliveredAt; // "мрежовото забавяне" вече е минало, Telegram ТОКУ-ЩО е потвърдил доставка
-          return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
+          return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
         }
         return new Response(JSON.stringify({ code: -1 }), { status: 503 });
       };
@@ -3738,7 +3738,7 @@ describe('ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически пр
             if (!mexcOk) return new Response(JSON.stringify({ code: -1 }), { status: 503 });
             return new Response(JSON.stringify({ success: true, data: { lastPrice: String(mexcPrice), bid1: String(mexcPrice - 0.1), ask1: String(mexcPrice + 0.1), fundingRate: '0.0001', amount24: '500000', timestamp: now } }), { status: 200 });
           }
-          if (s.includes('api.telegram.org')) { calls.telegram++; return new Response(JSON.stringify({ ok: true }), { status: 200 }); }
+          if (s.includes('api.telegram.org')) { calls.telegram++; return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 }); }
           if (s.includes('api.textmebot.com')) { calls.whatsapp++; return new Response('OK', { status: 200 }); }
           return new Response(JSON.stringify({ code: -1 }), { status: 503 });
         };
@@ -3928,7 +3928,7 @@ describe('ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически пр
       globalThis.fetch = async (url, options) => {
         const s = String(url);
         if (s.includes('api.mexc.com')) return new Response(JSON.stringify({ success: false }), { status: 200 });
-        if (s.includes('api.telegram.org')) { telegramBody = JSON.parse(options.body); return new Response(JSON.stringify({ ok: true }), { status: 200 }); }
+        if (s.includes('api.telegram.org')) { telegramBody = JSON.parse(options.body); return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 }); }
         return new Response(JSON.stringify({}), { status: 503 });
       };
       queuedMember.lastPrice = 104; // текуща цена, СЪЩАТА като entry - все още active:false
@@ -4139,7 +4139,7 @@ describe('ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически пр
         if (s.includes('/contract/ticker')) {
           return new Response(JSON.stringify({ success: true, data: { lastPrice: String(price), bid1: String(price - 0.1), ask1: String(price + 0.1), fundingRate: '0.0001', amount24: '500000', timestamp: now } }), { status: 200 });
         }
-        if (s.includes('api.telegram.org')) return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        if (s.includes('api.telegram.org')) return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
         if (s.includes('api.textmebot.com')) return new Response('OK', { status: 200 });
         return new Response(JSON.stringify({ code: -1 }), { status: 503 });
       };
@@ -4207,7 +4207,7 @@ describe('ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически пр
       globalThis.fetch = async (url, options) => {
         const s = String(url);
         if (s.includes('api.mexc.com')) return new Response(JSON.stringify({ success: false }), { status: 200 });
-        if (s.includes('api.telegram.org')) { capturedBody = JSON.parse(options.body); return new Response(JSON.stringify({ ok: true }), { status: 200 }); }
+        if (s.includes('api.telegram.org')) { capturedBody = JSON.parse(options.body); return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 }); }
         return new Response(JSON.stringify({}), { status: 503 });
       };
       const episode = buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-ch1' }), 'CH1USDT', FIXED_NOW);
@@ -4222,7 +4222,7 @@ describe('ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически пр
     it('env.MR_TOP5_TELEGRAM_CHAT_ID НЕ е зададен -> НЕ праща изобщо (никога тих fallback към стария чат), записва отделна грешка', async () => {
       Date.now = () => FIXED_NOW;
       let fetchCalled = false;
-      globalThis.fetch = async () => { fetchCalled = true; return new Response(JSON.stringify({ ok: true }), { status: 200 }); };
+      globalThis.fetch = async () => { fetchCalled = true; return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 }); };
       const kv = makeKv();
       const episode = buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-ch2' }), 'CH2USDT', FIXED_NOW);
       await kv.put('mrepisode:evt-ch2', JSON.stringify(episode));
@@ -4267,7 +4267,7 @@ describe('ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически пр
       expect(candidate.episode.queueImpulseTop5Notified).toBeUndefined();
       globalThis.fetch = async (url) => {
         if (String(url).includes('api.mexc.com')) return new Response(JSON.stringify({ success: false }), { status: 200 });
-        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
       };
       await maybeSendQueueImpulseTop5Notification(env, candidate, 1, FIXED_NOW + 60000); // СЪЩИЯ ранг/причина
       expect(candidate.episode.queueImpulseTop5Notified).toBeTruthy();
@@ -4281,7 +4281,7 @@ describe('ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически пр
       globalThis.fetch = async (url) => {
         if (String(url).includes('api.mexc.com')) return new Response(JSON.stringify({ success: false }), { status: 200 });
         sendCount++;
-        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
       };
       await maybeSendQueueImpulseTop5Notification(env, candidate, 1, FIXED_NOW);
       expect(candidate.episode.queueImpulseTop5Notified.at).toBe(FIXED_NOW);
@@ -4304,7 +4304,7 @@ describe('ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически пр
       globalThis.fetch = async (url) => {
         if (String(url).includes('api.mexc.com')) return new Response(JSON.stringify({ success: false }), { status: 200 });
         sendCount++;
-        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
       };
       const episode = buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-dirflip' }), 'DIRFLIPUSDT', FIXED_NOW);
       const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', MR_TOP5_TELEGRAM_CHAT_ID: 'NEW_CHAT' };
@@ -5131,7 +5131,7 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
     globalThis.fetch = async (url, options) => {
       capturedUrl = String(url);
       capturedBody = JSON.parse(options.body);
-      return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
     };
     const res = await sendTelegram({ TELEGRAM_BOT_TOKEN: 'tok123', TELEGRAM_CHAT_ID: '999' }, 'test message');
     expect(res.ok).toBe(true);
@@ -5146,7 +5146,7 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
     let capturedBody = null;
     globalThis.fetch = async (url, options) => {
       capturedBody = JSON.parse(options.body);
-      return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
     };
     const res = await sendTelegram({ TELEGRAM_BOT_TOKEN: 'tok123', TELEGRAM_CHAT_ID: '999' }, 'experimental', '-100777');
     expect(res.ok).toBe(true);
@@ -5154,16 +5154,73 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
   });
   it('3-ти аргумент пропуснат изцяло (2-арг. извикване, СЪЩОТО като преди тая поправка) -> default env.TELEGRAM_CHAT_ID, БАЙТ-ИДЕНТИЧНО поведение', async () => {
     let capturedBody = null;
-    globalThis.fetch = async (url, options) => { capturedBody = JSON.parse(options.body); return new Response(JSON.stringify({ ok: true }), { status: 200 }); };
+    globalThis.fetch = async (url, options) => { capturedBody = JSON.parse(options.body); return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 }); };
     await sendTelegram({ TELEGRAM_BOT_TOKEN: 'tok123', TELEGRAM_CHAT_ID: '999' }, 'x');
     expect(capturedBody.chat_id).toBe('999');
   });
 
-  it('non-OK HTTP отговор -> ok:false, не хвърля', async () => {
-    globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, description: 'bad request' }), { status: 400 });
+  it('non-OK HTTP отговор (РЕАЛЕН Telegram JSON с error_code - потвърден отказ) -> ok:false, не хвърля', async () => {
+    // error_code присъства - ФИНАЛНА РЕВИЗИЯ на df948d5 (независима ревизия
+    // на собственика) - "failed" вече изисква ДОКАЗАН Telegram JSON с
+    // ok:false И error_code, не само голия HTTP статус.
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, error_code: 400, description: 'bad request' }), { status: 400 });
     const res = await sendTelegram({ TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' }, 'x');
     expect(res.ok).toBe(false);
     expect(res.status).toBe(400);
+  });
+
+  // ФИНАЛНА РЕВИЗИЯ на df948d5 (независима ревизия на собственика,
+  // "независим тест на реалните функции") - 4 нови регресионни теста,
+  // репродуциращи ТОЧНО съобщените случаи + позитивен контрол.
+  describe('ФИНАЛНА РЕВИЗИЯ на df948d5 - транспортна класификация по РЕАЛНОТО съдържание на Telegram JSON тялото, не по голия HTTP статус', () => {
+    // БЪГ А (собственик) - "HTTP 403/429 + HTML от прокси -> FAILED ->
+    // повторен send". 403/429 с HTML тяло е прокси/WAF/rate-limiter блокада
+    // ПРЕДИ Telegram, не решение НА самия Telegram - Telegram API никога не
+    // връща HTML, само JSON.
+    it('HTTP 403 + HTML тяло (прокси/WAF блокада, НЕ решение НА Telegram) -> "unknown", не "failed"', async () => {
+      globalThis.fetch = async () => new Response('<html><body>403 Forbidden</body></html>', { status: 403, headers: { 'Content-Type': 'text/html' } });
+      const res = await sendTelegram({ TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' }, 'x');
+      expect(res.ok).toBe(false);
+      expect(res.status).toBeUndefined(); // честно НЕ доказан отказ ОТ Telegram - без status, пада в 'unknown' downstream
+      expect(res.error).toBe('ambiguous_response:HTTP 403');
+    });
+    it('HTTP 429 + HTML тяло (rate-limit на самия прокси, НЕ на Telegram) -> "unknown", не "failed"', async () => {
+      globalThis.fetch = async () => new Response('<html>Too Many Requests</html>', { status: 429, headers: { 'Content-Type': 'text/html' } });
+      const res = await sendTelegram({ TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' }, 'x');
+      expect(res.ok).toBe(false);
+      expect(res.status).toBeUndefined();
+      expect(res.error).toBe('ambiguous_response:HTTP 429');
+    });
+    // БЪГ Б (собственик) - "HTTP 200 + HTML или JSON ok:false -> SENT,
+    // въпреки липсата на потвърдено изпращане". Старият код четеше само
+    // r.ok (HTTP-статус), НИКОГА не валидираше самото JSON тяло.
+    it('HTTP 200 + HTML тяло (прокси грешна страница, никога не достига Telegram) -> "unknown", НЕ "sent"', async () => {
+      globalThis.fetch = async () => new Response('<html><body>cache error</body></html>', { status: 200, headers: { 'Content-Type': 'text/html' } });
+      const res = await sendTelegram({ TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' }, 'x');
+      expect(res.ok).toBe(false);
+      expect(res.status).toBeUndefined();
+      expect(res.error).toBe('ambiguous_response:HTTP 200');
+    });
+    // HTTP 200 + валиден JSON, НО ok:false - структурно НЕ би се случило от
+    // самия Telegram (Telegram винаги връща non-200 статус при ok:false),
+    // НО съдържанието на тялото Е валиден Telegram JSON с error_code -
+    // per спецификацията на собственика ("FAILED изисква ok:false с
+    // error_code", без допълнително условие за статус) - ДОКАЗАН отказ,
+    // retry-ваем след ревалидация, СЪЩАТА политика като всеки друг "failed".
+    it('HTTP 200 + валиден Telegram JSON ok:false+error_code (структурна аномалия, но валидно съдържание) -> "failed" (потвърден отказ по съдържание), НЕ "sent"', async () => {
+      globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, error_code: 400, description: 'chat not found' }), { status: 200 });
+      const res = await sendTelegram({ TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' }, 'x');
+      expect(res.ok).toBe(false);
+      expect(res.status).toBe(200);
+    });
+    // ПОЗИТИВЕН КОНТРОЛ - доказва, че стриктната проверка НЕ регресира
+    // честния happy path.
+    it('КОНТРОЛ - HTTP 200 + валиден Telegram JSON ok:true+result.message_id -> "sent", непроменено', async () => {
+      globalThis.fetch = async () => new Response(JSON.stringify({ ok: true, result: { message_id: 42 } }), { status: 200 });
+      const res = await sendTelegram({ TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' }, 'x');
+      expect(res.ok).toBe(true);
+      expect(res.messageId).toBe(42);
+    });
   });
 
   // NOTIFICATION SUPPRESSED / REWATCH WIRING (06.12, структурна проверка -
@@ -5401,13 +5458,20 @@ describe('attemptMrSignalDelivery/buildInitialMrSignalDelivery - MR STANDARD д�
       if (s.includes('/contract/ticker')) {
         return new Response(JSON.stringify({ success: true, data: { lastPrice: String(price), bid1: String(price - 0.05), ask1: String(price + 0.05), fundingRate: '0.0001', amount24: '500000', timestamp: now } }), { status: 200 });
       }
-      if (s.includes('api.telegram.org')) return new Response(JSON.stringify({ ok: telegramOk }), { status: telegramOk ? 200 : 400 });
+      // ok:true+result.message_id / ok:false+error_code - ФИНАЛНА РЕВИЗИЯ на
+      // df948d5 (независима ревизия на собственика) - sendTelegram вече
+      // валидира РЕАЛНОТО съдържание на JSON тялото, не само HTTP статуса.
+      if (s.includes('api.telegram.org')) {
+        return telegramOk
+          ? new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 })
+          : new Response(JSON.stringify({ ok: false, error_code: 400, description: 'bad request' }), { status: 400 });
+      }
       return new Response(JSON.stringify({ code: -1 }), { status: 503 });
     };
   }
 
   it('потвърден успех (result.ok) -> signal_sent СЕГА получава стойност, status: "sent", sentAt записан', async () => {
-    globalThis.fetch = async () => new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
     const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
     const episode = makeEpisodeWithDelivery();
     const changed = await attemptMrSignalDelivery(env, episode, 1000);
@@ -5419,7 +5483,7 @@ describe('attemptMrSignalDelivery/buildInitialMrSignalDelivery - MR STANDARD д�
   });
 
   it('неуспешна доставка (реален HTTP грешен отговор, "потвърден неуспех") -> status: "failed", signal_sent ОСТАВА null (НЕ лъжливо "изпратено")', async () => {
-    globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, description: 'bad request' }), { status: 400 });
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, error_code: 400, description: 'bad request' }), { status: 400 });
     const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
     const episode = makeEpisodeWithDelivery();
     await attemptMrSignalDelivery(env, episode, 1000);
@@ -5462,7 +5526,7 @@ describe('attemptMrSignalDelivery/buildInitialMrSignalDelivery - MR STANDARD д�
     expect(episode.ss.signal_sent).toBeNull();
     const retryNow = 1000 + EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS + 1;
     let telegramCalledOnRetry = false;
-    globalThis.fetch = async (url) => { if (String(url).includes('api.telegram.org')) telegramCalledOnRetry = true; return new Response(JSON.stringify({ ok: true }), { status: 200 }); };
+    globalThis.fetch = async (url) => { if (String(url).includes('api.telegram.org')) telegramCalledOnRetry = true; return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 }); };
     const changed = await attemptMrSignalDelivery(env, episode, retryNow);
     expect(changed).toBe(true);
     expect(episode.ss.signalDelivery.status).toBe('expired'); // ОКОНЧАТЕЛНА политика - 'unknown' терминализира директно
@@ -5477,16 +5541,53 @@ describe('attemptMrSignalDelivery/buildInitialMrSignalDelivery - MR STANDARD д�
   it('КОНТРОЛ - Telegram HTTP 400 (РЕАЛЕН отговор ОТ самия Telegram, ясно потвърден отказ) остава "failed", retry-ваем след ревалидация - само 5xx се промени', async () => {
     const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
     const episode = makeEpisodeWithDelivery();
-    globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, description: 'chat not found' }), { status: 400 });
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, error_code: 400, description: 'chat not found' }), { status: 400 });
     await attemptMrSignalDelivery(env, episode, 1000);
     expect(episode.ss.signalDelivery.status).toBe('failed');
     expect(episode.ss.signalDelivery.lastError).toContain('HTTP 400');
   });
 
+  // ФИНАЛНА РЕВИЗИЯ на df948d5 (независима ревизия на собственика, "HTTP
+  // 403/429 + HTML от прокси -> FAILED -> повторен send") - огледало на
+  // 502-теста по-горе, но за 4xx с HTML тяло (прокси/WAF блокада, НЕ
+  // решение НА Telegram) - ПРЕДИ тая поправка 403/429 с НЯКАКЪВ status се
+  // маркираше "failed" независимо от тялото, сега изисква ВАЛИДЕН Telegram
+  // JSON с error_code, иначе честно "unknown", СЪЩАТА "никога retry" политика.
+  it('Telegram HTTP 403 + HTML тяло (прокси/WAF блокада, НЕ потвърден отказ ОТ Telegram) -> status: "unknown" (НЕ "failed"), и следствено НИКОГА не се препраща на retry', async () => {
+    const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
+    const episode = makeEpisodeWithDelivery();
+    globalThis.fetch = async () => new Response('<html>403 Forbidden</html>', { status: 403, headers: { 'Content-Type': 'text/html' } });
+    await attemptMrSignalDelivery(env, episode, 1000); // 1-ви опит - прокси блокада
+    expect(episode.ss.signalDelivery.status).toBe('unknown'); // НЕ 'failed' - HTML тяло не е решение НА самия Telegram
+    expect(episode.ss.signalDelivery.lastError).toContain('ambiguous_response:HTTP 403');
+    expect(episode.ss.signal_sent).toBeNull();
+    const retryNow = 1000 + EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS + 1;
+    let telegramCalledOnRetry = false;
+    globalThis.fetch = async (url) => { if (String(url).includes('api.telegram.org')) telegramCalledOnRetry = true; return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 }); };
+    const changed = await attemptMrSignalDelivery(env, episode, retryNow);
+    expect(changed).toBe(true);
+    expect(episode.ss.signalDelivery.status).toBe('expired'); // ОКОНЧАТЕЛНА политика - 'unknown' терминализира директно
+    expect(episode.ss.signalDelivery.lastError).toBe('no_retry_unconfirmed_result:unknown');
+    expect(telegramCalledOnRetry).toBe(false); // нулев нов реален send - точно репродукцията, вече затворена
+    expect(episode.ss.signal_sent).toBeNull();
+  });
+
+  // Огледален тест за HTTP 200 + JSON ok:false (БЕЗ error_code) - НЕ е
+  // потвърден отказ ОТ Telegram (липсва error_code), ПРЕДИ тая поправка би
+  // минало като "sent" (r.ok логика вече премахната).
+  it('Telegram HTTP 200 + JSON ok:false БЕЗ error_code (невалидно/непълно съдържание) -> status: "unknown", НЕ "sent"', async () => {
+    const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
+    const episode = makeEpisodeWithDelivery();
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, description: 'unexpected' }), { status: 200 });
+    await attemptMrSignalDelivery(env, episode, 1000);
+    expect(episode.ss.signalDelivery.status).toBe('unknown');
+    expect(episode.ss.signal_sent).toBeNull();
+  });
+
   it('ПОВТОРЕН ОПИТ - failed на предходен тик, нов тик СЛЕД cooldown-а, живата MEXC ревалидация минава (цената ОЩЕ не е преминала SL) -> реално retry-ва, успява -> signal_sent СЕГА се записва', async () => {
     const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
     const episode = makeEpisodeWithDelivery();
-    globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, description: 'bad request' }), { status: 400 });
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, error_code: 400, description: 'bad request' }), { status: 400 });
     await attemptMrSignalDelivery(env, episode, 1000); // 1-ви опит - failed
     expect(episode.ss.signalDelivery.status).toBe('failed');
     expect(episode.ss.signal_sent).toBeNull();
@@ -5536,7 +5637,7 @@ describe('attemptMrSignalDelivery/buildInitialMrSignalDelivery - MR STANDARD д�
     const episode = makeEpisodeWithDelivery({ status: 'sent', sentAt: 500, attempts: 1 });
     episode.ss.signal_sent = 500;
     let fetchCalls = 0;
-    globalThis.fetch = async () => { fetchCalls++; return new Response(JSON.stringify({ ok: true }), { status: 200 }); };
+    globalThis.fetch = async () => { fetchCalls++; return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 }); };
     const changed = await attemptMrSignalDelivery(env, episode, 999999);
     expect(changed).toBe(false);
     expect(fetchCalls).toBe(0); // нито един нов HTTP опит
@@ -5589,7 +5690,7 @@ describe('attemptMrSignalDelivery/buildInitialMrSignalDelivery - MR STANDARD д�
     const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
     const episode = makeEpisodeWithDelivery({ at: 1000 });
     let fetchCalls = 0;
-    globalThis.fetch = async () => { fetchCalls++; return new Response(JSON.stringify({ ok: true }), { status: 200 }); };
+    globalThis.fetch = async () => { fetchCalls++; return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 }); };
     const muchLater = 1000 + EARLY_ENTRY_DELIVERY_EXPIRE_MS + 1;
     const changed = await attemptMrSignalDelivery(env, episode, muchLater);
     expect(changed).toBe(true);
@@ -5601,7 +5702,7 @@ describe('attemptMrSignalDelivery/buildInitialMrSignalDelivery - MR STANDARD д�
   it('ТАВАН НА СВЕЖЕСТ - 60-мин прозорецът ОЩЕ не е изтекъл -> изпраща нормално (границата не е произволно свита)', async () => {
     const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
     const episode = makeEpisodeWithDelivery({ at: 1000 });
-    globalThis.fetch = async () => new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
     const stillFresh = 1000 + EARLY_ENTRY_DELIVERY_EXPIRE_MS - 1;
     const changed = await attemptMrSignalDelivery(env, episode, stillFresh);
     expect(changed).toBe(true);
@@ -5617,7 +5718,7 @@ describe('attemptMrSignalDelivery/buildInitialMrSignalDelivery - MR STANDARD д�
   it('РЕВАЛИДАЦИЯ ПРЕДИ RETRY - failed статус, retry след cooldown, НО живата MEXC цена вече Е преминала собствения SL (LONG) -> "expired", НЕ сляпо препраща вече обезсилена възможност', async () => {
     const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
     const episode = makeEpisodeWithDelivery();
-    globalThis.fetch = async () => new Response(JSON.stringify({ ok: false }), { status: 400 });
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, error_code: 400 }), { status: 400 });
     await attemptMrSignalDelivery(env, episode, 1000); // 1-ви опит - failed
     const retryNow = 1000 + EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS + 1;
     let telegramCalled = false;
@@ -5627,7 +5728,7 @@ describe('attemptMrSignalDelivery/buildInitialMrSignalDelivery - MR STANDARD д�
         // цена 90 < SL:95 (LONG) - сделката вече би била обезсилена
         return new Response(JSON.stringify({ success: true, data: { lastPrice: '90', bid1: '89.9', ask1: '90.1', fundingRate: '0.0001', amount24: '500000', timestamp: retryNow } }), { status: 200 });
       }
-      if (s.includes('api.telegram.org')) { telegramCalled = true; return new Response(JSON.stringify({ ok: true }), { status: 200 }); }
+      if (s.includes('api.telegram.org')) { telegramCalled = true; return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 }); }
       return new Response(JSON.stringify({ code: -1 }), { status: 503 });
     };
     const changed = await attemptMrSignalDelivery(env, episode, retryNow);
@@ -5654,7 +5755,7 @@ describe('attemptMrSignalDelivery/buildInitialMrSignalDelivery - MR STANDARD д�
   it('РЕВАЛИДАЦИЯ ПРЕДИ RETRY - "failed" статус, живата MEXC цена вече Е преминала собствения TP (LONG, ENTRY:100/SL:95/TP:110, цена 120) -> "expired", НЕ сляпо препраща вече обезсилена/отдавна приключена възможност', async () => {
     const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
     const episode = makeEpisodeWithDelivery();
-    globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, description: 'bad request' }), { status: 400 });
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, error_code: 400, description: 'bad request' }), { status: 400 });
     await attemptMrSignalDelivery(env, episode, 1000); // 1-ви опит - ДОКАЗАН неуспех
     expect(episode.ss.signalDelivery.status).toBe('failed');
     const retryNow = 1000 + EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS + 1;
@@ -5666,7 +5767,7 @@ describe('attemptMrSignalDelivery/buildInitialMrSignalDelivery - MR STANDARD д�
         // проверката би я пропуснала като "валидна".
         return new Response(JSON.stringify({ success: true, data: { lastPrice: '120', bid1: '119.9', ask1: '120.1', fundingRate: '0.0001', amount24: '500000', timestamp: retryNow } }), { status: 200 });
       }
-      if (s.includes('api.telegram.org')) { telegramCalled = true; return new Response(JSON.stringify({ ok: true }), { status: 200 }); }
+      if (s.includes('api.telegram.org')) { telegramCalled = true; return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 }); }
       return new Response(JSON.stringify({ code: -1 }), { status: 503 });
     };
     const changed = await attemptMrSignalDelivery(env, episode, retryNow);
@@ -5697,7 +5798,7 @@ describe('attemptMrSignalDelivery/buildInitialMrSignalDelivery - MR STANDARD д�
     globalThis.fetch = async (url) => {
       const s = String(url);
       if (s.includes('/contract/ticker')) { mexcCalled = true; return new Response(JSON.stringify({ success: true, data: { lastPrice: '100', bid1: '99.9', ask1: '100.1', fundingRate: '0.0001', amount24: '500000', timestamp: retryNow } }), { status: 200 }); }
-      if (s.includes('api.telegram.org')) { telegramCalled = true; return new Response(JSON.stringify({ ok: true }), { status: 200 }); }
+      if (s.includes('api.telegram.org')) { telegramCalled = true; return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 }); }
       return new Response(JSON.stringify({ code: -1 }), { status: 503 });
     };
     const changed = await attemptMrSignalDelivery(env, episode, retryNow);
@@ -5721,7 +5822,7 @@ describe('attemptMrSignalDelivery/buildInitialMrSignalDelivery - MR STANDARD д�
     globalThis.fetch = async (url) => {
       const s = String(url);
       if (s.includes('/contract/ticker')) { mexcCalled = true; return new Response(JSON.stringify({ success: true, data: { lastPrice: '100', bid1: '99.9', ask1: '100.1', fundingRate: '0.0001', amount24: '500000', timestamp: retryNow } }), { status: 200 }); }
-      if (s.includes('api.telegram.org')) { telegramCalled = true; return new Response(JSON.stringify({ ok: true }), { status: 200 }); }
+      if (s.includes('api.telegram.org')) { telegramCalled = true; return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 }); }
       return new Response(JSON.stringify({ code: -1 }), { status: 503 });
     };
     const changed = await attemptMrSignalDelivery(env, episode, retryNow);
@@ -5739,11 +5840,11 @@ describe('attemptMrSignalDelivery/buildInitialMrSignalDelivery - MR STANDARD д�
     episode.ss.signalDelivery = buildInitialMrSignalDelivery('тестов текст', {
       symbol: 'ABCUSDT', direction: 'long', mode: 'mean_reversion', entryPrice: null, sl: null, individualTargets: null,
     }, 1000);
-    globalThis.fetch = async () => new Response(JSON.stringify({ ok: false }), { status: 400 });
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, error_code: 400 }), { status: 400 });
     await attemptMrSignalDelivery(env, episode, 1000); // 1-ви опит - failed
     const retryNow = 1000 + EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS + 1;
     let telegramCalled = false;
-    globalThis.fetch = async (url) => { if (String(url).includes('api.telegram.org')) telegramCalled = true; return new Response(JSON.stringify({ ok: true }), { status: 200 }); };
+    globalThis.fetch = async (url) => { if (String(url).includes('api.telegram.org')) telegramCalled = true; return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 }); };
     const changed = await attemptMrSignalDelivery(env, episode, retryNow);
     expect(changed).toBe(true);
     expect(episode.ss.signalDelivery.status).toBe('expired');
@@ -5758,7 +5859,7 @@ describe('attemptMrSignalDelivery/buildInitialMrSignalDelivery - MR STANDARD д�
   it('sigstat ENTRY-stage - recordSigStat се вика ЕДНОКРАТНО (на ПЪРВИЯ опит), retry-ите НЕ добавят нов ENTRY ред', async () => {
     const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
     const episode = makeEpisodeWithDelivery();
-    globalThis.fetch = async () => new Response(JSON.stringify({ ok: false }), { status: 400 });
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, error_code: 400 }), { status: 400 });
     await attemptMrSignalDelivery(env, episode, 1000); // 1-ви опит - failed, ENTRY записан
     const retryNow = 1000 + EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS + 1;
     globalThis.fetch = mrDeliveryMexcRouter(100, retryNow, true);
@@ -5794,7 +5895,7 @@ describe('attemptMrSignalDelivery/buildInitialMrSignalDelivery - MR STANDARD д�
     const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
     const episode = makeEpisodeWithDelivery();
     episode.id = 'ep-crash-before-final-save';
-    globalThis.fetch = async () => new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
     const changed1 = await attemptMrSignalDelivery(env, episode, 1000); // реалният send УСПЯВА
     expect(changed1).toBe(true);
     expect(episode.ss.signalDelivery.status).toBe('sent'); // in-memory резултат - caller-ът (processMrPoolMember) е тоя, който НИКОГА не стига до финалния си saveMrEpisode тук (крахът симулиран точно там)
@@ -5807,7 +5908,7 @@ describe('attemptMrSignalDelivery/buildInitialMrSignalDelivery - MR STANDARD д�
     expect(resumedEpisode.ss.signalDelivery.sigStatRecordedFor).toBe(resumedEpisode.ss.signalDelivery.deliveryId); // вече claim-нат
     const retryNow = 1000 + EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS + 1;
     let telegramCalledOnResume = false;
-    globalThis.fetch = async (url) => { if (String(url).includes('api.telegram.org')) telegramCalledOnResume = true; return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 }); };
+    globalThis.fetch = async (url) => { if (String(url).includes('api.telegram.org')) telegramCalledOnResume = true; return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 }); };
     const changed2 = await attemptMrSignalDelivery(env, resumedEpisode, retryNow);
     expect(changed2).toBe(true);
     expect(resumedEpisode.ss.signalDelivery.status).toBe('expired'); // ОКОНЧАТЕЛНА политика - 'in_flight' терминализира директно, никога не retry-ва
@@ -5834,7 +5935,7 @@ describe('attemptMrSignalDelivery/buildInitialMrSignalDelivery - MR STANDARD д�
   // И двете честно, в един сценарий.
   it('ОСТАТЪЧЕН РИЗИК, честно демонстриран - нормален пръв опит, скоро след construction, реално изпраща (очаквано поведение, не бъг); СЪЩОТО delivery състояние >60 мин по-късно е блокирано от expire тавана (репродукция на доклад ния казус)', async () => {
     const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
-    globalThis.fetch = async () => new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
     const episodeSoon = makeEpisodeWithDelivery({ at: 1000 });
     const soonAfter = 1000 + 5000; // далеч под 60-мин тавана
     const changedSoon = await attemptMrSignalDelivery(env, episodeSoon, soonAfter);
@@ -5843,7 +5944,7 @@ describe('attemptMrSignalDelivery/buildInitialMrSignalDelivery - MR STANDARD д�
 
     const episodeLate = makeEpisodeWithDelivery({ at: 1000 });
     let fetchCalls = 0;
-    globalThis.fetch = async () => { fetchCalls++; return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 }); };
+    globalThis.fetch = async () => { fetchCalls++; return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 }); };
     const muchLater = 1000 + EARLY_ENTRY_DELIVERY_EXPIRE_MS + 1;
     const changedLate = await attemptMrSignalDelivery(env, episodeLate, muchLater);
     expect(changedLate).toBe(true);
@@ -5864,7 +5965,7 @@ describe('(H) POST /test-telegram - диагностичен ендпойнт (�
     let capturedUrl = null;
     globalThis.fetch = async (url) => {
       capturedUrl = String(url);
-      return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
     };
     const env = { TELEMETRY_TOKEN: 'secret', TELEGRAM_BOT_TOKEN: 'tok123', TELEGRAM_CHAT_ID: '999' };
     const res = await worker.fetch(new Request('https://w.mock/test-telegram?token=secret', { method: 'POST' }), env, { waitUntil() {} });

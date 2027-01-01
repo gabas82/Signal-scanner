@@ -337,7 +337,7 @@ describe('(E) attemptReverseEarlyEntryDelivery - Фаза 1 САМО Telegram, �
       const s = String(url);
       if (s.includes('telegram.org')) tgCalls++;
       if (s.includes('textmebot')) waCalls++;
-      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
     };
     const episode = buildEligibleEpisode();
     const sent = await attemptReverseEarlyEntryDelivery(NOTIFY_ENV, episode, now + 1000);
@@ -349,7 +349,7 @@ describe('(E) attemptReverseEarlyEntryDelivery - Фаза 1 САМО Telegram, �
   });
   it('идемпотентно - втори опит след вече sentLive:true -> no-op, нулев допълнителен fetch', async () => {
     let fetchCount = 0;
-    globalThis.fetch = async () => { fetchCount++; return new Response(JSON.stringify({ ok: true }), { status: 200 }); };
+    globalThis.fetch = async () => { fetchCount++; return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 }); };
     const episode = buildEligibleEpisode();
     episode.earlyEntry.reverseExperimental.sentLive = true;
     episode.earlyEntry.reverseExperimental.delivery = { telegram: { status: 'sent', attempts: 1, lastAttemptAt: now, lastError: null, sentAt: now } };
@@ -373,7 +373,7 @@ describe('(E) attemptReverseEarlyEntryDelivery - Фаза 1 САМО Telegram, �
   // проверка - виж (К) по-долу).
   it('T+25мин РЕАЛНО изминало време от началото на оригиналния импулс (ОТВЪД 20-мин QUEUE_TIMELY_ENTRY_WINDOW_MIN, но ВСЕ ОЩЕ под старите 60-мин EARLY_ENTRY_DELIVERY_EXPIRE_MS) -> честно "expired", никога закъсняло известие', async () => {
     let fetchCount = 0;
-    globalThis.fetch = async () => { fetchCount++; return new Response(JSON.stringify({ ok: true }), { status: 200 }); };
+    globalThis.fetch = async () => { fetchCount++; return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 }); };
     const episode = buildEligibleEpisode();
     const realDateNow = Date.now;
     const simulatedRealNow = now + 25 * 60000;
@@ -396,7 +396,7 @@ describe('(E) attemptReverseEarlyEntryDelivery - Фаза 1 САМО Telegram, �
     let tgCalls = 0;
     globalThis.fetch = async (url) => {
       if (String(url).includes('telegram.org')) tgCalls++;
-      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
     };
     const episode = buildEligibleEpisode();
     const realDateNow = Date.now;
@@ -418,7 +418,7 @@ describe('(E) attemptReverseEarlyEntryDelivery - Фаза 1 САМО Telegram, �
     const fakeCompletionTime = now + 123456; // симулиран реален "сега" В МОМЕНТА, в който await-ът приключва
     globalThis.fetch = async () => {
       Date.now = () => fakeCompletionTime; // симулира изминало реално време ПО ВРЕМЕ на мрежовия await
-      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
     };
     const episode = buildEligibleEpisode();
     try {
@@ -432,7 +432,7 @@ describe('(E) attemptReverseEarlyEntryDelivery - Фаза 1 САМО Telegram, �
   });
   it('structuralVariant не е eligible (под нетния R:R праг) -> нищо не се изпраща', async () => {
     let fetchCount = 0;
-    globalThis.fetch = async () => { fetchCount++; return new Response(JSON.stringify({ ok: true }), { status: 200 }); };
+    globalThis.fetch = async () => { fetchCount++; return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 }); };
     const episode = buildEligibleEpisode();
     episode.earlyEntry.reverseExperimental.structuralVariant.eligible = false;
     const sent = await attemptReverseEarlyEntryDelivery(NOTIFY_ENV, episode, now + 1000);
@@ -470,7 +470,7 @@ describe('(K) attemptReverseEarlyEntryDelivery - РЕАЛЕН часовник �
   }
   it('(а) owner repro - 19мин стар при тиковия `now`, НО 2 РЕАЛНИ минути изминават до самата проверка (21мин реално) -> REVERSE НЕ се изпраща, честна "reverse_signal_window_expired", не тихо изпратен', async () => {
     let tgCalls = 0;
-    globalThis.fetch = async (url) => { if (String(url).includes('telegram.org')) tgCalls++; return new Response(JSON.stringify({ ok: true }), { status: 200 }); };
+    globalThis.fetch = async (url) => { if (String(url).includes('telegram.org')) tgCalls++; return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 }); };
     const tickNow = T0 + 19 * 60000; // логическият тиков `now` - ВСЕ ОЩЕ в рамките на 20-мин прозореца
     const realDeliveryMoment = T0 + 21 * 60000; // РЕАЛНОТО изминало време до самата проверка (ORIGINAL await-ът отне 2 реални минути повече)
     const episode = buildEpisode(realDeliveryMoment); // котировката е свежа СПРЯМО реалния момент - изолираме теста САМО върху impulse-window-а
@@ -487,7 +487,7 @@ describe('(K) attemptReverseEarlyEntryDelivery - РЕАЛЕН часовник �
   });
   it('(б) РЕГРЕСИЯ - реалното изминало време остава В РАМКИТЕ на 20-мин прозореца -> изпраща нормално, никакъв фалшив expire', async () => {
     let tgCalls = 0;
-    globalThis.fetch = async (url) => { if (String(url).includes('telegram.org')) tgCalls++; return new Response(JSON.stringify({ ok: true }), { status: 200 }); };
+    globalThis.fetch = async (url) => { if (String(url).includes('telegram.org')) tgCalls++; return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 }); };
     const tickNow = T0 + 2 * 60000;
     const realDeliveryMoment = T0 + 12 * 60000; // 12 реални минути - все още под 20-мин прага
     const episode = buildEpisode(realDeliveryMoment);
@@ -503,7 +503,7 @@ describe('(K) attemptReverseEarlyEntryDelivery - РЕАЛЕН часовник �
   });
   it('(в) ЗАМРАЗЕНАТА MEXC котировка е остаряла СПРЯМО реалния часовник на доставката (>60с MR_MEXC_QUOTE_MAX_AGE_MS), ВЪПРЕКИ че импулсният прозорец ОЩЕ не е изтекъл -> честно "reverse_quote_stale_at_delivery", нулев нов MEXC fetch', async () => {
     let fetchCount = 0;
-    globalThis.fetch = async () => { fetchCount++; return new Response(JSON.stringify({ ok: true }), { status: 200 }); };
+    globalThis.fetch = async () => { fetchCount++; return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 }); };
     const tickNow = T0 + 1000;
     const realDeliveryMoment = T0 + 5000; // само 5 реални секунди - импулсният прозорец очевидно не е изтекъл
     const staleCandleAt = T0 - 70000; // котировката е била "жива" 70с ПРЕДИ `at` - вече >60с стара спрямо realDeliveryMoment (75с разлика)
@@ -694,7 +694,7 @@ describe('(J) Пълно wiring през attemptEarlyEntryLivePromotion - нул
       if (s.includes('/contract/ticker')) {
         return new Response(JSON.stringify({ success: true, data: { lastPrice: String(price), bid1: String(price - 0.1), ask1: String(price + 0.1), fundingRate: '0.0001', amount24: '500000', timestamp: now } }), { status: 200 });
       }
-      if (s.includes('api.telegram.org')) return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      if (s.includes('api.telegram.org')) return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
       return new Response(JSON.stringify({ code: -1 }), { status: 503 });
     };
   }
@@ -723,7 +723,7 @@ describe('(J) Пълно wiring през attemptEarlyEntryLivePromotion - нул
     globalThis.fetch = async (url, opts) => {
       const s = String(url);
       if (s.includes('/contract/ticker')) { mexcCalls++; return mexcFetchRouter(100.2, now)(url, opts); }
-      if (s.includes('telegram.org')) { tgBodies.push(JSON.parse(opts.body)); return new Response(JSON.stringify({ ok: true }), { status: 200 }); }
+      if (s.includes('telegram.org')) { tgBodies.push(JSON.parse(opts.body)); return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 }); }
       return new Response(JSON.stringify({ code: -1 }), { status: 503 });
     };
     const episode = { id: 'evt-on', symbol: 'ONUSDT', ss: {} };
