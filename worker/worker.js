@@ -15338,35 +15338,28 @@ const ADAPTIVE_SHORT_TOTAL_COST_PCT = MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE * 2 + 0.0
 //   виж двата различни early-return пътя в resolveAdaptiveShortFirstTouch).
 // 'insufficient_data' - firstTouch Е бил изчислен, но данните не стигат
 //   (missing_pending_fields/no_candles_in_window/insufficient_candle_history).
-// 'pre_deploy_backlog' - записът НИКОГА не е имал firstTouch изчислен
-//   (firstTouch==null И firstTouchGapReason==null) И ДОКАЗУЕМИЯТ момент на
-//   резолюция предхожда FIRST_TOUCH_DEPLOY_AT (23.12.2026) (ПОПРАВКА,
-//   1.1.2027, независима ревизия на собственика, втори кръг - "record.at
-//   преди deploy не доказва резолюция преди deploy. Използвай доказуем
-//   момент на резолюция; при липса на такъв оставяй UNKNOWN") - record.at е
-//   МОМЕНТЪТ НА ЗАДЕЙСТВАНЕ на сигнала, НЕ на резолюцията; резолюцията
-//   (запазването на outcome360m/firstTouch в pendingOutcomes цикъла - виж
-//   resolvePendingOutcomeHorizons/OUTCOME_HORIZONS_MIN по-горе) се случва
-//   НАЙ-РАНО на due-часа на 360-минутния хоризонт, никога по-рано.
-//   `dueAt360 = record.at + 360*60000` е ДОКАЗУЕМА (аритметична, от фиксиран
-//   хоризонт, не предположена) ДОЛНА граница за реалния момент на
-//   резолюция - ако тя вече Е на/след deploy-а, резолюцията ГАРАНТИРАНО е
-//   на/след deploy-а (firstTouch е трябвало да се смята) - липсата му тогава
-//   е НЕДОКАЗАН случай, UNKNOWN, не backlog. Само когато dueAt360 Е
-//   ДОКАЗУЕМО преди deploy-а (record.at наличен И dueAt360 < FIRST_TOUCH_DEPLOY_AT)
-//   приемаме pre_deploy_backlog (виж коментара над isAdaptiveShortRecordResolved).
-// 'unknown' - честно UNKNOWN за всичко извън трите установени случая,
-//   включително запис без доказуем момент на резолюция (липсващ record.at)
-//   и запис, чийто dueAt360 е на/след deploy-а, но пак няма firstTouch.
+// 'pre_deploy_backlog' - ОСТАВА в breakdown структурата по-долу (винаги 0
+//   засега), НО класификаторът вече НИКОГА не я връща (ПОПРАВКА, 1.1.2027,
+//   независима ревизия на собственика, ЧЕТВЪРТИ КРЪГ - "dueAt360 е долна
+//   граница, не действителен момент на резолюция. Без доказателство за
+//   резолюция преди deploy, класифицирай като UNKNOWN. Не прави backfill.").
+//   Предходният опит (трети кръг) ползваше `dueAt360 = record.at + 360*60000`
+//   (доказуема ДОЛНА граница от фиксирания 360-минутен хоризонт) като proxy
+//   за "резолюцията е преди deploy-а" - собственикът го отхвърли: долна
+//   граница НЕ е доказателство за действителния момент на резолюция
+//   (резолюцията може да се случи произволно КЪСНО след due-часа, не точно
+//   на него). Никое поле в текущия модел не пази РЕАЛЕН resolvedAt - затова
+//   "не прави backfill" - няма синтетичен proxy, който да замести липсващото
+//   поле; ако/когато собственикът одобри ново съхранявано поле за реалния
+//   момент на резолюция, тая категория може отново да стане достижима.
+// 'unknown' - честно UNKNOWN за всичко извън ambiguous_same_candle/
+//   insufficient_data по-горе, включително ВСЕКИ запис без доказан firstTouch,
+//   независимо колко отдавна преди FIRST_TOUCH_DEPLOY_AT е record.at.
 function classifyAdaptiveShortUnconfirmedReason(record) {
   if (record.firstTouch === 'unconfirmed_sequence') return 'ambiguous_same_candle';
   if (record.firstTouchGapReason === 'missing_pending_fields'
     || record.firstTouchGapReason === 'no_candles_in_window'
     || record.firstTouchGapReason === 'insufficient_candle_history') return 'insufficient_data';
-  if (record.firstTouch == null && record.firstTouchGapReason == null && record.at != null) {
-    const dueAt360 = record.at + 360 * 60000; // доказуема долна граница на резолюцията (360м хоризонт, виж коментара по-горе)
-    if (dueAt360 < FIRST_TOUCH_DEPLOY_AT) return 'pre_deploy_backlog';
-  }
   return 'unknown';
 }
 function buildAdaptiveShortComparison(records, { slAtrMult, tpAtrMult, label, classifyFn = classifyAdaptiveShortOutcomeR, totalCostPct = ADAPTIVE_SHORT_TOTAL_COST_PCT }) {
@@ -19414,15 +19407,15 @@ async function processMrPoolMember(env, member, now) {
 //   стъпка по-рано) - при прекъсване следващият тик вижда status:'in_flight'
 //   (НЕ 'pending'), attempts вече >=1 (НЕ третирано като пръв опит) и
 //   sigStatRecordedFor вече claim-нат за тоя deliveryId (НЕ пише втори
-//   sigstat ред). 'in_flight' минава през СЪЩАТА ревалидация като
-//   failed/unknown (по-долу) - "UNKNOWN не се препраща автоматично като
-//   сигурен неуспех" важи симетрично и тук, реалният send на retry-я НЕ е
-//   сляп. deliveryId е СТАБИЛЕН (зададен еднократно при конструкция,
+//   sigstat ред). deliveryId е СТАБИЛЕН (зададен еднократно при конструкция,
 //   никога презаписван) - дедупликацията на sigstat е по него, не по
 //   attempts/час, устойчива на точно тоя crash прозорец. Идемпотентност на
 //   самия Telegram send (дали оригиналният text реално е стигнал преди
 //   крах-а) остава недоказуема без собствен idempotency key от страна на
-//   Telegram - признат остатъчен риск, честно недокрит тук.
+//   Telegram - признат остатъчен риск, честно недокрит тук (виж ЧЕТВЪРТИ
+//   КРЪГ по-долу, над attemptMrSignalDelivery, за ОКОНЧАТЕЛНАТА политика
+//   спрямо тоя риск - 'in_flight' вече НЕ минава през ревалидация/retry
+//   изобщо, терминализира се директно).
 function buildInitialMrSignalDelivery(text, sigStatContext, now) {
   return {
     status: 'pending', attempts: 0, lastAttemptAt: null, lastError: null, sentAt: null, at: now, text, sigStatContext,
@@ -19470,11 +19463,25 @@ async function attemptMrSignalDelivery(env, episode, now) {
   if (d.attempts >= EARLY_ENTRY_DELIVERY_MAX_ATTEMPTS) return false; // таван изчерпан, остава видимо в диагностиката
   if (d.lastAttemptAt != null && (now - d.lastAttemptAt) < EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS) return false; // контролиран retry, не веднага
   const ctx = d.sigStatContext || {};
-  // ТРЕТИ КРЪГ (1.1.2027) - 'in_flight' (прекъснат send от предходен тик,
-  // виж коментара над buildInitialMrSignalDelivery) минава през СЪЩАТА
-  // ревалидация като failed/unknown - "UNKNOWN не се препраща автоматично
-  // като сигурен неуспех" важи симетрично за трите несигурни статуса.
-  if (d.status === 'failed' || d.status === 'unknown' || d.status === 'in_flight') {
+  // ОКОНЧАТЕЛНА ПОЛИТИКА (1.1.2027, независима ревизия, ЧЕТВЪРТИ КРЪГ - "при
+  // UNKNOWN или възстановен in_flight без потвърден резултат НЕ препращай
+  // автоматично. Приоритет е едно известие за една възможност. Retry остава
+  // само при доказан неуспех и валиден сигнал. Съзнателен компромис срещу
+  // дублиране."). 'unknown' (изходът на send-а реално остана неизвестен -
+  // напр. мрежово изключение/timeout) и 'in_flight' (прекъснат send от
+  // предходен тик - виж коментара над buildInitialMrSignalDelivery) вече
+  // НИКОГА не се препращат - терминализират се директно, БЕЗ нов опит за
+  // send. Само 'failed' (ДОКАЗАН неуспех - реален non-ok HTTP отговор от
+  // Telegram) остава eligible за точно ЕДИН ревалидиран retry. Приет риск -
+  // неизвестен изход може да означава "реално изпратено, просто не узнахме"
+  // -> известието НЕ се повтаря (рискуваме 0 известия пред риска от 2).
+  const priorStatus = d.status;
+  if (priorStatus === 'unknown' || priorStatus === 'in_flight') {
+    d.status = 'expired';
+    d.lastError = `no_retry_unconfirmed_result:${priorStatus}`;
+    return true;
+  }
+  if (priorStatus === 'failed') {
     const revalidation = await revalidateMrSignalDeliveryBeforeRetry(ctx, now);
     if (!revalidation.ok) {
       d.status = 'expired';

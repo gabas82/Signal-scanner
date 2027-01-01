@@ -480,45 +480,43 @@ describe('(H2) classifyAdaptiveShortOutcomeR (НОВ primary, 23.12.2026) - firs
     // единственият unconfirmed запис тук е 'unconfirmed_sequence' -> ambiguous_same_candle.
     expect(summary.unconfirmedReasonBreakdown).toEqual({ ambiguous_same_candle: 1, insufficient_data: 0, pre_deploy_backlog: 0, unknown: 0 });
   });
-  it('classifyAdaptiveShortUnconfirmedReason - 4-те категории: ambiguous_same_candle/insufficient_data/pre_deploy_backlog/unknown', () => {
+  it('classifyAdaptiveShortUnconfirmedReason - 3-те ДОСТИЖИМИ категории: ambiguous_same_candle/insufficient_data/unknown (ПОПРАВКА 1.1.2027, ЧЕТВЪРТИ КРЪГ - pre_deploy_backlog вече НИКОГА не се извежда от record.at/dueAt360, само долни граници, не доказателство за резолюция)', () => {
     expect(classifyAdaptiveShortUnconfirmedReason({ firstTouch: 'unconfirmed_sequence', firstTouchReliable: false, firstTouchGapReason: 'entry_candle_ambiguous_touch' })).toBe('ambiguous_same_candle');
     expect(classifyAdaptiveShortUnconfirmedReason({ firstTouch: 'unconfirmed_sequence', firstTouchReliable: false, firstTouchGapReason: null })).toBe('ambiguous_same_candle'); // главния classifyMrPathStatus път не носи gapReason
     expect(classifyAdaptiveShortUnconfirmedReason({ firstTouch: null, firstTouchReliable: false, firstTouchGapReason: 'missing_pending_fields' })).toBe('insufficient_data');
     expect(classifyAdaptiveShortUnconfirmedReason({ firstTouch: null, firstTouchReliable: false, firstTouchGapReason: 'no_candles_in_window' })).toBe('insufficient_data');
     expect(classifyAdaptiveShortUnconfirmedReason({ firstTouch: null, firstTouchReliable: false, firstTouchGapReason: 'insufficient_candle_history' })).toBe('insufficient_data');
-    expect(classifyAdaptiveShortUnconfirmedReason({ firstTouch: null, firstTouchReliable: undefined, firstTouchGapReason: null, at: FIRST_TOUCH_DEPLOY_AT - 86400000 })).toBe('pre_deploy_backlog'); // никога не е имал firstTouch изчислен, ДОКАЗАНО преди deploy-а
+    expect(classifyAdaptiveShortUnconfirmedReason({ firstTouch: null, firstTouchReliable: undefined, firstTouchGapReason: null, at: FIRST_TOUCH_DEPLOY_AT - 86400000 })).toBe('unknown'); // никога не е имал firstTouch изчислен - record.at (дори 1 ден преди deploy) е само момент на ЗАДЕЙСТВАНЕ, не доказателство за резолюция -> честно UNKNOWN, не backlog
     expect(classifyAdaptiveShortUnconfirmedReason({ firstTouch: 'something_future_unhandled', firstTouchReliable: false, firstTouchGapReason: 'some_future_reason' })).toBe('unknown'); // честно UNKNOWN, без предположения
   });
-  it('1.1.2027 (независима ревизия на собственика, блокиращ проблем №3) - запис СЛЕД deploy-а без firstTouch -> unknown, НЕ pre_deploy_backlog (липсваше проверка на датата)', () => {
+  it('1.1.2027 (независима ревизия на собственика, блокиращ проблем №3) - запис СЛЕД deploy-а без firstTouch -> unknown (недоказан случай)', () => {
     // точно репродукцията от ревюто: запис от 30.12.2026 (след 23.12.2026
     // deploy-а), без firstTouch/firstTouchGapReason - недоказан случай,
-    // честно UNKNOWN, не предположен backlog.
+    // честно UNKNOWN.
     expect(classifyAdaptiveShortUnconfirmedReason({ firstTouch: null, firstTouchGapReason: null, at: FIRST_TOUCH_DEPLOY_AT + 7 * 86400000 })).toBe('unknown');
   });
-  it('classifyAdaptiveShortUnconfirmedReason - липсващ record.at -> никога не предполага pre_deploy_backlog (не можем да докажем датата)', () => {
+  it('classifyAdaptiveShortUnconfirmedReason - липсващ record.at -> unknown (не можем да докажем датата)', () => {
     expect(classifyAdaptiveShortUnconfirmedReason({ firstTouch: null, firstTouchGapReason: null })).toBe('unknown');
     expect(classifyAdaptiveShortUnconfirmedReason({ firstTouch: null, firstTouchGapReason: null, at: null })).toBe('unknown');
   });
-  // ПОПРАВКА (1.1.2027, независима ревизия на собственика, ВТОРИ КРЪГ -
-  // "record.at преди deploy не доказва резолюция преди deploy. Използвай
-  // доказуем момент на резолюция; при липса на такъв оставяй UNKNOWN").
-  // ТОЧНАТА гранична репродукция - record.at е САМО 60 минути ПРЕДИ deploy-а
-  // (FIRST_TOUCH_DEPLOY_AT), но резолюцията (360-мин хоризонт) е ДОКАЗУЕМО
-  // due чак 300 минути СЛЕД deploy-а (dueAt360 = at+360м). Старата логика
-  // (record.at < FIRST_TOUCH_DEPLOY_AT) би сгрешила тук - 'pre_deploy_backlog'
-  // въпреки че резолюцията е гарантирано след deploy-а (firstTouch е
-  // трябвало да се смята). Новата (dueAt360-базирана) логика коригира точно
-  // тоя граничен случай -> 'unknown'.
-  it('1.1.2027 (независима ревизия на собственика, ВТОРИ КРЪГ) - record.at само 60мин ПРЕДИ deploy-а, но dueAt360 (at+360м) Е СЛЕД deploy-а -> unknown, НЕ pre_deploy_backlog (record.at самό по себе си не доказва момента на резолюция)', () => {
+  // ОКОНЧАТЕЛНА ПОПРАВКА (1.1.2027, независима ревизия на собственика,
+  // ЧЕТВЪРТИ КРЪГ - "dueAt360 е долна граница, не действителен момент на
+  // резолюция. Без доказателство за резолюция преди deploy, класифицирай
+  // като UNKNOWN. Не прави backfill."). Предходният (трети кръг) опит с
+  // `dueAt360 = record.at + 360*60000` като proxy за "резолюцията е преди
+  // deploy-а" е ОТХВЪРЛЕН - долна граница не е доказателство за РЕАЛНИЯ
+  // момент на резолюция (резолюцията може да се случи произволно КЪСНО след
+  // due-часа). Никое поле в текущия модел не пази истински resolvedAt -
+  // затова pre_deploy_backlog вече НИКОГА не се връща, независимо от
+  // margin-а между record.at и deploy-а - и граничният, и "комфортният"
+  // случай по-долу сега дават unknown еднакво (без backfill проверка).
+  it('1.1.2027 (независима ревизия на собственика, ЧЕТВЪРТИ КРЪГ) - record.at 60мин ПРЕДИ deploy-а -> unknown (dueAt360 вече не се ползва)', () => {
     const atJustBeforeDeploy = FIRST_TOUCH_DEPLOY_AT - 60 * 60000; // 60мин преди deploy-а
     expect(classifyAdaptiveShortUnconfirmedReason({ firstTouch: null, firstTouchGapReason: null, at: atJustBeforeDeploy })).toBe('unknown');
   });
-  // КОНТРОЛ - record.at достатъчно ПРЕДИ deploy-а, че дори dueAt360 (at+360м)
-  // остава ДОКАЗУЕМО преди deploy-а (margin 400мин > 360м хоризонта) ->
-  // резолюцията Е гарантирано преди deploy-а -> pre_deploy_backlog остава в сила.
-  it('КОНТРОЛ - record.at достатъчно ПРЕДИ deploy-а (margin > 360м хоризонта) -> dueAt360 ОЩЕ преди deploy-а -> pre_deploy_backlog остава валидно', () => {
-    const atComfortablyBeforeDeploy = FIRST_TOUCH_DEPLOY_AT - 400 * 60000; // 400мин преди - dueAt360 = -40мин (още преди deploy-а)
-    expect(classifyAdaptiveShortUnconfirmedReason({ firstTouch: null, firstTouchGapReason: null, at: atComfortablyBeforeDeploy })).toBe('pre_deploy_backlog');
+  it('1.1.2027 (независима ревизия на собственика, ЧЕТВЪРТИ КРЪГ) - record.at МНОГО ПРЕДИ deploy-а (margin > 360м хоризонта) -> ПАК unknown, НЕ pre_deploy_backlog (дори "доказуемата долна граница" вече не се приема за доказателство)', () => {
+    const atComfortablyBeforeDeploy = FIRST_TOUCH_DEPLOY_AT - 400 * 60000; // 400мин преди - по старата (вече отхвърлена) dueAt360 логика щеше да е pre_deploy_backlog
+    expect(classifyAdaptiveShortUnconfirmedReason({ firstTouch: null, firstTouchGapReason: null, at: atComfortablyBeforeDeploy })).toBe('unknown');
   });
 });
 

@@ -97,15 +97,17 @@ describe('(A) GUAUSDT/SKYAIUSDT/MIRAUSDT - реални записи от /adapt
     expect(classifyAdaptiveShortOutcomeR(skyaiUsdt, ADAPTIVE_SHORT_SL_ATR_MULT, ADAPTIVE_SHORT_TP_ATR_MULT)).toBeNull();
     expect(classifyAdaptiveShortOutcomeR(miraUsdt, ADAPTIVE_SHORT_SL_ATR_MULT, ADAPTIVE_SHORT_TP_ATR_MULT)).toBeNull();
   });
-  it('31.12.2026 - причината е конкретно pre_deploy_backlog (НЕ ambiguous/insufficient_data) - тия записи нямат firstTouch/firstTouchGapReason изобщо, предхождат 23.12.2026 deploy-а', () => {
-    expect(classifyAdaptiveShortUnconfirmedReason(guaUsdt)).toBe('pre_deploy_backlog');
-    expect(classifyAdaptiveShortUnconfirmedReason(skyaiUsdt)).toBe('pre_deploy_backlog');
-    expect(classifyAdaptiveShortUnconfirmedReason(miraUsdt)).toBe('pre_deploy_backlog');
+  it('1.1.2027 (независима ревизия на собственика, ЧЕТВЪРТИ КРЪГ - "без доказателство за резолюция преди deploy, UNKNOWN; не прави backfill") - тия записи нямат firstTouch/firstTouchGapReason изобщо -> честно unknown, НЕ pre_deploy_backlog (record.at, дори отпреди 23.12.2026 deploy-а, е само момент на задействане, не доказателство за резолюция)', () => {
+    expect(classifyAdaptiveShortUnconfirmedReason(guaUsdt)).toBe('unknown');
+    expect(classifyAdaptiveShortUnconfirmedReason(skyaiUsdt)).toBe('unknown');
+    expect(classifyAdaptiveShortUnconfirmedReason(miraUsdt)).toBe('unknown');
   });
-  it('1.1.2027 (независима ревизия на собственика, блокиращ проблем №3) - СЪЩИЯТ GUAUSDT запис, но с дата СЛЕД deploy-а -> unknown, НЕ pre_deploy_backlog', () => {
+  it('1.1.2027 (независима ревизия на собственика, блокиращ проблем №3) - СЪЩИЯТ GUAUSDT запис, но с дата СЛЕД deploy-а -> unknown (СЪЩИЯТ резултат, независимо от датата, след ЧЕТВЪРТИЯ КРЪГ)', () => {
     // точната репродукция от ревюто - "запис от 30.12 без firstTouch се
     // класифицира като pre_deploy_backlog, въпреки че е след deploy на
     // 23.12" - само датата се сменя, всичко останало идентично на guaUsdt.
+    // Сега и двете дати (преди/след deploy) дават unknown еднакво, защото
+    // датата вече не участва в класификацията изобщо.
     const postDeployNoFirstTouch = { ...guaUsdt, at: Date.parse('2026-12-30T12:00:00Z') };
     expect(classifyAdaptiveShortUnconfirmedReason(postDeployNoFirstTouch)).toBe('unknown');
   });
@@ -131,9 +133,11 @@ describe('(A) GUAUSDT/SKYAIUSDT/MIRAUSDT - реални записи от /adapt
     const primarySummary = buildAdaptiveShortComparison(correctedAll, { slAtrMult: ADAPTIVE_SHORT_SL_ATR_MULT, tpAtrMult: ADAPTIVE_SHORT_TP_ATR_MULT, label: 'primary' });
     expect(primarySummary.n).toBe(0);
     expect(primarySummary.unconfirmedCount).toBe(19);
-    // 31.12.2026 - всичките 19 (16-те опростени фикстури + GUA/SKYAI/MIRA) нямат
-    // firstTouch изобщо -> всичките 19 са pre_deploy_backlog, нито едно ambiguous/insufficient_data/unknown.
-    expect(primarySummary.unconfirmedReasonBreakdown).toEqual({ ambiguous_same_candle: 0, insufficient_data: 0, pre_deploy_backlog: 19, unknown: 0 });
+    // 1.1.2027 (ЧЕТВЪРТИ КРЪГ) - всичките 19 (16-те опростени фикстури +
+    // GUA/SKYAI/MIRA) нямат firstTouch изобщо -> всичките 19 са честно
+    // unknown (pre_deploy_backlog вече никога не се присъжда - виж коментара
+    // над classifyAdaptiveShortUnconfirmedReason).
+    expect(primarySummary.unconfirmedReasonBreakdown).toEqual({ ambiguous_same_candle: 0, insufficient_data: 0, pre_deploy_backlog: 0, unknown: 19 });
   });
 });
 
@@ -150,7 +154,7 @@ describe('(A2) baseline (mean_reversion/trend_continuation) НИКОГА не н
     const summary = buildAdaptiveShortComparison([baselineRec(), baselineRec(), baselineRec()], { slAtrMult: 1.5, tpAtrMult: 2.0, label: 'trap' });
     expect(summary.n).toBe(0);
     expect(summary.unconfirmedCount).toBe(3);
-    expect(summary.unconfirmedReasonBreakdown).toEqual({ ambiguous_same_candle: 0, insufficient_data: 0, pre_deploy_backlog: 3, unknown: 0 });
+    expect(summary.unconfirmedReasonBreakdown).toEqual({ ambiguous_same_candle: 0, insufficient_data: 0, pre_deploy_backlog: 0, unknown: 3 }); // 1.1.2027 ЧЕТВЪРТИ КРЪГ - pre_deploy_backlog вече никога не се присъжда
   });
   it('ПРАВИЛНО: classifyFn=classifyAdaptiveShortOutcomeRHeuristic класифицира baseline записите коректно, точно както /adaptive-short-diagnostics трябва да го вика за baselineShort', () => {
     const summary = buildAdaptiveShortComparison([baselineRec(), baselineRec(), baselineRec()], { slAtrMult: 1.5, tpAtrMult: 2.0, label: 'baseline', classifyFn: classifyAdaptiveShortOutcomeRHeuristic });

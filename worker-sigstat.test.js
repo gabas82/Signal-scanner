@@ -232,7 +232,7 @@ describe('ПЕРМАНЕНТНА СТАТИСТИКА ПО СИГНАЛ (sigstat
     it('ENTRY (Telegram MR experimental) - attemptMrSignalDelivery: recordSigStat СЛЕД await sendTelegram(env, d.text), носи referenceLadder+individualTargets+delivery', () => {
       const idx = workerSrc.indexOf('async function attemptMrSignalDelivery(');
       expect(idx).toBeGreaterThan(-1);
-      const block = workerSrc.slice(idx, idx + 4000); // 1.1.2027 независима ревизия, ТРЕТИ КРЪГ (persist-преди-send in-flight + sigStatRecordedFor dedup) изтласка разстоянието допълнително - margin (измерено: recIdx+500=3492)
+      const block = workerSrc.slice(idx, idx + 5000); // 1.1.2027 независима ревизия, ЧЕТВЪРТИ КРЪГ (окончателна retry политика - unknown/in_flight никога не се препращат) изтласка разстоянието допълнително - margin (измерено: recIdx+500=4258)
       const sendIdx = block.indexOf('const result = await sendTelegram(env, d.text);');
       const recIdx = block.indexOf('SIGSTAT_STAGE.ENTRY', sendIdx);
       expect(sendIdx).toBeGreaterThan(-1);

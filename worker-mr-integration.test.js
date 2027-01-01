@@ -5594,21 +5594,24 @@ describe('attemptMrSignalDelivery/buildInitialMrSignalDelivery - MR STANDARD д�
   });
 
   // ПОПРАВКА (1.1.2027, независима ревизия на собственика, блокиращ проблем
-  // №2 - "При UNKNOWN retry цената 120 премина TP 110 (ENTRY 100, SL 95),
-  // но старото известие пак се изпрати. Срокът 60 мин и проверката само на
-  // SL не доказват валидност."). Точната репродукция на казуса, цифра по
+  // №2 - "При retry цената 120 премина TP 110 (ENTRY 100, SL 95), но
+  // старото известие пак се изпрати. Срокът 60 мин и проверката само на SL
+  // не доказват валидност."). Точната репродукция на казуса, цифра по
   // цифра - makeEpisodeWithDelivery-ов ENTRY:100/SL:95/individualTargets.tp1:110
   // (LONG) е СЪЩАТА фикстура, ползвана и от SL теста по-горе. ПРЕДИ тая
   // поправка revalidateMrSignalDeliveryBeforeRetry проверяваше ЕДИНСТВЕНО
   // SL страната - цена 120 (> TP 110, но не е пресякла SL 95) минаваше
   // "валидно" и старото известие се препращаше, въпреки че сделката вече е
-  // приключила (на печалба) много преди retry-я.
-  it('РЕВАЛИДАЦИЯ ПРЕДИ RETRY - "unknown" статус, живата MEXC цена вече Е преминала собствения TP (LONG, ENTRY:100/SL:95/TP:110, цена 120) -> "expired", НЕ сляпо препраща вече обезсилена/отдавна приключена възможност', async () => {
+  // приключила (на печалба) много преди retry-я. Първият опит тук е ДОКАЗАН
+  // неуспех ('failed', реален non-ok HTTP отговор) - след ОКОНЧАТЕЛНАТА
+  // политика (ЧЕТВЪРТИ КРЪГ, виж теста по-долу) само 'failed' изобщо стига
+  // до тая ревалидация, 'unknown' вече не.
+  it('РЕВАЛИДАЦИЯ ПРЕДИ RETRY - "failed" статус, живата MEXC цена вече Е преминала собствения TP (LONG, ENTRY:100/SL:95/TP:110, цена 120) -> "expired", НЕ сляпо препраща вече обезсилена/отдавна приключена възможност', async () => {
     const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
     const episode = makeEpisodeWithDelivery();
-    globalThis.fetch = async () => { throw new TypeError('The operation was aborted'); };
-    await attemptMrSignalDelivery(env, episode, 1000); // 1-ви опит - unknown
-    expect(episode.ss.signalDelivery.status).toBe('unknown');
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, description: 'bad request' }), { status: 400 });
+    await attemptMrSignalDelivery(env, episode, 1000); // 1-ви опит - ДОКАЗАН неуспех
+    expect(episode.ss.signalDelivery.status).toBe('failed');
     const retryNow = 1000 + EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS + 1;
     let telegramCalled = false;
     globalThis.fetch = async (url) => {
@@ -5629,19 +5632,59 @@ describe('attemptMrSignalDelivery/buildInitialMrSignalDelivery - MR STANDARD д�
     expect(episode.ss.signal_sent).toBeNull();
   });
 
-  it('РЕВАЛИДАЦИЯ ПРЕДИ RETRY - "unknown" статус (НЕ само "failed") СЪЩО минава през живата ревалидация - защита срещу сляпо повторно изпращане при неясен резултат', async () => {
+  // ОКОНЧАТЕЛНА ПОЛИТИКА (1.1.2027, независима ревизия на собственика,
+  // ЧЕТВЪРТИ КРЪГ - "при UNKNOWN или възстановен in_flight без потвърден
+  // резултат НЕ препращай автоматично. Приоритет е едно известие за една
+  // възможност. Retry остава само при доказан неуспех и валиден сигнал.
+  // Съзнателен компромис срещу дублиране."). ЗАМЕНЯ предходния модел
+  // (трети кръг), където 'unknown' минаваше през СЪЩАТА жива MEXC
+  // ревалидация като 'failed' - собственикът реши, че дори тая защита не е
+  // достатъчна: неизвестен изход вече НИКОГА не води до нов реален опит за
+  // send, независимо от живата ревалидация.
+  it('ОКОНЧАТЕЛНА ПОЛИТИКА - "unknown" статус НИКОГА не се препраща на следващ тик - терминализира се директно в "expired", БЕЗ нов MEXC/Telegram опит', async () => {
     const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
     const episode = makeEpisodeWithDelivery();
     globalThis.fetch = async () => { throw new TypeError('The operation was aborted'); };
     await attemptMrSignalDelivery(env, episode, 1000); // 1-ви опит - unknown
     expect(episode.ss.signalDelivery.status).toBe('unknown');
     const retryNow = 1000 + EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS + 1;
-    // MEXC недостъпен И на retry-я (продължаваща мрежова грешка) -> fail-closed, НЕ сляпо препраща
-    globalThis.fetch = async () => { throw new TypeError('network down'); };
+    let mexcCalled = false, telegramCalled = false;
+    globalThis.fetch = async (url) => {
+      const s = String(url);
+      if (s.includes('/contract/ticker')) { mexcCalled = true; return new Response(JSON.stringify({ success: true, data: { lastPrice: '100', bid1: '99.9', ask1: '100.1', fundingRate: '0.0001', amount24: '500000', timestamp: retryNow } }), { status: 200 }); }
+      if (s.includes('api.telegram.org')) { telegramCalled = true; return new Response(JSON.stringify({ ok: true }), { status: 200 }); }
+      return new Response(JSON.stringify({ code: -1 }), { status: 503 });
+    };
     const changed = await attemptMrSignalDelivery(env, episode, retryNow);
     expect(changed).toBe(true);
     expect(episode.ss.signalDelivery.status).toBe('expired');
-    expect(episode.ss.signalDelivery.lastError).toContain('mexc_execution_not_confirmed');
+    expect(episode.ss.signalDelivery.lastError).toBe('no_retry_unconfirmed_result:unknown');
+    expect(mexcCalled).toBe(false); // дори живата котировка ОЩЕ валидна (цена 100) - изобщо не се проверява
+    expect(telegramCalled).toBe(false); // НИКОГА не стигаме до самия Telegram send
+    expect(episode.ss.signal_sent).toBeNull();
+  });
+
+  it('ОКОНЧАТЕЛНА ПОЛИТИКА - възстановен "in_flight" (прекъснат предходен опит) СЪЩО НИКОГА не се препраща - терминализира се директно', async () => {
+    const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
+    const episode = makeEpisodeWithDelivery();
+    episode.ss.signalDelivery.status = 'in_flight'; // симулира crash-ов restart (виж теста за прекъсване по-горе)
+    episode.ss.signalDelivery.attempts = 1;
+    episode.ss.signalDelivery.lastAttemptAt = 1000;
+    episode.ss.signalDelivery.sigStatRecordedFor = episode.ss.signalDelivery.deliveryId;
+    const retryNow = 1000 + EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS + 1;
+    let mexcCalled = false, telegramCalled = false;
+    globalThis.fetch = async (url) => {
+      const s = String(url);
+      if (s.includes('/contract/ticker')) { mexcCalled = true; return new Response(JSON.stringify({ success: true, data: { lastPrice: '100', bid1: '99.9', ask1: '100.1', fundingRate: '0.0001', amount24: '500000', timestamp: retryNow } }), { status: 200 }); }
+      if (s.includes('api.telegram.org')) { telegramCalled = true; return new Response(JSON.stringify({ ok: true }), { status: 200 }); }
+      return new Response(JSON.stringify({ code: -1 }), { status: 503 });
+    };
+    const changed = await attemptMrSignalDelivery(env, episode, retryNow);
+    expect(changed).toBe(true);
+    expect(episode.ss.signalDelivery.status).toBe('expired');
+    expect(episode.ss.signalDelivery.lastError).toBe('no_retry_unconfirmed_result:in_flight');
+    expect(mexcCalled).toBe(false);
+    expect(telegramCalled).toBe(false);
     expect(episode.ss.signal_sent).toBeNull();
   });
 
@@ -5687,16 +5730,22 @@ describe('attemptMrSignalDelivery/buildInitialMrSignalDelivery - MR STANDARD д�
   });
 
   // ПРЕКЪСВАНЕ СЛЕД реален Telegram send, ПРЕДИ финалния save (1.1.2027,
-  // независима ревизия, ТРЕТИ КРЪГ, т.1 - "преди мрежовия send персистирай
-  // идентификатор и статус на започнатия опит (in-flight). При restart не
-  // го третирай като първи опит... дедупликирай по стабилен идентификатор,
-  // не по час на retry"). ТОЧНАТА репродукция - attemptMrSignalDelivery
-  // персистира status:'in_flight'/attempts/sigStatRecordedFor ПРЕДИ самия
-  // sendTelegram (виж коментара над buildInitialMrSignalDelivery);
-  // симулираме caller-ов крах между тоя реален send (успешен) и финалния
-  // saveMrEpisode (в края на processMrPoolMember) - следващият тик зарежда
-  // episode-а от РЕАЛНО персистираното (само pre-send) състояние.
-  it('ПРЕКЪСВАНЕ СЛЕД успешен Telegram send, ПРЕДИ финалния save -> следващият тик чете "in_flight"/attempts:1 (НЕ "pending"/0, restart-ът НЕ е пръв опит), sigstat ENTRY остава ЕДИН запис общо', async () => {
+  // независима ревизия, ТРЕТИ/ЧЕТВЪРТИ КРЪГ - "преди мрежовия send
+  // персистирай идентификатор и статус на започнатия опит (in-flight). При
+  // restart не го третирай като първи опит... дедупликирай по стабилен
+  // идентификатор, не по час на retry" + ОКОНЧАТЕЛНАТА политика "възстановен
+  // in_flight без потвърден резултат НЕ препращай автоматично"). ТОЧНАТА
+  // репродукция - attemptMrSignalDelivery персистира status:'in_flight'/
+  // attempts/sigStatRecordedFor ПРЕДИ самия sendTelegram (виж коментара над
+  // buildInitialMrSignalDelivery); симулираме caller-ов крах между тоя
+  // реален send (успешен) и финалния saveMrEpisode (в края на
+  // processMrPoolMember) - следващият тик зарежда episode-а от РЕАЛНО
+  // персистираното (само pre-send) състояние. След ЧЕТВЪРТИЯ КРЪГ
+  // следващият тик вече НЕ retry-ва изобщо - 'in_flight' се терминализира
+  // директно (виж ОКОНЧАТЕЛНАТА ПОЛИТИКА теста по-долу за изричната му
+  // проверка) - attempts остава 1 (НЕ нов опит), sigstat остава 1 запис
+  // (claim-нат при ПЪРВИЯ, реално успешен send).
+  it('ПРЕКЪСВАНЕ СЛЕД успешен Telegram send, ПРЕДИ финалния save -> следващият тик чете "in_flight"/attempts:1 (НЕ "pending"/0, restart-ът НЕ е пръв опит); ОКОНЧАТЕЛНАТА политика терминализира директно, БЕЗ нов опит; sigstat ENTRY остава ЕДИН запис общо', async () => {
     const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
     const episode = makeEpisodeWithDelivery();
     episode.id = 'ep-crash-before-final-save';
@@ -5712,10 +5761,13 @@ describe('attemptMrSignalDelivery/buildInitialMrSignalDelivery - MR STANDARD д�
     expect(resumedEpisode.ss.signalDelivery.attempts).toBe(1); // НЕ 0 - restart-ът не нулира брояча
     expect(resumedEpisode.ss.signalDelivery.sigStatRecordedFor).toBe(resumedEpisode.ss.signalDelivery.deliveryId); // вече claim-нат
     const retryNow = 1000 + EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS + 1;
-    globalThis.fetch = mrDeliveryMexcRouter(100, retryNow, true); // MEXC: цена ОЩЕ валидна (ревалидация минава); Telegram: ok
+    let telegramCalledOnResume = false;
+    globalThis.fetch = async (url) => { if (String(url).includes('api.telegram.org')) telegramCalledOnResume = true; return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 }); };
     const changed2 = await attemptMrSignalDelivery(env, resumedEpisode, retryNow);
     expect(changed2).toBe(true);
-    expect(resumedEpisode.ss.signalDelivery.attempts).toBe(2); // инкрементирал от 1, НЕ от 0
+    expect(resumedEpisode.ss.signalDelivery.status).toBe('expired'); // ОКОНЧАТЕЛНА политика - 'in_flight' терминализира директно, никога не retry-ва
+    expect(telegramCalledOnResume).toBe(false); // нулев нов реален send - приоритет "едно известие за една възможност"
+    expect(resumedEpisode.ss.signalDelivery.attempts).toBe(1); // ОСТАВА 1 - терминализацията не е нов реален опит (нямаше нов send)
     const sigstatKeys = [...env.ALERT_STATE.m.keys()].filter(k => k.startsWith('sigstat:'));
     const entryRecords = sigstatKeys
       .map(k => JSON.parse(env.ALERT_STATE.m.get(k)))
