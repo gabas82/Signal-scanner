@@ -54,20 +54,27 @@ const DCA_DYNAMIC_MAX_BOUNCE_PCT = 15;
 
 function calcDynamicDcaTarget({ side, level, addPrice, atr, nearestStructureLevel, minBouncePct = DCA_DYNAMIC_MIN_BOUNCE_PCT, maxBouncePct = DCA_DYNAMIC_MAX_BOUNCE_PCT }) {
   if ((side !== 'long' && side !== 'short') || !(addPrice > 0) || !(level >= 1)) return null;
-  // (1) реално структурно ниво, ако е ЗАДАДЕНО и логически в полза на позицията
+  // (1) реално структурно ниво, ако е ЗАДАДЕНО и логически в полза на позицията. Подът
+  // на приемливия bounce% СКАЛИРА с реалната волатилност (ATR), не е плосък 0.5% - открито
+  // при реален walk-forward тест (KOMA SHORT, 2027-01-01): структурно ниво само на 0.58%
+  // над цената на добавяне, след ВЕЧЕ 13%+ неблагоприятно движение, минаваше плоския под и
+  // искаше математически нереалистичен (>$200) размер за толкова плитка цел - структурна
+  // цел, по-плитка от реалната ATR волатилност на инструмента, не е надеждна цел за
+  // възстановяване, затова пада към ATR fallback-а по-долу.
+  const atrPct = atr > 0 ? atr / addPrice * 100 : null;
+  const structureMinBouncePct = atrPct != null ? Math.max(minBouncePct, atrPct) : minBouncePct;
   if (nearestStructureLevel != null && Number.isFinite(nearestStructureLevel) && nearestStructureLevel > 0) {
     const inFavor = side === 'long' ? nearestStructureLevel > addPrice : nearestStructureLevel < addPrice;
     if (inFavor) {
       const bouncePct = Math.abs(nearestStructureLevel - addPrice) / addPrice * 100;
-      if (bouncePct >= minBouncePct && bouncePct <= maxBouncePct) {
+      if (bouncePct >= structureMinBouncePct && bouncePct <= maxBouncePct) {
         return { targetAvgPrice: nearestStructureLevel, bouncePct, source: 'structure' };
       }
     }
   }
   // (2) ATR-базиран fallback - изисква РЕАЛЕН ATR, никога предположение
-  if (!(atr > 0)) return null;
+  if (atrPct == null) return null;
   const mult = DCA_DYNAMIC_LEVEL_ATR_MULT[Math.min(level, DCA_DYNAMIC_LEVEL_ATR_MULT.length) - 1];
-  const atrPct = atr / addPrice * 100;
   const bouncePct = Math.min(maxBouncePct, Math.max(minBouncePct, atrPct * mult));
   const targetAvgPrice = side === 'long' ? addPrice * (1 + bouncePct / 100) : addPrice * (1 - bouncePct / 100);
   return { targetAvgPrice, bouncePct, source: 'atr' };
@@ -315,6 +322,196 @@ function compareOldVsNewDcaModels({
   };
 }
 
+// ═══ РЕАЛЕН ИСТОРИЧЕСКИ WALK-FORWARD (т.7 от директивата, изпълнение "вариант Б") ═══
+// Свещ по свещ, НИКОГА напред - candles = [[timeMs,open,high,low,close,vol], ...] реални
+// борсови данни (виж test-fixtures/dca-walkforward/ - публично MEXC API, без токен/такса,
+// не увеличава никакви съществуващи API лимити на проекта). fundingEvents = реални
+// исторически funding записи [{settleTimeMs, fundingRate}, ...] от същия публичен API.
+//
+// ЕДНА обща логика за двата модела (DRY) - разликата е САМО във: (1) как се определя
+// СЛЕДВАЩАТА trigger цена (старият - ФИКСИРАНА от calcDCALevelsFn, никога рcontrolebased;
+// новият - ROI-rebased спрямо ТЕКУЩАТА средна, СЪЩОТО правило като вече съществуващото
+// computeRoiTriggerPrice в worker.js research slой - пресъздадено тук като 3-редова чиста
+// функция, за да НЕ internal-import-ваме целия Worker файл); (2) как се смята РАЗМЕРЪТ на
+// добавката (старият - сляпо геометрично удвояване ×2/×4/×8 на initialMarginUsd, БЕЗ
+// никаква бюджетна/ликвидационна проверка - точно както е реално кодирано; новият -
+// calcQaddFromTarget върху ДИНАМИЧНО T, през всички guard-ове на buildDynamicDcaPlan).
+//
+// Ликвидацията е УНИВЕРСАЛНА физическа проверка (борсата ликвидира независимо кой модел
+// "мисли" трейдърът) - проверява се на ВСЯКА свещ спрямо ТЕКУЩАТА (преди нов add) liqPrice,
+// ПРЕДИ да се разгледа нов add на тази свещ. Затова КОМА-ефектът (планирано ниво отвъд
+// ликвидацията) автоматично води до реална ликвидация по пътя, не до изкуствена проверка.
+//
+// "Отказът на DCA НЕ означава, че позицията е защитена" (собственика) - WAIT спира само
+// БЪДЕЩИ добавки; SL/ликвидация/recovery проверките продължават на СЪЩАТА, вече отворена
+// позиция до края на данните.
+function calcAtrFromPastCandles(candles, uptoIndexExclusive, period = 14) {
+  const start = Math.max(1, uptoIndexExclusive - period);
+  if (uptoIndexExclusive - start < period) return null; // честно - недостатъчна история, не предположение
+  let sum = 0, n = 0;
+  for (let i = start; i < uptoIndexExclusive; i++) {
+    const [, , h, l] = candles[i], prevClose = candles[i - 1][4];
+    const tr = Math.max(h - l, Math.abs(h - prevClose), Math.abs(l - prevClose));
+    sum += tr; n++;
+  }
+  return n > 0 ? sum / n : null;
+}
+function calcSwingStructureFromPastCandles(candles, uptoIndexExclusive, side, lookback = 20) {
+  const start = Math.max(0, uptoIndexExclusive - lookback);
+  if (uptoIndexExclusive - start < lookback) return null;
+  const window = candles.slice(start, uptoIndexExclusive);
+  // За LONG търсим подкрепа ПОД текущата цена (бъдеща спирка/цел на възстановяване);
+  // за SHORT - съпротива НАД нея. И двете - РЕАЛНИ исторически swing точки, не фабрикувани.
+  return side === 'long' ? Math.min(...window.map(c => c[3])) : Math.max(...window.map(c => c[2]));
+}
+// Same rule as worker.js's computeRoiTriggerPrice - reimplemented here (3 lines) instead
+// of importing the whole Worker entrypoint file into this pure test module.
+function calcRoiRebasedTriggerPrice(avgPrice, side, leverage, roiPct) {
+  if (!(avgPrice > 0) || !(leverage > 0) || !(roiPct > 0)) return null;
+  const priceMovePct = roiPct / leverage / 100;
+  return side === 'long' ? avgPrice * (1 - priceMovePct) : avgPrice * (1 + priceMovePct);
+}
+
+function runDcaWalkForwardOnRealCandles({
+  model, candles, entryIndex = 0, side, symbol, initialMarginUsd, leverage,
+  maxTotalBudgetUsd, maxLossUsd = null, structuralSl, maxAdditionalEntries = 3,
+  feePct, fundingEvents = [], slippagePct = 0, fillRatio = 1, roiTriggerPct = 40,
+  atrPeriod = 14, structureLookback = 20, recoverBufferPct = 0.3,
+  calcDCALevelsFn, getMaintenanceRate, calcLiquidationPrice,
+}) {
+  const sign = side === 'long' ? 1 : -1;
+  const entryPrice = candles[entryIndex][4]; // реален close на entry свещта
+  const maintenanceRate = getMaintenanceRate(symbol);
+  let qty = initialMarginUsd * leverage / entryPrice, marginUsd = initialMarginUsd, avgPrice = entryPrice;
+  let liqPrice = calcLiquidationPrice(entryPrice, avgPrice, marginUsd * leverage, leverage, side, maintenanceRate);
+  let level = 0, frozenNew = false, fundingAccruedUsd = 0, peakEquityUsd = marginUsd, maxDrawdownUsd = 0;
+  const events = [{ type: 'entry', atIndex: entryIndex, price: entryPrice, addMarginUsd: initialMarginUsd, marginUsd, avgPrice, liqPrice }];
+
+  // Старият модел строи ФИКСИРАНАТА си стълбица ВЕДНЪЖ, спрямо entryPrice - нивата никога
+  // не се пребазират (точно както calcDCALevels работи реално - фиксирани % от входа/DCA2).
+  const oldFixedLadder = model === 'old' ? calcDCALevelsFn(entryPrice, side, symbol) : null;
+
+  let fundingEventIdx = 0;
+  let outcome = null, outcomeDetail = {};
+  for (let i = entryIndex + 1; i < candles.length && !outcome; i++) {
+    const [timeMs, , high, low, close] = candles[i];
+    const prevTimeMs = candles[i - 1][0];
+
+    // (1) Funding - приложи всички реални събития между предходната и тази свещ.
+    while (fundingEventIdx < fundingEvents.length && fundingEvents[fundingEventIdx].settleTimeMs > prevTimeMs && fundingEvents[fundingEventIdx].settleTimeMs <= timeMs) {
+      const notional = marginUsd * leverage;
+      fundingAccruedUsd += notional * (fundingEvents[fundingEventIdx].fundingRate) * (side === 'long' ? 1 : -1);
+      fundingEventIdx++;
+    }
+
+    // Marked-to-market equity за drawdown проследяване (честна непрекъсната крива, не само крайна точка).
+    const markPnl = qty * sign * (close - avgPrice) - fundingAccruedUsd;
+    const equity = marginUsd + markPnl;
+    if (equity > peakEquityUsd) peakEquityUsd = equity;
+    if (peakEquityUsd - equity > maxDrawdownUsd) maxDrawdownUsd = peakEquityUsd - equity;
+
+    // (2) УНИВЕРСАЛНА физическа ликвидация - преди всичко друго, спрямо ТЕКУЩАТА liqPrice.
+    const liquidated = side === 'long' ? low <= liqPrice : high >= liqPrice;
+    if (liquidated) { outcome = 'liquidated'; outcomeDetail = { atIndex: i, price: liqPrice, realizedUsd: -marginUsd }; break; }
+
+    // (3) Структурен SL - ВТОРО, никога не се разширява.
+    const slHit = side === 'long' ? low <= structuralSl : high >= structuralSl;
+    if (slHit) {
+      const roundTripFeeUsd = (marginUsd * leverage) * (feePct / 100) * 2;
+      const realizedUsd = qty * sign * (structuralSl - avgPrice) - roundTripFeeUsd - fundingAccruedUsd;
+      outcome = 'structural_sl_hit'; outcomeDetail = { atIndex: i, price: structuralSl, realizedUsd }; break;
+    }
+
+    // (4) Recovery - неутрално, ЕДНАКВО правило за двата модела (честно сравнение) - пълно
+    // затваряне при достигане на нетна нула + малък буфер (75/25 схемата и profit-lock SL
+    // се тестват ОТДЕЛНО, не тук - собственика изрично поиска да се пазят разделно).
+    const netZero = calcNetZeroAndTargetPct({ side, avgPrice, totalQty: qty, totalMarginUsd: marginUsd, feePct, fundingAccruedUsd, targetNetProfitPctOfMargin: 0 });
+    const recoverPrice = side === 'long' ? netZero.netZeroPrice * (1 + recoverBufferPct / 100) : netZero.netZeroPrice * (1 - recoverBufferPct / 100);
+    const recovered = side === 'long' ? high >= recoverPrice : low <= recoverPrice;
+    if (recovered) {
+      const realizedUsd = qty * sign * (recoverPrice - avgPrice) - fundingAccruedUsd;
+      outcome = 'recovered'; outcomeDetail = { atIndex: i, price: recoverPrice, realizedUsd }; break;
+    }
+
+    // (5) Следващ DCA add - само ако НЕ сме превишили maxAdditionalEntries и (за новия модел) не сме frozen.
+    if (level >= maxAdditionalEntries) continue;
+    if (model === 'new' && frozenNew) continue;
+
+    let triggerPrice, addMarginUsd, qAddForThisLevel, exceedsStatedBudget = false, waitReason = null;
+    if (model === 'old') {
+      const nextStep = oldFixedLadder[level + 1];
+      triggerPrice = nextStep ? nextStep.levelPrice : null;
+    } else {
+      triggerPrice = calcRoiRebasedTriggerPrice(avgPrice, side, leverage, roiTriggerPct);
+    }
+    if (!(triggerPrice > 0)) continue;
+    const touched = side === 'long' ? low <= triggerPrice : high >= triggerPrice;
+    if (!touched) continue;
+    const fillPrice = side === 'long' ? triggerPrice * (1 - slippagePct / 100) : triggerPrice * (1 + slippagePct / 100);
+
+    if (model === 'old') {
+      // Реално кодираното поведение - сляпо геометрично удвояване, БЕЗ никаква бюджетна
+      // или ликвидационна проверка (calcDCALevels/production кодът няма такава).
+      addMarginUsd = initialMarginUsd * Math.pow(2, level + 1);
+      if (marginUsd + addMarginUsd > maxTotalBudgetUsd) exceedsStatedBudget = true; // флаг, НЕ спира добавката - честно отчетено
+      qAddForThisLevel = (addMarginUsd * leverage / fillPrice) * fillRatio;
+    } else {
+      const atr = calcAtrFromPastCandles(candles, i, atrPeriod);
+      const structureLevel = calcSwingStructureFromPastCandles(candles, i, side, structureLookback);
+      const target = calcDynamicDcaTarget({ side, level: level + 1, addPrice: fillPrice, atr, nearestStructureLevel: structureLevel });
+      if (!target) { frozenNew = true; waitReason = 'insufficient_data_for_target'; }
+      else {
+        const qAdd = calcQaddFromTarget({ Q: qty, A: avgPrice, T: target.targetAvgPrice, P: fillPrice });
+        if (!(qAdd > 0)) { frozenNew = true; waitReason = 'qadd_not_solvable'; }
+        else {
+          addMarginUsd = (qAdd * fillPrice) / leverage;
+          if (marginUsd + addMarginUsd > maxTotalBudgetUsd) { frozenNew = true; waitReason = 'insufficient_remaining_budget'; }
+          else {
+            const newQty = qty + qAdd * fillRatio, newMargin = marginUsd + addMarginUsd * fillRatio;
+            const newAvg = (avgPrice * qty + fillPrice * qAdd * fillRatio) / newQty;
+            const newLiq = calcLiquidationPrice(entryPrice, newAvg, newMargin * leverage, leverage, side, maintenanceRate);
+            const beyondLiq = side === 'long' ? fillPrice <= liqPrice : fillPrice >= liqPrice;
+            const beyondSl = side === 'long' ? fillPrice <= structuralSl : fillPrice >= structuralSl;
+            const maxLossAtSl = Math.abs(newAvg - structuralSl) / newAvg * newMargin * leverage;
+            if (beyondLiq) { frozenNew = true; waitReason = 'beyond_current_liquidation'; }
+            else if (beyondSl) { frozenNew = true; waitReason = 'beyond_structural_sl'; }
+            else if (maxLossUsd != null && maxLossAtSl > maxLossUsd) { frozenNew = true; waitReason = 'would_exceed_max_loss'; }
+            else { qAddForThisLevel = qAdd; }
+          }
+        }
+      }
+    }
+
+    if (waitReason) {
+      events.push({ type: 'wait', level: level + 1, atIndex: i, price: fillPrice, reason: waitReason });
+      continue; // позицията НЕ се затваря - продължава да се следи нормално (собственика, т.3)
+    }
+    if (qAddForThisLevel > 0) {
+      const addQtyActual = qAddForThisLevel * fillRatio, addMarginActual = addMarginUsd * fillRatio;
+      qty += addQtyActual; marginUsd += addMarginActual;
+      avgPrice = (avgPrice * (qty - addQtyActual) + fillPrice * addQtyActual) / qty;
+      liqPrice = calcLiquidationPrice(entryPrice, avgPrice, marginUsd * leverage, leverage, side, maintenanceRate);
+      level++;
+      events.push({ type: 'dca_add', level, atIndex: i, price: fillPrice, addMarginUsd: addMarginActual, marginUsd, avgPrice, liqPrice, exceedsStatedBudget, fillRatio });
+    }
+  }
+
+  if (!outcome) {
+    const lastClose = candles[candles.length - 1][4];
+    const unrealizedUsd = qty * sign * (lastClose - avgPrice) - fundingAccruedUsd;
+    outcome = 'still_open_no_recovery'; outcomeDetail = { atIndex: candles.length - 1, price: lastClose, unrealizedUsd };
+  }
+
+  const netZeroFinal = calcNetZeroAndTargetPct({ side, avgPrice, totalQty: qty, totalMarginUsd: marginUsd, feePct, fundingAccruedUsd });
+  return {
+    model, side, symbol, entryPrice, initialMarginUsd, maxTotalBudgetUsd, maxLossUsd,
+    outcome, outcomeDetail, events, numAdds: level, numRefusals: events.filter(e => e.type === 'wait').length,
+    finalMarginUsd: marginUsd, finalAvgPrice: avgPrice, finalLiqPrice: liqPrice, maxDrawdownUsd,
+    requiredPctToNetZero: netZeroFinal?.netZeroPct ?? null, fundingAccruedUsd,
+    dataCoverage: { candlesAvailable: candles.length - entryIndex - 1, ranToEndOfData: outcome === 'still_open_no_recovery' },
+  };
+}
+
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     DCA_DYNAMIC_MAX_ADDITIONAL_ENTRIES, DCA_DYNAMIC_LEVEL_ATR_MULT,
@@ -322,5 +519,7 @@ if (typeof module !== 'undefined' && module.exports) {
     calcQaddFromTarget, calcDynamicDcaTarget, recalcDcaPositionFromFills,
     calcNetZeroAndTargetPct, calcDynamicProfitLockSL, buildDynamicDcaPlan,
     compareOldVsNewDcaModels,
+    calcAtrFromPastCandles, calcSwingStructureFromPastCandles, calcRoiRebasedTriggerPrice,
+    runDcaWalkForwardOnRealCandles,
   };
 }
