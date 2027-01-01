@@ -5438,6 +5438,51 @@ describe('attemptMrSignalDelivery/buildInitialMrSignalDelivery - MR STANDARD д�
     expect(episode.ss.signalDelivery.status).toBe('unknown');
   });
 
+  // ПОПРАВКА (HOLD на 7a8d028, независима ревизия на собственика - "worker.js:
+  // 251-271 и 24967-24971 третират всякакъв non-ok HTTP отговор с наличен
+  // status като failed... Изолиран тест със симулиран HTTP 502 (gateway):
+  // първият опит е маркиран failed, след cooldown системата изпраща
+  // повторно. Това не е доказан отказ от самия Telegram. Политиката
+  // изисква UNKNOWN и без retry при нееднозначен HTTP/прокси резултат;
+  // retry само при ясно потвърден отказ."). Точната репродукция - 502 Bad
+  // Gateway е инфраструктурна/прокси грешка, Telegram API изобщо не е
+  // взел решение по заявката. ПРЕДИ тая поправка sendTelegram връщаше
+  // result.status=502 за ВСЕКИ non-ok HTTP отговор без разлика -
+  // classifyEarlyEntryDeliveryOutcome го маркираше 'failed' (retry-ваем),
+  // въпреки че 502 не е потвърден отказ ОТ Telegram. Сега status: 'unknown',
+  // а ОКОНЧАТЕЛНАТА retry политика (виж теста "unknown... НИКОГА не се
+  // препраща" по-долу) гарантира нулев нов опит, НЕ просто различен label.
+  it('Telegram HTTP 502 (gateway/прокси грешка, НЕ потвърден отказ ОТ Telegram) -> status: "unknown" (НЕ "failed"), и следствено НИКОГА не се препраща на retry', async () => {
+    const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
+    const episode = makeEpisodeWithDelivery();
+    globalThis.fetch = async () => new Response('Bad Gateway', { status: 502 });
+    await attemptMrSignalDelivery(env, episode, 1000); // 1-ви опит - gateway грешка
+    expect(episode.ss.signalDelivery.status).toBe('unknown'); // НЕ 'failed' - 502 не е решение на самия Telegram
+    expect(episode.ss.signalDelivery.lastError).toContain('gateway_error:HTTP 502');
+    expect(episode.ss.signal_sent).toBeNull();
+    const retryNow = 1000 + EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS + 1;
+    let telegramCalledOnRetry = false;
+    globalThis.fetch = async (url) => { if (String(url).includes('api.telegram.org')) telegramCalledOnRetry = true; return new Response(JSON.stringify({ ok: true }), { status: 200 }); };
+    const changed = await attemptMrSignalDelivery(env, episode, retryNow);
+    expect(changed).toBe(true);
+    expect(episode.ss.signalDelivery.status).toBe('expired'); // ОКОНЧАТЕЛНА политика - 'unknown' терминализира директно
+    expect(episode.ss.signalDelivery.lastError).toBe('no_retry_unconfirmed_result:unknown');
+    expect(telegramCalledOnRetry).toBe(false); // нулев нов реален send след cooldown - точно репродукцията, вече затворена
+    expect(episode.ss.signal_sent).toBeNull();
+  });
+
+  // КОНТРОЛ - 4xx ОСТАВА 'failed' (РЕАЛЕН application-level отговор ОТ
+  // самия Telegram, ясно потвърден отказ) - САМО 5xx (gateway/прокси) се
+  // третира различно. Не разширяваме обхвата отвъд точно тая разлика.
+  it('КОНТРОЛ - Telegram HTTP 400 (РЕАЛЕН отговор ОТ самия Telegram, ясно потвърден отказ) остава "failed", retry-ваем след ревалидация - само 5xx се промени', async () => {
+    const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
+    const episode = makeEpisodeWithDelivery();
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, description: 'chat not found' }), { status: 400 });
+    await attemptMrSignalDelivery(env, episode, 1000);
+    expect(episode.ss.signalDelivery.status).toBe('failed');
+    expect(episode.ss.signalDelivery.lastError).toContain('HTTP 400');
+  });
+
   it('ПОВТОРЕН ОПИТ - failed на предходен тик, нов тик СЛЕД cooldown-а, живата MEXC ревалидация минава (цената ОЩЕ не е преминала SL) -> реално retry-ва, успява -> signal_sent СЕГА се записва', async () => {
     const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
     const episode = makeEpisodeWithDelivery();

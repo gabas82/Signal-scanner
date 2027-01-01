@@ -104,7 +104,7 @@ describe('(1) Изолация - непроменен ORIGINAL/REVERSE код', 
     resolveReverseEarlyEntryOutcome: '806d7a8e7f1da6e1',
     hasPendingReverseOutcome: '8ed7d5f7fbf87654',
     resolveFirstTouchOutcomeGeneric: 'e7e8f69fcf015936',
-    sendTelegram: '3dfc3c167c46cbae',
+    sendTelegram: 'e641ed89560aac6e', // ПОПРАВКА (HOLD на 7a8d028, независима ревизия на собственика) - 5xx (gateway/прокси грешка, напр. 502/500) вече НЕ връща result.status - honestly репортва се без status (огледално на catch клона), за да падне в 'unknown' downstream, не 'failed' - 5xx не е потвърден отказ ОТ самия Telegram. Само transport-a промяна - изолацията на EARLY ENTRY/VOLUME SHADOW business логиката остава незасегната.
     sendWhatsApp: 'e2f7583eed676b33',
   };
   const src = readFileSync(new URL('./worker/worker.js', import.meta.url), 'utf8');

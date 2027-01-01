@@ -673,15 +673,34 @@ describe('(F2) attemptEarlyEntryDelivery - retry/timeout/expire (Жокер од
 
   // т.3 - "при потвърден неуспех правим контролиран retry само за канала с
   // неуспешна доставка" - HTTP отговор (дори грешен) = потвърден неуспех,
-  // retry-ваем след cooldown.
-  it('потвърден неуспех (HTTP 500) -> "failed", attempts=1', async () => {
+  // retry-ваем след cooldown. ПОПРАВКА (HOLD на 7a8d028, независима
+  // ревизия на собственика - "5xx не е доказан отказ от самия Telegram")
+  // - HTTP 500 вече класифицира 'unknown' (gateway/инфраструктурна
+  // неяснота), НЕ 'failed' - sendTelegram вече не връща result.status за
+  // 5xx (виж коментара над sendTelegram). Retry механиката на EARLY ENTRY
+  // остава НЕПРОМЕНЕНА - 'failed' и 'unknown' СЕ третират еднакво тук
+  // (established, виж коментара над "failed"/"unknown" клона по-долу в
+  // attemptEarlyEntryDelivery) - само класификационният label/lastError се
+  // промени, не retry поведението.
+  it('HTTP 500 (gateway/инфраструктурна грешка, НЕ потвърден отказ ОТ Telegram) -> "unknown", attempts=1', async () => {
     globalThis.fetch = async () => new Response('server error', { status: 500 });
+    const episode = makeEpisode({ status: 'pending', attempts: 0, lastAttemptAt: null, lastError: null, sentAt: null });
+    const changed = await attemptEarlyEntryDelivery(NOTIFY_ENV, episode, 1800000005000);
+    expect(changed).toBe(true);
+    expect(episode.earlyEntry.delivery.telegram.status).toBe('unknown');
+    expect(episode.earlyEntry.delivery.telegram.attempts).toBe(1);
+    expect(episode.earlyEntry.delivery.telegram.lastError).toBe('gateway_error:HTTP 500');
+  });
+  // КОНТРОЛ - 4xx ОСТАВА РЕАЛЕН application-level отговор ОТ самия Telegram
+  // (ясно потвърден отказ) -> "failed", непроменено.
+  it('КОНТРОЛ - HTTP 400 (РЕАЛЕН отговор ОТ самия Telegram) остава "failed", attempts=1', async () => {
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, description: 'chat not found' }), { status: 400 });
     const episode = makeEpisode({ status: 'pending', attempts: 0, lastAttemptAt: null, lastError: null, sentAt: null });
     const changed = await attemptEarlyEntryDelivery(NOTIFY_ENV, episode, 1800000005000);
     expect(changed).toBe(true);
     expect(episode.earlyEntry.delivery.telegram.status).toBe('failed');
     expect(episode.earlyEntry.delivery.telegram.attempts).toBe(1);
-    expect(episode.earlyEntry.delivery.telegram.lastError).toBe('HTTP 500');
+    expect(episode.earlyEntry.delivery.telegram.lastError).toBe('HTTP 400');
   });
   it('"failed" преди да изтече EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS -> НЕ се ретрай-ва (контролиран retry, не веднага)', async () => {
     let calls = 0;
