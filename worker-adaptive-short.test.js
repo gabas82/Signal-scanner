@@ -26,7 +26,7 @@ import {
   ADAPTIVE_SHORT_SL_ATR_MULT, ADAPTIVE_SHORT_TP_ATR_MULT, ADAPTIVE_SHORT_VALID_HOURS, ADAPTIVE_SHORT_COOLDOWN_MIN,
   MR_SIGNAL_MIN_NET_RR, calcMexcExecutionConfirmed,
   classifyAdaptiveShortOutcomeR, classifyAdaptiveShortOutcomeRHeuristic, buildAdaptiveShortComparison,
-  classifyAdaptiveShortUnconfirmedReason,
+  classifyAdaptiveShortUnconfirmedReason, FIRST_TOUCH_DEPLOY_AT,
   evaluateAdaptiveShortCandidate, recordAdaptiveShortFunnelEvent, loadAdaptiveShortFunnelEvents, buildAdaptiveShortFunnelSummary,
   ADAPTIVE_SHORT_FUNNEL_INDEX_KEY, ADAPTIVE_SHORT_FUNNEL_INDEX_MAX,
   ADAPTIVE_SHORT_TELEMETRY_INDEX_KEY, ADAPTIVE_SHORT_TELEMETRY_INDEX_MAX,
@@ -486,8 +486,18 @@ describe('(H2) classifyAdaptiveShortOutcomeR (НОВ primary, 23.12.2026) - firs
     expect(classifyAdaptiveShortUnconfirmedReason({ firstTouch: null, firstTouchReliable: false, firstTouchGapReason: 'missing_pending_fields' })).toBe('insufficient_data');
     expect(classifyAdaptiveShortUnconfirmedReason({ firstTouch: null, firstTouchReliable: false, firstTouchGapReason: 'no_candles_in_window' })).toBe('insufficient_data');
     expect(classifyAdaptiveShortUnconfirmedReason({ firstTouch: null, firstTouchReliable: false, firstTouchGapReason: 'insufficient_candle_history' })).toBe('insufficient_data');
-    expect(classifyAdaptiveShortUnconfirmedReason({ firstTouch: null, firstTouchReliable: undefined, firstTouchGapReason: null })).toBe('pre_deploy_backlog'); // никога не е имал firstTouch изчислен
+    expect(classifyAdaptiveShortUnconfirmedReason({ firstTouch: null, firstTouchReliable: undefined, firstTouchGapReason: null, at: FIRST_TOUCH_DEPLOY_AT - 86400000 })).toBe('pre_deploy_backlog'); // никога не е имал firstTouch изчислен, ДОКАЗАНО преди deploy-а
     expect(classifyAdaptiveShortUnconfirmedReason({ firstTouch: 'something_future_unhandled', firstTouchReliable: false, firstTouchGapReason: 'some_future_reason' })).toBe('unknown'); // честно UNKNOWN, без предположения
+  });
+  it('1.1.2027 (независима ревизия на собственика, блокиращ проблем №3) - запис СЛЕД deploy-а без firstTouch -> unknown, НЕ pre_deploy_backlog (липсваше проверка на датата)', () => {
+    // точно репродукцията от ревюто: запис от 30.12.2026 (след 23.12.2026
+    // deploy-а), без firstTouch/firstTouchGapReason - недоказан случай,
+    // честно UNKNOWN, не предположен backlog.
+    expect(classifyAdaptiveShortUnconfirmedReason({ firstTouch: null, firstTouchGapReason: null, at: FIRST_TOUCH_DEPLOY_AT + 7 * 86400000 })).toBe('unknown');
+  });
+  it('classifyAdaptiveShortUnconfirmedReason - липсващ record.at -> никога не предполага pre_deploy_backlog (не можем да докажем датата)', () => {
+    expect(classifyAdaptiveShortUnconfirmedReason({ firstTouch: null, firstTouchGapReason: null })).toBe('unknown');
+    expect(classifyAdaptiveShortUnconfirmedReason({ firstTouch: null, firstTouchGapReason: null, at: null })).toBe('unknown');
   });
 });
 

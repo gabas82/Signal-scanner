@@ -15339,17 +15339,24 @@ const ADAPTIVE_SHORT_TOTAL_COST_PCT = MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE * 2 + 0.0
 // 'insufficient_data' - firstTouch Е бил изчислен, но данните не стигат
 //   (missing_pending_fields/no_candles_in_window/insufficient_candle_history).
 // 'pre_deploy_backlog' - записът НИКОГА не е имал firstTouch изчислен
-//   (firstTouch==null И firstTouchGapReason==null) - резолвнал се е и е
-//   напуснал pendingOutcomes ПРЕДИ 23.12.2026 deploy-а, затова завинаги
-//   остава без firstTouch (виж коментара над isAdaptiveShortRecordResolved).
-// 'unknown' - честно UNKNOWN за всичко извън трите установени случая -
-//   без предположения.
+//   (firstTouch==null И firstTouchGapReason==null) И датата му (record.at)
+//   действително предхожда FIRST_TOUCH_DEPLOY_AT (23.12.2026) - само тогава
+//   обяснението "резолвнал се е и е напуснал pendingOutcomes ПРЕДИ deploy-а"
+//   е доказано, не предположено (виж коментара над isAdaptiveShortRecordResolved).
+// 'unknown' - честно UNKNOWN за всичко извън трите установени случая, ВКЛ.
+//   запис СЛЕД deploy-а без firstTouch (1.1.2027, независима ревизия на
+//   собственика, блокиращ проблем №3 - "запис от 30.12 без firstTouch се
+//   класифицираше като pre_deploy_backlog, въпреки че е след deploy на
+//   23.12 - липсваше проверка на датата") - пост-deploy запис без firstTouch
+//   е НЕДОКАЗАН случай (може да е различен, все още недиагностициран gap в
+//   живия resolution/sweep път), без предположения НЕ се слага в backlog кошчето.
 function classifyAdaptiveShortUnconfirmedReason(record) {
   if (record.firstTouch === 'unconfirmed_sequence') return 'ambiguous_same_candle';
   if (record.firstTouchGapReason === 'missing_pending_fields'
     || record.firstTouchGapReason === 'no_candles_in_window'
     || record.firstTouchGapReason === 'insufficient_candle_history') return 'insufficient_data';
-  if (record.firstTouch == null && record.firstTouchGapReason == null) return 'pre_deploy_backlog';
+  if (record.firstTouch == null && record.firstTouchGapReason == null
+    && record.at != null && record.at < FIRST_TOUCH_DEPLOY_AT) return 'pre_deploy_backlog';
   return 'unknown';
 }
 function buildAdaptiveShortComparison(records, { slAtrMult, tpAtrMult, label, classifyFn = classifyAdaptiveShortOutcomeR, totalCostPct = ADAPTIVE_SHORT_TOTAL_COST_PCT }) {
@@ -19387,6 +19394,18 @@ async function revalidateMrSignalDeliveryBeforeRetry(ctx, now) {
   // цената вече Е отвъд собствения SL на замразения сигнал - сделката би
   // била вече обезсилена, ако изобщо е изпратена навреме.
   if (sign * (mexcLivePrice.price - ctx.sl) <= 0) return { ok: false, reason: 'sl_already_invalidated' };
+  // ПОПРАВКА (1.1.2027, независима ревизия на собственика, блокиращ
+  // проблем №2 - "цената премина TP 110 (ENTRY 100, SL 95), но старото
+  // известие пак се изпрати - срокът 60 мин и проверката само на SL не
+  // доказват валидност") - проверката беше ЕДНОСТРАННА (само SL); цена,
+  // стигнала/подминала собствената ЦЕЛ на сигнала, е ТОЧНО толкова
+  // обезсилваща колкото достигнат SL - известието описва ENTRY, който вече
+  // не е достижим на замразената цена, сделката de facto вече е приключила
+  // (на печалба, не на загуба), независимо дали изобщо е стигнала до
+  // получателя. Ползва tp1 (първата/най-близка цел) - консервативно най-
+  // ранната точка, в която оригиналната теза вече не е приложима.
+  const tp1 = ctx.individualTargets?.tp1;
+  if (tp1 != null && sign * (mexcLivePrice.price - tp1) >= 0) return { ok: false, reason: 'tp_already_reached' };
   return { ok: true };
 }
 async function attemptMrSignalDelivery(env, episode, now) {
@@ -19400,6 +19419,15 @@ async function attemptMrSignalDelivery(env, episode, now) {
   if (d.attempts >= EARLY_ENTRY_DELIVERY_MAX_ATTEMPTS) return false; // таван изчерпан, остава видимо в диагностиката
   if (d.lastAttemptAt != null && (now - d.lastAttemptAt) < EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS) return false; // контролиран retry, не веднага
   const ctx = d.sigStatContext || {};
+  // ЧЕСТНА ГРАНИЦА (1.1.2027) - ревалидацията тук гейтва САМО failed/unknown
+  // retry-и (доказани опити). 'pending' с attempts>0 (прекъсване МЕЖДУ
+  // реалния send и следващия save - виж коментара над buildInitialMrSignalDelivery)
+  // изглежда неразличимо от истински ПЪРВИ опит (attempts:0) - НЕ можем да
+  // го различим надеждно от персистираните данни, затова НЕ добавяме
+  // ревалидация и тук (би добавила MEXC заявка и на истинския пръв опит,
+  // "без допълнителни разходи"). Тоя случай остава под 60-мин таван
+  // (stale_delivery_window), без SL/TP проверка - признат остатъчен риск,
+  // не твърдим покритие отвъд доказаното.
   if (d.status === 'failed' || d.status === 'unknown') {
     const revalidation = await revalidateMrSignalDeliveryBeforeRetry(ctx, now);
     if (!revalidation.ok) {
@@ -22675,7 +22703,22 @@ async function attemptEarlyEntryConflictResolution(env, episode, shadow, marketR
   }
 
   if (viable.length > 1) {
-    episode.earlyEntryConflict = { at: episode.earlyEntryConflict?.at ?? now, directions: sortedDirections, expired: false, bothViable: viable.map((v) => v.direction) };
+    // ПОПРАВКА (1.1.2027, независима ревизия на собственика, блокиращ
+    // проблем №1 - "при следващия тик, при същия конфликт, earlyEntryConflict.at
+    // остава стар, MR проверява at===now -> WAIT->SHORT въпреки bothViable") -
+    // ПРЕДИ тая поправка `at` наследяваше ПЪРВОНАЧАЛНИЯ момент на конфликта
+    // (established `?? now` шаблон, ползван от ВСИЧКИ останали клонове тук,
+    // чисто информативен за тях). processMrPoolMember (по-горе) обаче чете
+    // `at===now` като СВЕЖЕСТЕН флаг за ТОЯ тик, не като "откога трае
+    // конфликтът" - при персистиращ конфликт, ако episode.earlyEntryConflict
+    // вече съществуваше от предходен тик, `at` никога повече не се
+    // опресняваше до текущия `now`, флагът оставаше завинаги сочещ към
+    // първия тик -> mrPoolUnifiedCandidates спираше да вижда конфликта от
+    // ВТОРИЯ тик нататък, MR STANDARD пишеше необезпокоявано. `at` тук
+    // ВИНАГИ е текущият тик - нищо друго в кода не чете тоя клон за
+    // "първоначален момент" (проверено - само `.expired`/`.directions`/
+    // `.bothViable`/`.resolvedDirection` се четат другаде).
+    episode.earlyEntryConflict = { at: now, directions: sortedDirections, expired: false, bothViable: viable.map((v) => v.direction) };
     return true; // ИСТИНСКИ двупосочен конфликт - WAIT, нулев запис/известие от двете страни
   }
 

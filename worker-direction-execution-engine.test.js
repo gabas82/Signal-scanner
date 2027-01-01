@@ -1309,6 +1309,43 @@ describe('(18) ЕТАП II ревизия, т.1 ВТОРИ КРЪГ (31.12.2026,
     expect(episode.earlyEntry).toBeFalsy();
   });
 
+  // ПОПРАВКА (ЕТАП II независима ревизия, 1.1.2027, собственик, блокиращ
+  // проблем №1 - "първият тик правилно дава WAIT. На следващия тик, при
+  // същия двупосочен конфликт, earlyEntryConflict.at остава старият час, а
+  // MR проверява at===now. Възпроизведох WAIT -> SHORT въпреки
+  // bothViable=[LONG,SHORT]"). ТОЧНАТА двутиктова репродукция - СЪЩИЯТ
+  // двупосочен конфликт (quietReversalFixture по-горе, LONG от мех. Б
+  // срещу SHORT от MR STANDARD matureEntry) на ВТОРИ тик, 1 минута по-
+  // късно (далеч под QUEUE_TIMELY_ENTRY_WINDOW_MIN=20 - конфликтът реално
+  // персистира). ПРЕДИ тая поправка episode.earlyEntryConflict.at
+  // наследяваше ПЪРВОНАЧАЛНИЯ тик завинаги (`?? now` шаблон) - втория тик
+  // processMrPoolMember-овата `at===now` свежест проверка (секция (17)/
+  // (18)) не би видяла конфликта и MR STANDARD би записал необезпокоявано.
+  it('attemptEarlyEntryLivePromotion - ВТОРИ тик, СЪЩИЯТ персистиращ двупосочен конфликт -> episode.earlyEntryConflict.at се опреснява до НОВИЯ now (не остава заключен на първия тик)', async () => {
+    const { now, c5 } = quietReversalFixture();
+    const marketResult = {
+      price: 100.0, atr1h: 2, support: 90, resistance: null, vpVal: null, vpVah: null, targetDirection: 'long', targetPrice: 110, targetMagnets: [], c5Closed: c5,
+      oiDeltaPct: 1.5, takerDelta5m: 2.0, takerDelta15m: 1.0,
+      entryResult: { status: 'entry', direction: 'short', mode: 'mean_reversion' },
+    };
+    globalThis.fetch = mexcRouter('100.0', '99.9', '100.1', now);
+    const episode = { id: 'evt-t1-conflict-tick2', symbol: 'T1CONFLICTTICK2USDT', ss: {} };
+    evaluateEarlyEntryShadowForMember(episode, marketResult, now);
+    await attemptEarlyEntryLivePromotion({}, episode, marketResult, now);
+    expect(episode.earlyEntryConflict).toBeTruthy();
+    expect([...episode.earlyEntryConflict.bothViable].sort()).toEqual(['long', 'short']);
+    expect(episode.earlyEntryConflict.at).toBe(now); // тик 1
+
+    const now2 = now + 60000; // 1 минута по-късно, същият конфликт персистира
+    globalThis.fetch = mexcRouter('100.0', '99.9', '100.1', now2);
+    evaluateEarlyEntryShadowForMember(episode, marketResult, now2);
+    await attemptEarlyEntryLivePromotion({}, episode, marketResult, now2);
+    expect(episode.earlyEntryConflict).toBeTruthy();
+    expect([...episode.earlyEntryConflict.bothViable].sort()).toEqual(['long', 'short']); // реален конфликт ВСЕ ОЩЕ персистира
+    expect(episode.earlyEntryConflict.at).toBe(now2); // ПОПРАВЕНО - следва текущия тик, не заключен на тик 1
+    expect(episode.earlyEntry).toBeFalsy(); // нулев запис от EARLY ENTRY и на двата тика
+  });
+
   // ДОКАЗАТЕЛСТВО ЗА ПЪЛНИЯ ПЪТ (собственик - "няма запис/известие от
   // нито един поток") - processMrPoolMember-овата СОБСТВЕНА UNIFIED
   // DIRECTION ENGINE проверка (resolveUnifiedDirectionRegime, секция (17)/

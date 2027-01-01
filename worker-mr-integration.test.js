@@ -5593,6 +5593,42 @@ describe('attemptMrSignalDelivery/buildInitialMrSignalDelivery - MR STANDARD д�
     expect(episode.ss.signal_sent).toBeNull();
   });
 
+  // ПОПРАВКА (1.1.2027, независима ревизия на собственика, блокиращ проблем
+  // №2 - "При UNKNOWN retry цената 120 премина TP 110 (ENTRY 100, SL 95),
+  // но старото известие пак се изпрати. Срокът 60 мин и проверката само на
+  // SL не доказват валидност."). Точната репродукция на казуса, цифра по
+  // цифра - makeEpisodeWithDelivery-ов ENTRY:100/SL:95/individualTargets.tp1:110
+  // (LONG) е СЪЩАТА фикстура, ползвана и от SL теста по-горе. ПРЕДИ тая
+  // поправка revalidateMrSignalDeliveryBeforeRetry проверяваше ЕДИНСТВЕНО
+  // SL страната - цена 120 (> TP 110, но не е пресякла SL 95) минаваше
+  // "валидно" и старото известие се препращаше, въпреки че сделката вече е
+  // приключила (на печалба) много преди retry-я.
+  it('РЕВАЛИДАЦИЯ ПРЕДИ RETRY - "unknown" статус, живата MEXC цена вече Е преминала собствения TP (LONG, ENTRY:100/SL:95/TP:110, цена 120) -> "expired", НЕ сляпо препраща вече обезсилена/отдавна приключена възможност', async () => {
+    const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
+    const episode = makeEpisodeWithDelivery();
+    globalThis.fetch = async () => { throw new TypeError('The operation was aborted'); };
+    await attemptMrSignalDelivery(env, episode, 1000); // 1-ви опит - unknown
+    expect(episode.ss.signalDelivery.status).toBe('unknown');
+    const retryNow = 1000 + EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS + 1;
+    let telegramCalled = false;
+    globalThis.fetch = async (url) => {
+      const s = String(url);
+      if (s.includes('/contract/ticker')) {
+        // цена 120 > TP:110 (LONG), НО ОЩЕ НЕ е пресякла SL:95 - само SL
+        // проверката би я пропуснала като "валидна".
+        return new Response(JSON.stringify({ success: true, data: { lastPrice: '120', bid1: '119.9', ask1: '120.1', fundingRate: '0.0001', amount24: '500000', timestamp: retryNow } }), { status: 200 });
+      }
+      if (s.includes('api.telegram.org')) { telegramCalled = true; return new Response(JSON.stringify({ ok: true }), { status: 200 }); }
+      return new Response(JSON.stringify({ code: -1 }), { status: 503 });
+    };
+    const changed = await attemptMrSignalDelivery(env, episode, retryNow);
+    expect(changed).toBe(true);
+    expect(episode.ss.signalDelivery.status).toBe('expired');
+    expect(episode.ss.signalDelivery.lastError).toContain('tp_already_reached');
+    expect(telegramCalled).toBe(false); // НИКОГА не стигаме до самия Telegram send
+    expect(episode.ss.signal_sent).toBeNull();
+  });
+
   it('РЕВАЛИДАЦИЯ ПРЕДИ RETRY - "unknown" статус (НЕ само "failed") СЪЩО минава през живата ревалидация - защита срещу сляпо повторно изпращане при неясен резултат', async () => {
     const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
     const episode = makeEpisodeWithDelivery();
