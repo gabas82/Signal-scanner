@@ -15339,24 +15339,34 @@ const ADAPTIVE_SHORT_TOTAL_COST_PCT = MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE * 2 + 0.0
 // 'insufficient_data' - firstTouch Е бил изчислен, но данните не стигат
 //   (missing_pending_fields/no_candles_in_window/insufficient_candle_history).
 // 'pre_deploy_backlog' - записът НИКОГА не е имал firstTouch изчислен
-//   (firstTouch==null И firstTouchGapReason==null) И датата му (record.at)
-//   действително предхожда FIRST_TOUCH_DEPLOY_AT (23.12.2026) - само тогава
-//   обяснението "резолвнал се е и е напуснал pendingOutcomes ПРЕДИ deploy-а"
-//   е доказано, не предположено (виж коментара над isAdaptiveShortRecordResolved).
-// 'unknown' - честно UNKNOWN за всичко извън трите установени случая, ВКЛ.
-//   запис СЛЕД deploy-а без firstTouch (1.1.2027, независима ревизия на
-//   собственика, блокиращ проблем №3 - "запис от 30.12 без firstTouch се
-//   класифицираше като pre_deploy_backlog, въпреки че е след deploy на
-//   23.12 - липсваше проверка на датата") - пост-deploy запис без firstTouch
-//   е НЕДОКАЗАН случай (може да е различен, все още недиагностициран gap в
-//   живия resolution/sweep път), без предположения НЕ се слага в backlog кошчето.
+//   (firstTouch==null И firstTouchGapReason==null) И ДОКАЗУЕМИЯТ момент на
+//   резолюция предхожда FIRST_TOUCH_DEPLOY_AT (23.12.2026) (ПОПРАВКА,
+//   1.1.2027, независима ревизия на собственика, втори кръг - "record.at
+//   преди deploy не доказва резолюция преди deploy. Използвай доказуем
+//   момент на резолюция; при липса на такъв оставяй UNKNOWN") - record.at е
+//   МОМЕНТЪТ НА ЗАДЕЙСТВАНЕ на сигнала, НЕ на резолюцията; резолюцията
+//   (запазването на outcome360m/firstTouch в pendingOutcomes цикъла - виж
+//   resolvePendingOutcomeHorizons/OUTCOME_HORIZONS_MIN по-горе) се случва
+//   НАЙ-РАНО на due-часа на 360-минутния хоризонт, никога по-рано.
+//   `dueAt360 = record.at + 360*60000` е ДОКАЗУЕМА (аритметична, от фиксиран
+//   хоризонт, не предположена) ДОЛНА граница за реалния момент на
+//   резолюция - ако тя вече Е на/след deploy-а, резолюцията ГАРАНТИРАНО е
+//   на/след deploy-а (firstTouch е трябвало да се смята) - липсата му тогава
+//   е НЕДОКАЗАН случай, UNKNOWN, не backlog. Само когато dueAt360 Е
+//   ДОКАЗУЕМО преди deploy-а (record.at наличен И dueAt360 < FIRST_TOUCH_DEPLOY_AT)
+//   приемаме pre_deploy_backlog (виж коментара над isAdaptiveShortRecordResolved).
+// 'unknown' - честно UNKNOWN за всичко извън трите установени случая,
+//   включително запис без доказуем момент на резолюция (липсващ record.at)
+//   и запис, чийто dueAt360 е на/след deploy-а, но пак няма firstTouch.
 function classifyAdaptiveShortUnconfirmedReason(record) {
   if (record.firstTouch === 'unconfirmed_sequence') return 'ambiguous_same_candle';
   if (record.firstTouchGapReason === 'missing_pending_fields'
     || record.firstTouchGapReason === 'no_candles_in_window'
     || record.firstTouchGapReason === 'insufficient_candle_history') return 'insufficient_data';
-  if (record.firstTouch == null && record.firstTouchGapReason == null
-    && record.at != null && record.at < FIRST_TOUCH_DEPLOY_AT) return 'pre_deploy_backlog';
+  if (record.firstTouch == null && record.firstTouchGapReason == null && record.at != null) {
+    const dueAt360 = record.at + 360 * 60000; // доказуема долна граница на резолюцията (360м хоризонт, виж коментара по-горе)
+    if (dueAt360 < FIRST_TOUCH_DEPLOY_AT) return 'pre_deploy_backlog';
+  }
   return 'unknown';
 }
 function buildAdaptiveShortComparison(records, { slAtrMult, tpAtrMult, label, classifyFn = classifyAdaptiveShortOutcomeR, totalCostPct = ADAPTIVE_SHORT_TOTAL_COST_PCT }) {
@@ -15751,10 +15761,18 @@ const SIGSTAT_STAGE = Object.freeze({
 function buildSigStatId({ symbol, at, channel, stage }) {
   return `${symbol}:${at}:${channel}:${stage}`;
 }
-function buildSigStatRecord({ symbol, direction, channel, stage, at, entryPrice = null, entryZone = null, referenceLadder = null, individualTargets = null, sl = null, mode = null, delivery = null }) {
+function buildSigStatRecord({ symbol, direction, channel, stage, at, entryPrice = null, entryZone = null, referenceLadder = null, individualTargets = null, sl = null, mode = null, delivery = null, deliveryId = null }) {
   const id = buildSigStatId({ symbol, at, channel, stage });
   return {
     id, symbol, direction: direction ?? null, channel, stage, mode: mode ?? null, sentAt: at,
+    // deliveryId (1.1.2027, MR STANDARD Telegram delivery, т.1 от третия
+    // кръг на независимата ревизия) - СТАБИЛНИЯТ идентификатор на
+    // episode.ss.signalDelivery (виж buildInitialMrSignalDelivery), чиято
+    // dedup проверка (sigStatRecordedFor===deliveryId) е ВЕЧЕ изпълнила
+    // самата защита срещу дублиран ENTRY ред ПРЕДИ тоя запис изобщо да се
+    // конструира - полето тук е само за проследимост/одит, null за всички
+    // останали канали (WhatsApp/adaptive_short), които нямат deliveryId.
+    deliveryId: deliveryId ?? null,
     // ОРИГИНАЛНИ СТОЙНОСТИ (т.7, т.9 - "оригиналните ENTRY/TP/SL параметри
     // остават непроменени в историческия запис") - записват се ВЕДНЪЖ тук,
     // никога не се презаписват от резолюцията - само нови полета
@@ -19371,13 +19389,46 @@ async function processMrPoolMember(env, member, now) {
 //      СЪЩОТО ограничено, ревалидирано ограничение на retry като 'failed'.
 //   5. "Отделяй delivery attempts от броя уникални ENTRY" - sigstat
 //      ENTRY-stage запис (recordSigStat по-долу) вече се пише ЕДНОКРАТНО,
-//      само на ПЪРВИЯ опит (d.attempts преди инкремента===0), огледално на
-//      established WhatsApp ENTRY запис (реда по-горе, виж SIGSTAT_STAGE.ENTRY
-//      usages) - 2-ри/3-ти retry на СЪЩИЯ delivery обект вече НЕ добавя нов
-//      "уникален ENTRY" ред, само обновява delivery state-а (вече отделно
-//      видим в episode.ss.signalDelivery.attempts).
+//      дедуплициран по СТАБИЛЕН идентификатор (deliveryId, виж ТРЕТИ КРЪГ
+//      по-долу), огледално на established WhatsApp ENTRY запис (реда по-горе,
+//      виж SIGSTAT_STAGE.ENTRY usages) - 2-ри/3-ти retry на СЪЩИЯ delivery
+//      обект вече НЕ добавя нов "уникален ENTRY" ред, само обновява delivery
+//      state-а (вече отделно видим в episode.ss.signalDelivery.attempts).
+//
+// ТРЕТИ КРЪГ (1.1.2027, независима ревизия на собственика, т.1 - "преди
+// мрежовия send персистирай идентификатор и статус на започнатия опит
+// (in-flight). При restart не го третирай като първи опит. UNKNOWN не се
+// препраща автоматично като сигурен неуспех. ENTRY статистиката да се
+// дедупликира по стабилен идентификатор, не по час на retry. Без
+// допълнителни MEXC заявки при нормалния първи send"):
+//   ПРЕДИ тая поправка ВТОРИ КРЪГ персистираше само 'pending' (ПРЕДИ ВСЕКИ
+//   send, еднократно при конструкция) - самият РЕАЛЕН send/инкремент на
+//   attempts се пазеше ЕДИНСТВЕНО в паметта до финалния saveMrEpisode на
+//   caller-а (в края на processMrPoolMember). При прекъсване МЕЖДУ реалния
+//   sendTelegram и тоя финален save, следващият тик четеше СЪЩИЯ стар
+//   attempts:0/status:'pending' - изглеждаше НЕОТЛИЧИМО от истински пръв
+//   опит (isFirstAttempt=true отново) - втори реален send И втори ENTRY
+//   sigstat запис. Сега status/attempts/lastAttemptAt/sigStatRecordedFor
+//   се пишат В КВ ПРЕДИ самия sendTelegram (нулева нова MEXC заявка - чист
+//   KV write, установения "persist преди send" модел, разширен с една
+//   стъпка по-рано) - при прекъсване следващият тик вижда status:'in_flight'
+//   (НЕ 'pending'), attempts вече >=1 (НЕ третирано като пръв опит) и
+//   sigStatRecordedFor вече claim-нат за тоя deliveryId (НЕ пише втори
+//   sigstat ред). 'in_flight' минава през СЪЩАТА ревалидация като
+//   failed/unknown (по-долу) - "UNKNOWN не се препраща автоматично като
+//   сигурен неуспех" важи симетрично и тук, реалният send на retry-я НЕ е
+//   сляп. deliveryId е СТАБИЛЕН (зададен еднократно при конструкция,
+//   никога презаписван) - дедупликацията на sigstat е по него, не по
+//   attempts/час, устойчива на точно тоя crash прозорец. Идемпотентност на
+//   самия Telegram send (дали оригиналният text реално е стигнал преди
+//   крах-а) остава недоказуема без собствен idempotency key от страна на
+//   Telegram - признат остатъчен риск, честно недокрит тук.
 function buildInitialMrSignalDelivery(text, sigStatContext, now) {
-  return { status: 'pending', attempts: 0, lastAttemptAt: null, lastError: null, sentAt: null, at: now, text, sigStatContext };
+  return {
+    status: 'pending', attempts: 0, lastAttemptAt: null, lastError: null, sentAt: null, at: now, text, sigStatContext,
+    deliveryId: `${sigStatContext?.symbol ?? 'unknown'}:${now}`, // стабилен идентификатор - зададен ЕДНОКРАТНО, никога презаписван
+    sigStatRecordedFor: null, // claim-ва се с deliveryId ПРЕДИ send (виж attemptMrSignalDelivery) - sigstat dedup по идентификатор, не по attempts/час
+  };
 }
 // Огледално на revalidateEarlyEntryBeforeRetry (по-долу) - адаптирано към
 // MR STANDARD формата (ctx.entryPrice/sl, не impulse/maxChase - тая страна
@@ -19419,16 +19470,11 @@ async function attemptMrSignalDelivery(env, episode, now) {
   if (d.attempts >= EARLY_ENTRY_DELIVERY_MAX_ATTEMPTS) return false; // таван изчерпан, остава видимо в диагностиката
   if (d.lastAttemptAt != null && (now - d.lastAttemptAt) < EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS) return false; // контролиран retry, не веднага
   const ctx = d.sigStatContext || {};
-  // ЧЕСТНА ГРАНИЦА (1.1.2027) - ревалидацията тук гейтва САМО failed/unknown
-  // retry-и (доказани опити). 'pending' с attempts>0 (прекъсване МЕЖДУ
-  // реалния send и следващия save - виж коментара над buildInitialMrSignalDelivery)
-  // изглежда неразличимо от истински ПЪРВИ опит (attempts:0) - НЕ можем да
-  // го различим надеждно от персистираните данни, затова НЕ добавяме
-  // ревалидация и тук (би добавила MEXC заявка и на истинския пръв опит,
-  // "без допълнителни разходи"). Тоя случай остава под 60-мин таван
-  // (stale_delivery_window), без SL/TP проверка - признат остатъчен риск,
-  // не твърдим покритие отвъд доказаното.
-  if (d.status === 'failed' || d.status === 'unknown') {
+  // ТРЕТИ КРЪГ (1.1.2027) - 'in_flight' (прекъснат send от предходен тик,
+  // виж коментара над buildInitialMrSignalDelivery) минава през СЪЩАТА
+  // ревалидация като failed/unknown - "UNKNOWN не се препраща автоматично
+  // като сигурен неуспех" важи симетрично за трите несигурни статуса.
+  if (d.status === 'failed' || d.status === 'unknown' || d.status === 'in_flight') {
     const revalidation = await revalidateMrSignalDeliveryBeforeRetry(ctx, now);
     if (!revalidation.ok) {
       d.status = 'expired';
@@ -19436,22 +19482,36 @@ async function attemptMrSignalDelivery(env, episode, now) {
       return true; // никога не изпращаме остарял/вече обезсилен сигнал
     }
   }
-  const isFirstAttempt = d.attempts === 0;
-  const result = await sendTelegram(env, d.text);
+  // sigstat dedup по СТАБИЛЕН deliveryId (НЕ по attempts/час на retry - виж
+  // коментара над buildInitialMrSignalDelivery) - изчислено ПРЕДИ claim-а
+  // по-долу, за да различим "вече claim-нат от предходен, евентуално
+  // прекъснат опит" от "истински пръв опит".
+  const alreadySigStatted = d.sigStatRecordedFor === d.deliveryId;
+  // ПЕРСИСТ-ПРЕДИ-SEND, ВТОРИ СЛОЙ - status/attempts/lastAttemptAt/
+  // sigStatRecordedFor се пишат В КВ ПРЕДИ самия мрежови send (нулева нова
+  // MEXC заявка - чист KV write, established "persist преди send" модел,
+  // разширен с една стъпка по-рано). При прекъсване МЕЖДУ тоя save и
+  // финалния статус следващият тик чете status:'in_flight' (не 'pending'),
+  // attempts вече инкрементиран (не заседва на 0) и sigStatRecordedFor вече
+  // claim-нат - restart-ът НЕ се третира като пръв опит.
+  d.status = 'in_flight';
   d.attempts += 1;
   d.lastAttemptAt = now;
+  if (!alreadySigStatted) d.sigStatRecordedFor = d.deliveryId;
+  await saveMrEpisode(env, episode);
+  const result = await sendTelegram(env, d.text);
   d.status = classifyEarlyEntryDeliveryOutcome(result); // reuse established sent/failed/unknown класификатор
   d.lastError = (result && !result.ok) ? (result.error ?? (result.status != null ? `HTTP ${result.status}` : null)) : null;
   if (d.status === 'sent') {
     d.sentAt = now;
     episode.ss.signal_sent = now; // ЕДИНСТВЕНИЯТ момент - потвърден успех, не предварително
   }
-  if (isFirstAttempt) {
+  if (!alreadySigStatted) {
     await recordSigStat(env, buildSigStatRecord({
       symbol: ctx.symbol, direction: ctx.direction, channel: 'telegram_mr', stage: SIGSTAT_STAGE.ENTRY, at: now, mode: ctx.mode,
       entryPrice: ctx.entryPrice, sl: ctx.sl, individualTargets: ctx.individualTargets,
       referenceLadder: ctx.entryPrice != null ? calcTakeProfitLevels(ctx.entryPrice, ctx.direction) : null,
-      delivery: result,
+      delivery: result, deliveryId: d.deliveryId,
     }));
   }
   return true;

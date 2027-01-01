@@ -499,6 +499,27 @@ describe('(H2) classifyAdaptiveShortOutcomeR (НОВ primary, 23.12.2026) - firs
     expect(classifyAdaptiveShortUnconfirmedReason({ firstTouch: null, firstTouchGapReason: null })).toBe('unknown');
     expect(classifyAdaptiveShortUnconfirmedReason({ firstTouch: null, firstTouchGapReason: null, at: null })).toBe('unknown');
   });
+  // ПОПРАВКА (1.1.2027, независима ревизия на собственика, ВТОРИ КРЪГ -
+  // "record.at преди deploy не доказва резолюция преди deploy. Използвай
+  // доказуем момент на резолюция; при липса на такъв оставяй UNKNOWN").
+  // ТОЧНАТА гранична репродукция - record.at е САМО 60 минути ПРЕДИ deploy-а
+  // (FIRST_TOUCH_DEPLOY_AT), но резолюцията (360-мин хоризонт) е ДОКАЗУЕМО
+  // due чак 300 минути СЛЕД deploy-а (dueAt360 = at+360м). Старата логика
+  // (record.at < FIRST_TOUCH_DEPLOY_AT) би сгрешила тук - 'pre_deploy_backlog'
+  // въпреки че резолюцията е гарантирано след deploy-а (firstTouch е
+  // трябвало да се смята). Новата (dueAt360-базирана) логика коригира точно
+  // тоя граничен случай -> 'unknown'.
+  it('1.1.2027 (независима ревизия на собственика, ВТОРИ КРЪГ) - record.at само 60мин ПРЕДИ deploy-а, но dueAt360 (at+360м) Е СЛЕД deploy-а -> unknown, НЕ pre_deploy_backlog (record.at самό по себе си не доказва момента на резолюция)', () => {
+    const atJustBeforeDeploy = FIRST_TOUCH_DEPLOY_AT - 60 * 60000; // 60мин преди deploy-а
+    expect(classifyAdaptiveShortUnconfirmedReason({ firstTouch: null, firstTouchGapReason: null, at: atJustBeforeDeploy })).toBe('unknown');
+  });
+  // КОНТРОЛ - record.at достатъчно ПРЕДИ deploy-а, че дори dueAt360 (at+360м)
+  // остава ДОКАЗУЕМО преди deploy-а (margin 400мин > 360м хоризонта) ->
+  // резолюцията Е гарантирано преди deploy-а -> pre_deploy_backlog остава в сила.
+  it('КОНТРОЛ - record.at достатъчно ПРЕДИ deploy-а (margin > 360м хоризонта) -> dueAt360 ОЩЕ преди deploy-а -> pre_deploy_backlog остава валидно', () => {
+    const atComfortablyBeforeDeploy = FIRST_TOUCH_DEPLOY_AT - 400 * 60000; // 400мин преди - dueAt360 = -40мин (още преди deploy-а)
+    expect(classifyAdaptiveShortUnconfirmedReason({ firstTouch: null, firstTouchGapReason: null, at: atComfortablyBeforeDeploy })).toBe('pre_deploy_backlog');
+  });
 });
 
 describe('(K) ADAPTIVE SHORT регимен backfill (14.12.2026, собственикът откри реален бъг - "без 10 завършени дни BTC история и двата канала са блокирани... кодът не зарежда стари дни")', () => {

@@ -5686,17 +5686,56 @@ describe('attemptMrSignalDelivery/buildInitialMrSignalDelivery - MR STANDARD д�
     expect(entryRecords.length).toBe(1);
   });
 
-  // ОСТАТЪЧЕН РИЗИК - честно документиран, НЕ скрит (собственик - "ако няма
-  // гарантирана идемпотентност, не обещавай нулеви дубликати"). Telegram
-  // sendMessage няма idempotency key - restart МЕЖДУ реалния send и
-  // следващия persist на episode (извън attemptMrSignalDelivery самата,
-  // виж processMrPoolMember структурния тест по-горе за ПЪРВИЯ send
-  // конкретно) остава теоретично възможен за retry опитите, СЪЩИЯТ
-  // остатъчен риск вече приет за established EARLY ENTRY модела. 60-мин
-  // ТАВАНЪТ Е backstop-ът за закъснял restart (репродукцията на
+  // ПРЕКЪСВАНЕ СЛЕД реален Telegram send, ПРЕДИ финалния save (1.1.2027,
+  // независима ревизия, ТРЕТИ КРЪГ, т.1 - "преди мрежовия send персистирай
+  // идентификатор и статус на започнатия опит (in-flight). При restart не
+  // го третирай като първи опит... дедупликирай по стабилен идентификатор,
+  // не по час на retry"). ТОЧНАТА репродукция - attemptMrSignalDelivery
+  // персистира status:'in_flight'/attempts/sigStatRecordedFor ПРЕДИ самия
+  // sendTelegram (виж коментара над buildInitialMrSignalDelivery);
+  // симулираме caller-ов крах между тоя реален send (успешен) и финалния
+  // saveMrEpisode (в края на processMrPoolMember) - следващият тик зарежда
+  // episode-а от РЕАЛНО персистираното (само pre-send) състояние.
+  it('ПРЕКЪСВАНЕ СЛЕД успешен Telegram send, ПРЕДИ финалния save -> следващият тик чете "in_flight"/attempts:1 (НЕ "pending"/0, restart-ът НЕ е пръв опит), sigstat ENTRY остава ЕДИН запис общо', async () => {
+    const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
+    const episode = makeEpisodeWithDelivery();
+    episode.id = 'ep-crash-before-final-save';
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
+    const changed1 = await attemptMrSignalDelivery(env, episode, 1000); // реалният send УСПЯВА
+    expect(changed1).toBe(true);
+    expect(episode.ss.signalDelivery.status).toBe('sent'); // in-memory резултат - caller-ът (processMrPoolMember) е тоя, който НИКОГА не стига до финалния си saveMrEpisode тук (крахът симулиран точно там)
+    // следващият тик зарежда РЕАЛНО персистираното КВ състояние (само
+    // pre-send персиста, направен ВЪТРЕ в attemptMrSignalDelivery) - НЕ
+    // in-memory episode обекта по-горе.
+    const resumedEpisode = await loadMrEpisode(env, episode.id);
+    expect(resumedEpisode.ss.signalDelivery.status).toBe('in_flight'); // НЕ 'pending' - точно персистираното преди send
+    expect(resumedEpisode.ss.signalDelivery.attempts).toBe(1); // НЕ 0 - restart-ът не нулира брояча
+    expect(resumedEpisode.ss.signalDelivery.sigStatRecordedFor).toBe(resumedEpisode.ss.signalDelivery.deliveryId); // вече claim-нат
+    const retryNow = 1000 + EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS + 1;
+    globalThis.fetch = mrDeliveryMexcRouter(100, retryNow, true); // MEXC: цена ОЩЕ валидна (ревалидация минава); Telegram: ok
+    const changed2 = await attemptMrSignalDelivery(env, resumedEpisode, retryNow);
+    expect(changed2).toBe(true);
+    expect(resumedEpisode.ss.signalDelivery.attempts).toBe(2); // инкрементирал от 1, НЕ от 0
+    const sigstatKeys = [...env.ALERT_STATE.m.keys()].filter(k => k.startsWith('sigstat:'));
+    const entryRecords = sigstatKeys
+      .map(k => JSON.parse(env.ALERT_STATE.m.get(k)))
+      .filter(r => r.stage === SIGSTAT_STAGE.ENTRY && r.symbol === 'ABCUSDT' && r.channel === 'telegram_mr');
+    expect(entryRecords.length).toBe(1); // ЕДИН sigstat ENTRY запис общо, въпреки прекъсването + retry-я
+  });
+
+  // ОСТАТЪЧЕН РИЗИК, ПО-ТЕСЕН СЛЕД ТРЕТИЯ КРЪГ - честно документиран, НЕ
+  // скрит (собственик - "ако няма гарантирана идемпотентност, не обещавай
+  // нулеви дубликати"). Telegram sendMessage няма собствен idempotency key -
+  // при прекъсване между реалния send и persist-а на тоя РЕЗУЛТАТ,
+  // следващият тик (revalidация + cooldown позволяващи) може РЕАЛНО да
+  // прати СЪЩИЯ текст ВТОРИ път през Telegram (виж теста точно по-горе) -
+  // тая конкретна възможност за дублиран ВЪНШЕН send остава, НЕ е затворена
+  // (нито твърдим, че е). Вече ЗАТВОРЕНО от ТРЕТИЯ КРЪГ: attempts/sigstat
+  // вече НЕ се бъркат с "пръв опит" при такъв restart (виж теста по-горе).
+  // 60-мин ТАВАНЪТ остава backstop-ът за закъснял restart (репродукцията на
   // собственика - "изпрати... след над 60 минути") - тоя тест демонстрира
   // И двете честно, в един сценарий.
-  it('ОСТАТЪЧЕН РИЗИК, честно демонстриран - "рестартирано" pending/attempts:0 състояние СКОРО след construction реално би препратило (риск, не скрит); СЪЩОТО състояние >60 мин по-късно е блокирано от expire тавана (репродукция на доклад ния казус)', async () => {
+  it('ОСТАТЪЧЕН РИЗИК, честно демонстриран - нормален пръв опит, скоро след construction, реално изпраща (очаквано поведение, не бъг); СЪЩОТО delivery състояние >60 мин по-късно е блокирано от expire тавана (репродукция на доклад ния казус)', async () => {
     const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
     globalThis.fetch = async () => new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
     const episodeSoon = makeEpisodeWithDelivery({ at: 1000 });
