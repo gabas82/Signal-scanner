@@ -5221,6 +5221,50 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
       expect(res.ok).toBe(true);
       expect(res.messageId).toBe(42);
     });
+
+    // ВТОРИ КРЪГ (независим тест на 1cb9be5, собственик) - "502 + JSON
+    // {ok:false,error_code:502} все още връща FAILED". Прокси пред Telegram
+    // може да фабрикува JSON тяло, имитиращо Telegram формата, вграждайки
+    // СОБСТВЕНИЯ си gateway статус като "error_code" - 5xx статус САМ ПО
+    // СЕБЕ СИ вече доказва, че Telegram изобщо не е взел решение, независимо
+    // от съдържанието на тялото. 5xx вече гейтва БЕЗУСЛОВНО, ПРЕДИ JSON
+    // класификацията.
+    it('HTTP 502 + фабрикуван JSON {ok:false,error_code:502} (прокси имитира Telegram формата) -> "unknown" (gateway_error), НЕ "failed"', async () => {
+      globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, error_code: 502, description: 'Bad Gateway' }), { status: 502 });
+      const res = await sendTelegram({ TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' }, 'x');
+      expect(res.ok).toBe(false);
+      expect(res.status).toBeUndefined(); // честно без status - 5xx е безусловно инфраструктурно, не решение НА Telegram
+      expect(res.error).toBe('gateway_error:HTTP 502');
+    });
+    it('HTTP 503 + фабрикуван JSON {ok:true,result:{message_id:1}} (прокси имитира дори "успех") -> "unknown" (gateway_error), НЕ "sent"', async () => {
+      // огледален контрол - дори фабрикувано "ok:true" тяло НЕ заобикаля
+      // 5xx гейта, защото проверката е безусловна, ПРЕДИ JSON класификацията.
+      globalThis.fetch = async () => new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 503 });
+      const res = await sendTelegram({ TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' }, 'x');
+      expect(res.ok).toBe(false);
+      expect(res.error).toBe('gateway_error:HTTP 503');
+    });
+    // Number.isInteger (независим тест на 1cb9be5, собственик) - "изисквай
+    // целочислени message_id/error_code, не просто ненулеви полета".
+    it('result.message_id НЕ е цяло число (низ) -> "unknown", НЕ "sent" (ненулево не е достатъчно)', async () => {
+      globalThis.fetch = async () => new Response(JSON.stringify({ ok: true, result: { message_id: '12345' } }), { status: 200 });
+      const res = await sendTelegram({ TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' }, 'x');
+      expect(res.ok).toBe(false);
+      expect(res.error).toBe('ambiguous_response:HTTP 200');
+    });
+    it('result.message_id е дробно число -> "unknown", НЕ "sent"', async () => {
+      globalThis.fetch = async () => new Response(JSON.stringify({ ok: true, result: { message_id: 123.5 } }), { status: 200 });
+      const res = await sendTelegram({ TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' }, 'x');
+      expect(res.ok).toBe(false);
+      expect(res.error).toBe('ambiguous_response:HTTP 200');
+    });
+    it('error_code НЕ е цяло число (булева стойност true) -> "unknown", НЕ "failed" (ненулево не е достатъчно)', async () => {
+      globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, error_code: true, description: 'x' }), { status: 400 });
+      const res = await sendTelegram({ TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' }, 'x');
+      expect(res.ok).toBe(false);
+      expect(res.status).toBeUndefined();
+      expect(res.error).toBe('ambiguous_response:HTTP 400');
+    });
   });
 
   // NOTIFICATION SUPPRESSED / REWATCH WIRING (06.12, структурна проверка -
@@ -5581,6 +5625,31 @@ describe('attemptMrSignalDelivery/buildInitialMrSignalDelivery - MR STANDARD д�
     globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, description: 'unexpected' }), { status: 200 });
     await attemptMrSignalDelivery(env, episode, 1000);
     expect(episode.ss.signalDelivery.status).toBe('unknown');
+    expect(episode.ss.signal_sent).toBeNull();
+  });
+
+  // ВТОРИ КРЪГ (независим тест на 1cb9be5, собственик) - "502 + JSON
+  // {ok:false,error_code:502} все още връща FAILED". Прокси фабрикува JSON
+  // тяло, имитиращо Telegram формата, вграждайки собствения gateway статус
+  // като "error_code" - 5xx сега гейтва БЕЗУСЛОВНО, ПРЕДИ JSON
+  // класификацията, огледало на 403-HTML теста по-горе, но с ФАБРИКУВАНО
+  // валидно-изглеждащо JSON тяло вместо HTML.
+  it('Telegram HTTP 502 + фабрикуван JSON {ok:false,error_code:502} -> status: "unknown" (НЕ "failed"), и следствено НИКОГА не се препраща на retry', async () => {
+    const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
+    const episode = makeEpisodeWithDelivery();
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, error_code: 502, description: 'Bad Gateway' }), { status: 502 });
+    await attemptMrSignalDelivery(env, episode, 1000); // 1-ви опит - прокси фабрикува Telegram-изглеждащ отказ
+    expect(episode.ss.signalDelivery.status).toBe('unknown'); // НЕ 'failed' - 5xx е безусловно инфраструктурно
+    expect(episode.ss.signalDelivery.lastError).toContain('gateway_error:HTTP 502');
+    expect(episode.ss.signal_sent).toBeNull();
+    const retryNow = 1000 + EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS + 1;
+    let telegramCalledOnRetry = false;
+    globalThis.fetch = async (url) => { if (String(url).includes('api.telegram.org')) telegramCalledOnRetry = true; return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 }); };
+    const changed = await attemptMrSignalDelivery(env, episode, retryNow);
+    expect(changed).toBe(true);
+    expect(episode.ss.signalDelivery.status).toBe('expired'); // ОКОНЧАТЕЛНА политика - 'unknown' терминализира директно
+    expect(episode.ss.signalDelivery.lastError).toBe('no_retry_unconfirmed_result:unknown');
+    expect(telegramCalledOnRetry).toBe(false);
     expect(episode.ss.signal_sent).toBeNull();
   });
 

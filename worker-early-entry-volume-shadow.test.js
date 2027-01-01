@@ -104,7 +104,7 @@ describe('(1) Изолация - непроменен ORIGINAL/REVERSE код', 
     resolveReverseEarlyEntryOutcome: '806d7a8e7f1da6e1',
     hasPendingReverseOutcome: '8ed7d5f7fbf87654',
     resolveFirstTouchOutcomeGeneric: 'e7e8f69fcf015936',
-    sendTelegram: '46307661bd409563', // ФИНАЛНА РЕВИЗИЯ (df948d5, независима ревизия на собственика) - sendTelegram вече парсва и валидира самото Telegram JSON тяло (ok:true+result.message_id -> 'sent'; ok:false+error_code -> 'failed'; 5xx -> 'unknown' (gateway_error label); всичко останало невалидно/неочаквано -> 'unknown' (ambiguous_response label), без status). Само transport-a промяна - изолацията на EARLY ENTRY/VOLUME SHADOW business логиката остава незасегната.
+    sendTelegram: '0d9aa5103b0bcbd1', // ВТОРИ КРЪГ (1cb9be5, независима ревизия на собственика) - 5xx вече гейтва БЕЗУСЛОВНО, ПРЕДИ JSON класификацията (фабрикувано Telegram-изглеждащо тяло при 5xx вече не заобикаля gateway_error label-а); message_id/error_code вече изискват Number.isInteger, не просто ненулева стойност. Само transport-a промяна - изолацията на EARLY ENTRY/VOLUME SHADOW business логиката остава незасегната.
     sendWhatsApp: 'e2f7583eed676b33',
   };
   const src = readFileSync(new URL('./worker/worker.js', import.meta.url), 'utf8');

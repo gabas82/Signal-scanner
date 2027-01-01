@@ -288,21 +288,36 @@ async function sendTelegram(env, text, chatId = env.TELEGRAM_CHAT_ID) {
       body: JSON.stringify({ chat_id: chatId, text }),
     });
     const body = await r.text();
-    let parsed = null;
-    try { parsed = JSON.parse(body); } catch { /* невалиден JSON - напр. HTML грешна страница от прокси */ }
-    if (parsed && parsed.ok === true && parsed.result && parsed.result.message_id != null) {
-      return { ok: true, status: r.status, messageId: parsed.result.message_id, body: body.slice(0, 500) };
-    }
-    if (parsed && parsed.ok === false && parsed.error_code != null) {
-      console.error(`Telegram confirmed rejection: error_code ${parsed.error_code}: ${String(parsed.description ?? '').slice(0, 200)}`);
-      return { ok: false, status: r.status, body: body.slice(0, 300) };
-    }
-    // 5xx запазва отделния, по-конкретен label (established на df948d5) -
-    // инфраструктурна/прокси грешка, различима diagnostic причина от
-    // "невалидно/неочаквано съдържание на тялото" при друг статус.
+    // ПОПРАВКА (независим тест на 1cb9be5, собственик) - 5xx ГЕЙТВА
+    // БЕЗУСЛОВНО, ПРЕДИ всякаква JSON класификация на тялото. Причина: 5xx
+    // е инфраструктурна/прокси грешка по дефиниция - реалният Telegram API
+    // НИКОГА не връща 5xx статус (връща 200 при успех, 4xx при application-
+    // level отказ), затова 5xx статус сам по себе си вече доказва, че
+    // заявката НЕ Е стигнала до/обработена от самия Telegram. Прокси,
+    // седящ пред Telegram, МОЖЕ да фабрикува JSON тяло, имитиращо Telegram
+    // формата (напр. { ok:false, error_code:502, ... }, вграждайки
+    // СОБСТВЕНИЯ си gateway статус като "error_code") - ако проверката за
+    // 5xx е СЛЕД JSON класификацията, такова фабрикувано тяло минава
+    // проверката за "доказан отказ" и грешно се маркира 'failed'. Преместено
+    // ПРЕДИ JSON проверките, за да елиминира тая дупка безусловно.
     if (r.status >= 500) {
       console.error(`Telegram gateway/infra error: HTTP ${r.status}: ${body.slice(0, 300)}`);
       return { ok: false, error: `gateway_error:HTTP ${r.status}`, body: body.slice(0, 300) };
+    }
+    let parsed = null;
+    try { parsed = JSON.parse(body); } catch { /* невалиден JSON - напр. HTML грешна страница от прокси */ }
+    // Number.isInteger (независим тест на 1cb9be5, собственик - "изисквай
+    // целочислени message_id/error_code, не просто ненулеви полета") -
+    // Telegram ГАРАНТИРАНО връща message_id/error_code като ЦЕЛИ числа;
+    // `!= null` приемаше всяка ненулева стойност (низ, булева, обект,
+    // масив, дори дробно число) - прокси може лесно да фабрикува такова
+    // поле без то да е РЕАЛНО Telegram id/код.
+    if (parsed && parsed.ok === true && parsed.result && Number.isInteger(parsed.result.message_id)) {
+      return { ok: true, status: r.status, messageId: parsed.result.message_id, body: body.slice(0, 500) };
+    }
+    if (parsed && parsed.ok === false && Number.isInteger(parsed.error_code)) {
+      console.error(`Telegram confirmed rejection: error_code ${parsed.error_code}: ${String(parsed.description ?? '').slice(0, 200)}`);
+      return { ok: false, status: r.status, body: body.slice(0, 300) };
     }
     console.error(`Telegram ambiguous/invalid response: HTTP ${r.status}: ${body.slice(0, 300)}`);
     return { ok: false, error: `ambiguous_response:HTTP ${r.status}`, body: body.slice(0, 300) };
