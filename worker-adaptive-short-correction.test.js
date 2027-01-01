@@ -11,7 +11,7 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import worker, {
   classifyAdaptiveShortOutcomeR, classifyAdaptiveShortOutcomeRLegacy, classifyAdaptiveShortOutcomeRHeuristic, isAdaptiveShortRecordResolved,
-  buildAdaptiveShortComparison, dedupAdaptiveShortOpportunities, resolveAdaptiveShortFirstTouch,
+  buildAdaptiveShortComparison, dedupAdaptiveShortOpportunities, resolveAdaptiveShortFirstTouch, classifyAdaptiveShortUnconfirmedReason,
   adaptiveShortChannelToStateKvPrefix, planAdaptiveShortOrphanSweep, sweepOrphanedAdaptiveShortOutcomes,
   buildPendingOutcomeHorizons, ADAPTIVE_SHORT_SL_ATR_MULT, ADAPTIVE_SHORT_TP_ATR_MULT, ADAPTIVE_SHORT_COOLDOWN_MIN,
   resolveOrphanSymbolPendingOutcomes, planMrQueueShadowOrphanSweep, sweepOrphanedMrPoolPendingOutcomes,
@@ -56,16 +56,19 @@ describe('(A) GUAUSDT/SKYAIUSDT/MIRAUSDT - реални записи от /adapt
   // никога не се е качила над входа за SHORT).
   const guaUsdt = {
     symbol: 'GUAUSDT', channel: 'telegram_mr', triggerClose: 0.0055, atr5m: 0.00015861594972193748,
+    at: Date.parse('2026-12-16T12:00:00Z'), // реалната дата (виж файловия коментар) - преди FIRST_TOUCH_DEPLOY_AT (23.12.2026)
     outcome360m: 68.9090909090909, mfe360m: 74.90909090909091, mae360m: 0,
     timeToMfeMin: 334.3986, timeToMaeMin: null, maeBeforeMfePct: null, mfeBeforeMaePct: null,
   };
   const skyaiUsdt = {
     symbol: 'SKYAIUSDT', channel: 'whatsapp', triggerClose: 0.06852, atr5m: 0.0025916602910780787,
+    at: Date.parse('2026-12-21T12:00:00Z'), // реалната дата - преди deploy-а
     outcome360m: 13.98131932282545, mfe360m: 38.529014, mae360m: 0,
     timeToMfeMin: 309.6261333333333, timeToMaeMin: null, maeBeforeMfePct: null, mfeBeforeMaePct: null,
   };
   const miraUsdt = {
     symbol: 'MIRAUSDT', channel: 'telegram_mr', triggerClose: 0.03036, atr5m: 0.0006211396189882026,
+    at: Date.parse('2026-12-15T12:00:00Z'), // реалната дата - преди deploy-а
     outcome360m: 11.923583662714101, mfe360m: 15.41501976284585, mae360m: 0,
     timeToMfeMin: 5053.268116666667, timeToMaeMin: null, maeBeforeMfePct: 0, mfeBeforeMaePct: null,
   };
@@ -94,11 +97,26 @@ describe('(A) GUAUSDT/SKYAIUSDT/MIRAUSDT - реални записи от /adapt
     expect(classifyAdaptiveShortOutcomeR(skyaiUsdt, ADAPTIVE_SHORT_SL_ATR_MULT, ADAPTIVE_SHORT_TP_ATR_MULT)).toBeNull();
     expect(classifyAdaptiveShortOutcomeR(miraUsdt, ADAPTIVE_SHORT_SL_ATR_MULT, ADAPTIVE_SHORT_TP_ATR_MULT)).toBeNull();
   });
+  it('1.1.2027 (независима ревизия на собственика, ЧЕТВЪРТИ КРЪГ - "без доказателство за резолюция преди deploy, UNKNOWN; не прави backfill") - тия записи нямат firstTouch/firstTouchGapReason изобщо -> честно unknown, НЕ pre_deploy_backlog (record.at, дори отпреди 23.12.2026 deploy-а, е само момент на задействане, не доказателство за резолюция)', () => {
+    expect(classifyAdaptiveShortUnconfirmedReason(guaUsdt)).toBe('unknown');
+    expect(classifyAdaptiveShortUnconfirmedReason(skyaiUsdt)).toBe('unknown');
+    expect(classifyAdaptiveShortUnconfirmedReason(miraUsdt)).toBe('unknown');
+  });
+  it('1.1.2027 (независима ревизия на собственика, блокиращ проблем №3) - СЪЩИЯТ GUAUSDT запис, но с дата СЛЕД deploy-а -> unknown (СЪЩИЯТ резултат, независимо от датата, след ЧЕТВЪРТИЯ КРЪГ)', () => {
+    // точната репродукция от ревюто - "запис от 30.12 без firstTouch се
+    // класифицира като pre_deploy_backlog, въпреки че е след deploy на
+    // 23.12" - само датата се сменя, всичко останало идентично на guaUsdt.
+    // Сега и двете дати (преди/след deploy) дават unknown еднакво, защото
+    // датата вече не участва в класификацията изобщо.
+    const postDeployNoFirstTouch = { ...guaUsdt, at: Date.parse('2026-12-30T12:00:00Z') };
+    expect(classifyAdaptiveShortUnconfirmedReason(postDeployNoFirstTouch)).toBe('unknown');
+  });
   it('buildAdaptiveShortComparison - старите 16 срещу евристично коригираните 19 (n се качва, PF се подобрява) - запазено за сравнение', () => {
     // 16 стари резолвнати (опростена фикстура - 4 печеливши/12 губещи, R=4/3 и -1) + трите нови.
+    const oldBacklogAt = Date.parse('2026-12-10T00:00:00Z'); // опростена историческа фикстура - доказано преди deploy-а (23.12.2026)
     const oldResolved = [
-      ...Array.from({ length: 4 }, () => ({ atr5m: 2, triggerClose: 100, timeToMfeMin: 10, timeToMaeMin: 20, mfe360m: 5, mae360m: -1, outcome360m: 4, maeBeforeMfePct: -1, mfeBeforeMaePct: 5 })),
-      ...Array.from({ length: 12 }, () => ({ atr5m: 2, triggerClose: 100, timeToMfeMin: 20, timeToMaeMin: 10, mfe360m: 1, mae360m: -5, outcome360m: -3, maeBeforeMfePct: -5, mfeBeforeMaePct: 1 })),
+      ...Array.from({ length: 4 }, () => ({ atr5m: 2, triggerClose: 100, timeToMfeMin: 10, timeToMaeMin: 20, mfe360m: 5, mae360m: -1, outcome360m: 4, maeBeforeMfePct: -1, mfeBeforeMaePct: 5, at: oldBacklogAt })),
+      ...Array.from({ length: 12 }, () => ({ atr5m: 2, triggerClose: 100, timeToMfeMin: 20, timeToMaeMin: 10, mfe360m: 1, mae360m: -5, outcome360m: -3, maeBeforeMfePct: -5, mfeBeforeMaePct: 1, at: oldBacklogAt })),
     ];
     const legacySummary = buildAdaptiveShortComparison(oldResolved, { slAtrMult: 1.5, tpAtrMult: 2.0, label: 'legacy', classifyFn: classifyAdaptiveShortOutcomeRLegacy });
     expect(legacySummary.n).toBe(16);
@@ -115,6 +133,11 @@ describe('(A) GUAUSDT/SKYAIUSDT/MIRAUSDT - реални записи от /adapt
     const primarySummary = buildAdaptiveShortComparison(correctedAll, { slAtrMult: ADAPTIVE_SHORT_SL_ATR_MULT, tpAtrMult: ADAPTIVE_SHORT_TP_ATR_MULT, label: 'primary' });
     expect(primarySummary.n).toBe(0);
     expect(primarySummary.unconfirmedCount).toBe(19);
+    // 1.1.2027 (ЧЕТВЪРТИ КРЪГ) - всичките 19 (16-те опростени фикстури +
+    // GUA/SKYAI/MIRA) нямат firstTouch изобщо -> всичките 19 са честно
+    // unknown (pre_deploy_backlog вече никога не се присъжда - виж коментара
+    // над classifyAdaptiveShortUnconfirmedReason).
+    expect(primarySummary.unconfirmedReasonBreakdown).toEqual({ ambiguous_same_candle: 0, insufficient_data: 0, pre_deploy_backlog: 0, unknown: 19 });
   });
 });
 
@@ -125,18 +148,22 @@ describe('(A2) baseline (mean_reversion/trend_continuation) НИКОГА не н
   // (генеричният resolution loop ги смята за ВСЕКИ setupMode), но БЕЗ
   // firstTouch (само setupMode==='adaptive_short' го получава).
   function baselineRec(overrides = {}) {
-    return { atr5m: 2, triggerClose: 100, timeToMfeMin: 10, timeToMaeMin: 300, maeBeforeMfePct: -0.5, mfeBeforeMaePct: 4, mfe360m: 4, mae360m: -0.5, outcome360m: 3, ...overrides };
+    return { atr5m: 2, triggerClose: 100, timeToMfeMin: 10, timeToMaeMin: 300, maeBeforeMfePct: -0.5, mfeBeforeMaePct: 4, mfe360m: 4, mae360m: -0.5, outcome360m: 3, at: Date.parse('2026-12-10T00:00:00Z'), ...overrides };
   }
   it('КАПАН: default classifyFn (новия firstTouch-primary) връща n=0 за типичен baseline запис, независимо от пълни MFE/MAE полета', () => {
     const summary = buildAdaptiveShortComparison([baselineRec(), baselineRec(), baselineRec()], { slAtrMult: 1.5, tpAtrMult: 2.0, label: 'trap' });
     expect(summary.n).toBe(0);
     expect(summary.unconfirmedCount).toBe(3);
+    expect(summary.unconfirmedReasonBreakdown).toEqual({ ambiguous_same_candle: 0, insufficient_data: 0, pre_deploy_backlog: 0, unknown: 3 }); // 1.1.2027 ЧЕТВЪРТИ КРЪГ - pre_deploy_backlog вече никога не се присъжда
   });
   it('ПРАВИЛНО: classifyFn=classifyAdaptiveShortOutcomeRHeuristic класифицира baseline записите коректно, точно както /adaptive-short-diagnostics трябва да го вика за baselineShort', () => {
     const summary = buildAdaptiveShortComparison([baselineRec(), baselineRec(), baselineRec()], { slAtrMult: 1.5, tpAtrMult: 2.0, label: 'baseline', classifyFn: classifyAdaptiveShortOutcomeRHeuristic });
     expect(summary.n).toBe(3);
     expect(summary.unconfirmedCount).toBe(0);
     expect(summary.wins).toBe(3);
+    // 31.12.2026 - НЕ default (firstTouch-primary) класификатор -> разбивката е null,
+    // не подвеждащо преброена (baseline никога не носи firstTouch полета).
+    expect(summary.unconfirmedReasonBreakdown).toBeNull();
   });
 });
 

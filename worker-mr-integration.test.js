@@ -14,7 +14,7 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import {
   verifyMrSignature, isValidMrEvent, mrBinanceUsdmSymbol, findMrAlreadyActive,
-  computeMrRank, MR_MATURE_RANK_PENALTY, MR_FLUSH_RANK_BONUS, computeMrCheckIntervalMin, shouldMrMemberExit, computeMrPoolUpdate,
+  computeMrRank, MR_MATURE_RANK_PENALTY, MR_FLUSH_RANK_BONUS, MR_QUEUED_PRICE_PRIORITY_BONUS, MR_QUEUED_PRICE_PRIORITY_WINDOW_MS, computeMrCheckIntervalMin, shouldMrMemberExit, computeMrPoolUpdate,
   markMrPoolRejectedDuplicates,
   loadMrPool, saveMrPool, buildMrEpisodeFromEvent, processMrCandidateEvent,
   processMrPoolMember, runMrPoolAnalysis, admitMrCandidatesAndAnalyze,
@@ -27,6 +27,7 @@ import {
   planMrPoolRewatchDuplicateCleanup,
   TAG_OUTCOME_FLUSH_SHADOW_LOOKBACK_MS, buildRecentFlushBySymbol, buildRecentFlushShadowSummary, tagOutcomeTypeIndexKey,
   extractMrSetupArmed, buildMrExperimentalSignal, calcPracticalEntryZone, calcDynamicMrRiskReward, sendTelegram, formatPrice, formatPracticalZoneText,
+  attemptMrSignalDelivery, buildInitialMrSignalDelivery,
   isSignificantMrCandidateForLiqWatch, registerLiqWatchSymbol,
   MR_EPISODE_SYMBOL_INDEX_MAX, mrEpisodeSymbolIndexKey, appendMrEpisodeSymbolIndex, loadMrEpisodesBySymbol,
   MR_EPISODE_DAY_INDEX_MAX_PER_DAY, MR_EPISODE_DAY_RANGE_READ_MAX,
@@ -48,7 +49,8 @@ import {
   planMrPoolOrphanRecovery, runMrPoolOrphanRecoverySweep,
   isDormantMrPoolMember, findSupersedableMrPoolMember,
   runMrFastLook, runMrFastLookBackstopForPool, MR_FASTLOOK_LATE_THRESHOLD_MS,
-  attemptEarlyEntryDelivery, revalidateEarlyEntryBeforeRetry, EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS,
+  attemptEarlyEntryDelivery, revalidateEarlyEntryBeforeRetry, EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS, EARLY_ENTRY_DELIVERY_MAX_ATTEMPTS, EARLY_ENTRY_DELIVERY_EXPIRE_MS,
+  SIGSTAT_STAGE,
   QUEUE_TIMELY_ENTRY_WINDOW_MIN, QUEUE_TIMELY_ENTRY_MIN_NET_RR,
   MR_FASTLOOK_MAX_BATCH, MR_FASTLOOK_AGING_THRESHOLD_MS, sortMrFastLookCandidatesWithFairness,
   mrFastLookSinceLastAttempt, mrFastLookIsOverdue,
@@ -516,6 +518,135 @@ describe('(C) computeMrPoolUpdate - капацитет/active флаг/locked з
       const kv = makeKv({ mrpool: JSON.stringify([]) });
       await expect(applyMrPoolReaccel({ ALERT_STATE: kv }, 'MISSINGUSDT', 1, now)).resolves.toBeUndefined();
     });
+
+    // ЕТАП II, т.3 (28.12.2026, собственикът - "ограничен приоритет на
+    // чакащите без анализ монети при действително нов, валиден MR импулс").
+    // ПРЕИМЕНУВАНО (31.12.2026, ВТОРИ КРЪГ, "приемам вариант 2") - честно
+    // "предварителен ценови приоритет", НЕ "действително нов сигнал/импулс" -
+    // виж пълния коментар при MR_QUEUED_PRICE_PRIORITY_BONUS в worker.js.
+    describe('ОПАШКОВ ПРЕДВАРИТЕЛЕН ЦЕНОВИ ПРИОРИТЕТ (т.3)', () => {
+      it('опашков член (never active, never analyzed), цена реално се е променила >= MR_FASTLOOK_STALE_MOVE_PCT% -> queuedPricePriorityUntil записан = now + MR_CHECK_INTERVAL_LATE_MIN', async () => {
+        const member = { id: 'q1', symbol: 'QUSDT', priority: 2, enteredAt: now, active: false, firstAnalysisPrice: null, lastPrice: 1.0 };
+        const kv = makeKv({ mrpool: JSON.stringify([member]) });
+        const newPrice = 1.0 * (1 + MR_FASTLOOK_STALE_MOVE_PCT / 100); // точно на прага
+        await applyMrPoolReaccel({ ALERT_STATE: kv }, 'QUSDT', newPrice, now);
+        const updated = JSON.parse(kv.m.get('mrpool')).find(m => m.id === 'q1');
+        expect(updated.queuedPricePriorityUntil).toBe(now + MR_CHECK_INTERVAL_LATE_MIN * 60000);
+        expect(updated.repeatSignalCount).toBe(1); // observability полето продължава да расте както преди
+      });
+      it('опашков член - "повторно старо известие" (цена практически непроменена, под прага) -> queuedPricePriorityUntil НЕ се записва', async () => {
+        const member = { id: 'q2', symbol: 'QUSDT2', priority: 2, enteredAt: now, active: false, firstAnalysisPrice: null, lastPrice: 1.0 };
+        const kv = makeKv({ mrpool: JSON.stringify([member]) });
+        const newPrice = 1.0 * (1 + (MR_FASTLOOK_STALE_MOVE_PCT / 100) * 0.5); // под прага
+        await applyMrPoolReaccel({ ALERT_STATE: kv }, 'QUSDT2', newPrice, now);
+        const updated = JSON.parse(kv.m.get('mrpool')).find(m => m.id === 'q2');
+        expect(updated.queuedPricePriorityUntil).toBeUndefined();
+        expect(updated.repeatSignalCount).toBe(1); // самото повторение все пак се брои, само не дава приоритет
+      });
+      it('ВТОРИ действително нов сигнал сравнява спрямо ПОСЛЕДНИЯ познат (lastRepeatSignalPrice), не спрямо admission цената - предпазва от "сумиране" на малки движения в едно голямо', async () => {
+        const member = {
+          id: 'q3', symbol: 'QUSDT3', priority: 2, enteredAt: now, active: false, firstAnalysisPrice: null,
+          lastPrice: 1.0, lastRepeatSignalPrice: 1.029, // вече 2.9% над admission, под прага
+        };
+        const kv = makeKv({ mrpool: JSON.stringify([member]) });
+        // ново движение само 0.5% над ПОСЛЕДНАТА позната (1.029) - под прага спрямо референтната, макар сборно >3% спрямо admission
+        await applyMrPoolReaccel({ ALERT_STATE: kv }, 'QUSDT3', 1.029 * 1.005, now);
+        const updated = JSON.parse(kv.m.get('mrpool')).find(m => m.id === 'q3');
+        expect(updated.queuedPricePriorityUntil).toBeUndefined();
+      });
+      it('АКТИВЕН член (вече има слот) - опашковата логика изобщо не се прилага, независимо от движението (активните имат собствен shouldForceMrPoolRecheck по-горе)', async () => {
+        const member = { id: 'a1', symbol: 'AUSDT', priority: 2, enteredAt: now, active: true, firstAnalysisPrice: null, lastPrice: 1.0 };
+        const kv = makeKv({ mrpool: JSON.stringify([member]) });
+        await applyMrPoolReaccel({ ALERT_STATE: kv }, 'AUSDT', 2.0, now); // 100% движение
+        const updated = JSON.parse(kv.m.get('mrpool')).find(m => m.id === 'a1');
+        expect(updated.queuedPricePriorityUntil).toBeUndefined();
+      });
+      it('ВЕЧЕ анализиран опашков член (firstAnalysisPrice != null) - бонус полето не се записва (вече извън обхвата на т.3, computeMrRank и без друго го гейтва)', async () => {
+        const member = { id: 'q4', symbol: 'QUSDT4', priority: 2, enteredAt: now, active: false, firstAnalysisPrice: 1.0, lastPrice: 1.0 };
+        const kv = makeKv({ mrpool: JSON.stringify([member]) });
+        await applyMrPoolReaccel({ ALERT_STATE: kv }, 'QUSDT4', 2.0, now);
+        const updated = JSON.parse(kv.m.get('mrpool')).find(m => m.id === 'q4');
+        expect(updated.queuedPricePriorityUntil).toBeUndefined();
+      });
+    });
+  });
+
+  // ЕТАП II, т.3 - computeMrRank поведение на MR_QUEUED_PRICE_PRIORITY_BONUS
+  // (виж пълния коментар при константата в worker.js). Доказва: (1) реално
+  // влияе на ранга (по-добър/по-нисък номер) само докато прозорецът тече,
+  // (2) изтича автоматично (не изместват постоянно останалите), (3) гейтнат
+  // строго за never-analyzed опашкови членове.
+  describe('computeMrRank - MR_QUEUED_PRICE_PRIORITY_BONUS (ЕТАП II, т.3)', () => {
+    const base = { priority: 2, enteredAt: now, lastScore: 0, everHadEntry: false, recentFlushShadow: false, firstAnalysisPrice: null };
+    it('активен прозорец (queuedPricePriorityUntil в бъдещето) -> рангът е точно с MR_QUEUED_PRICE_PRIORITY_BONUS по-добър (по-нисък) от идентичен член без бонуса', () => {
+      const boosted = { ...base, queuedPricePriorityUntil: now + 1000 };
+      const plain = { ...base };
+      expect(computeMrRank(plain, now) - computeMrRank(boosted, now)).toBe(MR_QUEUED_PRICE_PRIORITY_BONUS);
+    });
+    it('прозорецът е ИЗТЕКЪЛ (now > queuedPricePriorityUntil) -> бонусът вече е 0, рангът се връща към нормалния - останалите кандидати не остават трайно изместени', () => {
+      const expired = { ...base, queuedPricePriorityUntil: now - 1 };
+      expect(computeMrRank(expired, now)).toBe(computeMrRank(base, now));
+    });
+    it('членът вече е анализиран (firstAnalysisPrice != null) - бонусът НЕ важи, дори queuedPricePriorityUntil да е в бъдещето (строго само за опашката)', () => {
+      const analyzedWithStaleField = { ...base, firstAnalysisPrice: 1.0, queuedPricePriorityUntil: now + 1000 };
+      expect(computeMrRank(analyzedWithStaleField, now)).toBe(computeMrRank({ ...base, firstAnalysisPrice: 1.0 }, now));
+    });
+    it('бонусът никога не прескача priority tier-а дори при пълна възраст(720) + флъш(200) едновременно (аналитичната граница от коментара)', () => {
+      const worstCaseBoosted = { priority: 3, enteredAt: now - 720 * 60000, lastScore: 0, everHadEntry: false, recentFlushShadow: true, firstAnalysisPrice: null, queuedPricePriorityUntil: now + 1000 };
+      const bestCaseLowerTier = { priority: 2, enteredAt: now, lastScore: 0, everHadEntry: false, recentFlushShadow: false, firstAnalysisPrice: null }; // priority 2, без никакви бонуси
+      expect(computeMrRank(worstCaseBoosted, now)).toBeGreaterThan(computeMrRank(bestCaseLowerTier, now)); // priority 3 членът продължава да губи от priority 2
+    });
+  });
+
+  // ЕТАП II, т.3 - end-to-end през computeMrPoolUpdate (РЕАЛНИЯТ ранкинг
+  // call site, не само изолирана computeMrRank проверка).
+  describe('computeMrPoolUpdate - "навременна проверка" за действително нов сигнал, без да стартира глад за останалите (ЕТАП II, т.3)', () => {
+    it('два опашкови кандидата, еднакъв priority/възраст - само единия с действително нов сигнал печели по-добро място в unlockedMembers (следващия слот първи)', () => {
+      const fresh = { id: 'fresh', symbol: 'FRESHUSDT', priority: 2, enteredAt: now, active: false, firstAnalysisPrice: null, lastScore: 0, queuedPricePriorityUntil: now + 1000 };
+      const stale = { id: 'stale', symbol: 'STALEUSDT', priority: 2, enteredAt: now, active: false, firstAnalysisPrice: null, lastScore: 0 };
+      const { newPool } = computeMrPoolUpdate({ currentPool: [stale, fresh], newCandidates: [], lockedSymbols: new Set(), now, capacity: 1 });
+      // capacity:1, нито едно locked - новата подредба трябва да постави fresh НАПРЕД, значи той получава единствения отворен слот
+      expect(newPool.find(m => m.id === 'fresh').active).toBe(true);
+      expect(newPool.find(m => m.id === 'stale').active).toBe(false);
+    });
+    it('след изтичане на прозореца (следващ тик), без нов сигнал - предимството изчезва, другите кандидати не остават трайно блокирани', () => {
+      const wasFresh = { id: 'wasFresh', symbol: 'FRESHUSDT', priority: 2, enteredAt: now - 5000, active: false, firstAnalysisPrice: null, lastScore: 0, queuedPricePriorityUntil: now - 1 };
+      const other = { id: 'other', symbol: 'OTHERUSDT', priority: 2, enteredAt: now - 5000, active: false, firstAnalysisPrice: null, lastScore: 0 };
+      const { newPool } = computeMrPoolUpdate({ currentPool: [wasFresh, other], newCandidates: [], lockedSymbols: new Set(), now, capacity: 1 });
+      // еднаква възраст/priority/score, бонусът изтекъл -> computeMrRank еднакъв -> stable sort пази реда на currentPool (wasFresh пръв в масива) - показва, че НЯМА остатъчно/трайно предимство, не произволна гаранция кой печели
+      expect(computeMrRank({ ...wasFresh }, now)).toBe(computeMrRank({ ...other }, now));
+    });
+  });
+});
+
+// ЕТАП II, т.3, клауза (б) - "своевременна ревалидация на заключените
+// слотове" (28.12.2026). Код: runMrPoolAnalysis (виж коментара "const
+// lockedSymbols = new Set(); for (const member of pool) {...}" вътре в
+// самата функция) пресмята lockedSymbols НАНОВО, от ЖИВИЯ mrsigstate:{symbol}
+// KV запис, на ВСЕКИ тик - не кешира/носи locked статус от предходен тик.
+// Нулева промяна нужна - вече "своевременно" по конструкция (същия 5-мин
+// такт като останалата MR pool обработка). Тестът доказва точно тая
+// свежест: член, заключен (жив setup) на тик 1, оставащ над weak_streak
+// лимита, НЕ излиза; веднага щом setup-ът изчезне от mrsigstate (реален
+// живот между тиковете, без промяна на тестовия код), следващият тик
+// веднага прилага exit-а - без изчакване на допълнителен "due" цикъл.
+describe('ЕТАП II, т.3, клауза (б) - своевременна ревалидация на заключените слотове (runMrPoolAnalysis)', () => {
+  it('runMrPoolAnalysis пресмята lockedSymbols НАНОВО от живия mrsigstate на всеки тик - член над weak_streak лимита излиза веднага щом setup-ът вече не е жив', async () => {
+    const enteredAt = 1796400000000;
+    const kv = makeKv({
+      mrpool: JSON.stringify([
+        { id: 'w1', symbol: 'WEAKUSDT', active: true, enteredAt, nextCheckAt: enteredAt + 10 * 60000, weakStreak: MR_WEAK_STREAK_LIMIT, lastScore: 0 },
+      ]),
+      'mrsigstate:WEAKUSDT': JSON.stringify({ setup: { at: enteredAt } }), // locked на тик 1
+    });
+    await runMrPoolAnalysis({ ALERT_STATE: kv }, enteredAt + 1);
+    let pool = JSON.parse(kv.m.get('mrpool'));
+    expect(pool.find(m => m.id === 'w1')).toBeDefined(); // locked -> weak_streak НЕ важи
+    // setup-ът вече не е жив (реалният MR sigstate се е променил между тиковете)
+    await kv.put('mrsigstate:WEAKUSDT', JSON.stringify({}));
+    await runMrPoolAnalysis({ ALERT_STATE: kv }, enteredAt + 2);
+    pool = JSON.parse(kv.m.get('mrpool'));
+    expect(pool.find(m => m.id === 'w1')).toBeUndefined(); // веднага НЕ locked -> weak_streak exit прилага на СЛЕДВАЩИЯ тик, не чака due цикъл
   });
 });
 
@@ -1658,7 +1789,7 @@ describe('OI/PRICE CROSS SHADOW (2026-12-04, т.2 от директивата - 
 
   it('structural - полето се пише ВЪТРЕ в if (episode) блока, ПРЕДИ ARMED/SETUP guard-а, от result.oiCross', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 18000); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine управленски известия (ЦЕЛЕВА поправка) изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 18000); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine управленски известия (ЦЕЛЕВА поправка) изтласкаха разстоянието допълнително + 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) - margin
     expect(block).toContain("if (result.oiCross != null) {");
     expect(block).toContain("episode.oiPriceCrossShadow = { value: result.oiCross, at: now };");
   });
@@ -1779,7 +1910,7 @@ describe('REVERSE EXPERIMENTAL ACTIVE PATH candleSource (27.12.2026, втори 
         const body = interval === '5m' ? fiveMinKlines() : otherIntervalKlines(interval, limit);
         return new Response(JSON.stringify(body), { status: 200 });
       }
-      if (s.includes('telegram.org')) return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      if (s.includes('telegram.org')) return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
       return new Response(JSON.stringify({ code: -1, msg: 'mock unavailable' }), { status: 503 });
     };
   }
@@ -2501,15 +2632,20 @@ describe('QUEUE IMPULSE + TOP 5 POTENTIAL (20.12.2026, финално одобр
   // механизъм). Тоя helper симулира "вече записано от предходен тик" -
   // самата derivация (shadow.lastMiss -> top5Candidate) има СВОЙ отделен
   // тест suite по-долу (evaluateTop5CandidateForEpisode).
-  function makeTop5Episode(id, symbol, { netRR = 2.0, firstSeenAt = FIXED_NOW - 5 * 60000, lastEvaluatedAt = FIXED_NOW, direction = 'long', mechanism = 'a', reason = 'net_rr_below_threshold' } = {}) {
+  function makeTop5Episode(id, symbol, { netRR = 2.0, firstSeenAt = FIXED_NOW - 5 * 60000, lastEvaluatedAt = FIXED_NOW, direction = 'long', mechanism = 'a', reason = 'net_rr_below_threshold', entryPrice = 100, lastEvaluatedPrice = 100, atr1h = null } = {}) {
     const episode = buildMrEpisodeFromEvent(sampleEvent({ id }), symbol, FIXED_NOW);
     episode.top5Candidate = {
       mechanism, direction, firstSeenAt, lastEvaluatedAt, reason,
-      netRiskRewardRatio: netRR, entryPrice: 100,
+      netRiskRewardRatio: netRR, entryPrice,
       // lastEvaluatedPrice - т.4 от втората проверка (28.12.2026), established
       // в evaluateTop5CandidateForEpisode - runQueueImpulseTop5Ranking вече
       // чете ТОВА поле, никога member.lastPrice.
-      lastEvaluatedPrice: 100,
+      lastEvaluatedPrice,
+      // atr1h - ЕТАП II, т.5 ТРЕТИ КРЪГ (31.12.2026) - пресен ATR, смятан
+      // ЗАЕДНО с lastEvaluatedAt/lastEvaluatedPrice в evaluateTop5CandidateForEpisode
+      // (НЕ member.firstAnalysisAtr1h - виж коментара в worker.js). По
+      // подразбиране null (честно UNKNOWN), освен ако тестът го зададе изрично.
+      atr1h,
       primarySl: direction === 'long' ? 95 : 105, primaryTp: direction === 'long' ? 115 : 85,
       minutesSinceImpulseStart: 10,
     };
@@ -2522,7 +2658,7 @@ describe('QUEUE IMPULSE + TOP 5 POTENTIAL (20.12.2026, финално одобр
       if (s.includes('api.mexc.com')) return new Response(JSON.stringify({ success: false }), { status: 200 });
       if (s.includes('api.telegram.org')) {
         telegramCalls.push(JSON.parse(options.body));
-        return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
       }
       return new Response(JSON.stringify({ code: -1 }), { status: 503 });
     };
@@ -2534,42 +2670,77 @@ describe('QUEUE IMPULSE + TOP 5 POTENTIAL (20.12.2026, финално одобр
   // (episode.top5Candidate-базиран, виж evaluateTop5CandidateForEpisode) -
   // виж коментара над compareQueueImpulseCandidates по-горе.
   describe('compareQueueImpulseCandidates / rankQueueImpulseCandidates - чисти функции, без KV', () => {
-    it('СЪЩИЯТ freshness бъкет -> по-високо нетно R:R печели', () => {
+    // ЕТАП II, т.4 (29.12.2026, собственик - "TOP5: без участие на R:R в
+    // класирането, включително tie-break") - R:R вече НЕ решава тук, дори
+    // при голяма разлика - заменено от действителна близост до тригера.
+    it('СЪЩИЯТ freshness бъкет и карта - R:R вече НЕ решава (дори голяма разлика), печели по-малката ATR-нормализирана дистанция до entryPrice', () => {
       const now = FIXED_NOW;
-      const a = { symbol: 'AAAUSDT', firstSeenAt: now - 5 * 60000, netRiskRewardRatio: 1.5, mapCountMet: 2 };
-      const b = { symbol: 'BBBUSDT', firstSeenAt: now - 5 * 60000, netRiskRewardRatio: 2.5, mapCountMet: 2 };
-      expect(compareQueueImpulseCandidates(a, b, now)).toBeGreaterThan(0); // b (по-добро R:R) трябва да е ПРЕДИ a
+      // b има по-добро R:R (2.5 vs 1.5), но е по-далеч от своя entryPrice
+      // В ATR ЕДИНИЦИ (0.4 ATR срещу 1.0 ATR) - ако R:R все още решаваше,
+      // b щеше да е ПРЕДИ a.
+      const a = { symbol: 'AAAUSDT', firstSeenAt: now - 5 * 60000, netRiskRewardRatio: 1.5, mapCountMet: 2, entryPrice: 100, evaluatedPrice: 102, atr1h: 5 }; // |102-100|/5 = 0.4
+      const b = { symbol: 'BBBUSDT', firstSeenAt: now - 5 * 60000, netRiskRewardRatio: 2.5, mapCountMet: 2, entryPrice: 100, evaluatedPrice: 110, atr1h: 10 }; // |110-100|/10 = 1.0
+      expect(compareQueueImpulseCandidates(a, b, now)).toBeLessThan(0); // a (по-близо в ATR-единици) ПРЕДИ b, въпреки по-слабото R:R
     });
-    it('по-свеж firstSeenAt (по-млад freshness бъкет) печели ПРЕДИ R:R сравнение, дори при по-слабо R:R', () => {
+    // ПОПРАВКА (31.12.2026, независим преглед на собственика, т.5 ВТОРИ КРЪГ -
+    // "стоп-дистанцията е R, не ATR. Искаме сравнение в еднакви ATR единици")
+    // - директно доказва ЗАЩО суровият %-от-цената е грешен между РАЗЛИЧНИ
+    // символи: нискоATR символ и високоATR символ с нарочно ОБЪРНАТ
+    // суров-% ред спрямо реално-ATR-нормализирания ред. atr1h тук е
+    // member.firstAnalysisAtr1h (established field), НЕ стоп-дистанция.
+    it('ATR-НОРМАЛИЗАЦИЯ (реален firstAnalysisAtr1h, не стоп-дистанция) между РАЗЛИЧНИ символи - по-голям суров % срещу по-висок ATR печели пред по-малък суров % срещу нисък ATR', () => {
       const now = FIXED_NOW;
-      const fresh = { symbol: 'AAAUSDT', firstSeenAt: now - 5 * 60000, netRiskRewardRatio: 1.0, mapCountMet: 1 };
-      const stale = { symbol: 'CCCUSDT', firstSeenAt: now - 25 * 60000, netRiskRewardRatio: 10, mapCountMet: 1 }; // >20мин (QUEUE_TIMELY_ENTRY_WINDOW_MIN) -> друг бъкет
+      // lowAtr: само 1% суров % дистанция, НО нисък ATR (0.5) -> 1/0.5 = 2.0 ATR - ДАЛЕЧ в ATR-единици
+      const lowAtr = { symbol: 'LOWATRUSDT', firstSeenAt: now - 5 * 60000, mapCountMet: 1, entryPrice: 100, evaluatedPrice: 101, atr1h: 0.5 };
+      // highAtr: 3% суров % дистанция (3x по-голяма), НО висок ATR (10) -> 3/10 = 0.3 ATR - БЛИЗО в ATR-единици
+      const highAtr = { symbol: 'HIGHATRUSDT', firstSeenAt: now - 5 * 60000, mapCountMet: 1, entryPrice: 100, evaluatedPrice: 103, atr1h: 10 };
+      // Ако сравнението беше по суров %-от-цената, lowAtr (1%) щеше да е ПРЕДИ highAtr (3%) - точно обратното.
+      expect(compareQueueImpulseCandidates(highAtr, lowAtr, now)).toBeLessThan(0);
+    });
+    it('равна дистанция до тригера -> R:R-то (дори много различно) не разграничава - пада до symbol tie-break', () => {
+      const now = FIXED_NOW;
+      const a = { symbol: 'AAAUSDT', firstSeenAt: now - 5 * 60000, netRiskRewardRatio: 0.1, mapCountMet: 2, entryPrice: 100, evaluatedPrice: 101, atr1h: 5 };
+      const b = { symbol: 'ZZZUSDT', firstSeenAt: now - 5 * 60000, netRiskRewardRatio: 9.9, mapCountMet: 2, entryPrice: 100, evaluatedPrice: 101, atr1h: 5 };
+      expect(compareQueueImpulseCandidates(a, b, now)).toBeLessThan(0); // 'AAA' < 'ZZZ', R:R-то (0.1 vs 9.9) е без значение
+    });
+    it('по-свеж firstSeenAt (по-млад freshness бъкет) печели ПРЕДИ близост-до-тригер сравнение, дори при по-голяма дистанция', () => {
+      const now = FIXED_NOW;
+      const fresh = { symbol: 'AAAUSDT', firstSeenAt: now - 5 * 60000, mapCountMet: 1, entryPrice: 100, evaluatedPrice: 120, atr1h: 5 };
+      const stale = { symbol: 'CCCUSDT', firstSeenAt: now - 25 * 60000, mapCountMet: 1, entryPrice: 100, evaluatedPrice: 100.1, atr1h: 5 }; // >20мин (QUEUE_TIMELY_ENTRY_WINDOW_MIN) -> друг бъкет
       expect(compareQueueImpulseCandidates(fresh, stale, now)).toBeLessThan(0);
     });
-    it('netRiskRewardRatio=null винаги губи от присъстваща стойност (честно непълни данни, не фаворизирани)', () => {
+    it('липсваща дистанция до тригера (без entryPrice/ATR) винаги губи от присъстваща стойност (честно непълни данни, не фаворизирани)', () => {
       const now = FIXED_NOW;
-      const withRR = { symbol: 'AAAUSDT', firstSeenAt: now - 5 * 60000, netRiskRewardRatio: 0.1, mapCountMet: 1 };
-      const noRR = { symbol: 'BBBUSDT', firstSeenAt: now - 5 * 60000, netRiskRewardRatio: null, mapCountMet: 1 };
-      expect(compareQueueImpulseCandidates(withRR, noRR, now)).toBeLessThan(0);
+      const withDist = { symbol: 'AAAUSDT', firstSeenAt: now - 5 * 60000, mapCountMet: 1, entryPrice: 100, evaluatedPrice: 150, atr1h: 10 }; // голяма, но НАЛИЧНА дистанция (5.0 ATR)
+      const noDist = { symbol: 'BBBUSDT', firstSeenAt: now - 5 * 60000, mapCountMet: 1, entryPrice: null, evaluatedPrice: 100, atr1h: 5 };
+      expect(compareQueueImpulseCandidates(withDist, noDist, now)).toBeLessThan(0);
     });
-    it('равно R:R (и двете null) -> карта А/Б/В/Г завършеност тайбрейк, после symbol (детерминизъм)', () => {
+    it('нулево/липсващо ATR (atr1h:0 или atr1h:null) се третира като липсваща дистанция, не като деление на нула', () => {
       const now = FIXED_NOW;
-      const a = { symbol: 'ZZZUSDT', firstSeenAt: now, netRiskRewardRatio: null, mapCountMet: 3 };
-      const b = { symbol: 'AAAUSDT', firstSeenAt: now, netRiskRewardRatio: null, mapCountMet: 1 };
+      const zeroAtr = { symbol: 'AAAUSDT', firstSeenAt: now - 5 * 60000, mapCountMet: 1, entryPrice: 100, evaluatedPrice: 105, atr1h: 0 };
+      const nullAtr = { symbol: 'BBBUSDT', firstSeenAt: now - 5 * 60000, mapCountMet: 1, entryPrice: 100, evaluatedPrice: 105, atr1h: null };
+      const withDist = { symbol: 'CCCUSDT', firstSeenAt: now - 5 * 60000, mapCountMet: 1, entryPrice: 100, evaluatedPrice: 150, atr1h: 10 };
+      expect(compareQueueImpulseCandidates(withDist, zeroAtr, now)).toBeLessThan(0); // налична (макар голяма) дистанция печели пред невалидно нулево ATR
+      expect(compareQueueImpulseCandidates(withDist, nullAtr, now)).toBeLessThan(0); // налична дистанция печели пред липсващо ATR
+    });
+    it('равна дистанция до тригера (и двете null) -> карта А/Б/В/Г завършеност тайбрейк, после symbol (детерминизъм)', () => {
+      const now = FIXED_NOW;
+      const a = { symbol: 'ZZZUSDT', firstSeenAt: now, mapCountMet: 3 };
+      const b = { symbol: 'AAAUSDT', firstSeenAt: now, mapCountMet: 1 };
       expect(compareQueueImpulseCandidates(a, b, now)).toBeLessThan(0); // по-завършена карта печели
-      const c = { symbol: 'ZZZUSDT', firstSeenAt: now, netRiskRewardRatio: null, mapCountMet: 1 };
-      const d = { symbol: 'AAAUSDT', firstSeenAt: now, netRiskRewardRatio: null, mapCountMet: 1 };
+      const c = { symbol: 'ZZZUSDT', firstSeenAt: now, mapCountMet: 1 };
+      const d = { symbol: 'AAAUSDT', firstSeenAt: now, mapCountMet: 1 };
       expect(compareQueueImpulseCandidates(c, d, now)).toBeGreaterThan(0); // всичко равно -> symbol.localeCompare ('AAA' < 'ZZZ')
     });
-    it('rankQueueImpulseCandidates - сортира входния списък (всеки вече показваем by construction, без отделен status тук), НЕ запълва принудително 5 места', () => {
+    it('rankQueueImpulseCandidates - сортира входния списък по действителна ATR-нормализирана близост до тригера (R:R вече без участие, дори обратен на дистанцията), НЕ запълва принудително 5 места', () => {
       const now = FIXED_NOW;
       const candidates = [
-        { id: '1', symbol: 'A1USDT', firstSeenAt: now, netRiskRewardRatio: 1 },
-        { id: '2', symbol: 'A2USDT', firstSeenAt: now, netRiskRewardRatio: 5 },
-        { id: '3', symbol: 'A3USDT', firstSeenAt: now, netRiskRewardRatio: 2 },
+        { id: '1', symbol: 'A1USDT', firstSeenAt: now, netRiskRewardRatio: 5, entryPrice: 100, evaluatedPrice: 120, atr1h: 5 }, // най-добро R:R, но най-далеч (20/5=4.0 ATR) - трябва да е ПОСЛЕДЕН
+        { id: '2', symbol: 'A2USDT', firstSeenAt: now, netRiskRewardRatio: 1, entryPrice: 100, evaluatedPrice: 101, atr1h: 5 }, // най-слабо R:R, но най-близо (1/5=0.2 ATR) - трябва да е ПЪРВИ
+        { id: '3', symbol: 'A3USDT', firstSeenAt: now, netRiskRewardRatio: 2, entryPrice: 100, evaluatedPrice: 105, atr1h: 5 }, // 5/5=1.0 ATR
       ];
       const { ranked, top5 } = rankQueueImpulseCandidates(candidates, now);
-      expect(ranked.map(c => c.id)).toEqual(['2', '3', '1']); // низходящо по R:R
+      expect(ranked.map(c => c.id)).toEqual(['2', '3', '1']); // възходящо по ATR-нормализирана дистанция до тригера, R:R-то (5>2>1) е огледално обратно - доказва че не то решава
       expect(top5.length).toBe(3); // без принудително запълване до 5
     });
 
@@ -2577,7 +2748,9 @@ describe('QUEUE IMPULSE + TOP 5 POTENTIAL (20.12.2026, финално одобр
     // 1.29 изпреварва 3/4 с R:R 1.20. При еднакъв freshness bucket R:R
     // реално е водещ. Картата е само tie-break... свежест, развитие и
     // оставащ потенциал трябва да имат реална тежест." Точно
-    // възпроизведеният случай, поправен - картата сега решава ПРЕДИ R:R.
+    // възпроизведеният случай, поправен - картата сега решава ПРЕДИ R:R
+    // (ЕТАП II, т.4, 29.12.2026 - и ПРЕДИ новата действителна близост до
+    // тригера, която замести R:R изцяло).
     it('т.3 (втора проверка) - 0/4 карта с по-добро R:R НЕ трябва да изпреварва 3/4 карта с по-слабо R:R в СЪЩИЯ freshness bucket - картата решава ПРЕДИ R:R', () => {
       const now = FIXED_NOW;
       const weakerMapBetterRR = { symbol: 'WEAKUSDT', firstSeenAt: now, netRiskRewardRatio: 1.29, mapCountMet: 0 };
@@ -2608,9 +2781,19 @@ describe('QUEUE IMPULSE + TOP 5 POTENTIAL (20.12.2026, финално одобр
       const kv = makeKv();
       const env = { ALERT_STATE: kv, TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1', MR_TOP5_TELEGRAM_CHAT_ID: 'top5-chat' };
       const pool = [];
+      // ЕТАП II, т.4 (29.12.2026) - нарочно ОБРАТНО на symbol/id реда спрямо
+      // дистанцията до тригера (candidate 1 e НАЙ-ДАЛЕЧ, candidate 6 е
+      // НАЙ-БЛИЗО), за да докаже, че подредбата идва от действителната
+      // близост до тригера, не от alphabetical/id съвпадение. netRR също
+      // нарочно ОБРАТНО на очаквания ранг - ако R:R все още решаваше,
+      // редът щеше да е 1..6, не 6..1.
       for (let i = 1; i <= 6; i++) {
         const id = `evt-top5-${i}`, symbol = `TOP5${i}USDT`;
-        const episode = makeTop5Episode(id, symbol, { netRR: 3.0 - i * 0.1 }); // низходящо R:R: #1 най-добро
+        // atr1h: 1 (еднакво за 6-те) - ЕТАП II, т.5 ТРЕТИ КРЪГ (31.12.2026) -
+        // идва от top5Candidate.atr1h (пресен, смятан заедно с
+        // lastEvaluatedPrice), НЕ member.firstAnalysisAtr1h - запазва същия
+        // относителен ред, доказва реален ATR-based ranking пуска (не null fallback).
+        const episode = makeTop5Episode(id, symbol, { netRR: i * 0.5, entryPrice: 100, lastEvaluatedPrice: 100 + (7 - i), atr1h: 1 });
         await kv.put(`mrepisode:${id}`, JSON.stringify(episode));
         pool.push({ id, symbol, active: true, lastPrice: 100 });
       }
@@ -2619,9 +2802,9 @@ describe('QUEUE IMPULSE + TOP 5 POTENTIAL (20.12.2026, финално одобр
       for (let i = 1; i <= 6; i++) {
         const episode = JSON.parse(kv.m.get(`mrepisode:evt-top5-${i}`));
         expect(episode.queueImpulseRank).toBeTruthy();
-        expect(episode.queueImpulseRank.rank).toBe(i); // низходящо по R:R -> ранг = реден номер
-        if (i <= 5) expect(episode.queueImpulseTop5Notified).toBeTruthy();
-        else expect(episode.queueImpulseTop5Notified).toBeUndefined(); // 6-ят - проследен, НЕ известен
+        expect(episode.queueImpulseRank.rank).toBe(7 - i); // възходящо по дистанция до тригера -> обратен ранг на i
+        if (i >= 2) expect(episode.queueImpulseTop5Notified).toBeTruthy(); // ранг 1..5 = i=6..2
+        else expect(episode.queueImpulseTop5Notified).toBeUndefined(); // i=1 (ранг 6, най-далеч) - проследен, НЕ известен
       }
     });
 
@@ -2792,7 +2975,7 @@ describe('QUEUE IMPULSE + TOP 5 POTENTIAL (20.12.2026, финално одобр
         if (s.includes('api.mexc.com')) return new Response(JSON.stringify({ success: false }), { status: 200 });
         if (s.includes('api.telegram.org')) {
           mockNow = deliveredAt; // "мрежовото забавяне" вече е минало, Telegram ТОКУ-ЩО е потвърдил доставка
-          return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
+          return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
         }
         return new Response(JSON.stringify({ code: -1 }), { status: 503 });
       };
@@ -2860,6 +3043,8 @@ describe('evaluateTop5CandidateForEpisode (задача №68, 27.12.2026) - п�
       // секунди*1000) и minutesSinceImpulseStart (impulseStartAt = now - 7мин).
       mrDetectedAt: episode.mr.detected * 1000, impulseStartAt: FIXED_NOW - 7 * 60000,
       lastEvaluatedPrice: 100,
+      // ЕТАП II, т.5 ТРЕТИ КРЪГ (31.12.2026) - marketResult тук няма atr1h -> честно null (UNKNOWN), не фабрикуван.
+      atr1h: null,
       reason: 'net_rr_below_threshold', netRiskRewardRatio: 1.1, entryPrice: 100, primarySl: 95, primaryTp: 108, minutesSinceImpulseStart: 7,
     });
   });
@@ -2918,14 +3103,27 @@ describe('evaluateTop5CandidateForEpisode (задача №68, 27.12.2026) - п�
     expect(episode.top5Candidate).toBeUndefined();
   });
 
-  it('няколко показваеми slot-а едновременно (мех. А и мех. Б long) -> по-доброто нетно R:R печели (огледално на compareQueueImpulseCandidates)', () => {
+  // ЕТАП II, т.4 (29.12.2026) - R:R изрично изваден от тоя избор. a има
+  // по-доброто R:R (5.0 vs 1.0), но по-слаба свежест (по-отдавнашно начало
+  // на импулса, minutesSinceImpulseStart по-голямо) - ако R:R все още
+  // решаваше тук, a щеше да спечели; вместо това b печели по свежест.
+  it('няколко показваеми slot-а едновременно (мех. А и мех. Б long) -> по-свежият (по-малко minutesSinceImpulseStart) печели, R:R вече без участие', () => {
     const episode = baseEpisode('evt-t5-6', 'T5SIXUSDT');
     episode.earlyEntryShadow = {
-      a: { lastMiss: { at: FIXED_NOW, direction: 'long', reason: 'net_rr_below_threshold', netRiskRewardRatio: 1.0, entryPrice: 100, primarySl: 95, primaryTp: 105 } },
-      b: { long: { lastMiss: { at: FIXED_NOW, reason: 'still_volatile_after_swing', netRiskRewardRatio: 1.8, entryPrice: 100, primarySl: 96, primaryTp: 110 } }, short: { lastMiss: null } },
+      a: { lastMiss: { at: FIXED_NOW, direction: 'long', reason: 'net_rr_below_threshold', netRiskRewardRatio: 5.0, entryPrice: 100, primarySl: 95, primaryTp: 105, minutesSinceImpulseStart: 18 } },
+      b: { long: { lastMiss: { at: FIXED_NOW, reason: 'still_volatile_after_swing', netRiskRewardRatio: 1.0, entryPrice: 100, primarySl: 96, primaryTp: 110, minutesSinceImpulseStart: 4 } }, short: { lastMiss: null } },
     };
     evaluateTop5CandidateForEpisode(episode, { price: 100 }, FIXED_NOW);
-    expect(episode.top5Candidate.mechanism).toBe('b'); // 1.8 > 1.0
+    expect(episode.top5Candidate.mechanism).toBe('b'); // 4 < 18 минути от началото на импулса - по-свежо, независимо от по-слабото R:R
+  });
+  it('равна свежест (minutesSinceImpulseStart) -> действителна близост на текущата цена до entryPrice решава, R:R без участие', () => {
+    const episode = baseEpisode('evt-t5-6b', 'T5SIXBUSDT');
+    episode.earlyEntryShadow = {
+      a: { lastMiss: { at: FIXED_NOW, direction: 'long', reason: 'net_rr_below_threshold', netRiskRewardRatio: 5.0, entryPrice: 90, primarySl: 85, primaryTp: 100, minutesSinceImpulseStart: 10 } },
+      b: { long: { lastMiss: { at: FIXED_NOW, reason: 'still_volatile_after_swing', netRiskRewardRatio: 1.0, entryPrice: 99, primarySl: 95, primaryTp: 110, minutesSinceImpulseStart: 10 } }, short: { lastMiss: null } },
+    };
+    evaluateTop5CandidateForEpisode(episode, { price: 100 }, FIXED_NOW); // текуща цена 100 - b (entryPrice 99) е много по-близо от a (entryPrice 90)
+    expect(episode.top5Candidate.mechanism).toBe('b');
   });
 
   it('episode.ss.entry зададен (реален MR ENTRY) -> top5Candidate се премахва (т.5 "премахвай при ENTRY")', () => {
@@ -3540,7 +3738,7 @@ describe('ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически пр
             if (!mexcOk) return new Response(JSON.stringify({ code: -1 }), { status: 503 });
             return new Response(JSON.stringify({ success: true, data: { lastPrice: String(mexcPrice), bid1: String(mexcPrice - 0.1), ask1: String(mexcPrice + 0.1), fundingRate: '0.0001', amount24: '500000', timestamp: now } }), { status: 200 });
           }
-          if (s.includes('api.telegram.org')) { calls.telegram++; return new Response(JSON.stringify({ ok: true }), { status: 200 }); }
+          if (s.includes('api.telegram.org')) { calls.telegram++; return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 }); }
           if (s.includes('api.textmebot.com')) { calls.whatsapp++; return new Response('OK', { status: 200 }); }
           return new Response(JSON.stringify({ code: -1 }), { status: 503 });
         };
@@ -3730,7 +3928,7 @@ describe('ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически пр
       globalThis.fetch = async (url, options) => {
         const s = String(url);
         if (s.includes('api.mexc.com')) return new Response(JSON.stringify({ success: false }), { status: 200 });
-        if (s.includes('api.telegram.org')) { telegramBody = JSON.parse(options.body); return new Response(JSON.stringify({ ok: true }), { status: 200 }); }
+        if (s.includes('api.telegram.org')) { telegramBody = JSON.parse(options.body); return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 }); }
         return new Response(JSON.stringify({}), { status: 503 });
       };
       queuedMember.lastPrice = 104; // текуща цена, СЪЩАТА като entry - все още active:false
@@ -3941,7 +4139,7 @@ describe('ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически пр
         if (s.includes('/contract/ticker')) {
           return new Response(JSON.stringify({ success: true, data: { lastPrice: String(price), bid1: String(price - 0.1), ask1: String(price + 0.1), fundingRate: '0.0001', amount24: '500000', timestamp: now } }), { status: 200 });
         }
-        if (s.includes('api.telegram.org')) return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        if (s.includes('api.telegram.org')) return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
         if (s.includes('api.textmebot.com')) return new Response('OK', { status: 200 });
         return new Response(JSON.stringify({ code: -1 }), { status: 503 });
       };
@@ -4009,7 +4207,7 @@ describe('ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически пр
       globalThis.fetch = async (url, options) => {
         const s = String(url);
         if (s.includes('api.mexc.com')) return new Response(JSON.stringify({ success: false }), { status: 200 });
-        if (s.includes('api.telegram.org')) { capturedBody = JSON.parse(options.body); return new Response(JSON.stringify({ ok: true }), { status: 200 }); }
+        if (s.includes('api.telegram.org')) { capturedBody = JSON.parse(options.body); return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 }); }
         return new Response(JSON.stringify({}), { status: 503 });
       };
       const episode = buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-ch1' }), 'CH1USDT', FIXED_NOW);
@@ -4024,7 +4222,7 @@ describe('ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически пр
     it('env.MR_TOP5_TELEGRAM_CHAT_ID НЕ е зададен -> НЕ праща изобщо (никога тих fallback към стария чат), записва отделна грешка', async () => {
       Date.now = () => FIXED_NOW;
       let fetchCalled = false;
-      globalThis.fetch = async () => { fetchCalled = true; return new Response(JSON.stringify({ ok: true }), { status: 200 }); };
+      globalThis.fetch = async () => { fetchCalled = true; return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 }); };
       const kv = makeKv();
       const episode = buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-ch2' }), 'CH2USDT', FIXED_NOW);
       await kv.put('mrepisode:evt-ch2', JSON.stringify(episode));
@@ -4069,7 +4267,7 @@ describe('ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически пр
       expect(candidate.episode.queueImpulseTop5Notified).toBeUndefined();
       globalThis.fetch = async (url) => {
         if (String(url).includes('api.mexc.com')) return new Response(JSON.stringify({ success: false }), { status: 200 });
-        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
       };
       await maybeSendQueueImpulseTop5Notification(env, candidate, 1, FIXED_NOW + 60000); // СЪЩИЯ ранг/причина
       expect(candidate.episode.queueImpulseTop5Notified).toBeTruthy();
@@ -4083,7 +4281,7 @@ describe('ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически пр
       globalThis.fetch = async (url) => {
         if (String(url).includes('api.mexc.com')) return new Response(JSON.stringify({ success: false }), { status: 200 });
         sendCount++;
-        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
       };
       await maybeSendQueueImpulseTop5Notification(env, candidate, 1, FIXED_NOW);
       expect(candidate.episode.queueImpulseTop5Notified.at).toBe(FIXED_NOW);
@@ -4106,7 +4304,7 @@ describe('ЖОКЕР КОРЕКЦИЯ (20.12.2026) - 4 технически пр
       globalThis.fetch = async (url) => {
         if (String(url).includes('api.mexc.com')) return new Response(JSON.stringify({ success: false }), { status: 200 });
         sendCount++;
-        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
       };
       const episode = buildMrEpisodeFromEvent(sampleEvent({ id: 'evt-dirflip' }), 'DIRFLIPUSDT', FIXED_NOW);
       const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', MR_TOP5_TELEGRAM_CHAT_ID: 'NEW_CHAT' };
@@ -4587,14 +4785,14 @@ describe('(F) processMrPoolMember - sigstate изолация (mrsigstate:, НИ
 
   it('улавя VETO (ss.vetoCount/lastVeto) от entryResult/trendEntryResult, НЕ презаписва episode.status (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 24000); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 29.12.2026 Етап I.3 structureBreak5m изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 24000); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 29.12.2026 Етап I.3 structureBreak5m изтласкаха разстоянието допълнително + 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) - margin
     expect(block).toContain("episode.ss.vetoCount = (episode.ss.vetoCount || 0) + 1;");
     expect(block).toContain("episode.ss.lastVeto = {");
   });
 
   it('episode.status никога не регресира от "mature" (GRVT регресия, поправка 29.11 - структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 23000); // 12.12 local impulse detection + 19.12 MR MAP wiring + 20.12 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 29.12.2026 Етап I.3 structureBreak5m изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 23000); // 12.12 local impulse detection + 19.12 MR MAP wiring + 20.12 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 29.12.2026 Етап I.3 structureBreak5m изтласкаха разстоянието допълнително + 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) - margin
     expect(block).toContain("if (!episode.ss.setup && ssSetup && episode.status !== 'mature') {");
     expect(block).toContain("if (!episode.ss.armed && ssArmed && episode.status !== 'mature') {");
     const idxShadow = workerSrc.indexOf('async function runMrShadowTracking(');
@@ -4912,7 +5110,7 @@ describe('(F) extractMrSetupArmed - улавя setup/armed и от mean_reversio
 
   it('processMrPoolMember/runMrShadowTracking извикват extractMrSetupArmed (структурна проверка - пази от регресия към директно четене на sigstate.setup/armed)', () => {
     const idxA = workerSrc.indexOf('async function processMrPoolMember(');
-    const blockA = workerSrc.slice(idxA, idxA + 21200); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 29.12.2026 кръг 3 counterStructureBreak5m изтласкаха разстоянието допълнително - margin
+    const blockA = workerSrc.slice(idxA, idxA + 21200); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 29.12.2026 кръг 3 counterStructureBreak5m изтласкаха разстоянието допълнително + 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) - margin
     expect(blockA).toContain('extractMrSetupArmed(sigstate)');
     const idxB = workerSrc.indexOf('async function runMrShadowTracking(');
     const blockB = workerSrc.slice(idxB, idxB + 1600);
@@ -4933,7 +5131,7 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
     globalThis.fetch = async (url, options) => {
       capturedUrl = String(url);
       capturedBody = JSON.parse(options.body);
-      return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
     };
     const res = await sendTelegram({ TELEGRAM_BOT_TOKEN: 'tok123', TELEGRAM_CHAT_ID: '999' }, 'test message');
     expect(res.ok).toBe(true);
@@ -4948,7 +5146,7 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
     let capturedBody = null;
     globalThis.fetch = async (url, options) => {
       capturedBody = JSON.parse(options.body);
-      return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
     };
     const res = await sendTelegram({ TELEGRAM_BOT_TOKEN: 'tok123', TELEGRAM_CHAT_ID: '999' }, 'experimental', '-100777');
     expect(res.ok).toBe(true);
@@ -4956,16 +5154,117 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
   });
   it('3-ти аргумент пропуснат изцяло (2-арг. извикване, СЪЩОТО като преди тая поправка) -> default env.TELEGRAM_CHAT_ID, БАЙТ-ИДЕНТИЧНО поведение', async () => {
     let capturedBody = null;
-    globalThis.fetch = async (url, options) => { capturedBody = JSON.parse(options.body); return new Response(JSON.stringify({ ok: true }), { status: 200 }); };
+    globalThis.fetch = async (url, options) => { capturedBody = JSON.parse(options.body); return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 }); };
     await sendTelegram({ TELEGRAM_BOT_TOKEN: 'tok123', TELEGRAM_CHAT_ID: '999' }, 'x');
     expect(capturedBody.chat_id).toBe('999');
   });
 
-  it('non-OK HTTP отговор -> ok:false, не хвърля', async () => {
-    globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, description: 'bad request' }), { status: 400 });
+  it('non-OK HTTP отговор (РЕАЛЕН Telegram JSON с error_code - потвърден отказ) -> ok:false, не хвърля', async () => {
+    // error_code присъства - ФИНАЛНА РЕВИЗИЯ на df948d5 (независима ревизия
+    // на собственика) - "failed" вече изисква ДОКАЗАН Telegram JSON с
+    // ok:false И error_code, не само голия HTTP статус.
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, error_code: 400, description: 'bad request' }), { status: 400 });
     const res = await sendTelegram({ TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' }, 'x');
     expect(res.ok).toBe(false);
     expect(res.status).toBe(400);
+  });
+
+  // ФИНАЛНА РЕВИЗИЯ на df948d5 (независима ревизия на собственика,
+  // "независим тест на реалните функции") - 4 нови регресионни теста,
+  // репродуциращи ТОЧНО съобщените случаи + позитивен контрол.
+  describe('ФИНАЛНА РЕВИЗИЯ на df948d5 - транспортна класификация по РЕАЛНОТО съдържание на Telegram JSON тялото, не по голия HTTP статус', () => {
+    // БЪГ А (собственик) - "HTTP 403/429 + HTML от прокси -> FAILED ->
+    // повторен send". 403/429 с HTML тяло е прокси/WAF/rate-limiter блокада
+    // ПРЕДИ Telegram, не решение НА самия Telegram - Telegram API никога не
+    // връща HTML, само JSON.
+    it('HTTP 403 + HTML тяло (прокси/WAF блокада, НЕ решение НА Telegram) -> "unknown", не "failed"', async () => {
+      globalThis.fetch = async () => new Response('<html><body>403 Forbidden</body></html>', { status: 403, headers: { 'Content-Type': 'text/html' } });
+      const res = await sendTelegram({ TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' }, 'x');
+      expect(res.ok).toBe(false);
+      expect(res.status).toBeUndefined(); // честно НЕ доказан отказ ОТ Telegram - без status, пада в 'unknown' downstream
+      expect(res.error).toBe('ambiguous_response:HTTP 403');
+    });
+    it('HTTP 429 + HTML тяло (rate-limit на самия прокси, НЕ на Telegram) -> "unknown", не "failed"', async () => {
+      globalThis.fetch = async () => new Response('<html>Too Many Requests</html>', { status: 429, headers: { 'Content-Type': 'text/html' } });
+      const res = await sendTelegram({ TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' }, 'x');
+      expect(res.ok).toBe(false);
+      expect(res.status).toBeUndefined();
+      expect(res.error).toBe('ambiguous_response:HTTP 429');
+    });
+    // БЪГ Б (собственик) - "HTTP 200 + HTML или JSON ok:false -> SENT,
+    // въпреки липсата на потвърдено изпращане". Старият код четеше само
+    // r.ok (HTTP-статус), НИКОГА не валидираше самото JSON тяло.
+    it('HTTP 200 + HTML тяло (прокси грешна страница, никога не достига Telegram) -> "unknown", НЕ "sent"', async () => {
+      globalThis.fetch = async () => new Response('<html><body>cache error</body></html>', { status: 200, headers: { 'Content-Type': 'text/html' } });
+      const res = await sendTelegram({ TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' }, 'x');
+      expect(res.ok).toBe(false);
+      expect(res.status).toBeUndefined();
+      expect(res.error).toBe('ambiguous_response:HTTP 200');
+    });
+    // HTTP 200 + валиден JSON, НО ok:false - структурно НЕ би се случило от
+    // самия Telegram (Telegram винаги връща non-200 статус при ok:false),
+    // НО съдържанието на тялото Е валиден Telegram JSON с error_code -
+    // per спецификацията на собственика ("FAILED изисква ok:false с
+    // error_code", без допълнително условие за статус) - ДОКАЗАН отказ,
+    // retry-ваем след ревалидация, СЪЩАТА политика като всеки друг "failed".
+    it('HTTP 200 + валиден Telegram JSON ok:false+error_code (структурна аномалия, но валидно съдържание) -> "failed" (потвърден отказ по съдържание), НЕ "sent"', async () => {
+      globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, error_code: 400, description: 'chat not found' }), { status: 200 });
+      const res = await sendTelegram({ TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' }, 'x');
+      expect(res.ok).toBe(false);
+      expect(res.status).toBe(200);
+    });
+    // ПОЗИТИВЕН КОНТРОЛ - доказва, че стриктната проверка НЕ регресира
+    // честния happy path.
+    it('КОНТРОЛ - HTTP 200 + валиден Telegram JSON ok:true+result.message_id -> "sent", непроменено', async () => {
+      globalThis.fetch = async () => new Response(JSON.stringify({ ok: true, result: { message_id: 42 } }), { status: 200 });
+      const res = await sendTelegram({ TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' }, 'x');
+      expect(res.ok).toBe(true);
+      expect(res.messageId).toBe(42);
+    });
+
+    // ВТОРИ КРЪГ (независим тест на 1cb9be5, собственик) - "502 + JSON
+    // {ok:false,error_code:502} все още връща FAILED". Прокси пред Telegram
+    // може да фабрикува JSON тяло, имитиращо Telegram формата, вграждайки
+    // СОБСТВЕНИЯ си gateway статус като "error_code" - 5xx статус САМ ПО
+    // СЕБЕ СИ вече доказва, че Telegram изобщо не е взел решение, независимо
+    // от съдържанието на тялото. 5xx вече гейтва БЕЗУСЛОВНО, ПРЕДИ JSON
+    // класификацията.
+    it('HTTP 502 + фабрикуван JSON {ok:false,error_code:502} (прокси имитира Telegram формата) -> "unknown" (gateway_error), НЕ "failed"', async () => {
+      globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, error_code: 502, description: 'Bad Gateway' }), { status: 502 });
+      const res = await sendTelegram({ TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' }, 'x');
+      expect(res.ok).toBe(false);
+      expect(res.status).toBeUndefined(); // честно без status - 5xx е безусловно инфраструктурно, не решение НА Telegram
+      expect(res.error).toBe('gateway_error:HTTP 502');
+    });
+    it('HTTP 503 + фабрикуван JSON {ok:true,result:{message_id:1}} (прокси имитира дори "успех") -> "unknown" (gateway_error), НЕ "sent"', async () => {
+      // огледален контрол - дори фабрикувано "ok:true" тяло НЕ заобикаля
+      // 5xx гейта, защото проверката е безусловна, ПРЕДИ JSON класификацията.
+      globalThis.fetch = async () => new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 503 });
+      const res = await sendTelegram({ TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' }, 'x');
+      expect(res.ok).toBe(false);
+      expect(res.error).toBe('gateway_error:HTTP 503');
+    });
+    // Number.isInteger (независим тест на 1cb9be5, собственик) - "изисквай
+    // целочислени message_id/error_code, не просто ненулеви полета".
+    it('result.message_id НЕ е цяло число (низ) -> "unknown", НЕ "sent" (ненулево не е достатъчно)', async () => {
+      globalThis.fetch = async () => new Response(JSON.stringify({ ok: true, result: { message_id: '12345' } }), { status: 200 });
+      const res = await sendTelegram({ TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' }, 'x');
+      expect(res.ok).toBe(false);
+      expect(res.error).toBe('ambiguous_response:HTTP 200');
+    });
+    it('result.message_id е дробно число -> "unknown", НЕ "sent"', async () => {
+      globalThis.fetch = async () => new Response(JSON.stringify({ ok: true, result: { message_id: 123.5 } }), { status: 200 });
+      const res = await sendTelegram({ TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' }, 'x');
+      expect(res.ok).toBe(false);
+      expect(res.error).toBe('ambiguous_response:HTTP 200');
+    });
+    it('error_code НЕ е цяло число (булева стойност true) -> "unknown", НЕ "failed" (ненулево не е достатъчно)', async () => {
+      globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, error_code: true, description: 'x' }), { status: 400 });
+      const res = await sendTelegram({ TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' }, 'x');
+      expect(res.ok).toBe(false);
+      expect(res.status).toBeUndefined();
+      expect(res.error).toBe('ambiguous_response:HTTP 400');
+    });
   });
 
   // NOTIFICATION SUPPRESSED / REWATCH WIRING (06.12, структурна проверка -
@@ -4973,18 +5272,27 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
   // самото notificationSuppressed изчисление; тук само проверяваме, че
   // processMrPoolMember реално ГЕЙТВА sendTelegram с него и отваря REWATCH
   // в обратния случай, вместо просто да показва флага).
-  it('sendTelegram е зад "if (!notificationSuppressed && !duplicateSuppression.suppressed)" guard (структурна проверка - гейтването реално блокира известието, не само го флагира)', () => {
+  // ПОПРАВКА (т.12, 31.12.2026, собственик - "signal_sent само след
+  // потвърдено успешно приемане от Telegram... защита срещу дублиране") -
+  // реалният sendTelegram вече НЕ е директно вътре в тоя guard - гейтът сега
+  // пази КОНСТРУКЦИЯТА на персистираната delivery state машина
+  // (episode.ss.signalDelivery), чиято единствена консумация е
+  // attemptMrSignalDelivery (реалният sendTelegram, виж отделния describe
+  // block по-долу) - вижте "signalDelivery НЕ се конструира, ако
+  // notificationSuppressed/duplicateSuppression блокират" теста там за
+  // доказателство, че гейтването реално блокира известието.
+  it('episode.ss.signalDelivery (delivery state машината) е зад "if (!notificationSuppressed && !duplicateSuppression.suppressed)" guard (структурна проверка - гейтването реално блокира известието, не само го флагира)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 43000);  // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 47452);  // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително + 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) + т.12 (persisted signalDelivery state machine) + 31.12.2026 независима ревизия на 28dc534 (блокиращ проблем №1 - mrPoolUnifiedCandidates bothViable wiring) - margin
 
     const guardIdx = block.indexOf('if (!notificationSuppressed && !duplicateSuppression.suppressed) {');
-    const sendIdx = block.indexOf('await sendTelegram(env, text);');
+    const deliveryIdx = block.indexOf('episode.ss.signalDelivery = buildInitialMrSignalDelivery(text, {');
     expect(guardIdx).toBeGreaterThan(-1);
-    expect(sendIdx).toBeGreaterThan(guardIdx);
+    expect(deliveryIdx).toBeGreaterThan(guardIdx);
   });
   it('notificationSuppressed=true отваря REWATCH (buildRewatchEpisode/buildRewatchListEntry/addRewatchEntry) с origin "mr_signal_not_usable", зад "!episode.rewatchChildId" guard', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 47100); // 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 51600); // 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително + 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) + 31.12.2026 независима ревизия на 28dc534 (блокиращ проблем №1 - mrPoolUnifiedCandidates bothViable wiring + блокиращ проблем №2 - persist-before-send) - margin (включва +1800 за rewatchBlock по-долу)
     const elseIdx = block.indexOf('} else if (!episode.rewatchChildId) {');
     expect(elseIdx).toBeGreaterThan(-1);
     const rewatchBlock = block.slice(elseIdx, elseIdx + 1800);
@@ -4994,27 +5302,39 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
     expect(rewatchBlock).toContain('addRewatchEntry(');
     expect(rewatchBlock).not.toContain('await sendTelegram'); // не праща известие в тоя клон
   });
-  it('processMrPoolMember вика sendTelegram (НЕ sendWhatsApp) за Ф3 известието (структурна проверка)', () => {
+  // ПОПРАВКА (т.12, 31.12.2026) - processMrPoolMember вече не вика
+  // sendTelegram директно за Ф3 известието - делегира на
+  // attemptMrSignalDelivery (unconditional call в края на функцията, виж
+  // describe block-а по-долу), която реално прави sendTelegram(env, d.text).
+  it('processMrPoolMember извиква attemptMrSignalDelivery (НЕ директен sendWhatsApp) за Ф3 известието (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 43000);  // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително - margin
+    const fnEnd = workerSrc.indexOf('\n// ═══ MR STANDARD SIGNAL DELIVERY', idx);
+    expect(fnEnd).toBeGreaterThan(idx);
+    const block = workerSrc.slice(idx, fnEnd);
 
-    expect(block).toContain('await sendTelegram(env, text);');
+    expect(block).toContain('await attemptMrSignalDelivery(env, episode, now);');
+    expect(block).not.toContain('await sendTelegram(env, text);');
     expect(block).not.toContain('await sendWhatsApp(env, text);');
   });
   // СИГНАЛНО ОБОЗНАЧЕНИЕ (18.12.2026) - "text" масивът завършва с
   // buildSignalTagLine ПРЕДИ .join('\n'), така че известието винаги носи
   // MR-STANDARD/EXPERIMENTAL + версия + генериращ час, отделно от самия
   // sendTelegram гейт по-горе.
+  // ПОПРАВКА (т.12, 31.12.2026) - текстът вече не се подава директно на
+  // sendTelegram тук - замразява се ЕДНОКРАТНО в episode.ss.signalDelivery
+  // (buildInitialMrSignalDelivery(text, ...)), затова проверяваме реда
+  // спрямо ТАЗИ точка на употреба, не спрямо изместения реален sendTelegram
+  // (вече вътре в attemptMrSignalDelivery, отделен describe block по-долу).
   it('"text" (Ф3 известието) съдържа buildSignalTagLine с MR-STANDARD/EXPERIMENTAL ПРЕДИ .join (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 43000);  // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 47452);  // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително + 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) + т.12 (persisted signalDelivery state machine) + 31.12.2026 независима ревизия на 28dc534 (блокиращ проблем №1 - mrPoolUnifiedCandidates bothViable wiring) - margin
 
     const tagIdx = block.indexOf("buildSignalTagLine({ strategy: 'MR-STANDARD', status: 'EXPERIMENTAL', version: MR_STANDARD_LOGIC_VERSION, now }),");
     const joinIdx = block.indexOf("].join('\\n');");
-    const sendIdx = block.indexOf('await sendTelegram(env, text);');
+    const deliveryIdx = block.indexOf('episode.ss.signalDelivery = buildInitialMrSignalDelivery(text, {');
     expect(tagIdx).toBeGreaterThan(-1);
     expect(joinIdx).toBeGreaterThan(tagIdx);
-    expect(sendIdx).toBeGreaterThan(joinIdx);
+    expect(deliveryIdx).toBeGreaterThan(joinIdx);
   });
 
   // ДУБЛИРАНИ ИЗВЕСТИЯ ЗА СЪЩИЯ СИМВОЛ (12.12.2026, спешен списък - "без
@@ -5062,14 +5382,18 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
     it('празен otherEntriesForSymbol -> НЕ suppressed', () => {
       expect(planMrDuplicateSymbolSuppression({ selfId: 'a', direction: 'long', entryPrice: 1.0, otherEntriesForSymbol: [] })).toEqual({ suppressed: false, duplicateOfId: null });
     });
-    it('wiring - processMrPoolMember извиква planMrDuplicateSymbolSuppression ПРЕДИ sendTelegram, резултатът гейтва изпращането', () => {
+    // ПОПРАВКА (т.12, 31.12.2026) - реалният sendTelegram вече е изместен в
+    // attemptMrSignalDelivery - проверяваме реда спрямо КОНСТРУКЦИЯТА на
+    // signalDelivery (гейтваната точка на употреба тук), не спрямо изместения
+    // литерал.
+    it('wiring - processMrPoolMember извиква planMrDuplicateSymbolSuppression ПРЕДИ конструкцията на signalDelivery, резултатът гейтва изпращането', () => {
       const idx = workerSrc.indexOf('async function processMrPoolMember(');
-      const block = workerSrc.slice(idx, idx + 43000);  // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия + 29.12.2026 кръг 3 counterStructureBreak5m изтласкаха разстоянието допълнително - margin
+      const block = workerSrc.slice(idx, idx + 47452);  // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия + 29.12.2026 кръг 3 counterStructureBreak5m изтласкаха разстоянието допълнително + 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) + т.12 (persisted signalDelivery state machine) + 31.12.2026 независима ревизия на 28dc534 (блокиращ проблем №1 - mrPoolUnifiedCandidates bothViable wiring) - margin
 
       const planIdx = block.indexOf('duplicateSuppression = planMrDuplicateSymbolSuppression({');
-      const sendIdx = block.indexOf('await sendTelegram(env, text);');
+      const deliveryIdx = block.indexOf('episode.ss.signalDelivery = buildInitialMrSignalDelivery(text, {');
       expect(planIdx).toBeGreaterThan(-1);
-      expect(sendIdx).toBeGreaterThan(planIdx);
+      expect(deliveryIdx).toBeGreaterThan(planIdx);
     });
   });
 
@@ -5081,28 +5405,28 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
   // изпълнимост безусловно щом имаше ЧИСЛО, независимо от venue.
   it('MEXC формулировка - винаги "референтна цена", НИКЪДЕ безусловно "изпълнима" (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 41100);  // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 45552);  // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително + 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) + 31.12.2026 независима ревизия на 28dc534 (блокиращ проблем №1 - mrPoolUnifiedCandidates bothViable wiring) - margin
 
     expect(block).toContain('MEXC референтна цена: ~$');
     expect(block).not.toContain('MEXC изпълнима цена:');
   });
   it('MEXC формулировка - SPOT venue явно маркиран като НЕ пряко изпълним за фючърсния контракт', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 41100);  // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 45552);  // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително + 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) + 31.12.2026 независима ревизия на 28dc534 (блокиращ проблем №1 - mrPoolUnifiedCandidates bothViable wiring) - margin
 
     expect(block).toContain("referenceVenue === 'mexc_spot'");
     expect(block).toContain('друг инструмент, НЕ пряко изпълнима за фючърсния контракт');
   });
   it('MEXC формулировка - futures venue явно маркиран като потвърден за контракта', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 41100);  // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 45552);  // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително + 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) + 31.12.2026 независима ревизия на 28dc534 (блокиращ проблем №1 - mrPoolUnifiedCandidates bothViable wiring) - margin
 
     expect(block).toContain("referenceVenue === 'mexc_futures'");
     expect(block).toContain('потвърдено за фючърсния контракт');
   });
   it('MEXC формулировка - спред/финансиране от стар snapshot изрично обозначени отделно от самата цена, с явна възраст в часове (12.12 т.5 follow-up)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 41100);  // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 45552);  // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително + 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) + 31.12.2026 независима ревизия на 28dc534 (блокиращ проблем №1 - mrPoolUnifiedCandidates bothViable wiring) - margin
 
     expect(block).toContain('experimental.mexc.dataAgeMs != null');
     expect(block).toContain('Спред/финансиране: отпреди');
@@ -5115,29 +5439,29 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
   // ("риск от squeeze" без посока) е премахната изцяло, не само допълнена.
   it('SQUEEZE формулировка - старата посока-неутрална реплика е премахната изцяло', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 34200); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 35152); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал изтласкаха разстоянието допълнително + 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) + 31.12.2026 независима ревизия на 28dc534 (блокиращ проблем №1 - mrPoolUnifiedCandidates bothViable wiring) - margin
     expect(block).not.toContain('Финансирането подсказва пренаселена позиция (риск от squeeze)');
   });
   it('SQUEEZE формулировка - SHORT вход сочи изрично SHORT SQUEEZE ↑ риск срещу SHORT ENTRY', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 38100); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 42552); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително + 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) + 31.12.2026 независима ревизия на 28dc534 (блокиращ проблем №1 - mrPoolUnifiedCandidates bothViable wiring) - margin
     expect(block).toContain('⚠️ Потенциален SHORT SQUEEZE ↑ · риск срещу SHORT ENTRY');
   });
   it('SQUEEZE формулировка - LONG вход сочи изрично LONG SQUEEZE ↓ риск срещу LONG ENTRY', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 38100); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 42552); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително + 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) + 31.12.2026 независима ревизия на 28dc534 (блокиращ проблем №1 - mrPoolUnifiedCandidates bothViable wiring) - margin
     expect(block).toContain('⚠️ Потенциален LONG SQUEEZE ↓ · риск срещу LONG ENTRY');
   });
   it('SQUEEZE формулировка - изрично уточнява, че оценката е по MR snapshot funding, не потвърдено движение (и за двете посоки)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 38100); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 42552); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително + 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) + 31.12.2026 независима ревизия на 28dc534 (блокиращ проблем №1 - mrPoolUnifiedCandidates bothViable wiring) - margin
     expect(block).toContain('(по финансиране от MR snapshot, не потвърдено движение)');
     const occurrences = block.split('по финансиране от MR snapshot, не потвърдено движение').length - 1;
     expect(occurrences).toBe(2); // и SHORT, и LONG клона
   });
   it('SQUEEZE формулировка - избира клона по experimental.direction, не по статичен текст (структурна проверка на ternary-а)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 38100); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 42552); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително + 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) + 31.12.2026 независима ревизия на 28dc534 (блокиращ проблем №1 - mrPoolUnifiedCandidates bothViable wiring) - margin
     // '⚠️ Потенциален' е уникален за самия message-array ternary (за разлика
     // от 'experimental.reversalRisk.fundingAgainstPosition', което СЪЩО се
     // среща по-рано в squeezeRisk изчислението, виж classifyMrSqueezeRisk
@@ -5146,6 +5470,555 @@ describe('(H) sendTelegram - отделен канал за MR → SS ЕКСПЕ
     expect(squeezeIdx).toBeGreaterThan(-1);
     const nearby = block.slice(squeezeIdx - 200, squeezeIdx + 300);
     expect(nearby).toContain("experimental.direction === 'short'");
+  });
+});
+
+// ЕТАП II ревизия, т.12 (31.12.2026, собственик - "signal_sent се записва
+// само след потвърдено успешно приемане от Telegram. Провери неуспешна
+// доставка, повторен опит, timeout с неясен резултат и защита срещу
+// дублиране. Без промяна на ENTRY логиката."). Директни unit тестове на
+// attemptMrSignalDelivery/buildInitialMrSignalDelivery - огледално на
+// established EARLY ENTRY delivery тестовете (attemptEarlyEntryDelivery),
+// без да се налага пресъздаване на цялата scanSymbolSignals/matureEntry
+// candle fixture-верига - episode.ss.signalDelivery е самодостатъчен вход.
+describe('attemptMrSignalDelivery/buildInitialMrSignalDelivery - MR STANDARD доставка с retry (т.12, 31.12.2026)', () => {
+  afterEach(() => { globalThis.fetch = undefined; });
+
+  function makeEpisodeWithDelivery(overrides = {}) {
+    const episode = { ss: { signal_sent: null } };
+    episode.ss.signalDelivery = buildInitialMrSignalDelivery('тестов текст', {
+      symbol: 'ABCUSDT', direction: 'long', mode: 'mean_reversion', entryPrice: 100, sl: 95, individualTargets: { tp1: 110 },
+    }, overrides.at ?? 1000);
+    Object.assign(episode.ss.signalDelivery, overrides);
+    return episode;
+  }
+  // router за тестовете по-долу, които минават И през revalidateMrSignalDeliveryBeforeRetry
+  // (жив MEXC contract/ticker fetch) И през sendTelegram - огледално на established
+  // mexcFetchRouter (worker-early-entry-live-gate.test.js). price по подразбиране 100
+  // (= entryPrice в makeEpisodeWithDelivery, над sl:95 за LONG) - "все още валиден".
+  function mrDeliveryMexcRouter(price = 100, now = 1000, telegramOk = true) {
+    return async (url) => {
+      const s = String(url);
+      if (s.includes('/contract/ticker')) {
+        return new Response(JSON.stringify({ success: true, data: { lastPrice: String(price), bid1: String(price - 0.05), ask1: String(price + 0.05), fundingRate: '0.0001', amount24: '500000', timestamp: now } }), { status: 200 });
+      }
+      // ok:true+result.message_id / ok:false+error_code - ФИНАЛНА РЕВИЗИЯ на
+      // df948d5 (независима ревизия на собственика) - sendTelegram вече
+      // валидира РЕАЛНОТО съдържание на JSON тялото, не само HTTP статуса.
+      if (s.includes('api.telegram.org')) {
+        return telegramOk
+          ? new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 })
+          : new Response(JSON.stringify({ ok: false, error_code: 400, description: 'bad request' }), { status: 400 });
+      }
+      return new Response(JSON.stringify({ code: -1 }), { status: 503 });
+    };
+  }
+
+  it('потвърден успех (result.ok) -> signal_sent СЕГА получава стойност, status: "sent", sentAt записан', async () => {
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
+    const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
+    const episode = makeEpisodeWithDelivery();
+    const changed = await attemptMrSignalDelivery(env, episode, 1000);
+    expect(changed).toBe(true);
+    expect(episode.ss.signal_sent).toBe(1000);
+    expect(episode.ss.signalDelivery.status).toBe('sent');
+    expect(episode.ss.signalDelivery.sentAt).toBe(1000);
+    expect(episode.ss.signalDelivery.attempts).toBe(1);
+  });
+
+  it('неуспешна доставка (реален HTTP грешен отговор, "потвърден неуспех") -> status: "failed", signal_sent ОСТАВА null (НЕ лъжливо "изпратено")', async () => {
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, error_code: 400, description: 'bad request' }), { status: 400 });
+    const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
+    const episode = makeEpisodeWithDelivery();
+    await attemptMrSignalDelivery(env, episode, 1000);
+    expect(episode.ss.signal_sent).toBeNull();
+    expect(episode.ss.signalDelivery.status).toBe('failed');
+    expect(episode.ss.signalDelivery.attempts).toBe(1);
+    expect(episode.ss.signalDelivery.lastError).toContain('HTTP 400');
+  });
+
+  it('мрежово изключение/timeout ("неясен резултат") -> status: "unknown", signal_sent ОСТАВА null, НЕ третирано като сигурен провал ИЛИ успех', async () => {
+    globalThis.fetch = async () => { throw new TypeError('The operation was aborted'); };
+    const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
+    const episode = makeEpisodeWithDelivery();
+    await attemptMrSignalDelivery(env, episode, 1000);
+    expect(episode.ss.signal_sent).toBeNull();
+    expect(episode.ss.signalDelivery.status).toBe('unknown');
+  });
+
+  // ПОПРАВКА (HOLD на 7a8d028, независима ревизия на собственика - "worker.js:
+  // 251-271 и 24967-24971 третират всякакъв non-ok HTTP отговор с наличен
+  // status като failed... Изолиран тест със симулиран HTTP 502 (gateway):
+  // първият опит е маркиран failed, след cooldown системата изпраща
+  // повторно. Това не е доказан отказ от самия Telegram. Политиката
+  // изисква UNKNOWN и без retry при нееднозначен HTTP/прокси резултат;
+  // retry само при ясно потвърден отказ."). Точната репродукция - 502 Bad
+  // Gateway е инфраструктурна/прокси грешка, Telegram API изобщо не е
+  // взел решение по заявката. ПРЕДИ тая поправка sendTelegram връщаше
+  // result.status=502 за ВСЕКИ non-ok HTTP отговор без разлика -
+  // classifyEarlyEntryDeliveryOutcome го маркираше 'failed' (retry-ваем),
+  // въпреки че 502 не е потвърден отказ ОТ Telegram. Сега status: 'unknown',
+  // а ОКОНЧАТЕЛНАТА retry политика (виж теста "unknown... НИКОГА не се
+  // препраща" по-долу) гарантира нулев нов опит, НЕ просто различен label.
+  it('Telegram HTTP 502 (gateway/прокси грешка, НЕ потвърден отказ ОТ Telegram) -> status: "unknown" (НЕ "failed"), и следствено НИКОГА не се препраща на retry', async () => {
+    const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
+    const episode = makeEpisodeWithDelivery();
+    globalThis.fetch = async () => new Response('Bad Gateway', { status: 502 });
+    await attemptMrSignalDelivery(env, episode, 1000); // 1-ви опит - gateway грешка
+    expect(episode.ss.signalDelivery.status).toBe('unknown'); // НЕ 'failed' - 502 не е решение на самия Telegram
+    expect(episode.ss.signalDelivery.lastError).toContain('gateway_error:HTTP 502');
+    expect(episode.ss.signal_sent).toBeNull();
+    const retryNow = 1000 + EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS + 1;
+    let telegramCalledOnRetry = false;
+    globalThis.fetch = async (url) => { if (String(url).includes('api.telegram.org')) telegramCalledOnRetry = true; return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 }); };
+    const changed = await attemptMrSignalDelivery(env, episode, retryNow);
+    expect(changed).toBe(true);
+    expect(episode.ss.signalDelivery.status).toBe('expired'); // ОКОНЧАТЕЛНА политика - 'unknown' терминализира директно
+    expect(episode.ss.signalDelivery.lastError).toBe('no_retry_unconfirmed_result:unknown');
+    expect(telegramCalledOnRetry).toBe(false); // нулев нов реален send след cooldown - точно репродукцията, вече затворена
+    expect(episode.ss.signal_sent).toBeNull();
+  });
+
+  // КОНТРОЛ - 4xx ОСТАВА 'failed' (РЕАЛЕН application-level отговор ОТ
+  // самия Telegram, ясно потвърден отказ) - САМО 5xx (gateway/прокси) се
+  // третира различно. Не разширяваме обхвата отвъд точно тая разлика.
+  it('КОНТРОЛ - Telegram HTTP 400 (РЕАЛЕН отговор ОТ самия Telegram, ясно потвърден отказ) остава "failed", retry-ваем след ревалидация - само 5xx се промени', async () => {
+    const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
+    const episode = makeEpisodeWithDelivery();
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, error_code: 400, description: 'chat not found' }), { status: 400 });
+    await attemptMrSignalDelivery(env, episode, 1000);
+    expect(episode.ss.signalDelivery.status).toBe('failed');
+    expect(episode.ss.signalDelivery.lastError).toContain('HTTP 400');
+  });
+
+  // ФИНАЛНА РЕВИЗИЯ на df948d5 (независима ревизия на собственика, "HTTP
+  // 403/429 + HTML от прокси -> FAILED -> повторен send") - огледало на
+  // 502-теста по-горе, но за 4xx с HTML тяло (прокси/WAF блокада, НЕ
+  // решение НА Telegram) - ПРЕДИ тая поправка 403/429 с НЯКАКЪВ status се
+  // маркираше "failed" независимо от тялото, сега изисква ВАЛИДЕН Telegram
+  // JSON с error_code, иначе честно "unknown", СЪЩАТА "никога retry" политика.
+  it('Telegram HTTP 403 + HTML тяло (прокси/WAF блокада, НЕ потвърден отказ ОТ Telegram) -> status: "unknown" (НЕ "failed"), и следствено НИКОГА не се препраща на retry', async () => {
+    const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
+    const episode = makeEpisodeWithDelivery();
+    globalThis.fetch = async () => new Response('<html>403 Forbidden</html>', { status: 403, headers: { 'Content-Type': 'text/html' } });
+    await attemptMrSignalDelivery(env, episode, 1000); // 1-ви опит - прокси блокада
+    expect(episode.ss.signalDelivery.status).toBe('unknown'); // НЕ 'failed' - HTML тяло не е решение НА самия Telegram
+    expect(episode.ss.signalDelivery.lastError).toContain('ambiguous_response:HTTP 403');
+    expect(episode.ss.signal_sent).toBeNull();
+    const retryNow = 1000 + EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS + 1;
+    let telegramCalledOnRetry = false;
+    globalThis.fetch = async (url) => { if (String(url).includes('api.telegram.org')) telegramCalledOnRetry = true; return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 }); };
+    const changed = await attemptMrSignalDelivery(env, episode, retryNow);
+    expect(changed).toBe(true);
+    expect(episode.ss.signalDelivery.status).toBe('expired'); // ОКОНЧАТЕЛНА политика - 'unknown' терминализира директно
+    expect(episode.ss.signalDelivery.lastError).toBe('no_retry_unconfirmed_result:unknown');
+    expect(telegramCalledOnRetry).toBe(false); // нулев нов реален send - точно репродукцията, вече затворена
+    expect(episode.ss.signal_sent).toBeNull();
+  });
+
+  // Огледален тест за HTTP 200 + JSON ok:false (БЕЗ error_code) - НЕ е
+  // потвърден отказ ОТ Telegram (липсва error_code), ПРЕДИ тая поправка би
+  // минало като "sent" (r.ok логика вече премахната).
+  it('Telegram HTTP 200 + JSON ok:false БЕЗ error_code (невалидно/непълно съдържание) -> status: "unknown", НЕ "sent"', async () => {
+    const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
+    const episode = makeEpisodeWithDelivery();
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, description: 'unexpected' }), { status: 200 });
+    await attemptMrSignalDelivery(env, episode, 1000);
+    expect(episode.ss.signalDelivery.status).toBe('unknown');
+    expect(episode.ss.signal_sent).toBeNull();
+  });
+
+  // ВТОРИ КРЪГ (независим тест на 1cb9be5, собственик) - "502 + JSON
+  // {ok:false,error_code:502} все още връща FAILED". Прокси фабрикува JSON
+  // тяло, имитиращо Telegram формата, вграждайки собствения gateway статус
+  // като "error_code" - 5xx сега гейтва БЕЗУСЛОВНО, ПРЕДИ JSON
+  // класификацията, огледало на 403-HTML теста по-горе, но с ФАБРИКУВАНО
+  // валидно-изглеждащо JSON тяло вместо HTML.
+  it('Telegram HTTP 502 + фабрикуван JSON {ok:false,error_code:502} -> status: "unknown" (НЕ "failed"), и следствено НИКОГА не се препраща на retry', async () => {
+    const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
+    const episode = makeEpisodeWithDelivery();
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, error_code: 502, description: 'Bad Gateway' }), { status: 502 });
+    await attemptMrSignalDelivery(env, episode, 1000); // 1-ви опит - прокси фабрикува Telegram-изглеждащ отказ
+    expect(episode.ss.signalDelivery.status).toBe('unknown'); // НЕ 'failed' - 5xx е безусловно инфраструктурно
+    expect(episode.ss.signalDelivery.lastError).toContain('gateway_error:HTTP 502');
+    expect(episode.ss.signal_sent).toBeNull();
+    const retryNow = 1000 + EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS + 1;
+    let telegramCalledOnRetry = false;
+    globalThis.fetch = async (url) => { if (String(url).includes('api.telegram.org')) telegramCalledOnRetry = true; return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 }); };
+    const changed = await attemptMrSignalDelivery(env, episode, retryNow);
+    expect(changed).toBe(true);
+    expect(episode.ss.signalDelivery.status).toBe('expired'); // ОКОНЧАТЕЛНА политика - 'unknown' терминализира директно
+    expect(episode.ss.signalDelivery.lastError).toBe('no_retry_unconfirmed_result:unknown');
+    expect(telegramCalledOnRetry).toBe(false);
+    expect(episode.ss.signal_sent).toBeNull();
+  });
+
+  it('ПОВТОРЕН ОПИТ - failed на предходен тик, нов тик СЛЕД cooldown-а, живата MEXC ревалидация минава (цената ОЩЕ не е преминала SL) -> реално retry-ва, успява -> signal_sent СЕГА се записва', async () => {
+    const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
+    const episode = makeEpisodeWithDelivery();
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, error_code: 400, description: 'bad request' }), { status: 400 });
+    await attemptMrSignalDelivery(env, episode, 1000); // 1-ви опит - failed
+    expect(episode.ss.signalDelivery.status).toBe('failed');
+    expect(episode.ss.signal_sent).toBeNull();
+    const retryNow = 1000 + EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS + 1;
+    globalThis.fetch = mrDeliveryMexcRouter(100, retryNow, true); // MEXC: цена 100, SL:95 (LONG) - ОЩЕ валидно; Telegram: ok
+    const changed = await attemptMrSignalDelivery(env, episode, retryNow); // 2-ри опит, след cooldown + ревалидация - успява
+    expect(changed).toBe(true);
+    expect(episode.ss.signalDelivery.status).toBe('sent');
+    expect(episode.ss.signalDelivery.attempts).toBe(2);
+    expect(episode.ss.signal_sent).toBe(retryNow);
+  });
+
+  it('COOLDOWN - retry ПРЕДИ EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS да изтече -> no-op (не праща повторно веднага)', async () => {
+    const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
+    const episode = makeEpisodeWithDelivery();
+    let fetchCalls = 0;
+    globalThis.fetch = async () => { fetchCalls++; return new Response(JSON.stringify({ ok: false }), { status: 400 }); };
+    await attemptMrSignalDelivery(env, episode, 1000); // 1-ви опит
+    expect(fetchCalls).toBe(1);
+    const changed = await attemptMrSignalDelivery(env, episode, 1000 + 1000); // веднага след, вътре в cooldown-а
+    expect(changed).toBe(false);
+    expect(fetchCalls).toBe(1); // НЕ втори реален HTTP опит
+  });
+
+  it('ТАВАН НА ОПИТИТЕ (EARLY_ENTRY_DELIVERY_MAX_ATTEMPTS) изчерпан -> спира окончателно, остава видимо в диагностиката (status не се пипа повече)', async () => {
+    const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
+    const episode = makeEpisodeWithDelivery();
+    let now = 1000;
+    for (let i = 0; i < EARLY_ENTRY_DELIVERY_MAX_ATTEMPTS; i++) {
+      now += EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS + 1;
+      // MEXC: цена 100 ОЩЕ валидна (SL:95, LONG); Telegram: винаги 400 -
+      // всеки опит минава живата ревалидация (от 2-ри нататък), но самият
+      // Telegram send продължава да се проваля.
+      globalThis.fetch = mrDeliveryMexcRouter(100, now, false);
+      await attemptMrSignalDelivery(env, episode, now);
+    }
+    expect(episode.ss.signalDelivery.attempts).toBe(EARLY_ENTRY_DELIVERY_MAX_ATTEMPTS);
+    now += EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS + 1;
+    const changed = await attemptMrSignalDelivery(env, episode, now); // таванът вече изчерпан
+    expect(changed).toBe(false);
+    expect(episode.ss.signalDelivery.attempts).toBe(EARLY_ENTRY_DELIVERY_MAX_ATTEMPTS); // непроменено
+    expect(episode.ss.signal_sent).toBeNull(); // честно - никога не е потвърдено изпратено
+  });
+
+  it('ЗАЩИТА СРЕЩУ ДУБЛИРАНЕ - status вече "sent" -> no-op, НЕ праща повторно, дори на изричен следващ call', async () => {
+    const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
+    const episode = makeEpisodeWithDelivery({ status: 'sent', sentAt: 500, attempts: 1 });
+    episode.ss.signal_sent = 500;
+    let fetchCalls = 0;
+    globalThis.fetch = async () => { fetchCalls++; return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 }); };
+    const changed = await attemptMrSignalDelivery(env, episode, 999999);
+    expect(changed).toBe(false);
+    expect(fetchCalls).toBe(0); // нито един нов HTTP опит
+    expect(episode.ss.signal_sent).toBe(500); // непроменено
+  });
+
+  it('episode.ss.signalDelivery липсва (стар запис отпреди поправката, или suppressed/no-op клон) -> no-op, НЕ хвърля', async () => {
+    const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
+    const episode = { ss: { signal_sent: null } };
+    const changed = await attemptMrSignalDelivery(env, episode, 1000);
+    expect(changed).toBe(false);
+  });
+
+  it('wiring - processMrPoolMember вика attemptMrSignalDelivery БЕЗУСЛОВНО на всеки тик (извън matureEntry блока), огледално на attemptEarlyEntryDelivery', () => {
+    const idx = workerSrc.indexOf('async function processMrPoolMember(');
+    const fnEnd = workerSrc.indexOf('\n// ═══ MR STANDARD SIGNAL DELIVERY', idx);
+    const block = workerSrc.slice(idx, fnEnd);
+    const saveIdx = block.indexOf('if (episode) await saveMrEpisode(env, episode);');
+    const retryIdx = block.indexOf('if (episode) await attemptMrSignalDelivery(env, episode, now);');
+    expect(retryIdx).toBeGreaterThan(-1);
+    expect(saveIdx).toBeGreaterThan(retryIdx); // retry-то се случва ПРЕДИ финалния save, за да се персистира резултатът
+  });
+
+  // ВТОРИ КРЪГ (31.12.2026, независима ревизия на собственика, блокиращ
+  // проблем №2) - структурна проверка на "първият send е преди
+  // персистиране" поправката: episode.ss.signalDelivery конструкцията е
+  // ВЕДНАГА последвана от saveMrEpisode, ПРЕДИ безусловния
+  // attemptMrSignalDelivery call в края на функцията изобщо да се случи.
+  it('ПОПРАВКА - episode.ss.signalDelivery конструкцията е ВЕДНАГА последвана от saveMrEpisode (персист преди ПЪРВИЯ send), ПРЕДИ безусловния attemptMrSignalDelivery по-долу', () => {
+    const idx = workerSrc.indexOf('async function processMrPoolMember(');
+    const fnEnd = workerSrc.indexOf('\n// ═══ MR STANDARD SIGNAL DELIVERY', idx);
+    const block = workerSrc.slice(idx, fnEnd);
+    const constructIdx = block.indexOf('episode.ss.signalDelivery = buildInitialMrSignalDelivery(text, {');
+    const retryIdx = block.indexOf('if (episode) await attemptMrSignalDelivery(env, episode, now);');
+    expect(constructIdx).toBeGreaterThan(-1);
+    expect(retryIdx).toBeGreaterThan(constructIdx);
+    const earlySaveIdx = block.indexOf('await saveMrEpisode(env, episode);', constructIdx);
+    expect(earlySaveIdx).toBeGreaterThan(constructIdx);
+    expect(earlySaveIdx).toBeLessThan(retryIdx);
+  });
+
+  // ТАВАН НА СВЕЖЕСТ (31.12.2026, собственик, блокиращ проблем №2 - "изпрати
+  // същия текст отново след над 60 минути... липсва срок... преди retry").
+  // Пряка репродукция на доклад ния казус - delivery обект, construct-нат
+  // отдавна (d.at), все още pending/attempts:0 (закъснял/пропуснат тик) ->
+  // EARLY_ENTRY_DELIVERY_EXPIRE_MS (established, reuse) спира ВСЕКИ нов send,
+  // независимо от MAX_ATTEMPTS/COOLDOWN (и двата сами по себе си биха
+  // позволили точно тоя сценарий).
+  it('ТАВАН НА СВЕЖЕСТ (EARLY_ENTRY_DELIVERY_EXPIRE_MS, 60мин) - delivery construct-нат отдавна, все още "pending" (закъснял тик) -> "expired", НУЛЕВ нов HTTP опит, НЕ изпраща СЪЩИЯ текст след над 60 минути', async () => {
+    const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
+    const episode = makeEpisodeWithDelivery({ at: 1000 });
+    let fetchCalls = 0;
+    globalThis.fetch = async () => { fetchCalls++; return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 }); };
+    const muchLater = 1000 + EARLY_ENTRY_DELIVERY_EXPIRE_MS + 1;
+    const changed = await attemptMrSignalDelivery(env, episode, muchLater);
+    expect(changed).toBe(true);
+    expect(episode.ss.signalDelivery.status).toBe('expired');
+    expect(episode.ss.signal_sent).toBeNull();
+    expect(fetchCalls).toBe(0); // нулев нов HTTP опит - никога не препраща остарял текст
+  });
+
+  it('ТАВАН НА СВЕЖЕСТ - 60-мин прозорецът ОЩЕ не е изтекъл -> изпраща нормално (границата не е произволно свита)', async () => {
+    const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
+    const episode = makeEpisodeWithDelivery({ at: 1000 });
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
+    const stillFresh = 1000 + EARLY_ENTRY_DELIVERY_EXPIRE_MS - 1;
+    const changed = await attemptMrSignalDelivery(env, episode, stillFresh);
+    expect(changed).toBe(true);
+    expect(episode.ss.signalDelivery.status).toBe('sent');
+  });
+
+  // РЕВАЛИДАЦИЯ ПРЕДИ RETRY (31.12.2026, собственик - "липсва ... ревалидация
+  // преди retry... защита срещу повторно изпращане при UNKNOWN"). Огледално
+  // на established revalidateEarlyEntryBeforeRetry - жива MEXC проверка +
+  // честна "вече обезсилен от собствения SL" преценка, ПРЕДИ всеки retry на
+  // failed/unknown (НЕ на самия пръв опит - established EARLY ENTRY
+  // прецедент, честен компромис, документиран по-горе).
+  it('РЕВАЛИДАЦИЯ ПРЕДИ RETRY - failed статус, retry след cooldown, НО живата MEXC цена вече Е преминала собствения SL (LONG) -> "expired", НЕ сляпо препраща вече обезсилена възможност', async () => {
+    const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
+    const episode = makeEpisodeWithDelivery();
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, error_code: 400 }), { status: 400 });
+    await attemptMrSignalDelivery(env, episode, 1000); // 1-ви опит - failed
+    const retryNow = 1000 + EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS + 1;
+    let telegramCalled = false;
+    globalThis.fetch = async (url) => {
+      const s = String(url);
+      if (s.includes('/contract/ticker')) {
+        // цена 90 < SL:95 (LONG) - сделката вече би била обезсилена
+        return new Response(JSON.stringify({ success: true, data: { lastPrice: '90', bid1: '89.9', ask1: '90.1', fundingRate: '0.0001', amount24: '500000', timestamp: retryNow } }), { status: 200 });
+      }
+      if (s.includes('api.telegram.org')) { telegramCalled = true; return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 }); }
+      return new Response(JSON.stringify({ code: -1 }), { status: 503 });
+    };
+    const changed = await attemptMrSignalDelivery(env, episode, retryNow);
+    expect(changed).toBe(true);
+    expect(episode.ss.signalDelivery.status).toBe('expired');
+    expect(episode.ss.signalDelivery.lastError).toContain('sl_already_invalidated');
+    expect(telegramCalled).toBe(false); // НИКОГА не стигаме до самия Telegram send
+    expect(episode.ss.signal_sent).toBeNull();
+  });
+
+  // ПОПРАВКА (1.1.2027, независима ревизия на собственика, блокиращ проблем
+  // №2 - "При retry цената 120 премина TP 110 (ENTRY 100, SL 95), но
+  // старото известие пак се изпрати. Срокът 60 мин и проверката само на SL
+  // не доказват валидност."). Точната репродукция на казуса, цифра по
+  // цифра - makeEpisodeWithDelivery-ов ENTRY:100/SL:95/individualTargets.tp1:110
+  // (LONG) е СЪЩАТА фикстура, ползвана и от SL теста по-горе. ПРЕДИ тая
+  // поправка revalidateMrSignalDeliveryBeforeRetry проверяваше ЕДИНСТВЕНО
+  // SL страната - цена 120 (> TP 110, но не е пресякла SL 95) минаваше
+  // "валидно" и старото известие се препращаше, въпреки че сделката вече е
+  // приключила (на печалба) много преди retry-я. Първият опит тук е ДОКАЗАН
+  // неуспех ('failed', реален non-ok HTTP отговор) - след ОКОНЧАТЕЛНАТА
+  // политика (ЧЕТВЪРТИ КРЪГ, виж теста по-долу) само 'failed' изобщо стига
+  // до тая ревалидация, 'unknown' вече не.
+  it('РЕВАЛИДАЦИЯ ПРЕДИ RETRY - "failed" статус, живата MEXC цена вече Е преминала собствения TP (LONG, ENTRY:100/SL:95/TP:110, цена 120) -> "expired", НЕ сляпо препраща вече обезсилена/отдавна приключена възможност', async () => {
+    const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
+    const episode = makeEpisodeWithDelivery();
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, error_code: 400, description: 'bad request' }), { status: 400 });
+    await attemptMrSignalDelivery(env, episode, 1000); // 1-ви опит - ДОКАЗАН неуспех
+    expect(episode.ss.signalDelivery.status).toBe('failed');
+    const retryNow = 1000 + EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS + 1;
+    let telegramCalled = false;
+    globalThis.fetch = async (url) => {
+      const s = String(url);
+      if (s.includes('/contract/ticker')) {
+        // цена 120 > TP:110 (LONG), НО ОЩЕ НЕ е пресякла SL:95 - само SL
+        // проверката би я пропуснала като "валидна".
+        return new Response(JSON.stringify({ success: true, data: { lastPrice: '120', bid1: '119.9', ask1: '120.1', fundingRate: '0.0001', amount24: '500000', timestamp: retryNow } }), { status: 200 });
+      }
+      if (s.includes('api.telegram.org')) { telegramCalled = true; return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 }); }
+      return new Response(JSON.stringify({ code: -1 }), { status: 503 });
+    };
+    const changed = await attemptMrSignalDelivery(env, episode, retryNow);
+    expect(changed).toBe(true);
+    expect(episode.ss.signalDelivery.status).toBe('expired');
+    expect(episode.ss.signalDelivery.lastError).toContain('tp_already_reached');
+    expect(telegramCalled).toBe(false); // НИКОГА не стигаме до самия Telegram send
+    expect(episode.ss.signal_sent).toBeNull();
+  });
+
+  // ОКОНЧАТЕЛНА ПОЛИТИКА (1.1.2027, независима ревизия на собственика,
+  // ЧЕТВЪРТИ КРЪГ - "при UNKNOWN или възстановен in_flight без потвърден
+  // резултат НЕ препращай автоматично. Приоритет е едно известие за една
+  // възможност. Retry остава само при доказан неуспех и валиден сигнал.
+  // Съзнателен компромис срещу дублиране."). ЗАМЕНЯ предходния модел
+  // (трети кръг), където 'unknown' минаваше през СЪЩАТА жива MEXC
+  // ревалидация като 'failed' - собственикът реши, че дори тая защита не е
+  // достатъчна: неизвестен изход вече НИКОГА не води до нов реален опит за
+  // send, независимо от живата ревалидация.
+  it('ОКОНЧАТЕЛНА ПОЛИТИКА - "unknown" статус НИКОГА не се препраща на следващ тик - терминализира се директно в "expired", БЕЗ нов MEXC/Telegram опит', async () => {
+    const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
+    const episode = makeEpisodeWithDelivery();
+    globalThis.fetch = async () => { throw new TypeError('The operation was aborted'); };
+    await attemptMrSignalDelivery(env, episode, 1000); // 1-ви опит - unknown
+    expect(episode.ss.signalDelivery.status).toBe('unknown');
+    const retryNow = 1000 + EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS + 1;
+    let mexcCalled = false, telegramCalled = false;
+    globalThis.fetch = async (url) => {
+      const s = String(url);
+      if (s.includes('/contract/ticker')) { mexcCalled = true; return new Response(JSON.stringify({ success: true, data: { lastPrice: '100', bid1: '99.9', ask1: '100.1', fundingRate: '0.0001', amount24: '500000', timestamp: retryNow } }), { status: 200 }); }
+      if (s.includes('api.telegram.org')) { telegramCalled = true; return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 }); }
+      return new Response(JSON.stringify({ code: -1 }), { status: 503 });
+    };
+    const changed = await attemptMrSignalDelivery(env, episode, retryNow);
+    expect(changed).toBe(true);
+    expect(episode.ss.signalDelivery.status).toBe('expired');
+    expect(episode.ss.signalDelivery.lastError).toBe('no_retry_unconfirmed_result:unknown');
+    expect(mexcCalled).toBe(false); // дори живата котировка ОЩЕ валидна (цена 100) - изобщо не се проверява
+    expect(telegramCalled).toBe(false); // НИКОГА не стигаме до самия Telegram send
+    expect(episode.ss.signal_sent).toBeNull();
+  });
+
+  it('ОКОНЧАТЕЛНА ПОЛИТИКА - възстановен "in_flight" (прекъснат предходен опит) СЪЩО НИКОГА не се препраща - терминализира се директно', async () => {
+    const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
+    const episode = makeEpisodeWithDelivery();
+    episode.ss.signalDelivery.status = 'in_flight'; // симулира crash-ов restart (виж теста за прекъсване по-горе)
+    episode.ss.signalDelivery.attempts = 1;
+    episode.ss.signalDelivery.lastAttemptAt = 1000;
+    episode.ss.signalDelivery.sigStatRecordedFor = episode.ss.signalDelivery.deliveryId;
+    const retryNow = 1000 + EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS + 1;
+    let mexcCalled = false, telegramCalled = false;
+    globalThis.fetch = async (url) => {
+      const s = String(url);
+      if (s.includes('/contract/ticker')) { mexcCalled = true; return new Response(JSON.stringify({ success: true, data: { lastPrice: '100', bid1: '99.9', ask1: '100.1', fundingRate: '0.0001', amount24: '500000', timestamp: retryNow } }), { status: 200 }); }
+      if (s.includes('api.telegram.org')) { telegramCalled = true; return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 }); }
+      return new Response(JSON.stringify({ code: -1 }), { status: 503 });
+    };
+    const changed = await attemptMrSignalDelivery(env, episode, retryNow);
+    expect(changed).toBe(true);
+    expect(episode.ss.signalDelivery.status).toBe('expired');
+    expect(episode.ss.signalDelivery.lastError).toBe('no_retry_unconfirmed_result:in_flight');
+    expect(mexcCalled).toBe(false);
+    expect(telegramCalled).toBe(false);
+    expect(episode.ss.signal_sent).toBeNull();
+  });
+
+  it('РЕВАЛИДАЦИЯ ПРЕДИ RETRY - липсващи ctx полета (sl/entryPrice) -> fail-closed "expired", НИКОГА мълчаливо подминаване', async () => {
+    const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
+    const episode = { ss: { signal_sent: null } };
+    episode.ss.signalDelivery = buildInitialMrSignalDelivery('тестов текст', {
+      symbol: 'ABCUSDT', direction: 'long', mode: 'mean_reversion', entryPrice: null, sl: null, individualTargets: null,
+    }, 1000);
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, error_code: 400 }), { status: 400 });
+    await attemptMrSignalDelivery(env, episode, 1000); // 1-ви опит - failed
+    const retryNow = 1000 + EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS + 1;
+    let telegramCalled = false;
+    globalThis.fetch = async (url) => { if (String(url).includes('api.telegram.org')) telegramCalled = true; return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 }); };
+    const changed = await attemptMrSignalDelivery(env, episode, retryNow);
+    expect(changed).toBe(true);
+    expect(episode.ss.signalDelivery.status).toBe('expired');
+    expect(episode.ss.signalDelivery.lastError).toContain('missing_revalidation_fields');
+    expect(telegramCalled).toBe(false);
+  });
+
+  // "Отделяй delivery attempts от броя уникални ENTRY" (собственик, блокиращ
+  // проблем №2, т.5) - sigstat ENTRY-stage запис ЕДНОКРАТНО, само на ПЪРВИЯ
+  // опит, независимо от крайния му изход - retry-ите (2-ри/3-ти) НЕ добавят
+  // нов "уникален ENTRY" ред.
+  it('sigstat ENTRY-stage - recordSigStat се вика ЕДНОКРАТНО (на ПЪРВИЯ опит), retry-ите НЕ добавят нов ENTRY ред', async () => {
+    const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
+    const episode = makeEpisodeWithDelivery();
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, error_code: 400 }), { status: 400 });
+    await attemptMrSignalDelivery(env, episode, 1000); // 1-ви опит - failed, ENTRY записан
+    const retryNow = 1000 + EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS + 1;
+    globalThis.fetch = mrDeliveryMexcRouter(100, retryNow, true);
+    await attemptMrSignalDelivery(env, episode, retryNow); // 2-ри опит - успява, но НЕ втори ENTRY ред
+    // recordSigStat пише ЕДИН отделен KV ключ (sigstat:{id}) на запис, не
+    // общ лог (виж recordSigStat/loadSigStatRecord) - броим direct от mock
+    // KV-то (env.ALERT_STATE.m, виж makeKv) колко sigstat: ключа реално
+    // съществуват за тоя ENTRY.
+    const sigstatKeys = [...env.ALERT_STATE.m.keys()].filter(k => k.startsWith('sigstat:'));
+    const entryRecords = sigstatKeys
+      .map(k => JSON.parse(env.ALERT_STATE.m.get(k)))
+      .filter(r => r.stage === SIGSTAT_STAGE.ENTRY && r.symbol === 'ABCUSDT' && r.channel === 'telegram_mr');
+    expect(entryRecords.length).toBe(1);
+  });
+
+  // ПРЕКЪСВАНЕ СЛЕД реален Telegram send, ПРЕДИ финалния save (1.1.2027,
+  // независима ревизия, ТРЕТИ/ЧЕТВЪРТИ КРЪГ - "преди мрежовия send
+  // персистирай идентификатор и статус на започнатия опит (in-flight). При
+  // restart не го третирай като първи опит... дедупликирай по стабилен
+  // идентификатор, не по час на retry" + ОКОНЧАТЕЛНАТА политика "възстановен
+  // in_flight без потвърден резултат НЕ препращай автоматично"). ТОЧНАТА
+  // репродукция - attemptMrSignalDelivery персистира status:'in_flight'/
+  // attempts/sigStatRecordedFor ПРЕДИ самия sendTelegram (виж коментара над
+  // buildInitialMrSignalDelivery); симулираме caller-ов крах между тоя
+  // реален send (успешен) и финалния saveMrEpisode (в края на
+  // processMrPoolMember) - следващият тик зарежда episode-а от РЕАЛНО
+  // персистираното (само pre-send) състояние. След ЧЕТВЪРТИЯ КРЪГ
+  // следващият тик вече НЕ retry-ва изобщо - 'in_flight' се терминализира
+  // директно (виж ОКОНЧАТЕЛНАТА ПОЛИТИКА теста по-долу за изричната му
+  // проверка) - attempts остава 1 (НЕ нов опит), sigstat остава 1 запис
+  // (claim-нат при ПЪРВИЯ, реално успешен send).
+  it('ПРЕКЪСВАНЕ СЛЕД успешен Telegram send, ПРЕДИ финалния save -> следващият тик чете "in_flight"/attempts:1 (НЕ "pending"/0, restart-ът НЕ е пръв опит); ОКОНЧАТЕЛНАТА политика терминализира директно, БЕЗ нов опит; sigstat ENTRY остава ЕДИН запис общо', async () => {
+    const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
+    const episode = makeEpisodeWithDelivery();
+    episode.id = 'ep-crash-before-final-save';
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
+    const changed1 = await attemptMrSignalDelivery(env, episode, 1000); // реалният send УСПЯВА
+    expect(changed1).toBe(true);
+    expect(episode.ss.signalDelivery.status).toBe('sent'); // in-memory резултат - caller-ът (processMrPoolMember) е тоя, който НИКОГА не стига до финалния си saveMrEpisode тук (крахът симулиран точно там)
+    // следващият тик зарежда РЕАЛНО персистираното КВ състояние (само
+    // pre-send персиста, направен ВЪТРЕ в attemptMrSignalDelivery) - НЕ
+    // in-memory episode обекта по-горе.
+    const resumedEpisode = await loadMrEpisode(env, episode.id);
+    expect(resumedEpisode.ss.signalDelivery.status).toBe('in_flight'); // НЕ 'pending' - точно персистираното преди send
+    expect(resumedEpisode.ss.signalDelivery.attempts).toBe(1); // НЕ 0 - restart-ът не нулира брояча
+    expect(resumedEpisode.ss.signalDelivery.sigStatRecordedFor).toBe(resumedEpisode.ss.signalDelivery.deliveryId); // вече claim-нат
+    const retryNow = 1000 + EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS + 1;
+    let telegramCalledOnResume = false;
+    globalThis.fetch = async (url) => { if (String(url).includes('api.telegram.org')) telegramCalledOnResume = true; return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 }); };
+    const changed2 = await attemptMrSignalDelivery(env, resumedEpisode, retryNow);
+    expect(changed2).toBe(true);
+    expect(resumedEpisode.ss.signalDelivery.status).toBe('expired'); // ОКОНЧАТЕЛНА политика - 'in_flight' терминализира директно, никога не retry-ва
+    expect(telegramCalledOnResume).toBe(false); // нулев нов реален send - приоритет "едно известие за една възможност"
+    expect(resumedEpisode.ss.signalDelivery.attempts).toBe(1); // ОСТАВА 1 - терминализацията не е нов реален опит (нямаше нов send)
+    const sigstatKeys = [...env.ALERT_STATE.m.keys()].filter(k => k.startsWith('sigstat:'));
+    const entryRecords = sigstatKeys
+      .map(k => JSON.parse(env.ALERT_STATE.m.get(k)))
+      .filter(r => r.stage === SIGSTAT_STAGE.ENTRY && r.symbol === 'ABCUSDT' && r.channel === 'telegram_mr');
+    expect(entryRecords.length).toBe(1); // ЕДИН sigstat ENTRY запис общо, въпреки прекъсването + retry-я
+  });
+
+  // ОСТАТЪЧЕН РИЗИК, ПО-ТЕСЕН СЛЕД ТРЕТИЯ КРЪГ - честно документиран, НЕ
+  // скрит (собственик - "ако няма гарантирана идемпотентност, не обещавай
+  // нулеви дубликати"). Telegram sendMessage няма собствен idempotency key -
+  // при прекъсване между реалния send и persist-а на тоя РЕЗУЛТАТ,
+  // следващият тик (revalidация + cooldown позволяващи) може РЕАЛНО да
+  // прати СЪЩИЯ текст ВТОРИ път през Telegram (виж теста точно по-горе) -
+  // тая конкретна възможност за дублиран ВЪНШЕН send остава, НЕ е затворена
+  // (нито твърдим, че е). Вече ЗАТВОРЕНО от ТРЕТИЯ КРЪГ: attempts/sigstat
+  // вече НЕ се бъркат с "пръв опит" при такъв restart (виж теста по-горе).
+  // 60-мин ТАВАНЪТ остава backstop-ът за закъснял restart (репродукцията на
+  // собственика - "изпрати... след над 60 минути") - тоя тест демонстрира
+  // И двете честно, в един сценарий.
+  it('ОСТАТЪЧЕН РИЗИК, честно демонстриран - нормален пръв опит, скоро след construction, реално изпраща (очаквано поведение, не бъг); СЪЩОТО delivery състояние >60 мин по-късно е блокирано от expire тавана (репродукция на доклад ния казус)', async () => {
+    const env = { ALERT_STATE: makeKv(), TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: '1' };
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
+    const episodeSoon = makeEpisodeWithDelivery({ at: 1000 });
+    const soonAfter = 1000 + 5000; // далеч под 60-мин тавана
+    const changedSoon = await attemptMrSignalDelivery(env, episodeSoon, soonAfter);
+    expect(changedSoon).toBe(true);
+    expect(episodeSoon.ss.signalDelivery.status).toBe('sent'); // остатъчен риск - демонстриран, не скрит
+
+    const episodeLate = makeEpisodeWithDelivery({ at: 1000 });
+    let fetchCalls = 0;
+    globalThis.fetch = async () => { fetchCalls++; return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 }); };
+    const muchLater = 1000 + EARLY_ENTRY_DELIVERY_EXPIRE_MS + 1;
+    const changedLate = await attemptMrSignalDelivery(env, episodeLate, muchLater);
+    expect(changedLate).toBe(true);
+    expect(episodeLate.ss.signalDelivery.status).toBe('expired');
+    expect(fetchCalls).toBe(0); // нулев нов HTTP опит - точно репродукцията на собственика
   });
 });
 
@@ -5161,7 +6034,7 @@ describe('(H) POST /test-telegram - диагностичен ендпойнт (�
     let capturedUrl = null;
     globalThis.fetch = async (url) => {
       capturedUrl = String(url);
-      return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
     };
     const env = { TELEMETRY_TOKEN: 'secret', TELEGRAM_BOT_TOKEN: 'tok123', TELEGRAM_CHAT_ID: '999' };
     const res = await worker.fetch(new Request('https://w.mock/test-telegram?token=secret', { method: 'POST' }), env, { waitUntil() {} });
@@ -6234,14 +7107,14 @@ describe('(G) buildMrExperimentalSignal - Ф3 (SL/TP/invalidation/R:R/validity/c
 
   it('processMrPoolMember извиква buildMrExperimentalSignal и пази резултата в episode.experimental (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 29600); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 33552); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + QUEUE IMPULSE/TOP5 + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително + 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) + 31.12.2026 независима ревизия на 28dc534 (блокиращ проблем №1 - mrPoolUnifiedCandidates bothViable wiring) - margin
     expect(block).toContain('buildMrExperimentalSignal(');
     expect(block).toContain('episode.experimental = experimental;');
   });
 
   it('AKE находка (30.11) - episode.ss.entry.price е СЪЩАТА цена като experimental.entryPriceBinance (matureEntry.triggerClose), не отделен result.price (структурна проверка)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 27600); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 32052); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + 28.12.2026 Direction & Execution Engine MR STANDARD Telegram гейт/управленски известия изтласкаха разстоянието допълнително + 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) + 31.12.2026 независима ревизия на 28dc534 (блокиращ проблем №1 - mrPoolUnifiedCandidates bothViable wiring) - margin
     expect(block).toContain('episode.ss.entry = { at: now, price: matureEntry.triggerClose ?? result.price,');
   });
 });
@@ -7714,7 +8587,7 @@ describe('ENTRY SNAPSHOT wiring (2026-12-06) - пише се еднократн�
 describe('POC lookback разкриване в известието (2026-12-06, т.3 от директивата) - показваме периода, не измисляме възраст на конкретния bucket', () => {
   it('структурно - TP от vp_poc_target/hvn_magnet носи реда с прозореца (MR_VOLUME_PROFILE_LOOKBACK_DAYS=30)', () => {
     const idx = workerSrc.indexOf('async function processMrPoolMember(');
-    const block = workerSrc.slice(idx, idx + 36000); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + 29.12.2026 Етап I.3 structureBreak5m изтласкаха разстоянието допълнително - margin
+    const block = workerSrc.slice(idx, idx + 39600); // 19.12.2026 MR MAP wiring + 20.12.2026 SHADOW queue-stage сигнал + 29.12.2026 Етап I.3 structureBreak5m изтласкаха разстоянието допълнително + 31.12.2026 ЕТАП II ревизия т.1 (episode.earlyEntry unified arbitration candidate) - margin
     expect(block).toContain("experimental.primaryTpSource === 'vp_poc_target' || experimental.primaryTpSource === 'hvn_magnet'");
     expect(block).toContain('TP база: исторически обемен профил');
     expect(block).toContain('${MR_VOLUME_PROFILE_LOOKBACK_DAYS}');

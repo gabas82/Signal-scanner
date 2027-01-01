@@ -91,8 +91,8 @@ describe('(1) Изолация - непроменен ORIGINAL/REVERSE код', 
     evaluateEarlyEntryLiveEval: '22b2fb79bc1292a9',
     writeEarlyEntry: 'f1f6e9a5a40b2f8f', // DIRECTION & EXECUTION ENGINE, 28.12.2026 - directionRegime+managementPlan
     evaluateEarlyEntryIndependentAB: '221efd036d65f971',
-    attemptEarlyEntryConflictResolution: '2d567a3507446143', // DIRECTION & EXECUTION ENGINE, 28.12.2026 - режимът определя допустимия механизъм ПРЕДИ изпълнимост/R:R (т.2 от независимия преглед на PR #314)
-    attemptEarlyEntryLivePromotion: '2fdd16a79b1471bb', // DIRECTION & EXECUTION ENGINE, 28.12.2026 - режимът определя допустимия механизъм ПРЕДИ изпълнимост/R:R (т.2 от независимия преглед на PR #314)
+    attemptEarlyEntryConflictResolution: '30a521018821dd82', // ЕТАП II независима ревизия, 1.1.2027 (собственик, блокиращ проблем №1) - bothViable клонът вече ВИНАГИ записва `at: now` (не наследява стар `?? now`) - ПРЕДИ тая поправка персистиращ конфликт "замразяваше" at на първия тик, processMrPoolMember-овата `at===now` свежест проверка преставаше да вижда конфликта от втория тик нататък (WAIT->SHORT въпреки bothViable)
+    attemptEarlyEntryLivePromotion: 'ad8f7986926346b4', // ЕТАП II ревизия, т.1 ВТОРИ КРЪГ, 31.12.2026 (независим преглед на собственика) - MR STANDARD (result.trendEntryResult/entryResult) добавен в conflict Set-а, огледално на RELOAD, само като conflict сигнал (виж коментара в самата функция)
     attemptEarlyEntryDelivery: '4c81141b3f8add2a',
     buildEarlyEntryNotificationText: 'b0582ca4a72f886e',
     isEarlyEntryReverseExperimentalEnabled: '305d686f4679e180',
@@ -104,7 +104,7 @@ describe('(1) Изолация - непроменен ORIGINAL/REVERSE код', 
     resolveReverseEarlyEntryOutcome: '806d7a8e7f1da6e1',
     hasPendingReverseOutcome: '8ed7d5f7fbf87654',
     resolveFirstTouchOutcomeGeneric: 'e7e8f69fcf015936',
-    sendTelegram: '3dfc3c167c46cbae',
+    sendTelegram: '0d9aa5103b0bcbd1', // ВТОРИ КРЪГ (1cb9be5, независима ревизия на собственика) - 5xx вече гейтва БЕЗУСЛОВНО, ПРЕДИ JSON класификацията (фабрикувано Telegram-изглеждащо тяло при 5xx вече не заобикаля gateway_error label-а); message_id/error_code вече изискват Number.isInteger, не просто ненулева стойност. Само transport-a промяна - изолацията на EARLY ENTRY/VOLUME SHADOW business логиката остава незасегната.
     sendWhatsApp: 'e2f7583eed676b33',
   };
   const src = readFileSync(new URL('./worker/worker.js', import.meta.url), 'utf8');

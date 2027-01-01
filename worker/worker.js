@@ -248,6 +248,33 @@ async function sendWhatsAppSerialized(env, text) {
 // бот). Ако chatId липсва (напр. env.MR_TOP5_TELEGRAM_CHAT_ID все още не е
 // зададен в Cloudflare) - ok:false с ясна грешка, НИКОГА тих fallback към
 // основния чат (би възпроизвело точно бъга, който тая поправка затваря).
+// ПОПРАВКА (ФИНАЛНА РЕВИЗИЯ на df948d5, независима ревизия на
+// собственика - "остава същият дефект в транспортната класификация. HTTP
+// 403/429 + HTML от прокси -> FAILED -> повторен send. HTTP 200 + HTML или
+// JSON ok:false -> SENT, въпреки липсата на потвърдено изпращане. SENT да
+// изисква валиден Telegram JSON с ok:true и result.message_id; FAILED да
+// изисква потвърден отказ от Telegram (валиден ok:false с error_code), а
+// всеки нееднозначен/невалиден отговор, включително 5xx, да остава UNKNOWN
+// без retry.") - ПРЕДИШНАТА поправка (7a8d028) разчиташе на ГОЛИЯ HTTP
+// статус (r.ok/r.status) - honest за 5xx, но ВСЕ ОЩЕ сляпа за прокси,
+// седящ ПРЕД Telegram: прокси може да върне 200 с HTML грешна страница
+// (никога НЕ достига истинския Telegram) ИЛИ 403/429 с HTML (rate-limit/
+// firewall на самия прокси, не на Telegram) - статус кодът сам по себе си
+// вече НЕ доказва нищо за РЕШЕНИЕТО на Telegram. Единственото доказателство
+// е СЪДЪРЖАНИЕТО на тялото, ако е валиден Telegram JSON:
+//   - ДОКАЗАН УСПЕХ: { ok: true, result: { message_id, ... } } - message_id
+//     е конкретното поле, което Telegram ГАРАНТИРАНО връща само при реално
+//     приета/изпратена порака (https://core.telegram.org/bots/api#message).
+//   - ДОКАЗАН ОТКАЗ: { ok: false, error_code, description } - error_code е
+//     конкретното поле, което Telegram ГАРАНТИРАНО връща само при реално
+//     обработена (и отхвърлена) от САМИЯ Telegram заявка.
+//   - ВСИЧКО ОСТАНАЛО (невалиден JSON/HTML, частичен/неочакван JSON,
+//     липсващи message_id/error_code) - нееднозначно, честно 'unknown',
+//     НИКОГА сляпо третирано като потвърдено изпращане или потвърден отказ,
+//     независимо от самия HTTP статус код (дори 200/400/403/429).
+// Скоупнато строго до Telegram transport-а (sendTelegram) - не пипа
+// sendWhatsAppSerialized, класификатора (classifyEarlyEntryDeliveryOutcome,
+// непроменен) или retry механиката на другите стратегии/канали изобщо.
 async function sendTelegram(env, text, chatId = env.TELEGRAM_CHAT_ID) {
   if (!env.TELEGRAM_BOT_TOKEN || !chatId) {
     console.error('Telegram secrets not set - skipping notification');
@@ -261,9 +288,39 @@ async function sendTelegram(env, text, chatId = env.TELEGRAM_CHAT_ID) {
       body: JSON.stringify({ chat_id: chatId, text }),
     });
     const body = await r.text();
-    if (r.ok) return { ok: true, status: r.status, body: body.slice(0, 500) };
-    console.error(`Telegram non-OK response: HTTP ${r.status}: ${body.slice(0, 300)}`);
-    return { ok: false, status: r.status, body: body.slice(0, 300) };
+    // ПОПРАВКА (независим тест на 1cb9be5, собственик) - 5xx ГЕЙТВА
+    // БЕЗУСЛОВНО, ПРЕДИ всякаква JSON класификация на тялото. Причина: 5xx
+    // е инфраструктурна/прокси грешка по дефиниция - реалният Telegram API
+    // НИКОГА не връща 5xx статус (връща 200 при успех, 4xx при application-
+    // level отказ), затова 5xx статус сам по себе си вече доказва, че
+    // заявката НЕ Е стигнала до/обработена от самия Telegram. Прокси,
+    // седящ пред Telegram, МОЖЕ да фабрикува JSON тяло, имитиращо Telegram
+    // формата (напр. { ok:false, error_code:502, ... }, вграждайки
+    // СОБСТВЕНИЯ си gateway статус като "error_code") - ако проверката за
+    // 5xx е СЛЕД JSON класификацията, такова фабрикувано тяло минава
+    // проверката за "доказан отказ" и грешно се маркира 'failed'. Преместено
+    // ПРЕДИ JSON проверките, за да елиминира тая дупка безусловно.
+    if (r.status >= 500) {
+      console.error(`Telegram gateway/infra error: HTTP ${r.status}: ${body.slice(0, 300)}`);
+      return { ok: false, error: `gateway_error:HTTP ${r.status}`, body: body.slice(0, 300) };
+    }
+    let parsed = null;
+    try { parsed = JSON.parse(body); } catch { /* невалиден JSON - напр. HTML грешна страница от прокси */ }
+    // Number.isInteger (независим тест на 1cb9be5, собственик - "изисквай
+    // целочислени message_id/error_code, не просто ненулеви полета") -
+    // Telegram ГАРАНТИРАНО връща message_id/error_code като ЦЕЛИ числа;
+    // `!= null` приемаше всяка ненулева стойност (низ, булева, обект,
+    // масив, дори дробно число) - прокси може лесно да фабрикува такова
+    // поле без то да е РЕАЛНО Telegram id/код.
+    if (parsed && parsed.ok === true && parsed.result && Number.isInteger(parsed.result.message_id)) {
+      return { ok: true, status: r.status, messageId: parsed.result.message_id, body: body.slice(0, 500) };
+    }
+    if (parsed && parsed.ok === false && Number.isInteger(parsed.error_code)) {
+      console.error(`Telegram confirmed rejection: error_code ${parsed.error_code}: ${String(parsed.description ?? '').slice(0, 200)}`);
+      return { ok: false, status: r.status, body: body.slice(0, 300) };
+    }
+    console.error(`Telegram ambiguous/invalid response: HTTP ${r.status}: ${body.slice(0, 300)}`);
+    return { ok: false, error: `ambiguous_response:HTTP ${r.status}`, body: body.slice(0, 300) };
   } catch (e) {
     console.error(`Telegram send error: ${e.message}`);
     return { ok: false, error: e.message };
@@ -9972,6 +10029,47 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
           symbol: pos.symbol, direction: armedDirection, channel: 'whatsapp', stage: SIGSTAT_STAGE.ARMED, at: Date.now(), mode: 'mean_reversion',
         }));
       }
+      // ═══ UNIFIED DIRECTION ENGINE - ФАЗА 2 wiring (29.12.2026, Етап II,
+      // т.1 от собственика - "Единен Direction Engine за всички основни
+      // ENTRY пътища, включително MR STANDARD, EARLY ENTRY А/Б и IMPULSE
+      // RELOAD... Един валиден сценарий е достатъчен; реален конфликт →
+      // WAIT") ═══════════════════════════════════════════════════════════
+      // ЕДНА обща арбитражна точка, построена ПРЕДИ И ТРИТЕ отделни блока
+      // по-долу (mean_reversion ENTRY/trend_continuation ENTRY/RELOAD
+      // известие) - entryResult/trendEntryResult/reloadFired/reloadDirection
+      // вече са изтеглени по-горе (виж destructure на ereScanResult), нулев
+      // нов fetch/изчисление. ПРЕДИ тая поправка трите проверяваха
+      // кандидата си ПООТДЕЛНО, без да знаят един за друг - точно затова
+      // документираният SUI конфликт кейс (mean_reversion SHORT armed +
+      // trend_continuation LONG armed едновременно) не биваше откриван: all
+      // всяка проверка само гледаше дали ПОТОКЪТ противоречи на СОБСТВЕНИЯ
+      // кандидат, никога дали ДРУГИЯ механизъм тоя тик сочи противоположно.
+      // Правило 1 (начало на импулс) и Правило 2 (действителен обрат) тук
+      // минават СЪЩИТЕ established детектори, каквито resolveEarlyEntryDirectionRegime
+      // ползваше (detectFreshImpulseAtr.breakoutConfirmed / detectMrRegimeQuietReversal
+      // + evaluateMrRegimeStructureBreakConfirmed5m) - нулева промяна в
+      // самите прагове. Правило 3 (IMPULSE RELOAD) участва тук за ПЪРВИ
+      // път - досега гърмеше собствено известие без никаква кръстосана
+      // проверка (виж коментара при reloadFired по-долу).
+      const unifiedCandidates = [];
+      if (trendEntryResult.status === 'entry') {
+        const trendImpulseForUnified = pickImpulseForDirection(detectFreshImpulseAtr(ereScanResult.c5Closed, Date.now()), trendEntryResult.direction);
+        if (trendImpulseForUnified?.breakoutConfirmed) {
+          unifiedCandidates.push({ rule: UNIFIED_DIRECTION_RULE.IMPULSE_START, direction: trendEntryResult.direction });
+        }
+      }
+      const entryResultEnteredForUnified = entryResult.status === 'entry';
+      if (entryResultEnteredForUnified) {
+        const mrQuietReversalForUnified = detectMrRegimeQuietReversal(ereScanResult.c5Closed, entryResult.direction);
+        const mrStructureBreakForUnified = evaluateMrRegimeStructureBreakConfirmed5m({ direction: entryResult.direction, c5Closed: ereScanResult.c5Closed });
+        if (mrQuietReversalForUnified.found && mrStructureBreakForUnified.brokeInDirection) {
+          unifiedCandidates.push({ rule: UNIFIED_DIRECTION_RULE.ACTUAL_REVERSAL, direction: entryResult.direction });
+        }
+      }
+      if (reloadFired) {
+        unifiedCandidates.push({ rule: UNIFIED_DIRECTION_RULE.TREND_SECOND_CHANCE, direction: reloadDirection });
+      }
+      const unifiedDirectionRegime = resolveUnifiedDirectionRegime({ candidates: unifiedCandidates, marketResult: ereScanResult });
       // ENTRY ENGINE - ЕТАП 3: "ENTRY TRIGGER" (виж calcEntryTrigger по-горе) -
       // финалният преход: 🔥 ENTRY CONFIRMED ("ТОВА Е ВХОД") или ⚠️ ENTRY
       // MISSED (посоката е вярна, но цената вече е избягала твърде далеч от
@@ -9979,34 +10077,15 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
       if (entryResult.status === 'entry' || entryResult.status === 'missed') {
         const symbolNoUsdt = pos.symbol.replace('USDT', '');
         const dirLabel = entryResult.direction === 'long' ? 'LONG' : 'SHORT';
-        // DIRECTION & EXECUTION ENGINE - MR STANDARD ИНТЕГРАЦИЯ (28.12.2026,
-        // собственик, т.1 от новата директива - "същото правило трябва да
-        // важи за MR STANDARD, не само за EARLY ENTRY") - СЪЩАТА
-        // resolveEarlyEntryDirectionRegime/evaluateEarlyEntryFlowContext/
-        // detectFreshImpulseAtr, нулева дублирана логика. MEAN REVERSION ==
-        // мех. Б (обрат) семантика - detectMrRegimeQuietReversal/
-        // evaluateMrRegimeQuietReversalEntry НЕ участват тук (ТОЕ са
-        // отделни MR мех. Б/queued функции, не тая STANDARD/watchlist
-        // entry машина) - тук само насрещният impulse+поток кръстосан чек
-        // (виж pickImpulseForDirection по-горе - entryResult.direction
-        // МОЖЕ да е по-слабата/opposite страна тоя тик, за разлика от
-        // EARLY ENTRY собствения guard). Нулев нов fetch/KV - ereScanResult.
-        // c5Closed/c15Closed/oiDeltaPct/takerDelta5m/takerDelta15m вече
-        // изтеглени/смятани по-горе за тоя тик.
-        const mrStandardImpulseRaw = detectFreshImpulseAtr(ereScanResult.c5Closed, Date.now());
-        const mrDirectionRegime = resolveEarlyEntryDirectionRegime({
-          direction: entryResult.direction, mechanism: 'b',
-          impulse: pickImpulseForDirection(mrStandardImpulseRaw, entryResult.direction),
-          marketResult: ereScanResult,
-        });
-        if (entryResult.status === 'entry' && mrDirectionRegime.regime === EARLY_ENTRY_DIRECTION_REGIME.WAIT) {
-          // ЕДИНЕН СЛОЙ ЗА ПОСОКА КАЗВА "ИЗЧАКАЙ" (МАГМА/SUI конфликт
-          // кейс, огледално на EARLY ENTRY wiring-а по-горе) - потискаме
-          // САМО известието+статистиката тук (recordSigStat), НЕ самата
-          // established SETUP/ARMED/ENTRY state machine (state.armed=null
-          // вече се е случило вътре в scanSymbolSignals, преди тая функция -
-          // извън обхвата на тая задача, "изпълнението остава непроменено").
-          console.log(`DIRECTION_ENGINE_WAIT mean_reversion ${pos.symbol} ${entryResult.direction} reason=${mrDirectionRegime.reason} oppositeDir=${mrDirectionRegime.opposite?.direction ?? null}`);
+        if (entryResult.status === 'entry' && unifiedDirectionRegime.regime !== entryResult.direction) {
+          // ЕДИНЕН СЛОЙ ЗА ПОСОКА КАЗВА "ИЗЧАКАЙ" ИЛИ СОЧИ ПРОТИВОПОЛОЖНАТА
+          // ПОСОКА (МАГМА/SUI конфликт кейс, огледално на EARLY ENTRY
+          // wiring-а по-горе) - потискаме САМО известието+статистиката тук
+          // (recordSigStat), НЕ самата established SETUP/ARMED/ENTRY state
+          // machine (state.armed=null вече се е случило вътре в
+          // scanSymbolSignals, преди тая функция - извън обхвата на тая
+          // задача, "изпълнението остава непроменено").
+          console.log(`DIRECTION_ENGINE_WAIT mean_reversion ${pos.symbol} ${entryResult.direction} regime=${unifiedDirectionRegime.regime} reason=${unifiedDirectionRegime.reason}`);
         } else if (entryResult.status === 'entry') {
           // Козметично форматиране (по искане на потребителя) - целта е
           // финалният ENTRY CONFIRMED да се набива на очи сред останалите
@@ -10164,20 +10243,14 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
       if (trendEntryResult.status === 'entry' || trendEntryResult.status === 'missed') {
         const symbolNoUsdt = pos.symbol.replace('USDT', '');
         const dirLabel = trendEntryResult.direction === 'long' ? 'LONG' : 'SHORT';
-        // DIRECTION & EXECUTION ENGINE - TREND CONTINUATION огледално на
-        // MEAN REVERSION по-горе (виж коментара там) - mechanism:'a'
-        // (продължение) семантика тук, изисква РЕАЛЕН breakoutConfirmed
-        // (Bug 1, МАГМА) от detectFreshImpulseAtr, не само "confident
-        // мнозинство" от calcTrendContinuationSetupState (established,
-        // непроменена).
-        const trendImpulseRaw = detectFreshImpulseAtr(ereScanResult.c5Closed, Date.now());
-        const trendDirectionRegime = resolveEarlyEntryDirectionRegime({
-          direction: trendEntryResult.direction, mechanism: 'a',
-          impulse: pickImpulseForDirection(trendImpulseRaw, trendEntryResult.direction),
-          marketResult: ereScanResult,
-        });
-        if (trendEntryResult.status === 'entry' && trendDirectionRegime.regime === EARLY_ENTRY_DIRECTION_REGIME.WAIT) {
-          console.log(`DIRECTION_ENGINE_WAIT trend_continuation ${pos.symbol} ${trendEntryResult.direction} reason=${trendDirectionRegime.reason} oppositeDir=${trendDirectionRegime.opposite?.direction ?? null}`);
+        // DIRECTION & EXECUTION ENGINE - ЕДИН СПОДЕЛЕН unifiedDirectionRegime
+        // (виж построяването му над mean_reversion ENTRY блока по-горе,
+        // огледално на тая логика) - вместо собствен resolveEarlyEntryDirectionRegime
+        // извиквание, реюзва ТОЧНО същия арбитраж между Правило 1/2/3,
+        // построен веднъж за цeлия тик - точно затова конфликт с
+        // mean_reversion (или RELOAD) СЪЩИЯ символ/тик вече Е видим тук.
+        if (trendEntryResult.status === 'entry' && unifiedDirectionRegime.regime !== trendEntryResult.direction) {
+          console.log(`DIRECTION_ENGINE_WAIT trend_continuation ${pos.symbol} ${trendEntryResult.direction} regime=${unifiedDirectionRegime.regime} reason=${unifiedDirectionRegime.reason}`);
         } else if (trendEntryResult.status === 'entry') {
           // Козметично форматиране (виж бележката при mean_reversion ENTRY
           // CONFIRMED по-горе) - огледално, само MODE-редът е различен.
@@ -10363,12 +10436,17 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
         ];
         batch.push(trapLines.join('\n'));
       }
-      // RELOAD (IDEA 06, виж calcSecondImpulseTrigger по-горе) - изцяло
-      // отделно известие. За разлика от SPARK/FLOW WARMING/TRAP, това е
-      // реален, независим сигнал за ВТОРИ вход (не DCA, не просто watch) -
-      // IMPULSE MEMORY (state.reloadWindow) вече е потвърдила контролиран
-      // pullback + reclaim + обем + CVD преди да гръмне.
-      if (reloadFired) {
+      // RELOAD (IDEA 06, виж calcSecondImpulseTrigger по-горе) - реален,
+      // независим сигнал за ВТОРИ вход (не DCA, не просто watch) - IMPULSE
+      // MEMORY (state.reloadWindow) вече е потвърдила контролиран pullback +
+      // reclaim + обем + CVD преди да гръмне. ЕДИНЕН DIRECTION ENGINE (виж
+      // unifiedDirectionRegime по-горе, Етап II т.1) - RELOAD вече Е
+      // candidate (Правило 3) В СЪЩИЯ арбитраж, който mean_reversion/
+      // trend_continuation ENTRY-то по-горе ползват - ако СЪЩИЯ тик/символ
+      // има реален конфликт с противоположен mean_reversion/trend_continuation
+      // кандидат, печели WAIT и тук, не само известието гърми сляпо (ПРЕДИ
+      // тая поправка RELOAD никога не беше кръстосано проверяван).
+      if (reloadFired && unifiedDirectionRegime.regime === reloadDirection) {
         const symbolNoUsdt = pos.symbol.replace('USDT', '');
         const reloadLines = [
           `🔁 RELOAD ${symbolNoUsdt} ${reloadDirection === 'long' ? '▲ LONG' : '▼ SHORT'}`,
@@ -10377,6 +10455,8 @@ async function processWatchlistSymbol(env, pos, btcFlowContext, batch, capitulat
         if (price != null) reloadLines.push(`Цена: ${formatPrice(price)} USD`);
         reloadLines.push(`⚠️ Провери графиката преди вход - независим сигнал, не DCA`);
         batch.push(reloadLines.join('\n'));
+      } else if (reloadFired) {
+        console.log(`DIRECTION_ENGINE_WAIT reload ${pos.symbol} ${reloadDirection} regime=${unifiedDirectionRegime.regime} reason=${unifiedDirectionRegime.reason}`);
       }
     } catch (e) { console.error(`Signal scan error for ${pos.symbol}: ${e.message}`); }
   return btcFlowContext;
@@ -10902,8 +10982,27 @@ const DISCOVERY_WEAK_TICK_LIMIT = 4; // толкова ПОРЕДНИ слаби
 // отпада, независимо от TTL/score/ranking. sigstate е точно това, което
 // loadSymbolState(env, symbol) връща (виж по-горе) - state.setup/state.armed
 // са обекти при активно състояние, null иначе.
-function isDiscoveryPoolMemberLocked(sigstate) {
-  return !!(sigstate && (sigstate.setup || sigstate.armed));
+// ПОПРАВКА (31.12.2026, независим преглед на собственика, т.4 ВТОРИ КРЪГ -
+// "автоматично освобождаване при изтекъл TTL... дори SETUP/ARMED още да
+// присъства в sigstate") - checkMarketSignals (runDiscoveryFullAnalysis) и
+// updateDiscoverySnapshotState (-> updateDiscoveryPool, тая функция) се
+// викат В ЕДИН И СЪЩ Promise.all в scheduled() (без гарантиран ред) - реален
+// race: ARMED, който ТОЧНО тоя тик е надхвърлил ARMED_EXPIRY_HOURS, може все
+// още да стои необновен в KV, ако checkMarketSignals за символа не е
+// приключил/записал преди тая проверка да прочете sigstate. Без тая проверка
+// DISCOVERY би го третирал като "заключен" до СЛЕДВАЩИЯ ПЪЛЕН тик. Поправка:
+// ревалидираме възрастта НАПРАВО тук със СЪЩАТА константа, която
+// checkMarketSignals ползва за собственото си самоизтичане (ARMED_EXPIRY_HOURS,
+// нулев нов параметър) - изтекъл ARMED никога не заключва, независимо дали
+// записът в KV вече е нулиран. SETUP няма аналогична възрастова граница
+// никъде в системата (само loss-of-direction, който изисква живо
+// преизчисление, не просто четене на съхранено състояние) - честно НЕ added
+// тук без изрично решение на собственика за конкретна стойност.
+function isDiscoveryPoolMemberLocked(sigstate, now = Date.now()) {
+  if (!sigstate) return false;
+  const armedExpired = !!(sigstate.armed && (now - sigstate.armed.at) >= ARMED_EXPIRY_HOURS * 3600000);
+  const liveArmed = sigstate.armed && !armedExpired ? sigstate.armed : null;
+  return !!(sigstate.setup || liveArmed);
 }
 
 // Чиста orchestrator функция - взима текущия pool + тазтиковите score-ове +
@@ -11157,6 +11256,58 @@ async function updateDiscoveryZeroScoreLockDiagnostic(env, newPool, now) {
   } catch (e) { console.error(`DISCOVERY ZERO-SCORE LOCK diagnostic error: ${e.message}`); }
 }
 
+// ═══ DISCOVERY SETUP STAGNATION DIAGNOSTIC (Етап II ревизия, т.4 SETUP,
+// 31.12.2026, собственик - "вариант 2: първо наблюдение и телеметрия. Не
+// освобождаваме валиден SETUP само поради възраст или конкуренция за слот")
+// ═══════════════════════════════════════════════════════════════════════
+// Различно от DISCOVERY ZERO-SCORE LOCK по-горе (следи score===0, независимо
+// от SETUP/ARMED) - тук следим КОНКРЕТНО "локиран слот заради активен SETUP,
+// който НИКОГА не е прогресирал до ARMED" - точно отвореният въпрос от
+// независимия преглед (локиран SETUP държи слота безусловно, неограничено
+// дълго, ако никога не прерасне в ARMED - дали това реално блокира капацитет
+// на практика, или е рядко изключение). ЧИСТО observability - identical
+// гаранция като ZERO-SCORE/FULL-SLOTS диагностиките по-горе: собствен KV
+// namespace, собствен try/catch, НУЛЕВО влияние върху isDiscoveryPoolMemberLocked/
+// computeDiscoveryPoolUpdate/известията - лок-решението остава изцяло
+// непипнато, докато не се натрупат достатъчно реални данни за решение.
+// hasArmed е "някога armed" (sigstate.armed != null), НЕ "currently live
+// armed" - member, който веднъж е достигнал ARMED (дори вече изтекъл по
+// ARMED_EXPIRY_HOURS), е доказано прогресирал и НЕ се брои за стагниращ,
+// колкото и дълго SETUP да стои локиран след това.
+function buildDiscoverySetupStagnationUpdate(activeState, lockedPoolMembers, setupInfoBySymbol, now) {
+  const active = activeState ? { ...activeState } : {};
+  const stillStagnant = new Set();
+  for (const m of lockedPoolMembers) {
+    const info = setupInfoBySymbol[m.symbol];
+    if (info && info.hasSetup && !info.hasArmed) {
+      stillStagnant.add(m.symbol);
+      active[m.symbol] = active[m.symbol] ? { ...active[m.symbol], lastSeenAt: now } : { since: now, lastSeenAt: now };
+    }
+  }
+  const closed = [];
+  for (const symbol of Object.keys(active)) {
+    if (!stillStagnant.has(symbol)) {
+      closed.push({ symbol, since: active[symbol].since, endAt: now, durationMin: (now - active[symbol].since) / 60000 });
+      delete active[symbol];
+    }
+  }
+  return { active, closed };
+}
+// Wiring - огледално на updateDiscoveryZeroScoreLockDiagnostic по-горе.
+async function updateDiscoverySetupStagnationDiagnostic(env, newPool, setupInfoBySymbol, now) {
+  if (!env.ALERT_STATE) return;
+  try {
+    const raw = await env.ALERT_STATE.get('discoverysetupstagnationactive');
+    const activeState = raw ? JSON.parse(raw) : {};
+    const lockedPoolMembers = (newPool || []).filter((m) => m.locked);
+    const { active, closed } = buildDiscoverySetupStagnationUpdate(activeState, lockedPoolMembers, setupInfoBySymbol, now);
+    await env.ALERT_STATE.put('discoverysetupstagnationactive', JSON.stringify(active));
+    for (const c of closed) {
+      await env.ALERT_STATE.put(`discoverysetupstagnationarchive:${c.symbol}:${c.since}`, JSON.stringify(c));
+    }
+  } catch (e) { console.error(`DISCOVERY SETUP STAGNATION diagnostic error: ${e.message}`); }
+}
+
 // Wiring: чете/пише discoverypool в KV, чете sigstate само за текущите (макс.
 // DISCOVERY_POOL_MAX_SIZE) pool членове, за да прецени locked статуса им -
 // собствен try/catch, за да не завлече вече записаните score-ове по-горе,
@@ -11174,12 +11325,22 @@ async function updateDiscoveryPool(env, scoresBySymbol, now = Date.now(), wakeup
     const lockedSymbols = new Set();
     const trapBySymbol = {};
     const lockedDirectionBySymbol = {};
+    // setupInfoBySymbol (Етап II ревизия, т.4 SETUP, 31.12.2026) - за
+    // updateDiscoverySetupStagnationDiagnostic по-долу, чисто observability -
+    // виж коментара там. hasArmed е "някога armed" (sigstate.armed != null),
+    // НЕ currently-live - разчита на СЪЩИЯ вече зареден sigstate тук, нулево
+    // допълнително KV четене.
+    const setupInfoBySymbol = {};
     for (const member of currentPool) {
       const sigstate = await loadSymbolState(env, member.symbol);
-      if (isDiscoveryPoolMemberLocked(sigstate)) {
+      setupInfoBySymbol[member.symbol] = { hasSetup: !!(sigstate && sigstate.setup), hasArmed: !!(sigstate && sigstate.armed) };
+      if (isDiscoveryPoolMemberLocked(sigstate, now)) {
         lockedSymbols.add(member.symbol);
-        // ARMED е по-напреднал етап от SETUP - предпочитаме посоката му, щом я има.
-        const direction = sigstate.armed?.direction ?? sigstate.setup?.direction;
+        // ARMED е по-напреднал етап от SETUP - предпочитаме посоката му, щом е
+        // ВСЕ ОЩЕ жив (не изтекъл по ARMED_EXPIRY_HOURS - огледално на
+        // проверката в isDiscoveryPoolMemberLocked, иначе падаме на setup).
+        const armedLive = sigstate.armed && (now - sigstate.armed.at) < ARMED_EXPIRY_HOURS * 3600000 ? sigstate.armed : null;
+        const direction = armedLive?.direction ?? sigstate.setup?.direction;
         if (direction) lockedDirectionBySymbol[member.symbol] = direction;
       }
       if (sigstate && sigstate.trapSnapshot) trapBySymbol[member.symbol] = sigstate.trapSnapshot;
@@ -11200,6 +11361,10 @@ async function updateDiscoveryPool(env, scoresBySymbol, now = Date.now(), wakeup
     // updateDiscoveryZeroScoreLockDiagnostic по-горе) - собствен try/catch
     // вътре, нулево влияние върху pool/известие логиката по-долу.
     await updateDiscoveryZeroScoreLockDiagnostic(env, newPool, now);
+    // DISCOVERY SETUP STAGNATION DIAGNOSTIC (Етап II ревизия, т.4 SETUP,
+    // виж коментара над updateDiscoverySetupStagnationDiagnostic по-горе) -
+    // собствен try/catch вътре, нулево влияние върху pool/известие логиката.
+    await updateDiscoverySetupStagnationDiagnostic(env, newPool, setupInfoBySymbol, now);
 
     await env.ALERT_STATE.put('discoverypool', JSON.stringify(newPool));
     if (exited.length) {
@@ -12094,7 +12259,7 @@ export {
   planMrPoolRewatchDuplicateCleanup,
   TAG_OUTCOME_FLUSH_SHADOW_LOOKBACK_MS, buildRecentFlushBySymbol, buildRecentFlushShadowSummary,
   verifyMrSignature, isValidMrEvent, mrBinanceUsdmSymbol, findMrAlreadyActive,
-  computeMrRank, MR_MATURE_RANK_PENALTY, MR_FLUSH_RANK_BONUS, computeMrCheckIntervalMin, shouldMrMemberExit, computeMrPoolUpdate,
+  computeMrRank, MR_MATURE_RANK_PENALTY, MR_FLUSH_RANK_BONUS, MR_QUEUED_PRICE_PRIORITY_BONUS, MR_QUEUED_PRICE_PRIORITY_WINDOW_MS, computeMrCheckIntervalMin, shouldMrMemberExit, computeMrPoolUpdate,
   markMrPoolRejectedDuplicates,
   MR_REACCEL_ATR_MULT, shouldForceMrPoolRecheck, applyMrPoolReaccel,
   calcMrDirectionConfirmation, classifyMrMovePhase,
@@ -12173,7 +12338,7 @@ export {
   // допълнение от собственика) - изложени само за unit тестове.
   earlyEntryConflictWindowAnchor, earlyEntryConflictWindowOpen,
   evaluateEarlyEntryIndependentAB, maybeResetExpiredEarlyEntryOpportunity,
-  attemptEarlyEntryConflictResolution,
+  attemptEarlyEntryConflictResolution, isLiveMrStandardOrReloadConflictDirection,
   // DIRECTION & EXECUTION ENGINE (28.12.2026) - изложени само за unit тестове.
   evaluateEarlyEntry15mStructureBreakConfirmed, evaluateEarlyEntryFlowContext,
   resolveEarlyEntryDirectionRegime, EARLY_ENTRY_DIRECTION_REGIME, buildEarlyEntryManagementPlan,
@@ -12185,6 +12350,7 @@ export {
   // ДОСТАВКА С RETRY (Жокер одит т.18/19, 25.12.2026) - заменя старото
   // dispatchEarlyEntryNotifications (еднократен дедуп, никога retry).
   attemptEarlyEntryDelivery, buildInitialEarlyEntryDelivery, classifyEarlyEntryDeliveryOutcome, revalidateEarlyEntryBeforeRetry,
+  attemptMrSignalDelivery, buildInitialMrSignalDelivery,
   isEarlyEntryImpulseWindowExpired,
   EARLY_ENTRY_DELIVERY_MAX_ATTEMPTS, EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS, EARLY_ENTRY_DELIVERY_EXPIRE_MS,
   // ЕДИННА МЕТОДОЛОГИЯ ЗА СРАВНЕНИЕ (задача №5, 26.12.2026) - изложени само
@@ -12204,8 +12370,10 @@ export {
   // DISCOVERY TOP5 ЗАКЛЮЧЕНИ СЛОТОВЕ - МИНИМАЛНО ДИАГНОСТИЧНО ДОПЪЛНЕНИЕ
   // (задача №5, 24.12.2026) - изложени само за unit тестове (виж
   // worker-discovery-full-slots-diagnostic.test.js).
-  computeDiscoveryPoolUpdate, updateDiscoveryFullSlotsDiagnostic, buildMrLifecycleRearmStats,
+  computeDiscoveryPoolUpdate, updateDiscoveryFullSlotsDiagnostic, buildMrLifecycleRearmStats, updateDiscoveryPool,
+  ARMED_EXPIRY_HOURS,
   buildDiscoveryZeroScoreLockUpdate, updateDiscoveryZeroScoreLockDiagnostic,
+  buildDiscoverySetupStagnationUpdate, updateDiscoverySetupStagnationDiagnostic,
   isDiscoveryPoolMemberLocked, DISCOVERY_POOL_MAX_SIZE, DISCOVERY_WEAK_SCORE_THRESHOLD, DISCOVERY_WEAK_TICK_LIMIT,
   resolveMrPriceScale, MR_PRICE_SCALE_CANDIDATES, MR_PRICE_SCALE_SANE_PCT_BOUND,
   rankMrShadowF, rankMrShadowFBounded, MR_SHADOW_RANK_VARIANTS, computeMrPoolShadowDiff,
@@ -12238,6 +12406,7 @@ export {
   buildAdaptiveShortSignal, buildAdaptiveShortMessage,
   ADAPTIVE_SHORT_SL_ATR_MULT, ADAPTIVE_SHORT_TP_ATR_MULT, ADAPTIVE_SHORT_VALID_HOURS, ADAPTIVE_SHORT_COOLDOWN_MIN,
   classifyAdaptiveShortOutcomeR, classifyAdaptiveShortOutcomeRLegacy, classifyAdaptiveShortOutcomeRHeuristic, isAdaptiveShortRecordResolved, buildAdaptiveShortComparison,
+  classifyAdaptiveShortUnconfirmedReason,
   summarizeAdaptiveShortRSeries, ADAPTIVE_SHORT_TOTAL_COST_PCT, buildAdaptiveShortAgeBreakdown, FIRST_TOUCH_DEPLOY_AT,
   evaluateAdaptiveShortCandidate, recordAdaptiveShortFunnelEvent, loadAdaptiveShortFunnelEvents, buildAdaptiveShortFunnelSummary,
   ADAPTIVE_SHORT_FUNNEL_INDEX_KEY, ADAPTIVE_SHORT_FUNNEL_INDEX_MAX,
@@ -12623,12 +12792,59 @@ const MR_MATURE_RANK_PENALTY = 100000;
 // позволява да изпревари по-силен (по-нисък priority номер) кандидат без
 // флъш - priority си остава доминиращият сигнал.
 const MR_FLUSH_RANK_BONUS = 200;
+// ОПАШКОВ ПРЕДВАРИТЕЛЕН ЦЕНОВИ ПРИОРИТЕТ (Етап II, т.3, 28.12.2026 -
+// собственикът изрично поиска "ограничен приоритет на чакащите без анализ
+// монети при действително нов, валиден MR импулс... реално да влияе върху
+// следващия съществуващ цикъл, без да позволява една монета да монополизира
+// капацитета или да измества постоянно останалите кандидати").
+//
+// ПРЕИМЕНУВАНО (31.12.2026, собственик, ВТОРИ КРЪГ на ревизията на Етап II,
+// т.3, "приемам вариант 2") - честно ПРЕДОГОВОРЕНА семантика: тая проверка
+// пресмята само че ЦЕНАТА се е променила с >= MR_FASTLOOK_STALE_MOVE_PCT%
+// спрямо последния познат reference (виж applyMrPoolReaccel по-долу) - това
+// НЕ доказва самостоятелно нов структурен импулс (3% цена може да е отскок/
+// фитил, не нова структура). Полето/константите по-долу вече НЕ се казват
+// "genuine"/"действително нов сигнал" - те дават само ВРЕМЕННО ограничен
+// ПРЕДВАРИТЕЛЕН приоритет в опашката (computeMrRank по-долу), НИКОГА не
+// участват като самостоятелен ENTRY или посока някъде другаде в кода.
+// Истинското структурно потвърждение идва ЕДИНСТВЕНО при първия реален
+// scanSymbolSignals анализ на члена (вече съществуващите детектори -
+// detectFreshImpulseAtr/detectMrRegimeQuietReversal/MR STANDARD
+// mean_reversion/trend_continuation arbitration), с вече наличните данни -
+// нулева нова заявка. ЗА РАЗЛИКА от rankMrShadowG по-долу (собственика
+// изрично остави в SHADOW - "перспективен, не доказан", ~69% съвпадение с
+// реалните изходи) - тук НЕ промотираме целия G механизъм. Строго по-тесен
+// обхват:
+// (1) САМО за ОПАШКАТА (firstAnalysisPrice==null, никога анализиран член) -
+//     АКТИВНИТЕ членове вече имат собствен реален механизъм (shouldForceMrPoolRecheck/
+//     applyMrPoolReaccel по-долу, ATR-базиран).
+// (2) САМО когато applyMrPoolReaccel долу е потвърдил цената действително
+//     се е променила - "повторно старо известие не е предварителен приоритет",
+//     не просто repeatSignalCount>0.
+// (3) ПЛОСЪК бонус (НЕ скалиран с repeatSignalCount като G) - едно-единствено
+//     ценово движение над прага дава ЕДИН и СЪЩ бонус, независимо колко пъти
+//     се повтори - никакво неограничено натрупване от един символ.
+// (4) ВРЕМЕННО ОГРАНИЧЕН (queuedPricePriorityUntil, MR_QUEUED_PRICE_PRIORITY_WINDOW_MS
+//     по-долу) - "следващия СЪЩЕСТВУВАЩ цикъл", не постоянно предимство;
+//     изтича автоматично - останалите кандидати не остават трайно изместени.
+// (5) Магнитудът е изведен от вече съществуващите константи, не произволен -
+//     computeMrRank НЕ е lexicographic (виж F->F2 коментара по-долу) -
+//     максималният "late margin" под priority tier-а (1000) при пълна
+//     възраст(720)+флъш(200) е 1000-720-200=80; вземаме ПОЛОВИНАТА (40) като
+//     съзнателен допълнителен буфер - същия предпазлив принцип като
+//     съществуващия коментар за flushBonus margin-а. Никога не може да
+//     прескочи priority tier.
+const MR_QUEUED_PRICE_PRIORITY_BONUS = 40;
+const MR_QUEUED_PRICE_PRIORITY_WINDOW_MS = MR_CHECK_INTERVAL_LATE_MIN * 60000;
 function computeMrRank(member, now) {
   const ageMin = Math.min((now - member.enteredAt) / 60000, 720);
   const scoreBonus = (member.lastScore ?? 0) * 5;
   const maturePenalty = member.everHadEntry ? MR_MATURE_RANK_PENALTY : 0;
   const flushBonus = member.recentFlushShadow ? MR_FLUSH_RANK_BONUS : 0;
-  return member.priority * 1000 + ageMin - scoreBonus + maturePenalty - flushBonus;
+  const queuedGenuineSignalBonus = (member.firstAnalysisPrice == null
+    && member.queuedPricePriorityUntil != null && now <= member.queuedPricePriorityUntil)
+    ? MR_QUEUED_PRICE_PRIORITY_BONUS : 0;
+  return member.priority * 1000 + ageMin - scoreBonus + maturePenalty - flushBonus - queuedGenuineSignalBonus;
 }
 
 // SHADOW RANK ВАРИАНТИ (2026-12-05, т.1 от директивата - "Вариант F — само в
@@ -13063,6 +13279,27 @@ async function applyMrPoolReaccel(env, symbol, price, now) {
     };
     if (member.active && shouldForceMrPoolRecheck(member, price ?? null, now)) {
       updatedMember = { ...updatedMember, nextCheckAt: now, forcedRecheckAt: now };
+    }
+    // ОПАШКОВ ПРЕДВАРИТЕЛЕН ЦЕНОВИ ПРИОРИТЕТ (Етап II, т.3 - виж коментара
+    // при MR_QUEUED_PRICE_PRIORITY_BONUS по-горе за пълния обхват/мотивацията
+    // и ПРЕИМЕНУВАНЕТО от 31.12.2026, ВТОРИ КРЪГ - "3% е предварителен
+    // ценови приоритет, НЕ потвърден нов импулс"). САМО за опашката (never
+    // active, never analyzed) - активните вече имат shouldForceMrPoolRecheck
+    // по-горе. "Движение над прага" = цената реално се е променила спрямо
+    // последната позната цена (lastRepeatSignalPrice, или admission цената
+    // при първия повторен сигнал) с поне MR_FASTLOOK_STALE_MOVE_PCT% - реюзва
+    // ВЕЧЕ установения праг от FastLook (нулев нов магически процент), не
+    // самия repeatSignalCount>0 - "повторно старо известие не е дори
+    // предварителен приоритет". ЧЕСТНО: тая проверка САМА по себе си не
+    // доказва структура/импулс - виж коментара по-горе за къде идва реалното
+    // потвърждение.
+    if (!member.active && member.firstAnalysisPrice == null && price != null) {
+      const referencePrice = member.lastRepeatSignalPrice ?? member.lastPrice;
+      const priceMoveAboveThreshold = referencePrice != null && referencePrice > 0
+        && (Math.abs(price - referencePrice) / referencePrice) * 100 >= MR_FASTLOOK_STALE_MOVE_PCT;
+      if (priceMoveAboveThreshold) {
+        updatedMember = { ...updatedMember, queuedPricePriorityUntil: now + MR_QUEUED_PRICE_PRIORITY_WINDOW_MS };
+      }
     }
     poolWithReaccel[idx] = updatedMember;
     await saveMrPoolSafely(env, poolBeforeReaccel, poolWithReaccel);
@@ -14743,7 +14980,13 @@ function buildAdaptiveShortFunnelSummary(events, since, until) {
   const inRange = (events || []).filter(e => e && e.at >= since && e.at <= until);
   const byStage = {};
   const byChannel = {};
-  const oppKeys = new Set();
+  // ДИАГНОСТИЧНО ДОПЪЛНЕНИЕ (31.12.2026, собственик - "разликата 106->104 да
+  // бъде проследима") - Map вместо Set, за да пазим КОИ конкретни събития
+  // са се сблъскали на един bucket (symbol+5мин), не само крайния брой.
+  // Това е funnel-ниво дедупликация (ВСИЧКИ stage-ове, вкл. blocked) -
+  // ОТДЕЛНА от duplicateOpportunities по-долу (само сред ПОТВЪРДЕНИТЕ
+  // adaptiveShort записи) - затова двата списъка не се очаква да съвпадат.
+  const oppMap = new Map();
   const confirmedLatenciesMin = [];
   for (const e of inRange) {
     byStage[e.stage] = (byStage[e.stage] || 0) + 1;
@@ -14751,7 +14994,9 @@ function buildAdaptiveShortFunnelSummary(events, since, until) {
     byChannel[e.channel].detected++;
     if (e.stage === 'confirmed') byChannel[e.channel].confirmed++;
     else byChannel[e.channel].blocked++;
-    oppKeys.add(`${e.symbol}:${Math.floor(e.at / 300000)}`);
+    const bucketKey = `${e.symbol}:${Math.floor(e.at / 300000)}`;
+    if (!oppMap.has(bucketKey)) oppMap.set(bucketKey, []);
+    oppMap.get(bucketKey).push({ symbol: e.symbol, at: e.at, channel: e.channel, stage: e.stage });
     // ЗАКЪСНЕНИЕ НА ВХОДА (14.12.2026, т.2 от наблюдателната директива -
     // "време от началото на реалното движение до изпращането на сигнала") -
     // refAt е референтната точка на detectAdaptiveShortMove (свещта
@@ -14767,12 +15012,26 @@ function buildAdaptiveShortFunnelSummary(events, since, until) {
   const medianLatencyMin = midLen
     ? (midLen % 2 === 1 ? confirmedLatenciesMin[(midLen - 1) / 2] : (confirmedLatenciesMin[midLen / 2 - 1] + confirmedLatenciesMin[midLen / 2]) / 2)
     : null;
+  // funnelDuplicates - всяко събитие СЛЕД първото на даден bucket (symbol+
+  // 5мин), независимо от канал/stage - точно обясняват totalDetected->
+  // uniqueOpportunities разликата (за разлика от duplicateOpportunities,
+  // която гледа само confirmed adaptiveShort записите).
+  const funnelDuplicates = [];
+  for (const occurrences of oppMap.values()) {
+    for (let i = 1; i < occurrences.length; i++) {
+      funnelDuplicates.push({
+        symbol: occurrences[i].symbol, at: occurrences[i].at, channel: occurrences[i].channel, stage: occurrences[i].stage,
+        duplicateOfEvent: { at: occurrences[0].at, channel: occurrences[0].channel, stage: occurrences[0].stage },
+      });
+    }
+  }
   return {
     totalDetected: inRange.length,
     byStage,
     byChannel,
-    uniqueOpportunities: oppKeys.size,
+    uniqueOpportunities: oppMap.size,
     medianSignalLatencyMin: medianLatencyMin,
+    funnelDuplicates,
   };
 }
 
@@ -15124,6 +15383,42 @@ function summarizeAdaptiveShortRSeries(rs, label) {
 // РАВНОМЕРНО от всеки резултат (печеливш или губещ) - реално се плаща при
 // всяко влизане+излизане, независимо от изхода.
 const ADAPTIVE_SHORT_TOTAL_COST_PCT = MR_SIGNAL_TAKER_FEE_PCT_ESTIMATE * 2 + 0.05;
+// ДИАГНОСТИЧНО ДОПЪЛНЕНИЕ (31.12.2026, собственик - "точна разбивка на
+// непотвърдените резултати по причина, историческите отделени от
+// нееднозначната последователност и липсващите данни, неизвестните
+// остават UNKNOWN") - прилага се САМО върху записи, вече преброени в
+// unconfirmedCount (резолвнати, но classifyFn връща null). Чете единствено
+// firstTouch/firstTouchGapReason полетата, вече записани от
+// resolveAdaptiveShortFirstTouch - нулева допълнителна заявка.
+// 'ambiguous_same_candle' - TP и SL в ЕДНА свещ, недоказан ред (firstTouch
+//   === 'unconfirmed_sequence', независимо от конкретния gapReason -
+//   виж двата различни early-return пътя в resolveAdaptiveShortFirstTouch).
+// 'insufficient_data' - firstTouch Е бил изчислен, но данните не стигат
+//   (missing_pending_fields/no_candles_in_window/insufficient_candle_history).
+// 'pre_deploy_backlog' - ОСТАВА в breakdown структурата по-долу (винаги 0
+//   засега), НО класификаторът вече НИКОГА не я връща (ПОПРАВКА, 1.1.2027,
+//   независима ревизия на собственика, ЧЕТВЪРТИ КРЪГ - "dueAt360 е долна
+//   граница, не действителен момент на резолюция. Без доказателство за
+//   резолюция преди deploy, класифицирай като UNKNOWN. Не прави backfill.").
+//   Предходният опит (трети кръг) ползваше `dueAt360 = record.at + 360*60000`
+//   (доказуема ДОЛНА граница от фиксирания 360-минутен хоризонт) като proxy
+//   за "резолюцията е преди deploy-а" - собственикът го отхвърли: долна
+//   граница НЕ е доказателство за действителния момент на резолюция
+//   (резолюцията може да се случи произволно КЪСНО след due-часа, не точно
+//   на него). Никое поле в текущия модел не пази РЕАЛЕН resolvedAt - затова
+//   "не прави backfill" - няма синтетичен proxy, който да замести липсващото
+//   поле; ако/когато собственикът одобри ново съхранявано поле за реалния
+//   момент на резолюция, тая категория може отново да стане достижима.
+// 'unknown' - честно UNKNOWN за всичко извън ambiguous_same_candle/
+//   insufficient_data по-горе, включително ВСЕКИ запис без доказан firstTouch,
+//   независимо колко отдавна преди FIRST_TOUCH_DEPLOY_AT е record.at.
+function classifyAdaptiveShortUnconfirmedReason(record) {
+  if (record.firstTouch === 'unconfirmed_sequence') return 'ambiguous_same_candle';
+  if (record.firstTouchGapReason === 'missing_pending_fields'
+    || record.firstTouchGapReason === 'no_candles_in_window'
+    || record.firstTouchGapReason === 'insufficient_candle_history') return 'insufficient_data';
+  return 'unknown';
+}
 function buildAdaptiveShortComparison(records, { slAtrMult, tpAtrMult, label, classifyFn = classifyAdaptiveShortOutcomeR, totalCostPct = ADAPTIVE_SHORT_TOTAL_COST_PCT }) {
   const rs = [];
   const netRs = [];
@@ -15133,7 +15428,16 @@ function buildAdaptiveShortComparison(records, { slAtrMult, tpAtrMult, label, cl
   // но classifyFn нарочно връща null, защото TP/SL последователността е
   // нееднозначна или ценовото покритие е недостатъчно (виж
   // classifyAdaptiveShortOutcomeR по-горе) - НЕ се смесва с wins/losses.
+  // unconfirmedReasonBreakdown (31.12.2026) - само когато classifyFn е
+  // ПЪРВИЧНИЯТ firstTouch-базиран класификатор (classifyAdaptiveShortOutcomeR) -
+  // за baseline/legacy/heuristic класификаторите firstTouch полетата не са
+  // релевантни за ТЯХНАТА собствена null-причина (различна методология),
+  // затова разбивката там остава null, не подвеждащо преброена.
   let unresolvedCount = 0, unconfirmedCount = 0;
+  const trackUnconfirmedReasons = classifyFn === classifyAdaptiveShortOutcomeR;
+  const unconfirmedReasonBreakdown = trackUnconfirmedReasons
+    ? { ambiguous_same_candle: 0, insufficient_data: 0, pre_deploy_backlog: 0, unknown: 0 }
+    : null;
   for (const r of (records || [])) {
     const v = classifyFn(r, slAtrMult, tpAtrMult);
     if (v != null) {
@@ -15144,12 +15448,13 @@ function buildAdaptiveShortComparison(records, { slAtrMult, tpAtrMult, label, cl
       }
       continue;
     }
-    if (!isAdaptiveShortRecordResolved(r)) unresolvedCount++;
-    else unconfirmedCount++;
+    if (!isAdaptiveShortRecordResolved(r)) { unresolvedCount++; continue; }
+    unconfirmedCount++;
+    if (trackUnconfirmedReasons) unconfirmedReasonBreakdown[classifyAdaptiveShortUnconfirmedReason(r)]++;
   }
   const gross = summarizeAdaptiveShortRSeries(rs, label);
   const net = totalCostPct != null ? summarizeAdaptiveShortRSeries(netRs, label + '_net') : null;
-  return { ...gross, unresolvedCount, unconfirmedCount, net };
+  return { ...gross, unresolvedCount, unconfirmedCount, unconfirmedReasonBreakdown, net };
 }
 
 // ВЪЗРАСТОВА РАЗБИВКА ПО КАНАЛ (24.12.2026, т.2 от директивата за надеждна
@@ -15506,10 +15811,18 @@ const SIGSTAT_STAGE = Object.freeze({
 function buildSigStatId({ symbol, at, channel, stage }) {
   return `${symbol}:${at}:${channel}:${stage}`;
 }
-function buildSigStatRecord({ symbol, direction, channel, stage, at, entryPrice = null, entryZone = null, referenceLadder = null, individualTargets = null, sl = null, mode = null, delivery = null }) {
+function buildSigStatRecord({ symbol, direction, channel, stage, at, entryPrice = null, entryZone = null, referenceLadder = null, individualTargets = null, sl = null, mode = null, delivery = null, deliveryId = null }) {
   const id = buildSigStatId({ symbol, at, channel, stage });
   return {
     id, symbol, direction: direction ?? null, channel, stage, mode: mode ?? null, sentAt: at,
+    // deliveryId (1.1.2027, MR STANDARD Telegram delivery, т.1 от третия
+    // кръг на независимата ревизия) - СТАБИЛНИЯТ идентификатор на
+    // episode.ss.signalDelivery (виж buildInitialMrSignalDelivery), чиято
+    // dedup проверка (sigStatRecordedFor===deliveryId) е ВЕЧЕ изпълнила
+    // самата защита срещу дублиран ENTRY ред ПРЕДИ тоя запис изобщо да се
+    // конструира - полето тук е само за проследимост/одит, null за всички
+    // останали канали (WhatsApp/adaptive_short), които нямат deliveryId.
+    deliveryId: deliveryId ?? null,
     // ОРИГИНАЛНИ СТОЙНОСТИ (т.7, т.9 - "оригиналните ENTRY/TP/SL параметри
     // остават непроменени в историческия запис") - записват се ВЕДНЪЖ тук,
     // никога не се презаписват от резолюцията - само нови полета
@@ -18689,23 +19002,81 @@ async function processMrPoolMember(env, member, now) {
   // по-горе вътре в scanSymbolSignals, независимо от тая проверка) и НЕ
   // записва episode.ss.entry - следваща зряла възможност за тоя символ на
   // бъдещ тик стартира напълно свободно, нищо не остава трайно заключено.
-  // Пресен импулс (result.c5Closed вече изтеглен по-горе от scanSymbolSignals,
-  // нулев нов fetch), reuse на pickImpulseForDirection (виж MR STANDARD
-  // wiring-а в processWatchlistSymbol, СЪЩИЯТ идиом тук).
+  //
+  // ЕДИНЕН DIRECTION ENGINE (29.12.2026, Етап II, т.1) - вместо
+  // resolveEarlyEntryDirectionRegime САМО за избрания от deriveMrMatureEntry
+  // mode (което мълчаливо игнорираше ВЪЗМОЖЕН едновременен противоположен
+  // кандидат от ДРУГИЯ mode - СЪЩИЯТ клас пропуск, огледален на документирания
+  // SUI конфликт кейс), построяваме candidates от И ДВАТА established
+  // detector-а (result.trendEntryResult/result.entryResult, независимо кой
+  // deriveMrMatureEntry е избрал за engineMatureEntry), ПЛЮС Правило 3
+  // (IMPULSE RELOAD, result.reloadFired/reloadDirection - вече връщани от
+  // СЪЩИЯ scanSymbolSignals повик по-горе, нулев нов fetch, никога преди не
+  // кръстосано проверявани тук). RELOAD участва тук САМО като conflict/
+  // потвърждаващ сигнал (матура сделка все пак изисква engineMatureEntry -
+  // "съществуващите детектори подават информация към общия Direction Engine,
+  // НЕ нов механизъм" - MR pool episode няма собствена RELOAD entry/price
+  // механика, затова не ставa самостоятелен trigger тук, само за watchlist
+  // WhatsApp пътя, където RELOAD вече има пълна собствена цена/известие).
   let mrPoolDirectionWait = null;
   if (matureEntry && episode && !episode.ss.entry) {
-    const mrPoolImpulseRaw = detectFreshImpulseAtr(result.c5Closed, now);
-    const mrPoolMechanism = matureEntry.mode === 'trend_continuation' ? 'a' : 'b';
-    const mrPoolDirectionRegime = resolveEarlyEntryDirectionRegime({
-      direction: matureEntry.direction, mechanism: mrPoolMechanism,
-      impulse: pickImpulseForDirection(mrPoolImpulseRaw, matureEntry.direction), marketResult: result,
-    });
-    if (mrPoolDirectionRegime.regime === EARLY_ENTRY_DIRECTION_REGIME.WAIT) {
-      mrPoolDirectionWait = { at: now, direction: matureEntry.direction, mechanism: mrPoolMechanism, ...mrPoolDirectionRegime };
+    const mrPoolUnifiedCandidates = [];
+    if (result.trendEntryResult?.status === 'entry') {
+      const trendImpulseForUnified = pickImpulseForDirection(detectFreshImpulseAtr(result.c5Closed, now), result.trendEntryResult.direction);
+      if (trendImpulseForUnified?.breakoutConfirmed) {
+        mrPoolUnifiedCandidates.push({ rule: UNIFIED_DIRECTION_RULE.IMPULSE_START, direction: result.trendEntryResult.direction });
+      }
+    }
+    if (result.entryResult?.status === 'entry') {
+      const mrQuietReversalForUnified = detectMrRegimeQuietReversal(result.c5Closed, result.entryResult.direction);
+      const mrStructureBreakForUnified = evaluateMrRegimeStructureBreakConfirmed5m({ direction: result.entryResult.direction, c5Closed: result.c5Closed });
+      if (mrQuietReversalForUnified.found && mrStructureBreakForUnified.brokeInDirection) {
+        mrPoolUnifiedCandidates.push({ rule: UNIFIED_DIRECTION_RULE.ACTUAL_REVERSAL, direction: result.entryResult.direction });
+      }
+    }
+    if (result.reloadFired) {
+      mrPoolUnifiedCandidates.push({ rule: UNIFIED_DIRECTION_RULE.TREND_SECOND_CHANCE, direction: result.reloadDirection });
+    }
+    // ЕТАП II ревизия (31.12.2026, собственик - "общият арбитраж трябва да
+    // обхваща и EARLY ENTRY А/Б спрямо MR STANDARD и RELOAD") - attemptEarlyEntryLivePromotion
+    // (по-горе, СЪЩИЯТ тик) вече е записал episode.earlyEntry преди тая
+    // точка - ако е противоположен на matureEntry.direction, WAIT тук
+    // (огледално на IMPULSE_START/ACTUAL_REVERSAL/TREND_SECOND_CHANCE по-горе,
+    // не нов механизъм); ако е СЪЩАТА посока, двата candidate-а се сливат в
+    // ЕДИН regime resultat (т. "два валидни сценария, една посока - един
+    // сигнал") - самата exclusivity (без двоен запис) идва от guard-а по-долу.
+    if (episode.earlyEntry) {
+      mrPoolUnifiedCandidates.push({ rule: UNIFIED_DIRECTION_RULE.EARLY_ENTRY_ALREADY_SHOWN, direction: episode.earlyEntry.direction });
+    }
+    // ЕТАП II независима ревизия (31.12.2026, собственик, блокиращ проблем
+    // №1) - ДОРИ когато attemptEarlyEntryLivePromotion горе е решил WAIT
+    // (истински двупосочен конфликт, episode.earlyEntry НЕ е записан тоя
+    // тик), тая страна трябва да ВИДИ, че имаше реално валидна насрещна
+    // EARLY ENTRY посока тоя тик - иначе mrPoolUnifiedCandidates би
+    // съдържал САМО собствения на MR STANDARD кандидат (episode.earlyEntry
+    // е falsy, push-ът веднага по-горе никога не би се задействал) и щеше
+    // сляпо да запише episode.ss.entry въпреки доказания конфликт - точно
+    // "WAIT на едната страна, тих запис от другата" пропускът.
+    if (episode.earlyEntryConflict?.at === now && Array.isArray(episode.earlyEntryConflict.bothViable)) {
+      for (const d of episode.earlyEntryConflict.bothViable) {
+        mrPoolUnifiedCandidates.push({ rule: UNIFIED_DIRECTION_RULE.EARLY_ENTRY_CONFLICT_CANDIDATE, direction: d });
+      }
+    }
+    const mrPoolUnifiedRegime = resolveUnifiedDirectionRegime({ candidates: mrPoolUnifiedCandidates, marketResult: result });
+    if (mrPoolUnifiedRegime.regime !== matureEntry.direction) {
+      mrPoolDirectionWait = { at: now, direction: matureEntry.direction, mechanism: matureEntry.mode === 'trend_continuation' ? 'a' : 'b', ...mrPoolUnifiedRegime };
       episode.mrStandardDirectionWait = mrPoolDirectionWait; // чисто диагностично поле - честно разкрива защо НЕ е записан тоя тик
     }
   }
-  if (matureEntry && episode && !episode.ss.entry && !mrPoolDirectionWait) {
+  // ПОПРАВКА (31.12.2026, независим преглед на собственика, т.1 ВТОРИ КРЪГ -
+  // "двойният ENTRY... блокиращ проблем, независимо кога е възникнал") -
+  // ПРЕДИ тая поправка тук се проверяваше САМО episode.ss.entry - ако EARLY
+  // ENTRY вече беше промотирал (episode.earlyEntry), MR STANDARD пак можеше
+  // да запише СОБСТВЕН, независим episode.ss.entry за СЪЩИЯ episode (двоен
+  // запис/известие за една и съща възможност). Огледално на established
+  // guard-а в attemptEarlyEntryLivePromotion (`if (episode.ss?.entry ||
+  // episode.earlyEntry) return false;`) - сега симетрично и в двете посоки.
+  if (matureEntry && episode && !episode.ss.entry && !episode.earlyEntry && !mrPoolDirectionWait) {
     updated.everHadEntry = true;
     // ANALYTICAL RUNNER SHADOW (2026-12-04, т.3-5) - виж buildMatureRunnerShadowSummary по-горе. Чисто observability.
     updated.matureRunnerShadow = { wouldHaveReleasedAt: now };
@@ -18909,18 +19280,42 @@ async function processMrPoolMember(env, member, now) {
       });
     }
     if (!notificationSuppressed && !duplicateSuppression.suppressed) {
-      episode.ss.signal_sent = now;
       // TELEGRAM, НЕ sendWhatsApp - отделен канал по изрична заявка на
       // собственика (30.11), за да не се губят/смесват с обичайните CORE/
-      // DISCOVERY WhatsApp известия.
-      const mrDeliveryResult = await sendTelegram(env, text);
-      await recordSigStat(env, buildSigStatRecord({
-        symbol: member.symbol, direction: experimental.direction, channel: 'telegram_mr', stage: SIGSTAT_STAGE.ENTRY, at: now, mode: matureEntry.mode,
-        entryPrice: experimental.entryPriceBinance, sl: experimental.primarySl,
-        individualTargets: experimental.tpLadder ?? (experimental.primaryTp != null ? { tp1: experimental.primaryTp } : null),
-        referenceLadder: experimental.entryPriceBinance != null ? calcTakeProfitLevels(experimental.entryPriceBinance, experimental.direction) : null,
-        delivery: mrDeliveryResult,
-      }));
+      // DISCOVERY WhatsApp известия. ПОПРАВКА (т.12, 31.12.2026) - виж
+      // коментара над attemptMrSignalDelivery по-горе - тук само се
+      // КОНСТРУИРА персистираната delivery state машина (текстът/контекстът
+      // се замразяват ЕДНОКРАТНО, в самия момент на ENTRY); РЕАЛНОТО
+      // изпращане (пръв опит И всеки следващ retry) се случва ЕДИНСТВЕНО в
+      // безусловния call в края на тая функция - СЪЩИЯТ код path за "пръв
+      // опит" и "повторен опит", без дублиране на логика.
+      if (!episode.ss.signalDelivery) {
+        episode.ss.signalDelivery = buildInitialMrSignalDelivery(text, {
+          symbol: member.symbol, direction: experimental.direction, mode: matureEntry.mode,
+          entryPrice: experimental.entryPriceBinance, sl: experimental.primarySl,
+          individualTargets: experimental.tpLadder ?? (experimental.primaryTp != null ? { tp1: experimental.primaryTp } : null),
+        }, now);
+        // ПОПРАВКА (31.12.2026, независима ревизия на собственика, блокиращ
+        // проблем №2 - "първият send е преди персистиране") - ПРЕДИ тая
+        // поправка episode.ss.entry/experimental/signalDelivery(pending)
+        // оставаха НЕЗАПИСАНИ до самия край на processMrPoolMember, а
+        // безусловният attemptMrSignalDelivery call там ПЪРВО изпраща
+        // (мрежа), после пази. При прекъсване/restart МЕЖДУ реалния send и
+        // тоя финален save, дори самият факт "опитахме" се губеше - следващ
+        // тик четеше attempts:0/lastAttemptAt:null и пращаше ОТНОВО,
+        // дублирайки вече приетo от Telegram съобщение. Огледално на
+        // established EARLY ENTRY модел (attemptEarlyEntryConflictResolution
+        // по-горе - "ПЪРВО перзистираме ENTRY+план+pending delivery, ПРЕДИ
+        // изпращане") - тук явно persist-ваме 'pending' state-а (attempts:0,
+        // никога пратено) ПРЕДИ да стигнем до безусловния send call по-долу.
+        // Честно: тая стъпка НЕ елиминира всеки възможен дубликат (Telegram
+        // sendMessage няма idempotency key - ако процесът прекъсне МЕЖДУ
+        // реалния HTTP send и update-а на attempts/status СЛЕД него, същият
+        // остатъчен риск съществува и за established EARLY ENTRY модела,
+        // приет досега) - само затваря конкретния пропуск "дори опитът
+        // никога не се е случил според персистираното състояние".
+        await saveMrEpisode(env, episode);
+      }
     } else if (duplicateSuppression.suppressed) {
       // Честно записваме ПРИЧИНАТА (т.3 - "защо потвърден, блокиран или
       // отпаднал") - episode.status остава 'mature' (входът Е реален, Entry
@@ -18969,8 +19364,221 @@ async function processMrPoolMember(env, member, now) {
     episode.experimental = buildMrExperimentalSignal({ matureEntry: backfillEntry, result, mrEvent, now, liqRelayLiveState });
   }
 
+  // КОНТРОЛИРАН RETRY ЗА PENDING/FAILED/UNKNOWN MR STANDARD ДОСТАВКА (т.12,
+  // 31.12.2026) - виж коментара над attemptMrSignalDelivery по-горе. Викан
+  // БЕЗУСЛОВНО на ВСЕКИ тик (огледално на attemptEarlyEntryDelivery call
+  // site-а другаде) - обслужва едновременно ПЪРВИЯ опит (episode.ss.signalDelivery
+  // току-що създаден по-горе, status:'pending', attempts:0 -> изпраща СЕГА)
+  // И всеки следващ retry на по-късен тик (episode.status вече 'mature',
+  // извън matureEntry блока по-горе, но signalDelivery все още персистиран
+  // на episode) - функцията сама е no-op (връща false), ако няма
+  // signalDelivery или вече е 'sent'.
+  if (episode) await attemptMrSignalDelivery(env, episode, now);
+
   if (episode) await saveMrEpisode(env, episode);
   return updated;
+}
+
+// ═══ MR STANDARD SIGNAL DELIVERY (Етап II ревизия, т.12, 31.12.2026,
+// собственик - "signal_sent се записва само след потвърдено успешно
+// приемане от Telegram. Провери неуспешна доставка, повторен опит, timeout
+// с неясен резултат и защита срещу дублиране. Без промяна на ENTRY
+// логиката.") ════════════════════════════════════════════════════════════
+// ПРЕДИ тая поправка: episode.ss.signal_sent = now се пишеше БЕЗУСЛОВНО
+// ПРЕДИ sendTelegram (виж processMrPoolMember по-горе) - дори при реален
+// HTTP провал/timeout, полето лъжливо твърдеше "изпратено". Поправка,
+// огледална на established EARLY ENTRY delivery механизма
+// (attemptEarlyEntryDelivery/classifyEarlyEntryDeliveryOutcome по-долу,
+// задача №49/Жокер одит т.18) - СЪЩИТЕ константи
+// (EARLY_ENTRY_DELIVERY_MAX_ATTEMPTS=3, EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS=5мин),
+// нулева нова произволна стойност. НЕ пипа ENTRY/VETO/посока - episode.ss.entry
+// се пише точно както преди, в СЪЩИЯ момент; само ДОСТАВКАТА на известието
+// вече е персистирана, retry-ваема state машина:
+//   - 'pending' -> 'sent' (result.ok, потвърден HTTP отговор) - ЕДИНСТВЕНИЯТ
+//     момент, в който signal_sent получава стойност.
+//   - 'pending' -> 'failed' (result.status присъства, реален грешен HTTP
+//     отговор) - retry-ваемо, огледално на EARLY ENTRY "потвърден неуспех".
+//   - 'pending' -> 'unknown' (мрежово изключение/timeout, НИКОГА HTTP
+//     отговор) - честно "неясен резултат", НЕ третирано като нито сигурен
+//     успех, нито сигурен провал - СЪЩИЯТ ограничен retry/cooldown, за да не
+//     се изгуби реален сигнал само защото fetch-ът е бил прекъснат.
+// ЗАЩИТА СРЕЩУ ДУБЛИРАНЕ: d.status==='sent'/'expired' спират ВСЯКА
+// по-нататъшна доставка завинаги (терминално); d.attempts>=MAX спира след
+// изчерпан таван (остава видимо в диагностиката); cooldown пази от
+// веднага-повторен опит в СЪЩИЯ/следващия тик. text/sigStatContext се
+// замразяват ЕДНОКРАТНО в момента на ENTRY (episode.ss.signalDelivery,
+// създаден вътре в самия matureEntry блок на processMrPoolMember по-горе) -
+// retry изпраща ТОЧНО СЪЩИЯ текст, не прекомпозира сигнала от текущи данни
+// (т.12 не е ревалидация на съдържанието, само на доставката).
+//
+// ВТОРИ КРЪГ (31.12.2026, независима ревизия на собственика, блокиращ
+// проблем №2 - "липсва срок/ревалидация преди retry... изпрати същия текст
+// отново след над 60 минути; първият send е преди персистиране"):
+//   1. `at` (момент на конструиране) + EARLY_ENTRY_DELIVERY_EXPIRE_MS
+//      (60мин, established, reuse) - абсолютен таван на свежест, липсваше
+//      изцяло в първия кръг. ПРЕДИ тая поправка MAX_ATTEMPTS/COOLDOWN сами
+//      по себе си НЕ пазеха от закъснял/пропуснат тик (Worker пауза >60
+//      мин) - при възобновяване cooldown-ът отдавна е изтекъл, attempts<MAX,
+//      и кодът спокойно би препратил вече остарял/вероятно вече приет текст.
+//   2. revalidateMrSignalDeliveryBeforeRetry (по-долу) - огледално на
+//      established revalidateEarlyEntryBeforeRetry, ПРЕДИ всеки retry на
+//      failed/unknown (вкл. unknown - "защита срещу повторно изпращане при
+//      UNKNOWN" от заявката): жива MEXC изпълнимост + честна проверка дали
+//      цената вече е преминала собствения SL на замразения сигнал (ако е,
+//      сделката вече би била обезсилена, независимо дали известието
+//      изобщо е стигнало).
+//   3. ПЕРСИСТ ПРЕДИ SEND - виж коментара в processMrPoolMember, на мястото
+//      на конструкция (buildInitialMrSignalDelivery) - episode вече се
+//      save-ва ТАМ, ПРЕДИ безусловния call тук изобщо да се случи.
+//   4. ЧЕСТНОСТ ЗА ИДЕМПОТЕНТНОСТ - Telegram sendMessage няма idempotency
+//      key. Тая поправка затваря конкретния, доказан пропуск (изгубено
+//      attempts/status състояние между send и save) и добавя предпазни
+//      проверки преди retry - НЕ твърди нулеви дубликати като математическа
+//      гаранция. 'unknown' си остава чисто диагностичен статус (никога не
+//      се третира като сигурен неуспех ИЛИ сигурен успех) - само получава
+//      СЪЩОТО ограничено, ревалидирано ограничение на retry като 'failed'.
+//   5. "Отделяй delivery attempts от броя уникални ENTRY" - sigstat
+//      ENTRY-stage запис (recordSigStat по-долу) вече се пише ЕДНОКРАТНО,
+//      дедуплициран по СТАБИЛЕН идентификатор (deliveryId, виж ТРЕТИ КРЪГ
+//      по-долу), огледално на established WhatsApp ENTRY запис (реда по-горе,
+//      виж SIGSTAT_STAGE.ENTRY usages) - 2-ри/3-ти retry на СЪЩИЯ delivery
+//      обект вече НЕ добавя нов "уникален ENTRY" ред, само обновява delivery
+//      state-а (вече отделно видим в episode.ss.signalDelivery.attempts).
+//
+// ТРЕТИ КРЪГ (1.1.2027, независима ревизия на собственика, т.1 - "преди
+// мрежовия send персистирай идентификатор и статус на започнатия опит
+// (in-flight). При restart не го третирай като първи опит. UNKNOWN не се
+// препраща автоматично като сигурен неуспех. ENTRY статистиката да се
+// дедупликира по стабилен идентификатор, не по час на retry. Без
+// допълнителни MEXC заявки при нормалния първи send"):
+//   ПРЕДИ тая поправка ВТОРИ КРЪГ персистираше само 'pending' (ПРЕДИ ВСЕКИ
+//   send, еднократно при конструкция) - самият РЕАЛЕН send/инкремент на
+//   attempts се пазеше ЕДИНСТВЕНО в паметта до финалния saveMrEpisode на
+//   caller-а (в края на processMrPoolMember). При прекъсване МЕЖДУ реалния
+//   sendTelegram и тоя финален save, следващият тик четеше СЪЩИЯ стар
+//   attempts:0/status:'pending' - изглеждаше НЕОТЛИЧИМО от истински пръв
+//   опит (isFirstAttempt=true отново) - втори реален send И втори ENTRY
+//   sigstat запис. Сега status/attempts/lastAttemptAt/sigStatRecordedFor
+//   се пишат В КВ ПРЕДИ самия sendTelegram (нулева нова MEXC заявка - чист
+//   KV write, установения "persist преди send" модел, разширен с една
+//   стъпка по-рано) - при прекъсване следващият тик вижда status:'in_flight'
+//   (НЕ 'pending'), attempts вече >=1 (НЕ третирано като пръв опит) и
+//   sigStatRecordedFor вече claim-нат за тоя deliveryId (НЕ пише втори
+//   sigstat ред). deliveryId е СТАБИЛЕН (зададен еднократно при конструкция,
+//   никога презаписван) - дедупликацията на sigstat е по него, не по
+//   attempts/час, устойчива на точно тоя crash прозорец. Идемпотентност на
+//   самия Telegram send (дали оригиналният text реално е стигнал преди
+//   крах-а) остава недоказуема без собствен idempotency key от страна на
+//   Telegram - признат остатъчен риск, честно недокрит тук (виж ЧЕТВЪРТИ
+//   КРЪГ по-долу, над attemptMrSignalDelivery, за ОКОНЧАТЕЛНАТА политика
+//   спрямо тоя риск - 'in_flight' вече НЕ минава през ревалидация/retry
+//   изобщо, терминализира се директно).
+function buildInitialMrSignalDelivery(text, sigStatContext, now) {
+  return {
+    status: 'pending', attempts: 0, lastAttemptAt: null, lastError: null, sentAt: null, at: now, text, sigStatContext,
+    deliveryId: `${sigStatContext?.symbol ?? 'unknown'}:${now}`, // стабилен идентификатор - зададен ЕДНОКРАТНО, никога презаписван
+    sigStatRecordedFor: null, // claim-ва се с deliveryId ПРЕДИ send (виж attemptMrSignalDelivery) - sigstat dedup по идентификатор, не по attempts/час
+  };
+}
+// Огледално на revalidateEarlyEntryBeforeRetry (по-долу) - адаптирано към
+// MR STANDARD формата (ctx.entryPrice/sl, не impulse/maxChase - тая страна
+// няма собствен impulse-базиран прозорец). Fail-closed: липсваща
+// котировка/вече преминат SL НИКОГА не минават мълчаливо.
+async function revalidateMrSignalDeliveryBeforeRetry(ctx, now) {
+  if (ctx.entryPrice == null || ctx.sl == null || ctx.direction == null || ctx.symbol == null) {
+    return { ok: false, reason: 'missing_revalidation_fields' };
+  }
+  const mexcLivePrice = await fetchMexcLivePrice(ctx.symbol);
+  const executionConfirmed = calcMexcExecutionConfirmed(mexcLivePrice, now);
+  if (!executionConfirmed) return { ok: false, reason: 'mexc_execution_not_confirmed' };
+  const sign = ctx.direction === 'long' ? 1 : -1;
+  // цената вече Е отвъд собствения SL на замразения сигнал - сделката би
+  // била вече обезсилена, ако изобщо е изпратена навреме.
+  if (sign * (mexcLivePrice.price - ctx.sl) <= 0) return { ok: false, reason: 'sl_already_invalidated' };
+  // ПОПРАВКА (1.1.2027, независима ревизия на собственика, блокиращ
+  // проблем №2 - "цената премина TP 110 (ENTRY 100, SL 95), но старото
+  // известие пак се изпрати - срокът 60 мин и проверката само на SL не
+  // доказват валидност") - проверката беше ЕДНОСТРАННА (само SL); цена,
+  // стигнала/подминала собствената ЦЕЛ на сигнала, е ТОЧНО толкова
+  // обезсилваща колкото достигнат SL - известието описва ENTRY, който вече
+  // не е достижим на замразената цена, сделката de facto вече е приключила
+  // (на печалба, не на загуба), независимо дали изобщо е стигнала до
+  // получателя. Ползва tp1 (първата/най-близка цел) - консервативно най-
+  // ранната точка, в която оригиналната теза вече не е приложима.
+  const tp1 = ctx.individualTargets?.tp1;
+  if (tp1 != null && sign * (mexcLivePrice.price - tp1) >= 0) return { ok: false, reason: 'tp_already_reached' };
+  return { ok: true };
+}
+async function attemptMrSignalDelivery(env, episode, now) {
+  const d = episode?.ss?.signalDelivery;
+  if (!d || d.status === 'sent' || d.status === 'expired') return false; // нищо за правене ИЛИ вече терминално - защита срещу дублиране
+  if (d.at != null && (now - d.at) > EARLY_ENTRY_DELIVERY_EXPIRE_MS) {
+    d.status = 'expired';
+    d.lastError = 'stale_delivery_window';
+    return true; // никога не изпращаме остарял сигнал
+  }
+  if (d.attempts >= EARLY_ENTRY_DELIVERY_MAX_ATTEMPTS) return false; // таван изчерпан, остава видимо в диагностиката
+  if (d.lastAttemptAt != null && (now - d.lastAttemptAt) < EARLY_ENTRY_DELIVERY_RETRY_COOLDOWN_MS) return false; // контролиран retry, не веднага
+  const ctx = d.sigStatContext || {};
+  // ОКОНЧАТЕЛНА ПОЛИТИКА (1.1.2027, независима ревизия, ЧЕТВЪРТИ КРЪГ - "при
+  // UNKNOWN или възстановен in_flight без потвърден резултат НЕ препращай
+  // автоматично. Приоритет е едно известие за една възможност. Retry остава
+  // само при доказан неуспех и валиден сигнал. Съзнателен компромис срещу
+  // дублиране."). 'unknown' (изходът на send-а реално остана неизвестен -
+  // напр. мрежово изключение/timeout) и 'in_flight' (прекъснат send от
+  // предходен тик - виж коментара над buildInitialMrSignalDelivery) вече
+  // НИКОГА не се препращат - терминализират се директно, БЕЗ нов опит за
+  // send. Само 'failed' (ДОКАЗАН неуспех - реален non-ok HTTP отговор от
+  // Telegram) остава eligible за точно ЕДИН ревалидиран retry. Приет риск -
+  // неизвестен изход може да означава "реално изпратено, просто не узнахме"
+  // -> известието НЕ се повтаря (рискуваме 0 известия пред риска от 2).
+  const priorStatus = d.status;
+  if (priorStatus === 'unknown' || priorStatus === 'in_flight') {
+    d.status = 'expired';
+    d.lastError = `no_retry_unconfirmed_result:${priorStatus}`;
+    return true;
+  }
+  if (priorStatus === 'failed') {
+    const revalidation = await revalidateMrSignalDeliveryBeforeRetry(ctx, now);
+    if (!revalidation.ok) {
+      d.status = 'expired';
+      d.lastError = `stale_at_retry:${revalidation.reason}`;
+      return true; // никога не изпращаме остарял/вече обезсилен сигнал
+    }
+  }
+  // sigstat dedup по СТАБИЛЕН deliveryId (НЕ по attempts/час на retry - виж
+  // коментара над buildInitialMrSignalDelivery) - изчислено ПРЕДИ claim-а
+  // по-долу, за да различим "вече claim-нат от предходен, евентуално
+  // прекъснат опит" от "истински пръв опит".
+  const alreadySigStatted = d.sigStatRecordedFor === d.deliveryId;
+  // ПЕРСИСТ-ПРЕДИ-SEND, ВТОРИ СЛОЙ - status/attempts/lastAttemptAt/
+  // sigStatRecordedFor се пишат В КВ ПРЕДИ самия мрежови send (нулева нова
+  // MEXC заявка - чист KV write, established "persist преди send" модел,
+  // разширен с една стъпка по-рано). При прекъсване МЕЖДУ тоя save и
+  // финалния статус следващият тик чете status:'in_flight' (не 'pending'),
+  // attempts вече инкрементиран (не заседва на 0) и sigStatRecordedFor вече
+  // claim-нат - restart-ът НЕ се третира като пръв опит.
+  d.status = 'in_flight';
+  d.attempts += 1;
+  d.lastAttemptAt = now;
+  if (!alreadySigStatted) d.sigStatRecordedFor = d.deliveryId;
+  await saveMrEpisode(env, episode);
+  const result = await sendTelegram(env, d.text);
+  d.status = classifyEarlyEntryDeliveryOutcome(result); // reuse established sent/failed/unknown класификатор
+  d.lastError = (result && !result.ok) ? (result.error ?? (result.status != null ? `HTTP ${result.status}` : null)) : null;
+  if (d.status === 'sent') {
+    d.sentAt = now;
+    episode.ss.signal_sent = now; // ЕДИНСТВЕНИЯТ момент - потвърден успех, не предварително
+  }
+  if (!alreadySigStatted) {
+    await recordSigStat(env, buildSigStatRecord({
+      symbol: ctx.symbol, direction: ctx.direction, channel: 'telegram_mr', stage: SIGSTAT_STAGE.ENTRY, at: now, mode: ctx.mode,
+      entryPrice: ctx.entryPrice, sl: ctx.sl, individualTargets: ctx.individualTargets,
+      referenceLadder: ctx.entryPrice != null ? calcTakeProfitLevels(ctx.entryPrice, ctx.direction) : null,
+      delivery: result, deliveryId: d.deliveryId,
+    }));
+  }
+  return true;
 }
 
 // ---- MR INTEGRATION - tick orchestrator (извиква се от scheduled()) -------
@@ -18990,16 +19598,26 @@ async function processMrPoolMember(env, member, now) {
 //     WINDOW_MIN=20 (established "обоснован виртуален ENTRY до 15-20 мин"
 //     прозорец, реюзван - не нов избран прозорец).
 // (2) Карта А/Б/В/Г завършеност (episode.map.countMet, "развитие/оставащ
-//     потенциал") - ПРЕДИ нетното R:R (втора независима проверка, 28.12.2026,
-//     собственик - "при еднакъв freshness bucket R:R реално е водещ. Картата
-//     е само tie-break. Свежест, развитие и оставащ потенциал трябва да
-//     имат реална тежест" - възпроизведено: кандидат с 0/4 и R:R 1.29
-//     изпреварваше 3/4 с R:R 1.20). Поправка: по-завършената карта печели
-//     ПРЕДИ R:R сравнението, не след него - "високото R:R само по себе си
-//     не трябва да определя класирането" (т.2 от оригиналната директива).
-// (3) Нетно R:R (остатъчен потенциал, честно ОТ lastMiss, не вече
-//     реализирано движение) - САМО при равна карта. Липсващо R:R НЕ се
-//     третира като 0.
+//     потенциал") - валидна структура.
+// (3) ЕТАП II, т.4 (29.12.2026, собственик - "TOP5: без участие на R:R в
+//     класирането, включително tie-break") - НЕТНОТО R:R Е ИЗЦЯЛО ИЗВАДЕНО
+//     оттук (беше тук, "само при равна карта" - вече никъде в тая функция).
+//     Вместо него: действителна близост до тригера - дистанция между
+//     lastEvaluatedPrice (вече наличен, нулев нов fetch) и entryPrice,
+//     НОРМАЛИЗИРАНА спрямо ATR (член.firstAnalysisAtr1h - вече наличен field,
+//     нулев нов fetch/изчисление, установеният 1h ATR, използван другаде в
+//     тоя файл за същия тип нормализация, виж shouldForceMrPoolRecheck/
+//     applyMrPoolReaccel по-горе), НЕ спрямо голия entryPrice.
+//     ПОПРАВКА (31.12.2026, независим преглед на собственика, т.5 ВТОРИ КРЪГ -
+//     "стоп-дистанцията е R, не ATR. Искаме сравнение в еднакви ATR единици") -
+//     предишната версия тук нормализираше по стоп-дистанцията (|entryPrice-
+//     primarySl|, R-единици) - собственикът изрично поправи: това Е R, НЕ
+//     ATR, и ги иска именно в ATR единици, не R:R-свързана мярка. Сменено на
+//     firstAnalysisAtr1h - реалната волатилностна мярка на символа (установен
+//     field, нулев нов разход), сравнима между символи по конструкция, без
+//     R:R да участва никъде. Липсваща дистанция (без entryPrice/atr1h, или
+//     нулево ATR) НЕ се третира като 0 - губи срещу всяка налична стойност
+//     (огледално на предишния null-aware принцип за R:R).
 // Финален детерминиран tie-break по symbol. БЕЗ нови блокиращи прагове/VETO.
 function compareQueueImpulseCandidates(a, b, now) {
   const bucketMs = QUEUE_TIMELY_ENTRY_WINDOW_MIN * 60000;
@@ -19008,10 +19626,11 @@ function compareQueueImpulseCandidates(a, b, now) {
   if (bucketA !== bucketB) return bucketA - bucketB;
   const mapA = a.mapCountMet ?? -1, mapB = b.mapCountMet ?? -1;
   if (mapA !== mapB) return mapB - mapA;
-  const rrA = a.netRiskRewardRatio, rrB = b.netRiskRewardRatio;
-  if (rrA != null && rrB != null && rrA !== rrB) return rrB - rrA;
-  if (rrA != null && rrB == null) return -1;
-  if (rrA == null && rrB != null) return 1;
+  const distA = (a.atr1h > 0 && a.entryPrice != null && a.evaluatedPrice != null) ? Math.abs(a.evaluatedPrice - a.entryPrice) / a.atr1h : null;
+  const distB = (b.atr1h > 0 && b.entryPrice != null && b.evaluatedPrice != null) ? Math.abs(b.evaluatedPrice - b.entryPrice) / b.atr1h : null;
+  if (distA != null && distB != null && distA !== distB) return distA - distB;
+  if (distA != null && distB == null) return -1;
+  if (distA == null && distB != null) return 1;
   return a.symbol.localeCompare(b.symbol);
 }
 // Сортира ВСИЧКИ building кандидати (всеки по construction вече е
@@ -19223,6 +19842,18 @@ async function runQueueImpulseTop5Ranking(env, pool, now) {
       minutesSinceImpulseStart: tc.minutesSinceImpulseStart,
       entryPrice: tc.entryPrice, primarySl: tc.primarySl, primaryTp: tc.primaryTp,
       mapCountMet: episode.map?.countMet ?? null,
+      // ЕТАП II, т.5 ТРЕТИ КРЪГ (31.12.2026, собственик - "провери
+      // свежестта на firstAnalysisAtr1h и съпоставимия таймфрейм; липсващ
+      // или невалиден ATR остава UNKNOWN") - tc.atr1h (смятан в СЪЩИЯ тик
+      // като tc.lastEvaluatedAt/lastEvaluatedPrice - виж коментара в
+      // evaluateTop5CandidateForEpisode по-горе), НЕ member.firstAnalysisAtr1h
+      // (замразен ЕДНОКРАТНО при първия анализ на члена - можеше да е
+      // застаряла волатилност за дълго стоящ в пула член). И двата пътя
+      // (активен/queued FastLook) смятат 1ч/14-период ATR по СЪЩАТА формула
+      // (calcATR(_, 14)) - вече established съпоставимост, не ново
+      // допускане тук. compareQueueImpulseCandidates вече третира
+      // null/≤0 като честно UNKNOWN (губи срещу всяка налична стойност).
+      atr1h: tc.atr1h ?? null,
       evaluatedPrice, evaluatedAt: tc.lastEvaluatedAt, volumeDiagnostics: tc.volumeDiagnostics ?? null, episode,
     });
   }
@@ -20516,14 +21147,26 @@ function evaluateTop5CandidateForEpisode(episode, marketResult, now) {
   }
 
   if (!slots.length) return removed;
-  // Избира НАЙ-ДОБРИЯ измежду наличните тоя тик, по нетно R:R (null-aware,
-  // огледално на established compareQueueImpulseCandidates принципа -
-  // липсващо R:R НЕ е 0, губи срещу всяко налично число).
+  // ЕТАП II, т.4 (29.12.2026) - избираше по нетно R:R; изрично извадено
+  // оттук (виж compareQueueImpulseCandidates по-долу, огледална поправка).
+  // Вместо него, null-aware, по реда от спецификацията: (1) свежест -
+  // по-малко minutesSinceImpulseStart печели (по-близо до действителното
+  // начало на импулса; мех. Б слотовете честно не го носят - null губи
+  // срещу налично, не 0); (2) действителна близост до тригера - по-малка
+  // относителна дистанция между текущата цена (marketResult.price, нулев
+  // нов fetch) и entryPrice печели. Карта А/Б/В/Г е episode-ниво (еднаква
+  // за всички slot-ове тук) - не разграничава в тоя избор, затова не участва.
+  const currentPriceForBest = marketResult?.price ?? null;
   const best = slots.sort((a, b) => {
-    const rrA = a.netRiskRewardRatio, rrB = b.netRiskRewardRatio;
-    if (rrA != null && rrB != null) return rrB - rrA;
-    if (rrA != null) return -1;
-    if (rrB != null) return 1;
+    const freshA = a.minutesSinceImpulseStart, freshB = b.minutesSinceImpulseStart;
+    if (freshA != null && freshB != null && freshA !== freshB) return freshA - freshB;
+    if (freshA != null && freshB == null) return -1;
+    if (freshA == null && freshB != null) return 1;
+    const distA = (currentPriceForBest != null && a.entryPrice != null) ? Math.abs(currentPriceForBest - a.entryPrice) / a.entryPrice : null;
+    const distB = (currentPriceForBest != null && b.entryPrice != null) ? Math.abs(currentPriceForBest - b.entryPrice) / b.entryPrice : null;
+    if (distA != null && distB != null && distA !== distB) return distA - distB;
+    if (distA != null && distB == null) return -1;
+    if (distA == null && distB != null) return 1;
     return 0;
   })[0];
   const prior = episode.top5Candidate;
@@ -20560,6 +21203,17 @@ function evaluateTop5CandidateForEpisode(episode, marketResult, now) {
     // member.lastPrice (queued членове не получават FastLook опресняване на
     // пуловото поле, виж runQueueImpulseTop5Ranking по-долу).
     lastEvaluatedPrice: marketResult?.price ?? null,
+    // ЕТАП II ревизия (31.12.2026, собственик, т.5 трети кръг - "провери
+    // свежестта на firstAnalysisAtr1h... липсващ или невалиден ATR остава
+    // UNKNOWN") - member.firstAnalysisAtr1h се замразява ВЕДНЪЖ при ПЪРВИЯ
+    // анализ на члена (виж по-горе) и никога не се опреснява - за дълго
+    // стоящ в пула член тая стойност може да е застаряла волатилност спрямо
+    // текущия режим. marketResult.atr1h тук Е ПРЕСЕН - смятан в СЪЩИЯ тик
+    // като lastEvaluatedAt/lastEvaluatedPrice по-горе (установен field,
+    // нулев нов fetch/изчисление - calcATR(_, 14) 1ч/14-период, СЪЩАТА
+    // формула и за активния, и за queued FastLook пътя - виж
+    // buildQueueFastLookMarketResult по-горе, вече established еквивалент).
+    atr1h: marketResult?.atr1h ?? null,
     reason: best.reason, netRiskRewardRatio: best.netRiskRewardRatio,
     entryPrice: best.entryPrice, primarySl: best.primarySl, primaryTp: best.primaryTp,
     // minutesSinceImpulseStart - само мех. А (и gate-miss огледалото му) го
@@ -21219,6 +21873,17 @@ function resolveEarlyEntryAllowedMechanisms({ direction, marketResult, now, from
 // информация към един общ Direction Engine" - НЕ нов механизъм.
 const UNIFIED_DIRECTION_RULE = {
   IMPULSE_START: 'impulse_start', ACTUAL_REVERSAL: 'actual_reversal', TREND_SECOND_CHANCE: 'trend_second_chance',
+  // ЕТАП II ревизия (31.12.2026) - EARLY ENTRY А/Б вече е показало тая
+  // конкретна възможност на собственика (episode.earlyEntry зададен) -
+  // участва като пълноправен candidate тук, не само като отделна проверка.
+  EARLY_ENTRY_ALREADY_SHOWN: 'early_entry_already_shown',
+  // ЕТАП II независима ревизия (31.12.2026, собственик, блокиращ проблем №1) -
+  // attemptEarlyEntryConflictResolution установи РЕАЛЕН двупосочен конфликт
+  // тоя тик (WAIT, episode.earlyEntry НЕ е записан) - насрещната, вече
+  // доказано структурно валидна посока участва тук като candidate, за да не
+  // пропусне MR STANDARD-овата страна на арбитража (виж wiring-а в
+  // processMrPoolMember - episode.earlyEntryConflict.bothViable).
+  EARLY_ENTRY_CONFLICT_CANDIDATE: 'early_entry_conflict_candidate',
 };
 const UNIFIED_DIRECTION_REGIME = { LONG: 'long', SHORT: 'short', WAIT: 'wait' };
 
@@ -22079,65 +22744,147 @@ function maybeResetExpiredEarlyEntryOpportunity(episode, shadow, marketResult, n
   return true;
 }
 
+// ЕТАП II независима ревизия (31.12.2026, собственик, блокиращ проблем №1 -
+// "attemptEarlyEntryConflictResolution продължава да избира първия допустим
+// кандидат. Нужен е интеграционен тест с два действително структурно
+// валидни противоположни кандидата (включително RELOAD), при който
+// резултатът е WAIT... Арбитражът трябва да е ПРЕДИ който и да е ENTRY и
+// преди проверките за изпълнимост"). Коренна причина: MR STANDARD/RELOAD
+// конфликтни посоки (добавени в attemptEarlyEntryLivePromotion по-долу) НЯМАТ
+// собствен EARLY ENTRY импулс анкор (earlyEntryConflictWindowAnchor чете
+// единствено episode.earlyEntryCandidateLock/shadow.a/b) - преди тая
+// поправка earlyEntryConflictWindowOpen винаги ги отхвърляше от stillOpen,
+// затова никога не стигаха до реална конкуренция с EARLY ENTRY, независимо
+// колко структурно валидни са чрез СОБСТВЕНИЯ им, напълно независим engine
+// (calcMrDirectionConfirmation/classifyMrMovePhase и т.н., вече в
+// marketResult.entryResult/trendEntryResult/reloadFired от СЪЩИЯ
+// scanSymbolSignals повик, нулев нов fetch) - затова старият loop просто
+// "break"-ваше на първия eligible shadow A/Б кандидат (сортиран по Set
+// insertion order, НЕ по реална сила), без изобщо да провери дали насрещна
+// MR STANDARD/RELOAD посока Е РЕАЛНО жива тоя тик.
+function isLiveMrStandardOrReloadConflictDirection(marketResult, direction) {
+  return (marketResult.entryResult?.status === 'entry' && marketResult.entryResult.direction === direction)
+    || (marketResult.trendEntryResult?.status === 'entry' && marketResult.trendEntryResult.direction === direction)
+    || (marketResult.reloadFired === true && marketResult.reloadDirection === direction);
+}
+
 async function attemptEarlyEntryConflictResolution(env, episode, shadow, marketResult, now, directions) {
   const sortedDirections = [...directions].sort();
-  const stillOpen = directions.filter(d => earlyEntryConflictWindowOpen(episode, shadow, d, now));
+  const stillOpen = directions.filter((d) => {
+    const fromA = shadow.a.signal?.direction === d;
+    const fromB = shadow.b[d]?.signal != null;
+    // MR STANDARD/RELOAD конфликтен сигнал (без собствен shadow A/Б за тая
+    // посока) няма анкор/прозорец по дефиниция - живостта му е "сочи ли го
+    // marketResult точно тоя тик", не остаряване спрямо импулс анкор.
+    if (!fromA && !fromB) return isLiveMrStandardOrReloadConflictDirection(marketResult, d);
+    return earlyEntryConflictWindowOpen(episode, shadow, d, now);
+  });
   if (!stillOpen.length) {
     episode.earlyEntryConflict = { at: episode.earlyEntryConflict?.at ?? now, directions: sortedDirections, expired: true };
     return true;
   }
 
-  let winner = null;
+  // ПЪРВО установяваме КОИ посоки изобщо са структурно допустими (eligible
+  // gate + режимно позволен механизъм ЗА EARLY ENTRY; за чист MR STANDARD/
+  // RELOAD сигнал - вече доказаната от stillOpen по-горе собствена живост),
+  // БЕЗ да викаме нито една скъпа/странична live executability оценка
+  // (evaluateEarlyEntryLiveEval/evaluateEarlyEntryIndependentAB) за НИТО
+  // една от тях - "арбитражът трябва да е ПРЕДИ... проверките за
+  // изпълнимост". Ако повече от ЕДНА посока мине тая чисто структурна
+  // проверка - РЕАЛЕН двупосочен конфликт (EARLY ENTRY и MR STANDARD/RELOAD
+  // са НЕЗАВИСИМИ pipelines, могат легитимно двете да сочат противоположно в
+  // СЪЩИЯ тик, за разлика от shadow A срещу shadow Б, които established
+  // споделят detectFreshImpulseAtr и структурно не могат едновременно да се
+  // задействат в разни посоки) - резултатът е WAIT за ВСИЧКИ, нулев запис/
+  // известие от който и да е поток.
+  const viable = [];
   let lastRegimeWait = null;
   for (const direction of stillOpen) {
     const fromA = shadow.a.signal?.direction === direction;
     const fromB = shadow.b[direction]?.signal != null;
+    if (!fromA && !fromB) {
+      // Чист MR STANDARD/RELOAD конфликтен сигнал - вече доказано жив тоя
+      // тик (stillOpen филтърът по-горе) от собствения му независим engine;
+      // НЯМА собствена EARLY ENTRY impulse/gate оценка (detectFreshImpulseAtr
+      // е ДРУГ engine, нямаше да има смисъл да минава през него) - директно
+      // viable.
+      viable.push({ direction, fromA, fromB, mrStandardOnly: true });
+      continue;
+    }
     const candidate = evaluateEarlyEntryDirectionCandidate(episode, marketResult, now, direction, fromA, fromB);
     if (!candidate.eligible) continue;
     // DIRECTION & EXECUTION ENGINE (28.12.2026, собственик, независим преглед
     // на PR #314, т.2) - режимът (виж resolveEarlyEntryAllowedMechanisms
     // по-горе, ПРЕСЕН импулс, не замразения candidate.impulse) решава КОЙ
     // механизъм изобщо е допустим ПРЕДИ evaluateEarlyEntryLiveEval/
-    // evaluateEarlyEntryIndependentAB - тоя CONFLICT път (противоположни
-    // посоки за СЪЩИЯ episode/тик) е ТОЧНО МАГМА сценарият, заради който тая
-    // проверка съществува. Ако НИТО един от заявените механизми мине
-    // режима - ЧАКАМЕ тая посока, пробваме следващата отворена в stillOpen.
+    // evaluateEarlyEntryIndependentAB.
     const allowed = resolveEarlyEntryAllowedMechanisms({ direction, marketResult, now, fromA, fromB });
     if (!allowed.a && !allowed.b) {
       lastRegimeWait = { direction, mechanism: candidate.mechanism, ...(allowed.aWait ?? allowed.bWait) };
       continue;
     }
-    let liveResult, chosenMechanism, chosenReason = null, shadowOtherPlan = null, directionRegime;
-    if (allowed.a && allowed.b) {
-      // И двата механизма независимо режимно потвърдени за тая посока -
-      // established правило 2 (25.12.2026, Жокер одит т.24, допълнение на
-      // собственика) остава в сила ТОЧНО за тоя остатъчен случай, когато
-      // режимът сам не може да разграничи - виж коментара над
-      // evaluateEarlyEntryIndependentAB.
-      const ab = await evaluateEarlyEntryIndependentAB(episode, marketResult, now, direction, candidate);
-      if (!ab.winner) continue;
-      liveResult = ab.winner; chosenMechanism = ab.chosenMechanism; chosenReason = ab.chosenReason; shadowOtherPlan = ab.shadowOtherPlan;
-      directionRegime = chosenMechanism === 'a' ? allowed.a : allowed.b;
-    } else {
-      const onlyFromA = !!allowed.a;
-      liveResult = await evaluateEarlyEntryLiveEval(episode, marketResult, now, direction, onlyFromA, candidate.impulse, candidate.gate.atr5m);
-      if (!liveResult.eligible) continue;
-      chosenMechanism = onlyFromA ? 'a' : 'b';
-      directionRegime = onlyFromA ? allowed.a : allowed.b;
-    }
-    winner = { direction, fromA, candidate, liveResult, chosenMechanism, chosenReason, shadowOtherPlan, directionRegime };
-    break; // ЕДНА посока стига - detectLocalImpulseMove вече избра по-силната тоя тик, няма как двете да минат едновременно
+    viable.push({ direction, fromA, fromB, candidate, allowed });
   }
 
-  if (!winner) {
+  if (viable.length > 1) {
+    // ПОПРАВКА (1.1.2027, независима ревизия на собственика, блокиращ
+    // проблем №1 - "при следващия тик, при същия конфликт, earlyEntryConflict.at
+    // остава стар, MR проверява at===now -> WAIT->SHORT въпреки bothViable") -
+    // ПРЕДИ тая поправка `at` наследяваше ПЪРВОНАЧАЛНИЯ момент на конфликта
+    // (established `?? now` шаблон, ползван от ВСИЧКИ останали клонове тук,
+    // чисто информативен за тях). processMrPoolMember (по-горе) обаче чете
+    // `at===now` като СВЕЖЕСТЕН флаг за ТОЯ тик, не като "откога трае
+    // конфликтът" - при персистиращ конфликт, ако episode.earlyEntryConflict
+    // вече съществуваше от предходен тик, `at` никога повече не се
+    // опресняваше до текущия `now`, флагът оставаше завинаги сочещ към
+    // първия тик -> mrPoolUnifiedCandidates спираше да вижда конфликта от
+    // ВТОРИЯ тик нататък, MR STANDARD пишеше необезпокоявано. `at` тук
+    // ВИНАГИ е текущият тик - нищо друго в кода не чете тоя клон за
+    // "първоначален момент" (проверено - само `.expired`/`.directions`/
+    // `.bothViable`/`.resolvedDirection` се четат другаде).
+    episode.earlyEntryConflict = { at: now, directions: sortedDirections, expired: false, bothViable: viable.map((v) => v.direction) };
+    return true; // ИСТИНСКИ двупосочен конфликт - WAIT, нулев запис/известие от двете страни
+  }
+
+  const only = viable[0];
+  if (!only || only.mrStandardOnly) {
+    // Или никой не е структурно viable, или единственият viable е чисто MR
+    // STANDARD/RELOAD (без EARLY ENTRY конкурент тоя тик) - EARLY ENTRY
+    // няма какво да промотира тук; собственият MR STANDARD път в
+    // processMrPoolMember ще запише episode.ss.entry нормално (guard-ът
+    // `!episode.earlyEntry` остава незасегнат - episode.earlyEntry тук
+    // не се пипа в тоя клон).
     episode.earlyEntryConflict = { at: episode.earlyEntryConflict?.at ?? now, directions: sortedDirections, expired: false };
-    // earlyEntryDirectionWait (28.12.2026) - ЧИСТО диагностично поле, честно
-    // разкрива ЗАЩО конфликтът остава неразрешен тоя тик, когато причината е
-    // новата проверка (не старите гейтове) - следващ тик пробва пак, без
-    // изкуствено подновяване на прозорците.
     if (lastRegimeWait) episode.earlyEntryDirectionWait = { at: now, ...lastRegimeWait };
     return true;
   }
+
+  const { direction, fromA, candidate, allowed } = only;
+  let liveResult, chosenMechanism, chosenReason = null, shadowOtherPlan = null, directionRegime;
+  if (allowed.a && allowed.b) {
+    // И двата механизма независимо режимно потвърдени за тая посока -
+    // established правило 2 (25.12.2026, Жокер одит т.24, допълнение на
+    // собственика) остава в сила ТОЧНО за тоя остатъчен случай, когато
+    // режимът сам не може да разграничи - виж коментара над
+    // evaluateEarlyEntryIndependentAB.
+    const ab = await evaluateEarlyEntryIndependentAB(episode, marketResult, now, direction, candidate);
+    if (!ab.winner) {
+      episode.earlyEntryConflict = { at: episode.earlyEntryConflict?.at ?? now, directions: sortedDirections, expired: false };
+      return true;
+    }
+    liveResult = ab.winner; chosenMechanism = ab.chosenMechanism; chosenReason = ab.chosenReason; shadowOtherPlan = ab.shadowOtherPlan;
+    directionRegime = chosenMechanism === 'a' ? allowed.a : allowed.b;
+  } else {
+    const onlyFromA = !!allowed.a;
+    liveResult = await evaluateEarlyEntryLiveEval(episode, marketResult, now, direction, onlyFromA, candidate.impulse, candidate.gate.atr5m);
+    if (!liveResult.eligible) {
+      episode.earlyEntryConflict = { at: episode.earlyEntryConflict?.at ?? now, directions: sortedDirections, expired: false };
+      return true;
+    }
+    chosenMechanism = onlyFromA ? 'a' : 'b';
+    directionRegime = onlyFromA ? allowed.a : allowed.b;
+  }
+  const winner = { direction, fromA, candidate, liveResult, chosenMechanism, chosenReason, shadowOtherPlan, directionRegime };
 
   writeEarlyEntry(episode, now, winner.direction, winner.candidate, winner.liveResult, winner.fromA, marketResult, winner.chosenMechanism, winner.chosenReason, winner.shadowOtherPlan, winner.directionRegime);
   episode.earlyEntryConflict = { at: episode.earlyEntryConflict?.at ?? now, directions: sortedDirections, expired: false, resolvedDirection: winner.direction, resolvedAt: now };
@@ -22177,6 +22924,33 @@ async function attemptEarlyEntryLivePromotion(env, episode, marketResult, now) {
   if (shadow.a.signal) directions.add(shadow.a.signal.direction);
   if (shadow.b.long.signal) directions.add('long');
   if (shadow.b.short.signal) directions.add('short');
+  // ЕДИНЕН DIRECTION ENGINE (29.12.2026, Етап II, т.1) - IMPULSE RELOAD
+  // (Правило 3, marketResult.reloadFired/reloadDirection - вече връщани от
+  // СЪЩИЯ scanSymbolSignals повик по-горе, нулев нов fetch) участва тук
+  // САМО като conflict сигнал срещу вече съществуващ shadow.a/b кандидат -
+  // RELOAD няма собствена EARLY ENTRY цена/eligibility механика, затова не
+  // става самостоятелен trigger, ако directions е все още празен ("НЕ нов
+  // механизъм", само "съществуващите детектори подават информация към
+  // общия Direction Engine"). Реален противоположен RELOAD тук е точно
+  // толкова реален конфликт, колкото противоположен shadow.a/b сигнал.
+  if (directions.size > 0 && marketResult.reloadFired) directions.add(marketResult.reloadDirection);
+  // ЕТАП II ревизия (31.12.2026, собственик - "общият арбитраж трябва да
+  // обхваща и EARLY ENTRY А/Б спрямо MR STANDARD и RELOAD. Двойният ENTRY и
+  // обходът на WAIT са блокиращи, независимо кога са възникнали") - огледално
+  // на RELOAD веднага отгоре: MR STANDARD (mean_reversion/trend_continuation,
+  // marketResult.entryResult/trendEntryResult - вече изчислени от СЪЩИЯ
+  // scanSymbolSignals повик по-горе, нулев нов fetch) участва тук САМО като
+  // conflict сигнал срещу вече съществуващ shadow.a/b кандидат - МR STANDARD
+  // няма собствена EARLY ENTRY цена/eligibility механика, затова не става
+  // самостоятелен trigger тук, ако directions е все още празен (огледално
+  // "НЕ нов механизъм"). Противоположен MR STANDARD кандидат тук е точно
+  // толкова реален конфликт, колкото противоположен shadow.a/b сигнал - преди
+  // тая поправка можеше тихо да се подмине (EARLY ENTRY да промотира, а
+  // MR STANDARD по-долу в СЪЩАТА функция/тик да запише собствен, евентуално
+  // противоположен episode.ss.entry - виж guard-а на тоя запис по-долу,
+  // сега допълнен с `!episode.earlyEntry`).
+  if (directions.size > 0 && marketResult.trendEntryResult?.status === 'entry') directions.add(marketResult.trendEntryResult.direction);
+  if (directions.size > 0 && marketResult.entryResult?.status === 'entry') directions.add(marketResult.entryResult.direction);
   if (directions.size === 0) return false;
   if (directions.size > 1) {
     return attemptEarlyEntryConflictResolution(env, episode, shadow, marketResult, now, [...directions]);
@@ -24241,12 +25015,21 @@ function buildInitialEarlyEntryDelivery() {
   const pending = () => ({ status: 'pending', attempts: 0, lastAttemptAt: null, lastError: null, sentAt: null });
   return { telegram: pending(), whatsapp: pending() };
 }
-// "Потвърден неуспех" (т.3) = получен е РЕАЛЕН HTTP отговор от доставчика
-// (дори грешен - result.status присъства) - retry-ваем. "Неизвестен
-// резултат" (т.4) = мрежово изключение/timeout, НИКОГА HTTP отговор
-// (sendTelegram/sendWhatsAppSerialized catch клоновете - само result.error,
-// без result.status) - НЕ знаем дали е стигнало, честно 'unknown', никога
-// третирано като потвърдено "не е изпратено".
+// "Потвърден неуспех" (т.3) = получен е РЕАЛЕН HTTP отговор ОТ САМИЯ
+// доставчик (дори грешен - result.status присъства) - retry-ваем.
+// "Неизвестен резултат" (т.4) = мрежово изключение/timeout, НИКОГА HTTP
+// отговор (sendTelegram/sendWhatsAppSerialized catch клоновете - само
+// result.error, без result.status) - НЕ знаем дали е стигнало, честно
+// 'unknown', никога третирано като потвърдено "не е изпратено". ВАЖНО
+// (ФИНАЛНА РЕВИЗИЯ на df948d5, независима ревизия на собственика) - за
+// Telegram sendTelegram (по-горе) вече валидира самото СЪДЪРЖАНИЕ на
+// тялото, не само HTTP статуса - result.ok=true изисква РЕАЛЕН Telegram
+// JSON с result.message_id; result.status се връща САМО при РЕАЛЕН
+// Telegram JSON с ok:false И error_code (потвърден отказ ОТ самия
+// Telegram). 5xx (gateway/прокси), невалиден JSON/HTML (прокси грешна
+// страница, дори под 200/403/429) или частичен/неочакван JSON - всички
+// честно падат тук в 'unknown' клона (без status) - HTTP статус кодът сам
+// по себе си вече НЕ доказва нищо за решението на самия Telegram.
 function classifyEarlyEntryDeliveryOutcome(result) {
   if (result && result.ok) return 'sent';
   if (result && result.status != null) return 'failed';
